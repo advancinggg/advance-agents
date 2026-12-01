@@ -520,6 +520,11 @@ mod tests {
             page(b"ab\0cd", req(1, 10, 100)).await,
             Err(PageError::Binary)
         );
+        // In the probe, a NUL refuses the read though its line is not on the page.
+        assert_eq!(
+            page(b"a\0b\nc\n", req(2, 10, 100)).await,
+            Err(PageError::Binary)
+        );
         // Past the probe, a NUL in a page line refuses it, and one in a line before it does not.
         let mut file = "t\n".repeat(READ_PAGE_BINARY_PROBE_BYTES).into_bytes();
         file.extend_from_slice(b"x\0y\nlast\n");

@@ -2220,6 +2220,10 @@ async fn a_follow_up_no_task_matches_stays_in_the_task_of_the_previous_turn() {
         let judged = peer.judgements();
         assert_eq!(judged.len(), 1, "{judged:#?}");
         assert_eq!(judged[0].host, MAIN_HOST);
+        // The judgement leaves room for the reasoning a model spends before its one word:
+        // measured on the managed model, up to 56 tokens with the word.
+        let budget = judged[0].body["max_tokens"].as_u64().unwrap_or(0);
+        assert!(budget >= 2 * 56, "max_tokens {budget}");
         let asked = contents(&judged[0].body);
         let request = asked
             .lines()

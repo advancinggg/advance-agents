@@ -2786,8 +2786,10 @@ pub(crate) async fn wire_capabilities_inner(
     let mut meta_maintainer: Option<Arc<MetaMaintainer>> = None;
     // The model-facing `read` sizes its page to the window of the model the agent chats on
     // (MODULE-002). The gateway that knows it is built below: the page size reads it through
-    // this slot once it is set, and is the smallest page until then.
-    let read_page_gateway: Arc<std::sync::OnceLock<Arc<LlmGateway>>> =
+    // this slot once it is set, and is the smallest page until then. The slot holds it weakly,
+    // as the callable dispatcher does: the gateway holds the callable registry the `read` is
+    // in (through its callable catalog), so a strong hold would keep both alive past the host.
+    let read_page_gateway: Arc<std::sync::OnceLock<std::sync::Weak<LlmGateway>>> =
         Arc::new(std::sync::OnceLock::new());
     if let Some((resolver, schema)) = fs_handles {
         // cap-fs git_sync consumes the SHARED queue handle (clone) when present.
@@ -2823,7 +2825,8 @@ pub(crate) async fn wire_capabilities_inner(
                 resolver: Arc::clone(&resolver),
                 emitter: event_bus_dyn.clone(),
                 page_tokens: Arc::new(move |agent_id: &str| {
-                    crate::callables::read_page_tokens(page_gateway.get().and_then(|gateway| {
+                    let gateway = page_gateway.get().and_then(std::sync::Weak::upgrade);
+                    crate::callables::read_page_tokens(gateway.and_then(|gateway| {
                         let chat = gateway.chat_model_for(agent_id)?;
                         match chat.window {
                             Some((window, _)) => Some(window as usize),
@@ -3396,7 +3399,7 @@ pub(crate) async fn wire_capabilities_inner(
         // so its per-agent assembled-context store is the same on both sides).
         llm_gateway = Some(gateway.clone());
         // From here on the model-facing `read` sizes its page by this gateway's chat model.
-        let _ = read_page_gateway.set(gateway.clone());
+        let _ = read_page_gateway.set(Arc::downgrade(&gateway));
         {
             let mut fallback = Vec::new();
             for name in [
