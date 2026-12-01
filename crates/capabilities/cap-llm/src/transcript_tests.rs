@@ -308,6 +308,44 @@ async fn the_call_that_reaches_the_turns_limit_goes_without_tools() {
     assert_eq!(calls, vec![1, 1, 0]);
 }
 
+/// MODULE-009 — a reply recorded on a closed loop records no tool call, though it holds one:
+/// each path of the gateway drops such calls before it records a reply, and `record_generate`
+/// keeps none of them for a caller that does not.
+#[test]
+fn a_reply_recorded_on_a_closed_loop_records_no_tool_call() {
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    let gw = gateway_with_turn_limit(&chain, 1);
+    // The turn's first call reaches its limit of one: the loop closes.
+    let plan = gw.plan_turn_call(AGENT, Some(TURN), TranscriptMode::Continue);
+    assert!(plan.tools_off && !plan.refused);
+    gw.record_generate(
+        AGENT,
+        TURN,
+        "read the file",
+        &ChatResponse {
+            text: String::new(),
+            model: "m".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: "tool_calls".into(),
+            parsed_output: None,
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+        },
+    );
+    gw.end_turn(AGENT, TURN);
+    let calls: Vec<usize> = gw
+        .take_turn_transcript(AGENT)
+        .iter()
+        .filter(|m| m.role == ChatRole::Assistant)
+        .map(|m| m.tool_calls.len())
+        .collect();
+    assert_eq!(calls, vec![0]);
+}
+
 /// MODULE-009 — three alike tool calls in a row put a note on the next call, once; five close
 /// the loop. Failed calls in a row do the same.
 #[tokio::test]
