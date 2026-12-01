@@ -976,15 +976,15 @@ use std::sync::Mutex;
 use advance_client_api::clock::{Clock, TestClock};
 use advance_client_api::cursor::SEAL_TAG_RAW_ID;
 use advance_client_api::{
-    resolve_stream_request, seal_delta_cursor, ClientRequest, DeltaHoldSplit, DeltaPumpExit,
-    DeltaTiming, LlmDeltaHub, LlmDeltaStreamRequest, LlmDeltaWirePage, Method, SealPurpose,
-    LLM_DELTA_ABSENT_NOTE,
+    resolve_stream_request, seal_delta_cursor, ClientRequest, DeltaEndCanGrow, DeltaHoldSplit,
+    DeltaPumpExit, DeltaTiming, LlmDeltaHub, LlmDeltaStreamRequest, LlmDeltaWirePage, Method,
+    SealPurpose, LLM_DELTA_ABSENT_NOTE,
 };
 use advance_shared_types::security_validator::{ScanContext, ScanResult};
 use advance_shared_types::traits::{
     LlmDeltaEvent, LlmDeltaFrame, LlmDeltaSink, LlmDeltaUsage as SinkUsage, LlmTerminalReason,
 };
-use cap_http::canonical_facade::decoded_hold_split;
+use cap_http::canonical_facade::{decoded_end_can_grow, decoded_hold_split};
 
 // ── Shared delta fixtures ─────────────────────────────────────────────────────────────────
 
@@ -992,15 +992,24 @@ fn real_hold_split() -> DeltaHoldSplit {
     Arc::new(|buf: &[u8], max: usize| decoded_hold_split(buf, max))
 }
 
+/// The end-growth check a redaction's input is judged by, from the same facade.
+fn real_end_can_grow() -> DeltaEndCanGrow {
+    Arc::new(|buf: &[u8], max: usize| decoded_end_can_grow(buf, max))
+}
+
 /// Hub over the REAL cap-http pattern source: `DefaultLeakDetector` + the
-/// `decoded_hold_split` facade (the §2.4 same-source obligation), TestClock-driven.
+/// `decoded_hold_split` and `decoded_end_can_grow` facades (the §2.4 same-source obligation),
+/// TestClock-driven. No completed-match sweep: a tail held at a stream's end stays held.
 fn delta_hub_with_clock(clock: Arc<TestClock>) -> Arc<LlmDeltaHub> {
-    Arc::new(LlmDeltaHub::new(
-        Some(Arc::new(DefaultLeakDetector::new())),
-        Some(real_hold_split()),
-        clock,
-        None,
-    ))
+    Arc::new(
+        LlmDeltaHub::new(
+            Some(Arc::new(DefaultLeakDetector::new())),
+            Some(real_hold_split()),
+            clock,
+            None,
+        )
+        .with_end_can_grow(real_end_can_grow()),
+    )
 }
 
 /// The T26 injected triple: cadence 250 ms / allowance 100 ms / deadline 1 s.
@@ -1014,13 +1023,16 @@ fn t26_timing() -> DeltaTiming {
 }
 
 fn delta_hub_timed(timing: DeltaTiming) -> Arc<LlmDeltaHub> {
-    Arc::new(LlmDeltaHub::with_timing(
-        Some(Arc::new(DefaultLeakDetector::new())),
-        Some(real_hold_split()),
-        Arc::new(SystemClock),
-        None,
-        timing,
-    ))
+    Arc::new(
+        LlmDeltaHub::with_timing(
+            Some(Arc::new(DefaultLeakDetector::new())),
+            Some(real_hold_split()),
+            Arc::new(SystemClock),
+            None,
+            timing,
+        )
+        .with_end_can_grow(real_end_can_grow()),
+    )
 }
 
 fn d_begin(hub: &LlmDeltaHub, agent: &str, key: &str) {
