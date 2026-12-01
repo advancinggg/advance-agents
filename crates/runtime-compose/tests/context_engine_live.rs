@@ -55,8 +55,8 @@ use serde_json::Value;
 #[path = "support/context_home.rs"]
 mod context_home;
 use context_home::{
-    contents, give_child_the_default_driver, is_extraction, memory_home, recalled_context,
-    recalled_turns, serve, text_of, Agent, Client,
+    contents, give_child_the_default_driver, is_extraction, is_routing_judgement, memory_home,
+    recalled_context, recalled_turns, serve, text_of, Agent, Client,
 };
 
 /// The longest a turn of a real model, with the turn-end pipeline after it, may take.
@@ -333,15 +333,17 @@ struct Trace {
 
 impl Trace {
     /// The agent's own model requests, in order: the chat requests that carry the turn's
-    /// message and are not the turn-end extraction. (A turn makes several when the model
-    /// calls a tool. Any other chat request of the turn is the host's own — the
-    /// extraction, a consolidation — made on the agent's entry.)
+    /// message and are neither the turn-end extraction nor a routing judgement, which quotes
+    /// the message too. (A turn makes several when the model calls a tool. Any other chat
+    /// request of the turn is the host's own — the extraction, a judgement, a consolidation —
+    /// made on the agent's entry.)
     fn model_requests(&self) -> Vec<&Exchange> {
         self.exchanges
             .iter()
             .filter(|exchange| {
                 exchange.is_chat()
                     && !is_extraction(&exchange.request)
+                    && !is_routing_judgement(&exchange.request)
                     && contents(&exchange.request).contains(&self.said)
             })
             .collect()
@@ -404,6 +406,11 @@ impl Trace {
                 )
             } else if is_extraction(&exchange.request) {
                 format!("extraction -> {:?}", brief(&exchange.answer(), 160))
+            } else if is_routing_judgement(&exchange.request) {
+                format!(
+                    "a routing judgement -> {:?}",
+                    brief(&exchange.answer(), 160)
+                )
             } else if contents(&exchange.request).contains(&self.said) {
                 let calls = exchange.tool_calls();
                 if calls.is_empty() {
