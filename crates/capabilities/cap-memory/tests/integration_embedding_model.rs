@@ -2201,7 +2201,7 @@ fn pipeline(
 /// run report an error, yet the turn row, the task row AND the memory rows of
 /// Step 8 are all written, and Step 9 (L6 evaluation) still runs. A later run —
 /// after the rest — is clean, embeds its own turn and catches up on the one the
-/// failure left without a vector.
+/// failure left without a vector, and on the knowledge entries Step 8 wrote.
 #[tokio::test]
 async fn a_refused_embedding_request_does_not_cost_the_turn_its_index_or_step_9() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2275,12 +2275,23 @@ async fn a_refused_embedding_request_does_not_cost_the_turn_its_index_or_step_9(
     let task = index.get_task("a", "t1").expect("task row");
     assert_eq!(task.brief_embedding_model.as_deref(), Some("embed-a"));
     assert_eq!(task.turns_total, 3);
-    // Turn 3, the brief, turn 1 — and nothing more on the next run but its turn.
-    assert_eq!(embedder.requests(), failed_requests + 4);
+    // The knowledge entries of Step 8 get their vectors with the catch-up (MODULE-010 ⑮).
+    let entries = index.list_memory_for_agent("a");
+    assert!(!entries.is_empty());
+    for entry in &entries {
+        assert_eq!(
+            entry.embedding_model.as_deref(),
+            Some("embed-a"),
+            "{}",
+            entry.memory_id
+        );
+    }
+    // Turn 3, the brief, turn 1, each entry — and nothing more on the next run but its turn.
+    assert_eq!(embedder.requests(), failed_requests + 4 + entries.len());
     pp.run("a", &message(), &no_actions())
         .await
         .expect("run Ok");
-    assert_eq!(embedder.requests(), failed_requests + 5);
+    assert_eq!(embedder.requests(), failed_requests + 5 + entries.len());
 }
 
 /// Through the real `PostProcessor::run`: a catch-up that is kept from a row's

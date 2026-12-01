@@ -211,7 +211,8 @@ fn last_message(body: &Value) -> Value {
 
 /// MODULE-009 — the call that reaches the turn's limit of model calls goes without tools and
 /// ends with the note that asks for an answer from the results; a tool call its provider
-/// returns anyway reaches neither the guest nor the transcript, and the loop stays closed.
+/// returns anyway reaches neither the guest nor the transcript; and a call past the limit is not
+/// made: the guest reads `budget-exceeded`.
 #[tokio::test]
 async fn the_call_that_reaches_the_turns_limit_goes_without_tools() {
     let chain = Arc::new(MockHttpSecurityChain::default());
@@ -244,20 +245,36 @@ async fn the_call_that_reaches_the_turns_limit_goes_without_tools() {
         );
         gw.record_tool_result(AGENT, TURN, &format!("call_{i}"), "read", "text");
     }
-    for call in [3, 4] {
-        let out = handler
-            .call(ctx.clone(), vec![callables_val("")], 1)
-            .await
-            .unwrap();
-        assert_eq!(
-            parsed_output(&out),
-            None,
-            "call {call} hands the guest no tool call"
-        );
-    }
+    // The third call reaches the limit: its reply hands the guest no tool call, though the
+    // provider returned one.
+    let out = handler
+        .call(ctx.clone(), vec![callables_val("")], 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        parsed_output(&out),
+        None,
+        "call 3 hands the guest no tool call"
+    );
+    // A call past the limit is not made.
+    let out = handler
+        .call(ctx.clone(), vec![callables_val("")], 1)
+        .await
+        .unwrap();
+    let refused = match out.as_slice() {
+        [Val::Result(Err(Some(err)))] => {
+            matches!(err.as_ref(), Val::Variant(case, _) if case == "budget-exceeded")
+        }
+        _ => false,
+    };
+    assert!(refused, "call 4 is refused with budget-exceeded: {out:?}");
 
     let bodies = sent_bodies(&chain);
-    assert_eq!(bodies.len(), 4);
+    assert_eq!(
+        bodies.len(),
+        3,
+        "the call past the limit reaches no provider"
+    );
     for (i, body) in bodies.iter().enumerate() {
         assert_eq!(
             body.get("tools").is_some(),
@@ -266,17 +283,17 @@ async fn the_call_that_reaches_the_turns_limit_goes_without_tools() {
             i + 1
         );
     }
-    for body in &bodies[2..] {
-        let last = last_message(body);
-        assert_eq!(last["role"], "user", "{last}");
-        let note = last["content"].as_str().unwrap();
-        assert!(
-            note.starts_with("[runtime] This turn has made 3 model calls, its limit, so this reply has no tools."),
-            "{note}"
-        );
-        assert!(note.contains("reply \"continue\""), "{note}");
-    }
-    // The note is not recorded, and the closing replies record no tool call.
+    let last = last_message(&bodies[2]);
+    assert_eq!(last["role"], "user", "{last}");
+    let note = last["content"].as_str().unwrap();
+    assert!(
+        note.starts_with(
+            "[runtime] This turn has made 3 model calls, its limit, so this reply has no tools."
+        ),
+        "{note}"
+    );
+    assert!(note.contains("reply \"continue\""), "{note}");
+    // The note is not recorded, and the closing reply records no tool call.
     gw.end_turn(AGENT, TURN);
     let recorded = gw.take_turn_transcript(AGENT);
     assert!(
@@ -288,7 +305,7 @@ async fn the_call_that_reaches_the_turns_limit_goes_without_tools() {
         .filter(|m| m.role == ChatRole::Assistant)
         .map(|m| m.tool_calls.len())
         .collect();
-    assert_eq!(calls, vec![1, 1, 0, 0]);
+    assert_eq!(calls, vec![1, 1, 0]);
 }
 
 /// MODULE-009 — three alike tool calls in a row put a note on the next call, once; five close

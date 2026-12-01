@@ -724,7 +724,7 @@ async fn a_short_or_plain_follow_up_no_task_matches_stays_in_the_current_task() 
     for said in [
         "why?",
         "继续",
-        "Continue with the third section, please",
+        "Continue with the third section",
         "那第二个方案的成本是多少呢",
     ] {
         let judge = Judge::answering(Ok(false));

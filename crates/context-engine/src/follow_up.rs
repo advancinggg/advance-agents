@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn a_long_message_that_opens_with_a_follow_up_phrase_is_no_plain_follow_up() {
         for plain in [
-            "Continue with the third section, please",
+            "Continue with the third section",
             "那第二个方案的成本是多少呢",
             "why?",
         ] {
