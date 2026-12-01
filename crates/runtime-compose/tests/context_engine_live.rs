@@ -435,8 +435,15 @@ impl Trace {
     /// past the entry's timeout is the service's hiccup, not the engine's: the engine
     /// then falls back as designed (a turn digest without the model, and no extraction
     /// for a while), and what this test looks at next would fail for that reason alone.
+    /// The follow-up judgement is the exception: routing waits for it only so long
+    /// (`FOLLOW_UP_JUDGEMENT_SECS`), which a reasoning model can pass on a message that may
+    /// or may not follow up, and then starts a new task (MODULE-010 §1.4.2) — an outcome
+    /// each test's routing checks see.
     fn assert_answered(&self) {
         for exchange in &self.exchanges {
+            if exchange.dropped && is_follow_up_judgement(&exchange.request) {
+                continue;
+            }
             assert!(
                 exchange.status == Some(200),
                 "the model service did not answer a request of this turn ({} after {} ms, {}) — \
@@ -490,6 +497,12 @@ impl Trace {
         );
         dimensions
     }
+}
+
+/// Whether a chat body is task routing's follow-up judgement (MODULE-010 §1.4.2), the one
+/// routing call the engine bounds in time itself.
+fn is_follow_up_judgement(body: &Value) -> bool {
+    contents(body).contains("Reply with one word: follow-up or new.")
 }
 
 /// The first `limit` characters of `text` on one line.
