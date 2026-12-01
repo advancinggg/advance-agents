@@ -114,7 +114,7 @@ pub fn list_over_limit_msg(n: usize) -> String {
 /// resolver itself still runs the same walk synchronously as defense-in-depth
 /// for sync-test contexts; this just guarantees the production async path
 /// doesn't block tokio workers.
-async fn resolve_via_blocking(
+pub(crate) async fn resolve_via_blocking(
     resolver: Arc<dyn VirtualPathResolver>,
     agent_id: String,
     vpath: String,
@@ -141,7 +141,7 @@ fn ok_err_variant(err: &FsError) -> Vec<Val> {
 /// fs-error on guest-controlled error paths; trap-level errors are
 /// reserved for shape-mismatch invariants that should never reach a
 /// well-formed guest.
-fn validate_path_param(path: &str) -> Result<(), FsError> {
+pub(crate) fn validate_path_param(path: &str) -> Result<(), FsError> {
     if path.len() > MAX_PATH_BYTES {
         return Err(FsError::InvalidPath(format!(
             "path exceeds MAX_PATH_BYTES ({MAX_PATH_BYTES} bytes)"
@@ -674,7 +674,7 @@ async fn git_enqueue_delete(
 /// a guest can fingerprint hidden-class paths (which always return `NotFound`)
 /// vs missing visible paths (which would return `IoError`). AC-06 anti-
 /// fingerprinting requires the variants to be indistinguishable.
-fn map_io_error(e: &std::io::Error) -> FsError {
+pub(crate) fn map_io_error(e: &std::io::Error) -> FsError {
     if e.kind() == std::io::ErrorKind::NotFound {
         FsError::NotFound("path not found".to_string())
     } else {

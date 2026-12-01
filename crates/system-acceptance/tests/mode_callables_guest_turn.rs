@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use advance_cli::callables::{
-    register_agent_callables, register_fs_callables, register_memory_callables, CallableDispatcher,
-    StaticCaps,
+    read_page_tokens, register_agent_callables, register_fs_callables, register_memory_callables,
+    CallableDispatcher, FsReadPaging, StaticCaps,
 };
 use advance_runtime::callable_registry::InMemoryCallableRegistry;
 use advance_runtime::capability_injector::CapabilityInjector;
@@ -140,6 +140,16 @@ async fn run_callables_guest(
     scripts: Vec<ScriptedResponse>,
     prompt: &str,
 ) -> CallablesGuestOutcome {
+    run_callables_guest_with(scripts, prompt, None).await
+}
+
+/// [`run_callables_guest`] with a turn of at most `turn_model_calls` model calls
+/// (`run-budget.model-calls-per-turn`; `None`: the default).
+async fn run_callables_guest_with(
+    scripts: Vec<ScriptedResponse>,
+    prompt: &str,
+    turn_model_calls: Option<u32>,
+) -> CallablesGuestOutcome {
     let tmp = tempfile::TempDir::new().unwrap();
     let workspace_root = tmp.path().to_path_buf();
     let agent_workspace = workspace_root.join("callables");
@@ -155,6 +165,11 @@ async fn run_callables_guest(
         AGENT_ID.to_string(),
     )
     .await;
+    if let Some(calls) = turn_model_calls {
+        let mut cfg = (*loopback.config_provider().current()).clone();
+        cfg.run_budget.model_calls_per_turn = Some(calls);
+        loopback.replace_runtime_config(cfg);
+    }
 
     let captured = Arc::new(CaptureBus {
         events: Mutex::new(Vec::new()),
@@ -176,6 +191,11 @@ async fn run_callables_guest(
         }]),
     );
     register_agent_llm(&*registry, loopback.gateway.clone());
+    let read_paging = FsReadPaging {
+        resolver: resolver.clone(),
+        emitter: bus.clone(),
+        page_tokens: Arc::new(|_: &str| read_page_tokens(None)),
+    };
     register_agent_fs(
         &*registry,
         resolver,
@@ -195,7 +215,7 @@ async fn run_callables_guest(
         bus.clone(),
         Arc::new(L6CursorStore::new()),
     );
-    register_fs_callables(&*callable_reg, &*registry);
+    register_fs_callables(&*callable_reg, &*registry, read_paging);
     register_memory_callables(&*callable_reg, &*registry);
 
     let dispatcher = Arc::new(CallableDispatcher::new(
@@ -383,21 +403,44 @@ async fn v13_invalid_arguments_recorded_then_text() {
     );
 }
 
-/// V14 — eight tool_calls rounds, then one closing generate without a tools
-/// array; that text is the action payload.
+/// `remember` arguments that differ for each `i`, so no two calls are alike.
+fn remember_args(i: usize) -> String {
+    format!(r#"{{"content":"remember-this-{i}","tags":["insight"]}}"#)
+}
+
+/// The content of the last message of a chat request body.
+fn last_message_content(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).expect("chat body is JSON");
+    v["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// ADR 2026-10-24 V14 (MODULE-009 §1.4.2a) — the call that reaches the turn's limit of model
+/// calls goes without a tools array and ends with the note that asks for an answer from the
+/// results; that text is the action payload.
 #[tokio::test(flavor = "multi_thread")]
 async fn v14_round_cap_closing_generate_omits_tools() {
-    let mut scripts: Vec<ScriptedResponse> = (0..8)
+    let mut scripts: Vec<ScriptedResponse> = (0..7)
         .map(|i| {
-            ScriptedResponse::ok_tool_calls(&format!("call_{i}"), "remember", REMEMBER_ARGS, 11, 6)
+            ScriptedResponse::ok_tool_calls(
+                &format!("call_{i}"),
+                "remember",
+                &remember_args(i),
+                11,
+                6,
+            )
         })
         .collect();
     scripts.push(ScriptedResponse::ok_chat(FINAL_REPLY, 18, 4));
-    let out = run_callables_guest(scripts, "keep calling tools").await;
+    let out = run_callables_guest_with(scripts, "keep calling tools", Some(8)).await;
 
     assert_eq!(out.payload, FINAL_REPLY.as_bytes());
-    assert_eq!(out.bodies.len(), 9, "8 tool rounds + 1 closing generate");
-    for (i, body) in out.bodies.iter().enumerate().take(8) {
+    assert_eq!(out.bodies.len(), 8, "7 tool rounds + the closing call");
+    for (i, body) in out.bodies.iter().enumerate().take(7) {
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert!(
             v.get("tools").is_some(),
@@ -405,9 +448,77 @@ async fn v14_round_cap_closing_generate_omits_tools() {
         );
     }
     let closing: serde_json::Value =
-        serde_json::from_str(&out.bodies[8]).expect("closing body is JSON");
+        serde_json::from_str(&out.bodies[7]).expect("closing body is JSON");
     assert!(
         closing.get("tools").is_none(),
         "closing generate has no tools array: {closing}"
     );
+    let note = last_message_content(&out.bodies[7]);
+    assert!(
+        note.starts_with("[runtime] This turn has made 8 model calls, its limit"),
+        "{note}"
+    );
+}
+
+/// MODULE-009 §1.4.2a — alike tool calls in a row: the call after the third carries a note,
+/// the call after the fifth goes without tools, and a tool call its provider returns anyway
+/// is dropped: it reaches no dispatch, and the turn ends with that reply's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn alike_tool_calls_in_a_row_close_the_loop() {
+    let mut scripts: Vec<ScriptedResponse> = (0..5)
+        .map(|i| {
+            ScriptedResponse::ok_tool_calls(&format!("call_{i}"), "remember", REMEMBER_ARGS, 11, 6)
+        })
+        .collect();
+    // The closing call's reply still asks for the tool, beside its text.
+    scripts.push(ScriptedResponse::raw(
+        200,
+        &serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": FINAL_REPLY,
+                    "tool_calls": [{
+                        "id": "call_5",
+                        "type": "function",
+                        "function": { "name": "remember", "arguments": REMEMBER_ARGS }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 6 },
+            "model": "harness-llm-mock"
+        })
+        .to_string(),
+    ));
+    let out = run_callables_guest(scripts, "keep calling tools").await;
+
+    assert_eq!(out.bodies.len(), 6, "5 tool rounds + the closing call");
+    assert_eq!(out.payload, FINAL_REPLY.as_bytes());
+    let notes: Vec<String> = out.bodies.iter().map(|b| last_message_content(b)).collect();
+    assert!(
+        notes[3]
+            .starts_with("[runtime] The last 3 tool calls were remember with the same arguments."),
+        "{}",
+        notes[3]
+    );
+    assert!(
+        !notes[4].starts_with("[runtime]"),
+        "one note a streak: {}",
+        notes[4]
+    );
+    assert!(
+        notes[5].starts_with(
+            "[runtime] The last 5 tool calls were remember with the same arguments, so this reply has no tools."
+        ),
+        "{}",
+        notes[5]
+    );
+    let closing: serde_json::Value = serde_json::from_str(&out.bodies[5]).unwrap();
+    assert!(closing.get("tools").is_none(), "{closing}");
+    let remembered = out
+        .invoked
+        .iter()
+        .filter(|e| e.payload["name"] == "remember")
+        .count();
+    assert_eq!(remembered, 5, "the closing reply's call is not dispatched");
 }

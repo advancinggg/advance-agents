@@ -85,6 +85,10 @@ pub mod canonical_facade {
     // decoded layer's hold geometry is the same machinery MODULE-012 §2.9 hardened
     // over four audit rounds (M009 plan stance 4 / Δ5). Visibility-only.
     pub use crate::streaming::{decoded_hold_split, decoded_region_has_completed_match};
+    // MODULE-020's delta hub releases a redaction whole: whether the end of its input could
+    // still grow into a Block/Redact match, the hold split's candidates less the matches a later
+    // byte closed. Visibility plus that one walk.
+    pub use crate::streaming::decoded_end_can_grow;
 }
 
 // Slice D public surface

@@ -120,6 +120,7 @@ fn make_components(
         sqlite_index: Arc::new(InMemorySqliteIndex::default()),
         embedder: Arc::new(StubEmbedder),
         embedding_upkeep: Arc::default(),
+        read_failures: Arc::default(),
         cursor_store: Arc::new(L6CursorStore::new()),
         tasks_root: None,
         workspace_root: None,

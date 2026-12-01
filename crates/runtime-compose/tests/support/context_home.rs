@@ -132,6 +132,19 @@ pub fn recalled_turns(prompt: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The lines of `prompt`'s `# Recalled Context` section (⑮): the files and the knowledge
+/// entries recall found, one `- ` line each.
+pub fn recalled_context(prompt: &str) -> Vec<&str> {
+    let Some((_, section)) = prompt.split_once("# Recalled Context\n") else {
+        return Vec::new();
+    };
+    let section = section.split("\n# ").next().unwrap_or_default();
+    section
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect()
+}
+
 /// Whether `prompt` recalls the turn whose digest is `digest`.
 pub fn recalls(prompt: &str, digest: &str) -> bool {
     recalled_turns(prompt)

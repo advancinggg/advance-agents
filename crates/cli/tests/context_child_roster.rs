@@ -204,6 +204,16 @@ async fn cr1_direct_children_reach_assembled_prompt() {
                 workspace.join(".sub").join("temp"),
                 None,
             ),
+            // The root, whose workspace holds its children's.
+            AgentNode {
+                id: AgentId("a".into()),
+                kind: AgentKind::Root,
+                parent: None,
+                workspace_path: workspace.clone(),
+                capabilities: vec![],
+                template_ref: None,
+                status: AgentStatus::Active,
+            },
         ],
     });
     let aliases = vec!["a".to_string(), "agent:a".to_string()];
@@ -245,8 +255,8 @@ async fn cr1_direct_children_reach_assembled_prompt() {
     assert!(
         roster
             .content
-            .contains(&format!("- workspace: {}", researcher_ws.display())),
-        "workspace is loaded: {}",
+            .contains("- workspace: children/researcher\n"),
+        "the workspace, relative to the parent's: {}",
         roster.content
     );
     assert!(

@@ -1,5 +1,6 @@
 //! PRD §11.3.1 and §11.3.5: the turn's task is settled before any reader runs —
-//! the task the message names, the task routing chose, or one minted for it — and every
+//! the task the message names, the task routing chose, the agent's current task for a
+//! follow-up no task matches (step 3), or one minted for it — and every
 //! reader reads it; routing reports what it settled (`task.created` / `task.routed`). Beyond
 //! the recent window, ⑯ loads history by its retention score: the task's earlier turns under
 //! `# Earlier Turns` or as their digests, other tasks' turns under `# Related Turns`. Other
@@ -16,9 +17,9 @@ use std::time::SystemTime;
 
 use advance_context_engine::{
     mint_task_id, AssemblyReport, AssemblyReportSink, ContextAssemblerImpl, EmbeddingPort,
-    L2DigestReader, L4TaskSummaryReader, PortError, RecentTurn, RecentTurnsReader, TaskHit,
-    TaskIndexPort, TaskSummaryView, TurnDigestForEmbed, TurnHit, TurnReadFileVersions,
-    UnifiedSearchPort, UnifiedSearchResult, TASK_TURN_CANDIDATES,
+    L2DigestReader, L4TaskSummaryReader, LightLlmFallbackPort, PortError, RecentTurn,
+    RecentTurnsReader, TaskHit, TaskIndexPort, TaskSummaryView, TurnDigestForEmbed, TurnHit,
+    TurnReadFileVersions, UnifiedSearchPort, UnifiedSearchResult, TASK_TURN_CANDIDATES,
 };
 use advance_shared_types::context::{AssemblyContext, AssemblyResult, ContextAssembler};
 use advance_shared_types::event::Event;
@@ -197,6 +198,37 @@ impl L4TaskSummaryReader for Summaries {
     }
 }
 
+/// The light model's follow-up judgement: `answer`, and what it was asked.
+struct Judge {
+    answer: Result<bool, String>,
+    asked: Mutex<Vec<(String, String)>>,
+}
+impl Judge {
+    fn answering(answer: Result<bool, String>) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            asked: Mutex::default(),
+        })
+    }
+    /// Each `(message, previous turn)` it was asked to judge.
+    fn asked(&self) -> Vec<(String, String)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+#[async_trait]
+impl LightLlmFallbackPort for Judge {
+    async fn pick_one(&self, _query: &str, candidates: &[String]) -> Result<String, PortError> {
+        Ok(candidates[0].clone())
+    }
+    async fn is_follow_up(&self, query: &str, previous: &str) -> Result<bool, PortError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((query.to_string(), previous.to_string()));
+        self.answer.clone().map_err(PortError)
+    }
+}
+
 #[derive(Default)]
 struct Events(Mutex<Vec<Event>>);
 impl EventBusEmit for Events {
@@ -232,6 +264,7 @@ impl Reports {
 struct Rig {
     tasks: Arc<Tasks>,
     search: Arc<Search>,
+    light: Arc<dyn LightLlmFallbackPort>,
     l2: Arc<dyn L2DigestReader>,
     history: Arc<History>,
     summaries: Arc<Summaries>,
@@ -248,6 +281,7 @@ impl Rig {
                 calls: AtomicUsize::new(0),
             }),
             search: Arc::new(search),
+            light: Arc::new(NullLightLlm),
             l2: Arc::new(NullL2Digest),
             history: Arc::new(history),
             summaries: Arc::default(),
@@ -261,6 +295,12 @@ impl Rig {
         Arc::get_mut(&mut self.tasks)
             .expect("not shared yet")
             .current = Some(current.into());
+        self
+    }
+
+    /// The rig, with `light` as its light model.
+    fn with_light_llm(mut self, light: Arc<dyn LightLlmFallbackPort>) -> Self {
+        self.light = light;
         self
     }
 
@@ -280,7 +320,7 @@ impl Rig {
             Arc::new(NullAgentTreeSnapshot),
             embedding,
             self.tasks.clone(),
-            Arc::new(NullLightLlm),
+            self.light.clone(),
             self.search.clone(),
             self.events.clone(),
             Arc::new(NullSkillSummary),
@@ -635,7 +675,8 @@ async fn a_reply_and_an_awaited_delegation_are_routed_as_any_message() {
     ];
     let unmatched = || Ok(vec![task("task-old", 0.42, Some("an older plan"))]);
     for message in messages {
-        // Matching no task, it starts one: the current task does not take it.
+        // Matching no task, it starts one: it is neither short nor opens with a follow-up
+        // phrase, and the current task's log holds no turn to judge it by.
         let rig = Rig::new(unmatched(), Search::default(), History::default())
             .with_current_task("task-now");
         let res = rig.assemble(message.clone()).await;
@@ -666,6 +707,177 @@ async fn a_reply_and_an_awaited_delegation_are_routed_as_any_message() {
     assert_eq!(res.task_id.as_deref(), Some("task-pricing"));
     assert!(!res.is_new_task);
     assert_eq!(rig.tasks.calls.load(Ordering::SeqCst), 0, "no routing");
+}
+
+// ─── Step 3: a follow-up no task matches ───
+
+/// A message that matches no task's brief.
+fn unmatched() -> Result<Vec<TaskHit>, String> {
+    Ok(vec![task("task-old", 0.42, Some("an older plan"))])
+}
+
+/// A longer message that opens with no follow-up phrase.
+const LONGER: &str = "Can you add some options near the station that are not too expensive?";
+
+#[tokio::test]
+async fn a_short_or_plain_follow_up_no_task_matches_stays_in_the_current_task() {
+    for said in [
+        "why?",
+        "继续",
+        "Continue with the third section, please",
+        "那第二个方案的成本是多少呢",
+    ] {
+        let judge = Judge::answering(Ok(false));
+        let rig = Rig::new(
+            unmatched(),
+            Search::default(),
+            tasks_turns("task-now", [logged(3, "plan the trip")]),
+        )
+        .with_current_task("task-now")
+        .with_light_llm(judge.clone());
+        let res = rig.assemble(ctx(said)).await;
+        assert_eq!(res.task_id.as_deref(), Some("task-now"), "{said}");
+        assert!(!res.is_new_task, "{said}");
+        assert_eq!(res.routing_method, "follow-up", "{said}");
+        assert_eq!(res.routing_confidence, 0.0, "{said}");
+        assert!(judge.asked().is_empty(), "no model call: {said}");
+        // Every reader read the current task.
+        let read = rig.read_tasks();
+        assert!(
+            !read.is_empty() && read.iter().all(|t| t == "task-now"),
+            "{said}: {read:?}"
+        );
+        let routed = rig.events.of("task.");
+        assert_eq!(routed.len(), 1, "{said}: {routed:?}");
+        assert_eq!(routed[0].event_type, "task.routed");
+        assert_eq!(routed[0].payload["task_id"], "task-now");
+        assert_eq!(routed[0].payload["confidence"], 0.0);
+    }
+}
+
+#[tokio::test]
+async fn the_light_model_judges_a_longer_message_no_task_matches() {
+    let rig_judging = |answer: Result<bool, String>| {
+        let judge = Judge::answering(answer);
+        let rig = Rig::new(
+            unmatched(),
+            Search::default(),
+            tasks_turns(
+                "task-now",
+                [logged(2, "list the sights"), logged(3, "plan the trip")],
+            ),
+        )
+        .with_current_task("task-now")
+        .with_light_llm(judge.clone());
+        (rig, judge)
+    };
+
+    // A follow-up: the turn runs in the current task.
+    let (rig, judge) = rig_judging(Ok(true));
+    let res = rig.assemble(ctx(LONGER)).await;
+    assert_eq!(res.task_id.as_deref(), Some("task-now"));
+    assert!(!res.is_new_task);
+    assert_eq!(res.routing_method, "llm");
+    assert_eq!(res.routing_confidence, 0.0);
+    // It judged the message by the task's latest turn.
+    assert_eq!(
+        judge.asked(),
+        vec![(
+            LONGER.to_string(),
+            "Request: plan the trip\nAnswer: answer 3".to_string()
+        )]
+    );
+    let routed = rig.events.of("task.");
+    assert_eq!(routed.len(), 1, "{routed:?}");
+    assert_eq!(routed[0].event_type, "task.routed");
+    assert_eq!(routed[0].payload["task_id"], "task-now");
+
+    // A new topic: a task minted for it, at the top-1 similarity.
+    let (rig, judge) = rig_judging(Ok(false));
+    let res = rig.assemble(ctx(LONGER)).await;
+    let minted = res.task_id.clone().expect("a task");
+    assert!(is_minted(&minted), "{minted}");
+    assert!(res.is_new_task);
+    assert_eq!(res.routing_method, "llm");
+    assert!((res.routing_confidence - 0.42).abs() < 1e-6);
+    assert_eq!(rig.events.of("task.created").len(), 1);
+    assert_eq!(judge.asked().len(), 1);
+
+    // No judgement: a task minted for it, as without step 3.
+    let (rig, _) = rig_judging(Err("timed out".into()));
+    let res = rig.assemble(ctx(LONGER)).await;
+    assert!(res.is_new_task);
+    assert!(is_minted(res.task_id.as_deref().unwrap()));
+    assert_eq!(res.routing_method, "search");
+    assert_eq!(rig.events.of("task.created").len(), 1);
+
+    // The judgement reads the message's first 1000 characters.
+    let (rig, judge) = rig_judging(Ok(true));
+    let long = format!("Compare {}", "x".repeat(1200));
+    rig.assemble(ctx(&long)).await;
+    let asked = judge.asked();
+    assert_eq!(asked[0].0.chars().count(), 1001, "1000 and the ellipsis");
+    assert!(asked[0].0.ends_with('…'));
+}
+
+#[tokio::test]
+async fn without_a_current_task_or_a_turn_to_judge_by_a_message_no_task_matches_starts_one() {
+    // No current task: a short message starts a task too, and nothing is judged.
+    let judge = Judge::answering(Ok(true));
+    let rig =
+        Rig::new(unmatched(), Search::default(), History::default()).with_light_llm(judge.clone());
+    for said in ["why?", LONGER] {
+        let res = rig.assemble(ctx(said)).await;
+        assert!(res.is_new_task, "{said}");
+        assert!(is_minted(res.task_id.as_deref().unwrap()), "{said}");
+        assert_eq!(res.routing_method, "search", "{said}");
+    }
+    assert!(judge.asked().is_empty());
+
+    // A current task whose log holds no turn: nothing to judge the message by.
+    let judge = Judge::answering(Ok(true));
+    let rig = Rig::new(unmatched(), Search::default(), History::default())
+        .with_current_task("task-now")
+        .with_light_llm(judge.clone());
+    let res = rig.assemble(ctx(LONGER)).await;
+    assert!(res.is_new_task);
+    assert_eq!(res.routing_method, "search");
+    assert!(judge.asked().is_empty());
+
+    // A latest turn whose log holds its digest only: the judgement reads the digest.
+    let judge = Judge::answering(Ok(true));
+    let digest_only = RecentTurn {
+        messages: Vec::new(),
+        marks: Vec::new(),
+        ..logged(4, "unused")
+    };
+    let rig = Rig::new(
+        unmatched(),
+        Search::default(),
+        tasks_turns("task-now", [digest_only]),
+    )
+    .with_current_task("task-now")
+    .with_light_llm(judge.clone());
+    let res = rig.assemble(ctx(LONGER)).await;
+    assert_eq!(res.task_id.as_deref(), Some("task-now"));
+    assert_eq!(judge.asked()[0].1, "Summary: logged digest 4");
+}
+
+#[tokio::test]
+async fn a_short_message_that_matches_a_task_runs_in_it() {
+    // A match comes first: step 3 is only for a message no task matches.
+    let judge = Judge::answering(Ok(true));
+    let rig = Rig::new(
+        Ok(vec![task("task-a", 0.9, Some("the launch plan"))]),
+        Search::default(),
+        tasks_turns("task-now", [logged(3, "plan the trip")]),
+    )
+    .with_current_task("task-now")
+    .with_light_llm(judge.clone());
+    let res = rig.assemble(ctx("why?")).await;
+    assert_eq!(res.task_id.as_deref(), Some("task-a"));
+    assert_eq!(res.routing_method, "search");
+    assert!(judge.asked().is_empty());
 }
 
 // ─── ⑭ other tasks' briefs ───

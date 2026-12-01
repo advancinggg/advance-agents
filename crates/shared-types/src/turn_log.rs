@@ -9,8 +9,8 @@
 //!   record of every turn, one [`TurnLogLine`] per message. It is never loaded into a context as
 //!   it stands: every load goes through the L0 view (PRD §11.3.3 "所有加载都经过 L0 处理").
 //! - **The L0 annotation** ([`annotate_transcript`]) is pure and rule-based (PRD §11.3.3):
-//!   Step A marks an older read of a file a later read replaces; Step B marks a read a later
-//!   write of the same file made stale; Step C collapses a stale read to `tool(key_args)` plus
+//!   Step A marks an older read of a file a later read of the same lines replaces; Step B
+//!   marks a read a later write of the same file made stale; Step C collapses a stale read to `tool(key_args)` plus
 //!   the model's next conclusion. A message keeps its role and its tool-call id in every view,
 //!   so a provider never sees an orphan tool result.
 
@@ -86,6 +86,33 @@ pub trait TurnTranscriptSource: Send + Sync {
     /// it as a prompt the context did not already carry. Taking it empties it: a turn is
     /// logged once.
     fn take_turn_transcript(&self, agent_id: &str) -> Vec<TranscriptMessage>;
+}
+
+/// The lines the model-facing `read` returns when a call names no `limit` (runtime-compose
+/// `register_fs_callables`): a page of a text file.
+pub const FS_READ_DEFAULT_LINES: u64 = 2000;
+
+/// A line argument of `read` (`offset`, `limit`): `default` when the call names none (or
+/// `null`), the number when it is a whole number of 1 or more, or a string that holds one
+/// (models send both), else `None`: the callable refuses it.
+pub fn read_line_argument(args: &serde_json::Value, key: &str, default: u64) -> Option<u64> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Some(default),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
+        Some(value) => value.as_u64(),
+    }
+    .filter(|n| *n >= 1)
+}
+
+/// The lines a `read` asks for, as the L0 rules tell two reads of one file apart: its `offset`
+/// and its `limit`, each as [`read_line_argument`] reads it. A call whose value the callable
+/// refuses failed, so it touches nothing and is never compared.
+fn read_lines(call: &TranscriptToolCall) -> (Option<u64>, Option<u64>) {
+    let args = serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap_or_default();
+    (
+        read_line_argument(&args, "offset", 1),
+        read_line_argument(&args, "limit", FS_READ_DEFAULT_LINES),
+    )
 }
 
 /// What a tool call does to a file, as the L0 rules see it.
@@ -169,7 +196,8 @@ pub enum L0Mark {
     /// Loaded as it stands.
     #[default]
     Keep,
-    /// Step A: an older read of `path` a later read in the same turn replaces.
+    /// Step A: an older read of `path` a later read of the same lines in the same turn
+    /// replaces.
     Superseded { path: String },
     /// Step B: a read of `path` a later write in the same turn made stale, with no conclusion
     /// after it to collapse to.
@@ -193,7 +221,9 @@ impl L0Mark {
 /// 1. Step B first: a write (or delete) of a file marks every earlier still-kept read of it
 ///    `Invalid` — the stronger reason, so `read a, write a, read a` leaves the first read stale
 ///    rather than superseded, and the read after the write is kept.
-/// 2. Step A: a read of a file marks the previous still-kept read of it `Superseded`.
+/// 2. Step A: a read of a file marks the previous still-kept read of the same lines of it
+///    (the same `offset` and `limit`) `Superseded`. A read of other lines of the file is
+///    another page of it, and replaces nothing.
 /// 3. Step C: an `Invalid` read with an assistant message after it that says something becomes
 ///    a `Skeleton`: `tool(path=…) → <the first sentence of that message>`.
 pub fn annotate_transcript(messages: &[TranscriptMessage]) -> Vec<L0Mark> {
@@ -222,20 +252,22 @@ pub fn annotate_transcript(messages: &[TranscriptMessage]) -> Vec<L0Mark> {
         }
     }
     // Step A.
-    let mut last_kept_read: HashMap<&str, usize> = HashMap::new();
+    type ReadKey<'a> = (&'a str, (Option<u64>, Option<u64>));
+    let mut last_kept_read: HashMap<ReadKey<'_>, usize> = HashMap::new();
     for (i, touch) in touches.iter().enumerate() {
-        let Some((FileTouch::Read(path), _)) = touch else {
+        let Some((FileTouch::Read(path), call)) = touch else {
             continue;
         };
-        if let Some(prev) = last_kept_read.get(path.as_str()) {
+        let key = (path.as_str(), read_lines(call));
+        if let Some(prev) = last_kept_read.get(&key) {
             if marks[*prev].is_keep() {
                 marks[*prev] = L0Mark::Superseded { path: path.clone() };
             }
         }
         if marks[i].is_keep() {
-            last_kept_read.insert(path.as_str(), i);
+            last_kept_read.insert(key, i);
         } else {
-            last_kept_read.remove(path.as_str());
+            last_kept_read.remove(&key);
         }
     }
     // Step C.
@@ -413,6 +445,84 @@ mod tests {
             id: id.into(),
             name: name.into(),
             arguments: serde_json::json!({ "path": path }).to_string(),
+        }
+    }
+
+    /// A `read` of `path` that names its lines.
+    fn page_call(id: &str, path: &str, args: serde_json::Value) -> TranscriptToolCall {
+        let mut args = args;
+        args["path"] = serde_json::json!(path);
+        TranscriptToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_read_of_other_lines_of_a_file_is_another_page_and_replaces_nothing() {
+        let t = vec![
+            assistant("", vec![call("c1", "read", "big.md")]),
+            result("c1", "page 1"),
+            assistant(
+                "",
+                vec![page_call(
+                    "c2",
+                    "big.md",
+                    serde_json::json!({ "offset": 2001 }),
+                )],
+            ),
+            result("c2", "page 2"),
+            // The default lines named outright, and a number sent as a string, are the
+            // same lines as the defaults and as the number.
+            assistant(
+                "",
+                vec![page_call(
+                    "c3",
+                    "big.md",
+                    serde_json::json!({ "offset": 1, "limit": 2000 }),
+                )],
+            ),
+            result("c3", "page 1 again"),
+            assistant(
+                "",
+                vec![page_call(
+                    "c4",
+                    "big.md",
+                    serde_json::json!({ "offset": "2001" }),
+                )],
+            ),
+            result("c4", "page 2 again"),
+            assistant(
+                "",
+                vec![page_call(
+                    "c5",
+                    "big.md",
+                    serde_json::json!({ "offset": 2001, "limit": 10 }),
+                )],
+            ),
+            result("c5", "ten lines of page 2"),
+        ];
+        let marks = annotate_transcript(&t);
+        let superseded = L0Mark::Superseded {
+            path: "big.md".into(),
+        };
+        assert_eq!(marks[1], superseded, "page 1 is read again");
+        assert_eq!(marks[3], superseded, "page 2 is read again");
+        assert!(marks[5].is_keep() && marks[7].is_keep() && marks[9].is_keep());
+    }
+
+    #[test]
+    fn a_line_argument_is_a_whole_number_of_one_or_more() {
+        let args = serde_json::json!({
+            "a": 5, "b": "7", "c": 0, "d": -1, "e": 1.5, "f": "x", "g": null
+        });
+        assert_eq!(read_line_argument(&args, "a", 1), Some(5));
+        assert_eq!(read_line_argument(&args, "b", 1), Some(7));
+        assert_eq!(read_line_argument(&args, "absent", 9), Some(9));
+        assert_eq!(read_line_argument(&args, "g", 9), Some(9));
+        for key in ["c", "d", "e", "f"] {
+            assert_eq!(read_line_argument(&args, key, 1), None, "{key}");
         }
     }
 

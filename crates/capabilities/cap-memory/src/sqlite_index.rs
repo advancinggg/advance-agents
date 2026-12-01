@@ -11,6 +11,7 @@
 //! ARCHITECTURE.md §6.1 — same posture as slice B/C/D internal seams (per
 //! MODULE-011 §2.7 explicit guidance).
 
+use crate::content_index::{ContentIndexRow, ContentStamp, ContentVector};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::Mutex;
@@ -30,6 +31,11 @@ pub const MAX_INDEX_ROWS_PER_TABLE: usize = 100_000;
 /// ([`SqliteIndex::list_turns_not_of_model`]): a row no reader reaches is not
 /// worth an embedding request.
 pub const RECENT_TURN_WINDOW: usize = 4096;
+
+/// The memory rows a recall read compares with its query, at most: the most recently created
+/// of the agent's entries that have a vector of the query's model. An heir's entries grow with
+/// every agent it takes over from, so the read stays bounded.
+pub const MEMORY_VECTORS_READ: usize = 4096;
 
 /// A `HashMap` bounded to a row cap with O(1), deterministic **FIFO** eviction:
 /// a `VecDeque` records insertion order so the oldest-inserted key is evicted in
@@ -178,18 +184,57 @@ pub struct TaskIndexRow {
     pub brief_embedding_model: Option<String>,
 }
 
-/// Row in the per-agent memory_index (AC-24).
+/// Row in the per-agent memory_index (AC-24; PRD §8.2 `memory_index`): one knowledge entry.
 ///
 /// `epistemic_status` is the lowercase string form of
 /// [`crate::knowledge::MemoryStatus`] returned by
 /// [`crate::knowledge::MemoryStatus::as_str`] — one of `"active"` /
 /// `"contested"` / `"orphaned"` / `"superseded"` / `"forgotten"`.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Since `v0.1.62` a row also holds what recall's ⑮ reads (MODULE-010): the entry's text and
+/// creation time, a vector of the text (of `embedding_model`), and how many recall reads
+/// returned the row and when the last did (PRD §8.4).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryIndexRow {
     pub agent_id: String,
     pub memory_id: String,
     pub epistemic_status: String,
     pub updated_at: String,
+    /// The entry's text: what the vector is computed from.
+    pub content: String,
+    /// The entry's `created_at`.
+    pub created_at: String,
+    pub embedding: Option<Vec<f32>>,
+    pub embedding_model: Option<String>,
+    pub access_count: u32,
+    pub last_accessed: Option<String>,
+}
+
+/// Whether recall finds a knowledge entry of `status` (PRD §8.5.2b: a `superseded` or
+/// `forgotten` entry is not active; a `contested` or `orphaned` one is, and is boosted).
+pub fn is_recallable_status(status: &str) -> bool {
+    matches!(status, "active" | "contested" | "orphaned")
+}
+
+/// The order the catch-up reads an agent's memory rows in: the newest entries first, ties
+/// broken by id.
+fn recent_memory_first(a: &MemoryIndexRow, b: &MemoryIndexRow) -> std::cmp::Ordering {
+    b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| a.memory_id.cmp(&b.memory_id))
+}
+
+/// The order the catch-up and a recall read take an agent's file rows in: the most recently
+/// modified first, ties broken by path.
+fn recent_content_first(a: &ContentIndexRow, b: &ContentIndexRow) -> std::cmp::Ordering {
+    b.modified
+        .cmp(&a.modified)
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+/// What an index that keeps no file rows answers a write of one with.
+fn keeps_no_content() -> IndexUnavailable {
+    IndexUnavailable("this index keeps no file rows".into())
 }
 
 /// Cap-memory-internal SQLite-index seam. Production adapter (rusqlite +
@@ -197,6 +242,10 @@ pub struct MemoryIndexRow {
 pub trait SqliteIndex: Send + Sync {
     fn upsert_turn(&self, row: TurnIndexRow);
     fn upsert_task(&self, row: TaskIndexRow);
+    /// Write `row` over `agent_id`'s row of its entry. A row written again with its text
+    /// unchanged and no vector keeps the vector it holds, and its access counts never go
+    /// down: a writer that read the row before another wrote it (the catch-up's vector, a
+    /// recall read's access, a hand-over's move) loses none of that.
     fn upsert_memory(&self, row: MemoryIndexRow);
 
     fn get_turn(&self, agent_id: &str, task_id: &str, turn: u32) -> Option<TurnIndexRow>;
@@ -348,13 +397,223 @@ pub trait SqliteIndex: Send + Sync {
         }
     }
 
-    /// Drop every row of `agent_id` — turns, tasks and memory rows: the agent is gone.
+    /// Drop every row of `agent_id` — turns, tasks, memory rows and file rows: the agent is gone.
     /// The rows are derived from files in the agent's own territory, which goes with
     /// it; left behind, they would be read back — and embedded again on its provider —
     /// by whichever agent is created under the same id next. Rows of other agents are
     /// not touched. Deliberately not a provided method: an index that keeps rows must
     /// say how it forgets them.
     fn forget_agent(&self, agent_id: &str) -> Result<(), IndexUnavailable>;
+
+    // ── Knowledge entries for recall (PRD §8.2 `memory_index` + embedding; MODULE-010 ⑮) ──
+
+    /// Up to `limit` of `agent_id`'s memory rows recall can find ([`is_recallable_status`])
+    /// that have a text whose vector is NOT of `model` — another model's, one of no recorded
+    /// model, or none at all —, the newest entries first. `Err`: as for
+    /// [`Self::list_turns_not_of_model`].
+    fn list_memory_not_of_model(
+        &self,
+        agent_id: &str,
+        model: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryIndexRow>, IndexUnavailable> {
+        let mut rows = self.list_memory_for_agent(agent_id);
+        rows.retain(|row| {
+            is_recallable_status(&row.epistemic_status)
+                && !row.content.trim().is_empty()
+                && (row.embedding.as_ref().is_none_or(|v| v.is_empty())
+                    || row.embedding_model.as_deref() != Some(model))
+        });
+        rows.sort_by(recent_memory_first);
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    /// `agent_id`'s memory rows, as [`Self::list_memory_for_agent`], or `Err` when the index
+    /// could not be read: a writer that rewrites the rows from what it lists must not take a
+    /// failed read for an index with no rows.
+    fn try_list_memory_rows(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<MemoryIndexRow>, IndexUnavailable> {
+        Ok(self.list_memory_for_agent(agent_id))
+    }
+
+    /// `agent_id`'s memory rows recall can find ([`is_recallable_status`]) that have a text
+    /// and a vector of `model` (`None`: rows whose vector records no model): what a recall
+    /// read compares with its query. The [`MEMORY_VECTORS_READ`] most recently created at
+    /// most.
+    fn list_memory_vectors(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<MemoryIndexRow>, IndexUnavailable> {
+        let mut rows = self.list_memory_for_agent(agent_id);
+        rows.retain(|row| {
+            is_recallable_status(&row.epistemic_status)
+                && !row.content.trim().is_empty()
+                && row.embedding.as_ref().is_some_and(|v| !v.is_empty())
+                && row.embedding_model.as_deref() == model
+        });
+        rows.sort_by(recent_memory_first);
+        rows.truncate(MEMORY_VECTORS_READ);
+        Ok(rows)
+    }
+
+    /// Give `agent_id`'s memory row `memory_id` a vector of `model`, provided its text is
+    /// still `content`. Every other column stays as it is. `Ok(false)`: no such row, or its
+    /// text changed in the meantime.
+    fn set_memory_embedding(
+        &self,
+        agent_id: &str,
+        memory_id: &str,
+        content: &str,
+        embedding: &[f32],
+        model: &str,
+    ) -> Result<bool, IndexUnavailable> {
+        match self.get_memory(agent_id, memory_id) {
+            Some(mut row) if row.content == content => {
+                row.embedding = Some(embedding.to_vec());
+                row.embedding_model = Some(model.to_owned());
+                self.upsert_memory(row);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// A recall read returned the memory rows `memory_ids` of `agent_id` at `at`: each
+    /// counts one more access, and `at` is its last (PRD §8.4).
+    fn touch_memory(
+        &self,
+        agent_id: &str,
+        memory_ids: &[String],
+        at: &str,
+    ) -> Result<(), IndexUnavailable> {
+        for memory_id in memory_ids {
+            if let Some(mut row) = self.get_memory(agent_id, memory_id) {
+                row.access_count = row.access_count.saturating_add(1);
+                row.last_accessed = Some(at.to_owned());
+                self.upsert_memory(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop `agent_id`'s memory row `memory_id`: the agent holds no such entry any more.
+    fn delete_memory(&self, agent_id: &str, memory_id: &str) -> Result<(), IndexUnavailable>;
+
+    /// Move the memory rows `memory_ids` of `from` to `to`, vectors and access counts with
+    /// them: the entries were handed over to `to` (`MemoryStore::hand_over`), which recalls
+    /// them as its own. A row `to` holds under the same id gives way. `Ok(n)`: the rows moved.
+    fn move_memory_rows(
+        &self,
+        from: &str,
+        to: &str,
+        memory_ids: &[String],
+    ) -> Result<usize, IndexUnavailable> {
+        let mut moved = 0;
+        for memory_id in memory_ids {
+            if let Some(mut row) = self.get_memory(from, memory_id) {
+                row.agent_id = to.to_owned();
+                self.upsert_memory(row);
+                self.delete_memory(from, memory_id)?;
+                moved += 1;
+            }
+        }
+        Ok(moved)
+    }
+
+    // ── The content index of the workspace (PRD §8.2 `content_index`; MODULE-010 ⑮) ──
+
+    /// Whether the index keeps file rows. One that does not answers the listings below with
+    /// nothing and refuses the writes; the post-processor does not scan for it.
+    fn keeps_content(&self) -> bool {
+        false
+    }
+
+    /// Write `agent_id`'s row for a file (see [`ContentIndexRow`]), with its keyword entry.
+    fn upsert_content(&self, _row: ContentIndexRow) -> Result<(), IndexUnavailable> {
+        Err(keeps_no_content())
+    }
+
+    /// `agent_id`'s row for the file at `path`.
+    fn get_content(
+        &self,
+        _agent_id: &str,
+        _path: &str,
+    ) -> Result<Option<ContentIndexRow>, IndexUnavailable> {
+        Ok(None)
+    }
+
+    /// Drop `agent_id`'s row for the file at `path`, with its keyword entry.
+    fn delete_content(&self, _agent_id: &str, _path: &str) -> Result<(), IndexUnavailable> {
+        Err(keeps_no_content())
+    }
+
+    /// What each of `agent_id`'s file rows records of its file.
+    fn list_content_stamps(&self, _agent_id: &str) -> Result<Vec<ContentStamp>, IndexUnavailable> {
+        Ok(Vec::new())
+    }
+
+    /// The vectors of `agent_id`'s `window` most recently modified file rows that have a
+    /// preview and a vector of `model` (`None`: rows whose vector records no model), most
+    /// recently modified first: what a recall read compares with its query.
+    fn list_content_vectors(
+        &self,
+        _agent_id: &str,
+        _model: Option<&str>,
+        _window: usize,
+    ) -> Result<Vec<ContentVector>, IndexUnavailable> {
+        Ok(Vec::new())
+    }
+
+    /// Up to `limit` of `agent_id`'s file rows whose path or preview holds any of
+    /// `keywords` (PRD §8.3.1 sparse path), best first, each with its rank: lower is better,
+    /// as FTS5's `bm25()` ranks (MODULE-004 turns it into a score with
+    /// `score_from_fts_rank`).
+    fn search_content_keywords(
+        &self,
+        _agent_id: &str,
+        _keywords: &[String],
+        _limit: usize,
+    ) -> Result<Vec<(String, f64)>, IndexUnavailable> {
+        Ok(Vec::new())
+    }
+
+    /// A recall read returned the file rows at `paths` of `agent_id` at `at` (PRD §8.4).
+    fn touch_content(
+        &self,
+        _agent_id: &str,
+        _paths: &[String],
+        _at: &str,
+    ) -> Result<(), IndexUnavailable> {
+        Ok(())
+    }
+
+    /// Up to `limit` of `agent_id`'s file rows that have a preview whose vector is NOT of
+    /// `model`, the most recently modified first.
+    fn list_content_not_of_model(
+        &self,
+        _agent_id: &str,
+        _model: &str,
+        _limit: usize,
+    ) -> Result<Vec<ContentIndexRow>, IndexUnavailable> {
+        Ok(Vec::new())
+    }
+
+    /// Give `agent_id`'s row for the file at `path` a vector of `model`, provided its preview
+    /// is still `preview`. `Ok(false)`: no such row, or its preview changed in the meantime.
+    fn set_content_embedding(
+        &self,
+        _agent_id: &str,
+        _path: &str,
+        _preview: &str,
+        _embedding: &[f32],
+        _model: &str,
+    ) -> Result<bool, IndexUnavailable> {
+        Ok(false)
+    }
 }
 
 /// `Mutex<BoundedTable>`-backed in-memory `SqliteIndex` stub (each table capped at
@@ -369,6 +628,7 @@ pub struct InMemorySqliteIndex {
     turn: Mutex<BoundedTable<(String, String, u32), TurnIndexRow>>,
     task: Mutex<BoundedTable<(String, String), TaskIndexRow>>,
     memory: Mutex<BoundedTable<(String, String), MemoryIndexRow>>,
+    content: Mutex<BoundedTable<(String, String), ContentIndexRow>>,
 }
 
 impl SqliteIndex for InMemorySqliteIndex {
@@ -388,12 +648,21 @@ impl SqliteIndex for InMemorySqliteIndex {
             .upsert(key, row, MAX_INDEX_ROWS_PER_TABLE);
     }
 
-    fn upsert_memory(&self, row: MemoryIndexRow) {
+    fn upsert_memory(&self, mut row: MemoryIndexRow) {
         let key = (row.agent_id.clone(), row.memory_id.clone());
-        self.memory
+        let mut guard = self
+            .memory
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upsert(key, row, MAX_INDEX_ROWS_PER_TABLE);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = guard.get(&key) {
+            if row.embedding.is_none() && held.content == row.content {
+                row.embedding = held.embedding.clone();
+                row.embedding_model = held.embedding_model.clone();
+            }
+            row.access_count = row.access_count.max(held.access_count);
+            row.last_accessed = row.last_accessed.clone().max(held.last_accessed.clone());
+        }
+        guard.upsert(key, row, MAX_INDEX_ROWS_PER_TABLE);
     }
 
     fn get_turn(&self, agent_id: &str, task_id: &str, turn: u32) -> Option<TurnIndexRow> {
@@ -597,7 +866,221 @@ impl SqliteIndex for InMemorySqliteIndex {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|row| row.agent_id != agent_id);
+        self.content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|row| row.agent_id != agent_id);
         Ok(())
+    }
+
+    fn delete_memory(&self, agent_id: &str, memory_id: &str) -> Result<(), IndexUnavailable> {
+        self.memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|row| !(row.agent_id == agent_id && row.memory_id == memory_id));
+        Ok(())
+    }
+
+    fn keeps_content(&self) -> bool {
+        true
+    }
+
+    fn upsert_content(&self, mut row: ContentIndexRow) -> Result<(), IndexUnavailable> {
+        let key = (row.agent_id.clone(), row.path.clone());
+        let mut guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = guard.get(&key) {
+            if row.embedding.is_none() && held.preview == row.preview {
+                row.embedding = held.embedding.clone();
+                row.embedding_model = held.embedding_model.clone();
+            }
+            row.access_count = row.access_count.max(held.access_count);
+            row.last_accessed = row.last_accessed.clone().max(held.last_accessed.clone());
+        }
+        guard.upsert(key, row, MAX_INDEX_ROWS_PER_TABLE);
+        Ok(())
+    }
+
+    fn get_content(
+        &self,
+        agent_id: &str,
+        path: &str,
+    ) -> Result<Option<ContentIndexRow>, IndexUnavailable> {
+        let guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.get(&(agent_id.to_owned(), path.to_owned())).cloned())
+    }
+
+    fn delete_content(&self, agent_id: &str, path: &str) -> Result<(), IndexUnavailable> {
+        self.content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|row| !(row.agent_id == agent_id && row.path == path));
+        Ok(())
+    }
+
+    fn list_content_stamps(&self, agent_id: &str) -> Result<Vec<ContentStamp>, IndexUnavailable> {
+        let guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard
+            .values()
+            .filter(|row| row.agent_id == agent_id)
+            .map(|row| ContentStamp {
+                path: row.path.clone(),
+                modified: row.modified.clone(),
+                size: row.size,
+            })
+            .collect())
+    }
+
+    fn list_content_vectors(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        window: usize,
+    ) -> Result<Vec<ContentVector>, IndexUnavailable> {
+        let guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: Vec<&ContentIndexRow> = guard
+            .values()
+            .filter(|row| {
+                row.agent_id == agent_id
+                    && !row.preview.is_empty()
+                    && row.embedding.as_ref().is_some_and(|v| !v.is_empty())
+                    && row.embedding_model.as_deref() == model
+            })
+            .collect();
+        rows.sort_by(|a, b| recent_content_first(a, b));
+        Ok(rows
+            .into_iter()
+            .take(window)
+            .map(|row| ContentVector {
+                path: row.path.clone(),
+                embedding: row.embedding.clone().unwrap_or_default(),
+                modified: row.modified.clone(),
+                access_count: row.access_count,
+                last_accessed: row.last_accessed.clone(),
+            })
+            .collect())
+    }
+
+    /// The rank of a row here: minus the sum, over the keywords it holds, of
+    /// `ln(1 + rows / rows holding the keyword)` — the rarer a keyword, the more it weighs —,
+    /// words split at white space and ASCII punctuation, ASCII case aside. A stand-in for
+    /// FTS5's `bm25()`, ranked the same way round.
+    fn search_content_keywords(
+        &self,
+        agent_id: &str,
+        keywords: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>, IndexUnavailable> {
+        let guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rows: Vec<(&ContentIndexRow, std::collections::HashSet<String>)> = guard
+            .values()
+            .filter(|row| row.agent_id == agent_id && !row.preview.is_empty())
+            .map(|row| {
+                let words = format!("{} {}", row.path, row.preview)
+                    .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                (row, words)
+            })
+            .collect();
+        let total = rows.len() as f64;
+        let mut ranked: Vec<(String, f64)> = rows
+            .iter()
+            .filter_map(|(row, words)| {
+                let score: f64 = keywords
+                    .iter()
+                    .map(|k| k.to_ascii_lowercase())
+                    .filter(|k| words.contains(k))
+                    .map(|k| {
+                        let with = rows.iter().filter(|(_, w)| w.contains(&k)).count() as f64;
+                        (1.0 + total / with).ln()
+                    })
+                    .sum();
+                (score > 0.0).then(|| (row.path.clone(), -score))
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+        Ok(ranked)
+    }
+
+    fn touch_content(
+        &self,
+        agent_id: &str,
+        paths: &[String],
+        at: &str,
+    ) -> Result<(), IndexUnavailable> {
+        let mut guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for path in paths {
+            if let Some(row) = guard.get_mut(&(agent_id.to_owned(), path.clone())) {
+                row.access_count = row.access_count.saturating_add(1);
+                row.last_accessed = Some(at.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn list_content_not_of_model(
+        &self,
+        agent_id: &str,
+        model: &str,
+        limit: usize,
+    ) -> Result<Vec<ContentIndexRow>, IndexUnavailable> {
+        let guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: Vec<&ContentIndexRow> = guard
+            .values()
+            .filter(|row| {
+                row.agent_id == agent_id
+                    && !row.preview.is_empty()
+                    && (row.embedding.as_ref().is_none_or(|v| v.is_empty())
+                        || row.embedding_model.as_deref() != Some(model))
+            })
+            .collect();
+        rows.sort_by(|a, b| recent_content_first(a, b));
+        Ok(rows.into_iter().take(limit).cloned().collect())
+    }
+
+    fn set_content_embedding(
+        &self,
+        agent_id: &str,
+        path: &str,
+        preview: &str,
+        embedding: &[f32],
+        model: &str,
+    ) -> Result<bool, IndexUnavailable> {
+        let mut guard = self
+            .content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get_mut(&(agent_id.to_owned(), path.to_owned())) {
+            Some(row) if row.preview == preview => {
+                row.embedding = Some(embedding.to_vec());
+                row.embedding_model = Some(model.to_owned());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 }
 
@@ -1094,6 +1577,7 @@ pub(crate) mod conformance {
                 memory_id: "m-1".into(),
                 epistemic_status: "active".into(),
                 updated_at: at.into(),
+                ..Default::default()
             });
         }
 
@@ -1126,6 +1610,478 @@ pub(crate) mod conformance {
         });
         assert_eq!(ix.list_turns_for_agent("agent:r").len(), 1);
         assert_eq!(ix.list_turns_for_agent("agent:s").len(), 3);
+    }
+
+    fn memory_row(
+        id: &str,
+        status: &str,
+        content: &str,
+        model: Option<&str>,
+        created: &str,
+    ) -> MemoryIndexRow {
+        MemoryIndexRow {
+            agent_id: "agent:r".into(),
+            memory_id: id.into(),
+            epistemic_status: status.into(),
+            updated_at: created.into(),
+            content: content.into(),
+            created_at: created.into(),
+            embedding: model.map(|_| vec![0.5; 4]),
+            embedding_model: model.map(str::to_string),
+            access_count: 0,
+            last_accessed: None,
+        }
+    }
+
+    /// What a memory row holds for recall comes back as it went in. The catch-up lists the
+    /// rows recall can find whose vector is not of the model, the newest entries first, a
+    /// recall read those whose vector is; a vector is set only on the text it was computed
+    /// from, and leaves the row's place in time; each read counts one access.
+    pub(crate) fn keeps_what_recall_reads_of_an_entry(ix: &dyn SqliteIndex) {
+        let rows = [
+            memory_row(
+                "m-old",
+                "active",
+                "an old fact",
+                Some("embed-a"),
+                "2026-05-22T00:00:01Z",
+            ),
+            memory_row(
+                "m-new",
+                "contested",
+                "a new fact",
+                None,
+                "2026-05-22T00:00:05Z",
+            ),
+            memory_row(
+                "m-other",
+                "orphaned",
+                "a fact of another model",
+                Some("embed-b"),
+                "2026-05-22T00:00:03Z",
+            ),
+            memory_row(
+                "m-gone",
+                "superseded",
+                "a replaced fact",
+                None,
+                "2026-05-22T00:00:04Z",
+            ),
+            memory_row(
+                "m-dropped",
+                "forgotten",
+                "a dropped fact",
+                None,
+                "2026-05-22T00:00:06Z",
+            ),
+            memory_row(
+                "m-blank",
+                "active",
+                " \u{3000}\n",
+                None,
+                "2026-05-22T00:00:07Z",
+            ),
+        ];
+        for row in &rows {
+            ix.upsert_memory(row.clone());
+        }
+        assert_eq!(ix.get_memory("agent:r", "m-old"), Some(rows[0].clone()));
+        let ids = |rows: Vec<MemoryIndexRow>| -> Vec<String> {
+            rows.into_iter().map(|row| row.memory_id).collect()
+        };
+
+        assert_eq!(
+            ids(ix
+                .list_memory_not_of_model("agent:r", "embed-a", 10)
+                .unwrap()),
+            ["m-new", "m-other"]
+        );
+        assert_eq!(
+            ids(ix
+                .list_memory_not_of_model("agent:r", "embed-a", 1)
+                .unwrap()),
+            ["m-new"]
+        );
+        assert!(ix
+            .list_memory_not_of_model("agent:s", "embed-a", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ids(ix.list_memory_vectors("agent:r", Some("embed-a")).unwrap()),
+            ["m-old"]
+        );
+        assert!(ix.list_memory_vectors("agent:r", None).unwrap().is_empty());
+
+        // A vector is stored on the text it was computed from, and on no other.
+        assert!(!ix
+            .set_memory_embedding("agent:r", "m-new", "another text", &[1.0, 0.0], "embed-a")
+            .unwrap());
+        assert!(!ix
+            .set_memory_embedding("agent:r", "m-nobody", "a new fact", &[1.0, 0.0], "embed-a")
+            .unwrap());
+        assert!(ix
+            .set_memory_embedding("agent:r", "m-new", "a new fact", &[1.0, 0.0], "embed-a")
+            .unwrap());
+        let new = ix.get_memory("agent:r", "m-new").unwrap();
+        assert_eq!(new.embedding.as_deref(), Some(&[1.0, 0.0][..]));
+        assert_eq!(new.embedding_model.as_deref(), Some("embed-a"));
+        assert_eq!(
+            new.updated_at, rows[1].updated_at,
+            "the row keeps its place in time"
+        );
+        assert_eq!(
+            ids(ix.list_memory_vectors("agent:r", Some("embed-a")).unwrap()),
+            ["m-new", "m-old"]
+        );
+
+        ix.touch_memory(
+            "agent:r",
+            &["m-old".to_string(), "m-nobody".to_string()],
+            "2026-05-23T00:00:00Z",
+        )
+        .unwrap();
+        ix.touch_memory("agent:r", &["m-old".to_string()], "2026-05-24T00:00:00Z")
+            .unwrap();
+        let old = ix.get_memory("agent:r", "m-old").unwrap();
+        assert_eq!(old.access_count, 2);
+        assert_eq!(old.last_accessed.as_deref(), Some("2026-05-24T00:00:00Z"));
+        assert_eq!(old.embedding, rows[0].embedding, "a read leaves the vector");
+
+        ix.delete_memory("agent:r", "m-gone").unwrap();
+        assert_eq!(ix.get_memory("agent:r", "m-gone"), None);
+        assert_eq!(ix.list_memory_for_agent("agent:r").len(), rows.len() - 1);
+    }
+
+    /// The rows of the entries handed over move with them, vectors and access counts kept;
+    /// a row the heir wrote meanwhile under one of their ids gives way, and the rows not
+    /// named stay where they are.
+    pub(crate) fn moves_the_rows_of_entries_handed_over(ix: &dyn SqliteIndex) {
+        let kid = |id: &str, content: &str| MemoryIndexRow {
+            agent_id: "agent:kid".into(),
+            access_count: 3,
+            ..memory_row(
+                id,
+                "active",
+                content,
+                Some("embed-a"),
+                "2026-05-22T00:00:01Z",
+            )
+        };
+        ix.upsert_memory(kid("k-1", "learned one"));
+        ix.upsert_memory(kid("k-2", "learned two"));
+        ix.upsert_memory(kid("k-3", "kept back"));
+        // The heir's own turn end mirrored k-2 already, with no vector.
+        ix.upsert_memory(memory_row(
+            "k-2",
+            "active",
+            "learned two",
+            None,
+            "2026-05-22T00:00:02Z",
+        ));
+
+        let moved = ix
+            .move_memory_rows(
+                "agent:kid",
+                "agent:r",
+                &["k-1".to_string(), "k-2".to_string(), "k-none".to_string()],
+            )
+            .unwrap();
+        assert_eq!(moved, 2);
+        for id in ["k-1", "k-2"] {
+            let row = ix
+                .get_memory("agent:r", id)
+                .expect("the heir holds the row");
+            assert_eq!(row.agent_id, "agent:r");
+            assert_eq!(row.embedding_model.as_deref(), Some("embed-a"));
+            assert_eq!(row.access_count, 3);
+            assert_eq!(ix.get_memory("agent:kid", id), None);
+        }
+        assert!(ix.get_memory("agent:kid", "k-3").is_some());
+        assert_eq!(ix.list_memory_for_agent("agent:r").len(), 2);
+    }
+
+    /// A row written again merges into the row the index holds: with its text (an entry's)
+    /// or preview (a file's) unchanged and no vector, it keeps the held vector; with another,
+    /// it has none. Its access count is the greater one and its last access the later one, so
+    /// a write made from a row read before a recall counted an access undoes no count.
+    pub(crate) fn merges_a_write_into_the_row_it_holds(ix: &dyn SqliteIndex) {
+        let counted = |row: MemoryIndexRow, count: u32, at: Option<&str>| MemoryIndexRow {
+            access_count: count,
+            last_accessed: at.map(str::to_string),
+            ..row
+        };
+        ix.upsert_memory(counted(
+            memory_row(
+                "m-1",
+                "active",
+                "a fact",
+                Some("embed-a"),
+                "2026-05-22T00:00:01Z",
+            ),
+            3,
+            Some("2026-05-24T00:00:00Z"),
+        ));
+        // Written from the row as it was before the last two accesses, with no vector.
+        ix.upsert_memory(counted(
+            memory_row("m-1", "contested", "a fact", None, "2026-05-22T00:00:01Z"),
+            1,
+            Some("2026-05-23T00:00:00Z"),
+        ));
+        let row = ix.get_memory("agent:r", "m-1").unwrap();
+        assert_eq!(row.epistemic_status, "contested");
+        assert_eq!(row.embedding.as_deref(), Some(&[0.5_f32; 4][..]));
+        assert_eq!(row.embedding_model.as_deref(), Some("embed-a"));
+        assert_eq!(row.access_count, 3);
+        assert_eq!(row.last_accessed.as_deref(), Some("2026-05-24T00:00:00Z"));
+        // A write with no access of its own keeps the last one.
+        ix.upsert_memory(memory_row(
+            "m-1",
+            "active",
+            "a fact",
+            None,
+            "2026-05-22T00:00:01Z",
+        ));
+        let row = ix.get_memory("agent:r", "m-1").unwrap();
+        assert_eq!(row.last_accessed.as_deref(), Some("2026-05-24T00:00:00Z"));
+        assert!(row.embedding.is_some());
+        // Another text: the held vector was not computed from it.
+        ix.upsert_memory(memory_row(
+            "m-1",
+            "active",
+            "another fact",
+            None,
+            "2026-05-22T00:00:01Z",
+        ));
+        let row = ix.get_memory("agent:r", "m-1").unwrap();
+        assert_eq!(row.embedding, None);
+        assert_eq!(row.embedding_model, None);
+        assert_eq!(row.access_count, 3);
+
+        // A file's row, the same way.
+        ix.upsert_content(ContentIndexRow {
+            access_count: 2,
+            last_accessed: Some("2026-05-24T00:00:00Z".into()),
+            ..content_row("a.md", "alpha", "2026-05-22T00:00:00Z", Some("embed-a"))
+        })
+        .unwrap();
+        ix.upsert_content(ContentIndexRow {
+            size: 6,
+            ..content_row("a.md", "alpha", "2026-05-22T00:00:09Z", None)
+        })
+        .unwrap();
+        let row = ix.get_content("agent:r", "a.md").unwrap().unwrap();
+        assert_eq!(row.modified, "2026-05-22T00:00:09Z");
+        assert_eq!(row.size, 6);
+        assert_eq!(row.embedding_model.as_deref(), Some("embed-a"));
+        assert_eq!(row.access_count, 2);
+        assert_eq!(row.last_accessed.as_deref(), Some("2026-05-24T00:00:00Z"));
+        ix.upsert_content(content_row(
+            "a.md",
+            "alpha, again",
+            "2026-05-22T00:00:10Z",
+            None,
+        ))
+        .unwrap();
+        let row = ix.get_content("agent:r", "a.md").unwrap().unwrap();
+        assert_eq!(row.embedding, None);
+        assert_eq!(row.access_count, 2);
+    }
+
+    fn content_row(
+        path: &str,
+        preview: &str,
+        modified: &str,
+        model: Option<&str>,
+    ) -> ContentIndexRow {
+        ContentIndexRow {
+            agent_id: "agent:r".into(),
+            path: path.into(),
+            preview: preview.into(),
+            modified: modified.into(),
+            size: preview.len() as u64,
+            embedding: model.map(|_| vec![0.25; 4]),
+            embedding_model: model.map(str::to_string),
+            access_count: 0,
+            last_accessed: None,
+            updated_at: modified.into(),
+        }
+    }
+
+    /// A file's row and its keywords are written, rewritten and dropped together: a keyword
+    /// search finds the words of the path and of the preview the row holds now, and never a
+    /// row with no preview. A recall read compares the vectors of the model it asks for, the
+    /// most recently modified files first and no more than it asks; the catch-up lists the
+    /// rows with a preview whose vector is not of the model; and a forgotten agent's rows and
+    /// keywords are gone, no other agent's.
+    pub(crate) fn keeps_the_rows_of_files(ix: &dyn SqliteIndex) {
+        assert!(ix.keeps_content());
+        let rows = [
+            content_row(
+                "notes/garden.md",
+                "Tomatoes need full sun and deep watering.",
+                "2026-05-22T00:00:01.000000000Z",
+                Some("embed-a"),
+            ),
+            content_row(
+                "notes/kitchen.md",
+                "Bread rises in a warm kitchen.",
+                "2026-05-22T00:00:03.000000000Z",
+                Some("embed-a"),
+            ),
+            content_row(
+                "notes/old.md",
+                "Tomatoes of last year.",
+                "2026-05-22T00:00:02.000000000Z",
+                Some("embed-b"),
+            ),
+            content_row("photo.png", "", "2026-05-22T00:00:04.000000000Z", None),
+            content_row(
+                "draft.md",
+                "A draft about watering.",
+                "2026-05-22T00:00:05.000000000Z",
+                None,
+            ),
+        ];
+        for row in &rows {
+            ix.upsert_content(row.clone()).unwrap();
+        }
+        assert_eq!(
+            ix.get_content("agent:r", "notes/garden.md").unwrap(),
+            Some(rows[0].clone())
+        );
+        assert_eq!(ix.get_content("agent:s", "notes/garden.md").unwrap(), None);
+        let mut stamps = ix.list_content_stamps("agent:r").unwrap();
+        stamps.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(stamps.len(), rows.len());
+        assert_eq!(
+            stamps[0],
+            ContentStamp {
+                path: "draft.md".into(),
+                modified: rows[4].modified.clone(),
+                size: rows[4].size,
+            }
+        );
+
+        // What a recall read compares: the vectors of the model asked for.
+        let paths = |vectors: Vec<ContentVector>| -> Vec<String> {
+            vectors.into_iter().map(|vector| vector.path).collect()
+        };
+        assert_eq!(
+            paths(
+                ix.list_content_vectors("agent:r", Some("embed-a"), 10)
+                    .unwrap()
+            ),
+            ["notes/kitchen.md", "notes/garden.md"]
+        );
+        assert_eq!(
+            paths(
+                ix.list_content_vectors("agent:r", Some("embed-a"), 1)
+                    .unwrap()
+            ),
+            ["notes/kitchen.md"]
+        );
+        assert!(ix
+            .list_content_vectors("agent:r", None, 10)
+            .unwrap()
+            .is_empty());
+
+        // What the catch-up embeds: a preview whose vector is not of the model.
+        let stale: Vec<String> = ix
+            .list_content_not_of_model("agent:r", "embed-a", 10)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        assert_eq!(stale, ["draft.md", "notes/old.md"]);
+        assert!(!ix
+            .set_content_embedding("agent:r", "draft.md", "another preview", &[1.0], "embed-a")
+            .unwrap());
+        assert!(ix
+            .set_content_embedding(
+                "agent:r",
+                "draft.md",
+                "A draft about watering.",
+                &[1.0, 0.0],
+                "embed-a"
+            )
+            .unwrap());
+        let draft = ix.get_content("agent:r", "draft.md").unwrap().unwrap();
+        assert_eq!(draft.embedding_model.as_deref(), Some("embed-a"));
+        assert_eq!(draft.updated_at, rows[4].updated_at);
+
+        // Keywords: of the path or the preview; the row that holds more of them first.
+        let found = |agent: &str, words: &[&str]| -> Vec<String> {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            ix.search_content_keywords(agent, &words, 10)
+                .unwrap()
+                .into_iter()
+                .map(|(path, rank)| {
+                    assert!(rank < 0.0, "a rank is better the lower it is: {rank}");
+                    path
+                })
+                .collect()
+        };
+        let hits = found("agent:r", &["tomatoes", "watering"]);
+        assert_eq!(hits[0], "notes/garden.md");
+        let mut rest = hits[1..].to_vec();
+        rest.sort();
+        assert_eq!(rest, ["draft.md", "notes/old.md"]);
+        assert_eq!(found("agent:r", &["garden"]), ["notes/garden.md"]);
+        assert!(
+            found("agent:r", &["photo"]).is_empty(),
+            "a row with no preview has no keywords"
+        );
+        assert!(found("agent:r", &[]).is_empty());
+
+        // Rewritten, a row holds the keywords of its new preview only, once.
+        ix.upsert_content(content_row(
+            "notes/garden.md",
+            "Peppers like heat.",
+            "2026-05-22T00:00:09.000000000Z",
+            None,
+        ))
+        .unwrap();
+        assert_eq!(found("agent:r", &["tomatoes"]), ["notes/old.md"]);
+        assert_eq!(found("agent:r", &["peppers"]), ["notes/garden.md"]);
+        assert_eq!(found("agent:r", &["garden"]), ["notes/garden.md"]);
+
+        ix.touch_content(
+            "agent:r",
+            &["notes/kitchen.md".to_string()],
+            "2026-05-23T00:00:00Z",
+        )
+        .unwrap();
+        let kitchen = ix
+            .get_content("agent:r", "notes/kitchen.md")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kitchen.access_count, 1);
+        assert_eq!(
+            kitchen.last_accessed.as_deref(),
+            Some("2026-05-23T00:00:00Z")
+        );
+
+        ix.delete_content("agent:r", "notes/kitchen.md").unwrap();
+        assert_eq!(ix.get_content("agent:r", "notes/kitchen.md").unwrap(), None);
+        assert!(found("agent:r", &["bread"]).is_empty());
+
+        // Another agent's file of the same path is its own; forgetting one agent leaves it.
+        ix.upsert_content(ContentIndexRow {
+            agent_id: "agent:s".into(),
+            ..content_row(
+                "notes/old.md",
+                "Tomatoes too.",
+                "2026-05-22T00:00:01.000000000Z",
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(found("agent:s", &["tomatoes"]), ["notes/old.md"]);
+        ix.forget_agent("agent:r").unwrap();
+        assert!(ix.list_content_stamps("agent:r").unwrap().is_empty());
+        assert!(found("agent:r", &["tomatoes", "peppers", "watering"]).is_empty());
+        assert_eq!(found("agent:s", &["tomatoes"]), ["notes/old.md"]);
+        assert_eq!(ix.list_content_stamps("agent:s").unwrap().len(), 1);
     }
 }
 
@@ -1165,6 +2121,7 @@ mod tests {
             memory_id: id.into(),
             epistemic_status: status.into(),
             updated_at: "2026-05-22T00:00:00Z".into(),
+            ..Default::default()
         }
     }
 
@@ -1205,6 +2162,26 @@ mod tests {
     #[test]
     fn task_rows_are_kept_per_agent() {
         conformance::keeps_task_rows_per_agent(&InMemorySqliteIndex::default());
+    }
+
+    #[test]
+    fn memory_rows_keep_what_recall_reads() {
+        conformance::keeps_what_recall_reads_of_an_entry(&InMemorySqliteIndex::default());
+    }
+
+    #[test]
+    fn memory_rows_move_with_the_entries_handed_over() {
+        conformance::moves_the_rows_of_entries_handed_over(&InMemorySqliteIndex::default());
+    }
+
+    #[test]
+    fn a_write_merges_into_the_row_it_holds() {
+        conformance::merges_a_write_into_the_row_it_holds(&InMemorySqliteIndex::default());
+    }
+
+    #[test]
+    fn file_rows_and_their_keywords_go_together() {
+        conformance::keeps_the_rows_of_files(&InMemorySqliteIndex::default());
     }
 
     #[test]
@@ -1332,6 +2309,7 @@ mod tests {
             memory_id: id.into(),
             epistemic_status: "active".into(),
             updated_at: ts.into(),
+            ..Default::default()
         }
     }
 

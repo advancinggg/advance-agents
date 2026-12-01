@@ -69,4 +69,4 @@ copy `agent-fs`. `llm-response` is **not** extended; tool calls travel in `parse
 8. `cargo clean`. Do NOT commit `target/`.
 9. Commit atomically: the `.wasm` artifact, `Cargo.lock`, WIT, and the CREATE_DRIVER copy.
 
-Committed artifact sha256: 81ea832ec7215dd47b68facdfc3a41651aa25aa6c87a739752d6853d9882c697
+Committed artifact sha256: 2fd2e847e8499c359137d92ba8eab071844696886f6dd2bf69fa325e46c094d9

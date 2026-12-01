@@ -76,7 +76,11 @@ pub fn format_runtime_architecture_section(info: &RuntimeInfoView) -> Option<Str
     }
     if let Some(ws) = &info.workspace {
         if !ws.trim().is_empty() {
-            s.push_str(&format!("- workspace: `{}`\n", clean(ws)));
+            s.push_str(&format!(
+                "- workspace: `{}` (file paths the tools take are relative to it, such as \
+                 `notes/plan.md`; an absolute path is refused)\n",
+                clean(ws)
+            ));
         }
     }
     s.push_str(
@@ -235,7 +239,10 @@ mod tests {
         assert!(s.starts_with("# Runtime Architecture"));
         assert!(s.contains("advance-agents v0.1.40"));
         assert!(s.contains("- agent: root agent"));
-        assert!(s.contains("- workspace: `workspace`"));
+        assert!(s.contains(
+            "- workspace: `workspace` (file paths the tools take are relative to it, such as \
+             `notes/plan.md`; an absolute path is refused)\n"
+        ));
         assert!(s.contains("persistent (turn digests"));
         assert!(s.contains("- skills: disabled"));
         assert!(s.contains("semantic (embedding index"));

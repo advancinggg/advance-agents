@@ -2078,7 +2078,10 @@ mod tests {
                 Arc::new(advance_client_api::SystemClock),
                 None,
             )
-            .with_completed_match_sweep(sweep),
+            .with_completed_match_sweep(sweep)
+            .with_end_can_grow(Arc::new(|buf: &[u8], max_canonical: usize| {
+                cap_http::canonical_facade::decoded_end_can_grow(buf, max_canonical)
+            })),
         )
     }
 
@@ -2086,8 +2089,8 @@ mod tests {
     /// the scan's hold on the text (MODULE-020-T24-h). Each stream takes every seq below its
     /// end:
     /// - a step scanned seqs 0, 1 and 3, released the start of a `ghp_` token in seq 0 and held
-    ///   the rest; seq 2, sent after that step, fills the gap and completes the token, so
-    ///   releasing the tail would complete the token for a reader;
+    ///   the rest; seq 2, sent after that step, would fill the gap and complete the token for a
+    ///   reader, so the hub drops it, and the stream, missing it, keeps the tail;
     /// - a step blocked an AWS key and took the start of a second one with it; the next seq
     ///   holds the second key's rest and ends in a held start, so releasing it would give a
     ///   reader that rest.
@@ -2154,6 +2157,7 @@ mod tests {
             ("see ghp_Ab12".to_string(), 0),
             "the tail is held"
         );
+        assert_eq!(hub.read_page("gap", 0).dropped_count, 1, "seq 2 is dropped");
 
         begin("blocked");
         delta("blocked", 0, "first AKIAQ3EGRJ5TXV7WN2LP second AKIAQ3EGRJ");
@@ -2166,6 +2170,87 @@ mod tests {
         end("blocked", 2);
         let (text, _) = read("blocked");
         assert!(!text.contains("5TXV7WN2LP"), "the tail is held");
+    }
+
+    /// The real hub holds a redaction whose text ends in what could begin a key: the
+    /// replacement goes out whole, so its input waits until the text after it settles that
+    /// tail, and a step scans the input again with that text. The AWS key's rest coming next,
+    /// the step blocks the key; words coming next, it releases the redaction with them; the
+    /// stream ending, the sweep releases it (MODULE-020-T24-h).
+    #[test]
+    fn the_real_hub_holds_a_redaction_that_ends_in_a_key_start() {
+        let hub = production_hub();
+        let send = |key: &str, frame: LlmDeltaFrame| {
+            hub.publish(LlmDeltaEvent {
+                agent_id: Arc::from("agent:root"),
+                stream_key: Arc::from(key),
+                frame,
+            })
+        };
+        let begin = |key: &str| {
+            send(
+                key,
+                LlmDeltaFrame::Begin {
+                    run_id: Some(format!("run-{key}")),
+                    task_id: None,
+                },
+            )
+        };
+        let delta = |key: &str, seq: u64, text: &str| {
+            send(
+                key,
+                LlmDeltaFrame::Delta {
+                    seq,
+                    text: text.to_string(),
+                },
+            )
+        };
+        // The text read from seq 0, and the page's rejected and redacted counts.
+        let read = |key: &str| {
+            let page = hub.read_page(key, 0);
+            assert!(!page.page_limit_reached);
+            let text: String = page.deltas.iter().map(|i| i.text.as_str()).collect();
+            (text, page.rejected_count, page.redacted_count)
+        };
+        let first = "x Bearer eyJhbGciOiJIUzI1NiJ9 second AKIAQ3EGRJ";
+        let held = (String::new(), 0, 0);
+
+        begin("key");
+        delta("key", 0, first);
+        assert_eq!(read("key"), held, "the step holds its input whole");
+        delta("key", 1, "5TXV7WN2LP then done.");
+        assert_eq!(read("key"), (String::new(), 2, 0), "the key is blocked");
+
+        begin("words");
+        delta("words", 0, first);
+        assert_eq!(read("words"), held, "the step holds its input whole");
+        delta("words", 1, " then done.");
+        assert_eq!(
+            read("words"),
+            (
+                "x [REDACTED] second AKIAQ3EGRJ then done.".to_string(),
+                0,
+                2
+            )
+        );
+
+        begin("end");
+        delta("end", 0, first);
+        assert_eq!(read("end"), held, "the step holds its input whole");
+        send(
+            "end",
+            LlmDeltaFrame::Terminal {
+                seq: 1,
+                reason: LlmTerminalReason::Completed,
+                usage: None,
+                complete: true,
+            },
+        );
+        assert_eq!(
+            read("end"),
+            ("x [REDACTED] second AKIAQ3EGRJ".to_string(), 0, 1),
+            "the sweep releases it at the stream's end"
+        );
     }
 
     /// A stream of the message's own meets the real hub's rules as a model stream does: a reply

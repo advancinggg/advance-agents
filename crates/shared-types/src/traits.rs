@@ -409,10 +409,10 @@ pub enum LlmDeltaFrame {
         /// stopped forwarding to it, when it forwarded each call's text whole; or a stream
         /// whose text it writes itself, whole, before this frame. A consumer may still keep the
         /// tail back: the hub does when it did not take a seq below the end (one it dropped
-        /// past its window, say), when it blocked or redacted text before the tail, when it
-        /// released text it had scanned across a seq that came later, and when it evicted the
-        /// stream. A live `stream` / `poll-stream` call never sets it, as a poll may still
-        /// drain released ranges after its terminal.
+        /// past its window, say, or one that came after it released text it had scanned
+        /// without that seq), when it blocked or redacted text before the tail, and when it
+        /// evicted the stream. A live `stream` / `poll-stream` call never sets it, as a poll may
+        /// still drain released ranges after its terminal.
         complete: bool,
     },
 }

@@ -42,6 +42,7 @@ pub mod host_fn;
 pub mod meta_maintainer;
 pub mod meta_schema;
 pub mod operator;
+pub mod read_page;
 pub mod reconcile;
 pub mod resolver;
 pub mod schema_v2;

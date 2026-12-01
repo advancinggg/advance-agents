@@ -36,7 +36,9 @@
 //! - a child agent's question joins its own earlier turn's task, and nothing of its parent's
 //!   reaches it;
 //! - the knowledge a real model extracts from a deleted agent's turn is taken over by its
-//!   parent, as history, and recalled by it;
+//!   parent, as history, and recalled by it, in the knowledge store and in the prompt;
+//! - a note of the Vault, indexed and embedded at a turn end, is recalled by a later question
+//!   about it, and the model answers from it;
 //! - when a real model answers a Client API message with a tool call first, the answer of
 //!   the call after the tool result reaches the stream the message's status names.
 
@@ -53,8 +55,8 @@ use serde_json::Value;
 #[path = "support/context_home.rs"]
 mod context_home;
 use context_home::{
-    contents, give_child_the_default_driver, is_extraction, memory_home, recalled_turns, serve,
-    text_of, Agent, Client,
+    contents, give_child_the_default_driver, is_extraction, memory_home, recalled_context,
+    recalled_turns, serve, text_of, Agent, Client,
 };
 
 /// The longest a turn of a real model, with the turn-end pipeline after it, may take.
@@ -1092,14 +1094,37 @@ async fn a_deleted_agents_knowledge_is_taken_over_by_its_parent() {
             .await
             .expect("the helper");
         // Before the delete: what the model extracted from the helper's turn is held under
-        // the helper's id.
+        // the helper's id, and its memory rows have their vectors (the catch-up at the
+        // helper's turn end).
         let held = knowledge_ids(&knowledge_root, &helper);
         assert!(
             !held.is_empty(),
             "the model extracted no knowledge from the helper's turn"
         );
+        wait_for_memory_vectors(&knowledge_root, &helper).await;
         client.delete_child(HELPER).await;
         assert_eq!(client.listed_id(Agent::Child(HELPER)).await, None);
+        // The root's next turn recalls what it took over in ⑮, as its own, and answers from
+        // it: the memory rows moved with the entries, their vectors with them.
+        let asked = root_turn(tap, &client, live, ELEVATOR_QUESTION).await;
+        let prompt = asked.prompt();
+        let recalled: Vec<&str> = recalled_context(&prompt)
+            .into_iter()
+            .filter(|line| mentions(line, &["elevator"]))
+            .collect();
+        assert!(
+            !recalled.is_empty(),
+            "the root recalls what the helper learned about the elevator: {}",
+            brief(&prompt, 4000)
+        );
+        assert!(
+            mentions(&asked.answer(), &["thursday"]),
+            "the root answers from it: {:?}",
+            asked.answer()
+        );
+        for line in &recalled {
+            eprintln!("LIVE hand-over ⑮: {}", brief(line, 160));
+        }
         *noted.lock().unwrap() = Some((root, helper, held));
     })
     .await;
@@ -1151,6 +1176,36 @@ async fn a_deleted_agents_knowledge_is_taken_over_by_its_parent() {
     );
 }
 
+/// Wait until `agent` has a memory row recall can find, and every such row has its vector,
+/// read from the home's index while the composition runs.
+async fn wait_for_memory_vectors(memory_root: &std::path::Path, agent: &str) {
+    let index = RusqliteSqliteIndex::open(memory_root.join("index.sqlite")).expect("the index");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let rows: Vec<cap_memory::MemoryIndexRow> = index
+            .list_memory_for_agent(agent)
+            .into_iter()
+            .filter(|row| {
+                cap_memory::is_recallable_status(&row.epistemic_status)
+                    && !row.content.trim().is_empty()
+            })
+            .collect();
+        let embedded = rows
+            .iter()
+            .filter(|row| row.embedding.as_ref().is_some_and(|v| !v.is_empty()))
+            .count();
+        if !rows.is_empty() && embedded == rows.len() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{agent} has {embedded} of {} memory rows recall can find with a vector",
+            rows.len()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// The ids of the knowledge entries `agent` holds, as its file in the home's store at
 /// `memory_root` has them — read while the composition runs: the file, not a second store.
 fn knowledge_ids(memory_root: &std::path::Path, agent: &str) -> Vec<String> {
@@ -1163,6 +1218,82 @@ fn knowledge_ids(memory_root: &std::path::Path, agent: &str) -> Vec<String> {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|entry| entry["id"].as_str().map(str::to_string))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// A note of the Vault is recalled (⑮)
+// ---------------------------------------------------------------------------
+
+const GREENHOUSE_FILE: &str = "notes/greenhouse.md";
+const GREENHOUSE_NOTE: &str = "# Greenhouse\n\nThe greenhouse heater switches on when the air \
+     drops below 6 degrees Celsius.\n";
+const SMALL_TALK: &str = "Good morning! Reply with one short friendly sentence.";
+/// The question shares no word with the note or its path, function words aside: only the
+/// note's vector can find it.
+const HEATER_QUESTION: &str = "At what temperature does the glasshouse warming kick in? \
+     Answer with the number only.";
+
+/// ⑮ on a real embedding model (MODULE-010): a note of the Vault is indexed at the first turn
+/// end and given its vector by the catch-up, on the agent's own entry; a later question about
+/// it, in other words, recalls it under `# Recalled Context` by its vector, with its path, and
+/// the model answers from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_real_model_answers_from_a_note_of_the_vault_that_recall_finds() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let note = home.home().join(GREENHOUSE_FILE);
+    std::fs::create_dir_all(note.parent().expect("a directory")).expect("the notes");
+    std::fs::write(&note, GREENHOUSE_NOTE).expect("the note");
+    let index_path = home.home().join(".agent/memory/index.sqlite");
+    let tap = &Tap::new();
+    serve(&home, tap.security(), WAIT, |client| async move {
+        let first = root_turn(tap, &client, live, SMALL_TALK).await;
+        assert!(
+            recalled_context(&first.prompt()).is_empty(),
+            "nothing is indexed before a turn has ended"
+        );
+        client.context_with_turns(Agent::Root, 1).await;
+        let root = client.listed_id(Agent::Root).await.expect("the root");
+        // The first turn end indexed the note; the catch-up gives it its vector.
+        let index = RusqliteSqliteIndex::open(&index_path).expect("the index");
+        let deadline = Instant::now() + WAIT;
+        let row = loop {
+            let row = index.get_content(&root, GREENHOUSE_FILE).ok().flatten();
+            if let Some(row) = row.filter(|row| row.embedding.is_some()) {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "the note got no vector");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(
+            row.embedding_model.as_deref(),
+            Some(live.embedding_model.as_str()),
+            "the note is embedded with the entry's model"
+        );
+        drop(index);
+
+        let asked = root_turn(tap, &client, live, HEATER_QUESTION).await;
+        let prompt = asked.prompt();
+        let recalled = recalled_context(&prompt);
+        let line = recalled
+            .iter()
+            .find(|line| line.contains(GREENHOUSE_FILE))
+            .unwrap_or_else(|| panic!("the note is recalled: {}", brief(&prompt, 4000)));
+        assert!(line.contains("6 degrees"), "its snippet: {line}");
+        assert!(
+            mentions(&asked.answer(), &["6"]),
+            "the model answers from the note: {:?}",
+            asked.answer()
+        );
+        eprintln!(
+            "LIVE ⑮ file: {} ({} dims)",
+            brief(line, 160),
+            row.embedding.map_or(0, |v| v.len())
+        );
+    })
+    .await;
 }
 
 const PLAN_FILE: &str = "garden-plan.md";
@@ -1229,6 +1360,64 @@ async fn a_tool_turns_answer_reaches_the_stream_its_message_names() {
         assert!(
             mentions(&text, &["3", "three"]),
             "the answer counts the plan's steps: {text:?}"
+        );
+    })
+    .await;
+}
+
+/// A turn's limit of model calls (MODULE-009 §1.4.2a): with `run-budget.model-calls-per-turn`
+/// at 2, the model calls `read` first; the call that reaches the limit goes without tools and
+/// ends with the closing note, the model answers from the tool's result, and no call is made
+/// past the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_real_model_answers_on_the_call_that_reaches_the_turns_limit() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    home.append_runtime_config("run-budget:\n  model-calls-per-turn: 2\n")
+        .expect("the limit");
+    std::fs::write(home.home().join(PLAN_FILE), PLAN_TEXT).expect("the plan");
+    let tap = &Tap::new();
+    serve(&home, tap.security(), WAIT, |client| async move {
+        let from = tap.len();
+        let id = client.send_message(ROOT_MAILBOX, READ_THE_PLAN).await;
+        client.await_message_turn(&id).await;
+        let trace = Trace {
+            said: READ_THE_PLAN.to_string(),
+            exchanges: tap.since(from),
+        };
+        trace.report("root");
+        trace.assert_asked_of(live);
+        let requests = trace.model_requests();
+        assert_eq!(requests.len(), 2, "two model calls: the limit");
+        assert!(requests[0].request.get("tools").is_some());
+        assert!(
+            requests[0].tool_calls().iter().any(|name| name == "read"),
+            "the first model call calls read: {:?}",
+            requests[0].tool_calls()
+        );
+        let closing = requests[1];
+        assert!(
+            closing.request.get("tools").is_none(),
+            "the call that reaches the limit offers no tool"
+        );
+        let note = closing
+            .request
+            .pointer("/messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.last())
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or_default();
+        assert!(
+            note.starts_with("[runtime] This turn has made 2 model calls, its limit"),
+            "{note}"
+        );
+        let answer = closing.answer();
+        println!("LIVE closing answer: {}", brief(&answer, 300));
+        assert!(
+            mentions(&answer, &["3", "three"]),
+            "the model answers from the tool's result: {answer:?}"
         );
     })
     .await;

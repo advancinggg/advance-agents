@@ -23,6 +23,7 @@
 //! unchanged (CONTRACT-100 already declared).
 
 pub mod clock;
+pub mod content_index;
 pub mod cooldown;
 pub mod embedder;
 pub mod embedding_upkeep;
@@ -38,6 +39,7 @@ pub mod rollback;
 pub mod search_ingest;
 pub mod skill_candidate;
 pub mod sqlite_index;
+mod sqlite_index_content;
 pub mod sqlite_index_rusqlite;
 pub mod store;
 pub mod summary;
@@ -48,6 +50,12 @@ pub mod wit_error;
 pub mod wit_impl;
 
 pub use clock::{clock_now_rfc3339_z, Clock, MutableClock, SystemClock};
+pub use content_index::{
+    content_embedding_text, modified_stamp, preview_of, read_preview, scan_workspace,
+    ContentIndexRow, ContentStamp, ContentVector, Preview, ReadFailures, ScannedFile,
+    WorkspaceScan, CONTENT_PREVIEW_BYTES, CONTENT_READS_PER_SCAN, CONTENT_SCAN_MAX_DEPTH,
+    CONTENT_SCAN_MAX_FILES,
+};
 pub use cooldown::{FailureCooldown, DEFAULT_COOLDOWN_SECS};
 pub use embedder::{Embedder, EmbedderError, StubEmbedder, STUB_EMBEDDING_DIM};
 pub use embedding_upkeep::{
@@ -105,8 +113,8 @@ pub use skill_candidate::{
     SkillCandidateStore, SKILL_CANDIDATES_FILENAME,
 };
 pub use sqlite_index::{
-    InMemorySqliteIndex, IndexUnavailable, MemoryIndexRow, SqliteIndex, TaskIndexRow, TurnIndexRow,
-    MAX_INDEX_ROWS_PER_TABLE, RECENT_TURN_WINDOW,
+    is_recallable_status, InMemorySqliteIndex, IndexUnavailable, MemoryIndexRow, SqliteIndex,
+    TaskIndexRow, TurnIndexRow, MAX_INDEX_ROWS_PER_TABLE, MEMORY_VECTORS_READ, RECENT_TURN_WINDOW,
 };
 pub use sqlite_index_rusqlite::{RusqliteSqliteIndex, SqliteIndexError};
 pub use store::{

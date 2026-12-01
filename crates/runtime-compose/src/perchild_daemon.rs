@@ -448,13 +448,15 @@ impl ChatRecord for cap_llm::LlmGateway {
 
 /// Where the context engine keeps what it knows of an agent outside the agent's own
 /// workspace, keyed by the agent's id: the shared cap-memory index (turn digests and their
-/// vectors, task briefs, and the memory rows that mirror the status of the agent's knowledge
-/// entries), the gateway's record of the provider entry the agent chats on and the store of
-/// last assembly reports — all forgotten when the agent is terminated —, and the home's
-/// knowledge entries, which are kept: they are history, and the agent's heir takes them over
-/// ([`AgentRecords::hand_over_knowledge`]). The heir recalls them from the knowledge store,
-/// as it recalls its own ([`cap_memory::MemoryStore::recall`]); its memory rows mirror them
-/// once its next turn ends (`PostProcessor::sync_memory_index`).
+/// vectors, task briefs, the memory rows that mirror the agent's knowledge entries with their
+/// vectors, and the rows of the files of its workspace), the gateway's record of the provider
+/// entry the agent chats on and the store of last assembly reports — all forgotten when the
+/// agent is terminated —, and the home's knowledge entries, which are kept: they are history,
+/// and the agent's heir takes them over ([`AgentRecords::hand_over_knowledge`]), their memory
+/// rows with them (`SqliteIndex::move_memory_rows`). The heir recalls them as it recalls its
+/// own, from the knowledge store ([`cap_memory::MemoryStore::recall`]) and in ⑮ (MODULE-010):
+/// the rows keep their vectors, and a row the move missed is written again by the heir's
+/// next turn end (`PostProcessor::sync_memory_index`), its vector with the catch-up.
 #[derive(Clone)]
 struct RecordStores {
     chats: Arc<dyn ChatRecord>,
@@ -505,13 +507,28 @@ impl AgentRecords {
     }
 
     /// Forget what the agent's loop wrote under its bare id — its index rows and the entry
-    /// its guest was served by — and hand the knowledge entries it wrote over to its heir.
+    /// its guest was served by — and hand the knowledge entries it wrote over to its heir,
+    /// with their memory rows.
     fn forget_written(&self) {
-        self.hand_over_knowledge();
+        let handed_over = self.hand_over_knowledge();
         self.stores.chats.forget_agent(&self.bare_id);
         let Some(index) = self.stores.memory_index.as_ref() else {
             return;
         };
+        if let Some((heir, ids)) = handed_over {
+            // Best effort: a row not moved goes with the agent's rows below, and the heir's
+            // next turn end writes it again, its vector with the catch-up.
+            if let Err(e) = index.move_memory_rows(&self.bare_id, &heir, &ids) {
+                self.log.err(
+                    log_keys::PERCHILD_FORGET_FAILED,
+                    format!(
+                        "perchild: the memory rows of the knowledge entries terminated child {} \
+                         handed over to {heir} are not moved: {e}",
+                        self.bare_id
+                    ),
+                );
+            }
+        }
         if let Err(e) = index.forget_agent(&self.bare_id) {
             self.log.err(
                 log_keys::PERCHILD_FORGET_FAILED,
@@ -539,17 +556,25 @@ impl AgentRecords {
     /// teardown and second pass hand over what is the agent's; what is under the id besides
     /// is an agent's served under it since, or what an agent terminated before v0.1.57 left
     /// there (known item 1.2).
-    fn hand_over_knowledge(&self) {
-        let Some(knowledge) = self.stores.knowledge.as_ref() else {
-            return;
-        };
+    ///
+    /// Returns the heir that holds the entries moved now, and their ids.
+    fn hand_over_knowledge(&self) -> Option<(String, Vec<String>)> {
+        let knowledge = self.stores.knowledge.as_ref()?;
         let alive = |id: &str| {
             self.tree
                 .get_node(&AgentId(id.to_string()))
                 .is_some_and(|node| node.status != AgentStatus::Terminated)
         };
         let outcome = hand_over_along(knowledge, &self.bare_id, &self.ancestors, alive);
+        let moved = match &outcome {
+            Ok(
+                HandOverOutcome::WithHeir { heir, moved }
+                | HandOverOutcome::WithMarkedHeir { heir, moved },
+            ) if !moved.ids.is_empty() => Some((heir.clone(), moved.ids.clone())),
+            _ => None,
+        };
         self.report_hand_over(knowledge, outcome);
+        moved
     }
 
     /// Log what a hand-over of the agent's knowledge entries did ([`Self::hand_over_knowledge`]):
@@ -2696,6 +2721,40 @@ mod tests {
             "perchild: the knowledge entries of terminated child kid are handed over to root \
              (moved 1, active 1); root holds active entries: 1 of its own, 1 handed over to it"
         );
+    }
+
+    /// The memory rows of the entries a terminated child hands over go with them, vectors
+    /// and access counts kept: its heir recalls them in ⑮ as its own from its next turn on,
+    /// with no embedding request (MODULE-010).
+    #[tokio::test]
+    async fn the_memory_rows_of_the_entries_handed_over_go_with_them() {
+        let home = managed();
+        home.knowledge
+            .insert("kid", knowledge_of("kid", "k1", "what the child learned"))
+            .expect("insert");
+        home.index.upsert_memory(cap_memory::MemoryIndexRow {
+            agent_id: "kid".into(),
+            memory_id: "k1".into(),
+            epistemic_status: "active".into(),
+            updated_at: "2026-11-17T00:00:00Z".into(),
+            content: "what the child learned".into(),
+            created_at: "2026-11-17T00:00:00Z".into(),
+            embedding: Some(vec![0.5, 0.5]),
+            embedding_model: Some("embed-a".into()),
+            access_count: 2,
+            last_accessed: None,
+        });
+        mark_terminated(&home, "kid");
+        home.manager.abort_child("kid");
+        assert_eq!(knowledge_ids(&home, "root"), ["k1"]);
+        let row = home
+            .index
+            .get_memory("root", "k1")
+            .expect("the heir holds the row");
+        assert_eq!(row.embedding.as_deref(), Some(&[0.5, 0.5][..]));
+        assert_eq!(row.embedding_model.as_deref(), Some("embed-a"));
+        assert_eq!(row.access_count, 2);
+        assert!(home.index.list_memory_for_agent("kid").is_empty());
     }
 
     /// A loop that is in the middle of a step when it is told to stop: it goes on to

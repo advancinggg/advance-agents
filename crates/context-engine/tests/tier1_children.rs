@@ -55,6 +55,19 @@ fn node_full(
     }
 }
 
+/// The root agent, whose workspace `/ws` holds the fixtures' children (`/ws/<id>`).
+fn root_node() -> AgentNode {
+    AgentNode {
+        id: AgentId("root".into()),
+        kind: AgentKind::Root,
+        parent: None,
+        workspace_path: PathBuf::from("/ws"),
+        capabilities: vec![],
+        template_ref: None,
+        status: AgentStatus::Active,
+    }
+}
+
 struct MapIdentity(HashMap<PathBuf, String>);
 
 #[async_trait]
@@ -75,6 +88,7 @@ async fn roster(tree: &FixtureTree, agent_id: &str) -> Option<String> {
 async fn lists_direct_children_only() {
     let tree = FixtureTree {
         nodes: vec![
+            root_node(),
             node("child-1", AgentKind::Child, "root", vec![cap("fs.read")]),
             node("child-2", AgentKind::Child, "root", vec![cap("db.query")]),
             node(
@@ -92,8 +106,10 @@ async fn lists_direct_children_only() {
     assert!(section.contains("## child-1"));
     assert!(section.contains("- capabilities: fs.read"));
     assert!(section.contains("## child-2"));
-    assert!(section.contains("- workspace: /ws/child-1"));
-    assert!(section.contains("- workspace: /ws/child-2"));
+    // Each workspace as the parent's fs tools name it: relative to the parent's.
+    assert!(section.contains("- workspace: child-1\n"));
+    assert!(section.contains("- workspace: child-2\n"));
+    assert!(!section.contains("/ws"), "no host path: {section}");
     assert!(!section.contains("grand"), "grandchild must be excluded");
     assert!(
         !section.contains("/ws/grand"),
@@ -173,6 +189,7 @@ async fn includes_workspace_template_and_agents_md() {
     let child_ws = PathBuf::from("/ws/researcher");
     let tree = FixtureTree {
         nodes: vec![
+            root_node(),
             node_full(
                 "researcher",
                 AgentKind::Child,
@@ -206,7 +223,7 @@ async fn includes_workspace_template_and_agents_md() {
     let section = format_available_children_section(&tree, &identity, "root")
         .await
         .expect("roster");
-    assert!(section.contains("- workspace: /ws/researcher"));
+    assert!(section.contains("- workspace: researcher\n"));
     assert!(section.contains("- template: pack/research"));
     assert!(section.contains("# Researcher"));
     assert!(section.contains("Cite sources."));
@@ -360,4 +377,39 @@ async fn assemble_omits_children_section_when_tree_empty() {
             .any(|m| m.content.starts_with("# Available Children")),
         "empty tree must keep assemble output free of the roster header"
     );
+}
+
+// A child whose workspace lies outside its parent's (no spawn makes one), or whose parent the
+// tree does not show, gets no workspace line: the prompt shows no host path.
+#[tokio::test]
+async fn a_workspace_outside_the_parents_gets_no_line() {
+    let tree = FixtureTree {
+        nodes: vec![
+            root_node(),
+            node_full(
+                "away",
+                AgentKind::Child,
+                "root",
+                vec![cap("fs.read")],
+                AgentStatus::Active,
+                PathBuf::from("/elsewhere/away"),
+                None,
+            ),
+        ],
+    };
+    let section = roster(&tree, "root").await.expect("roster");
+    assert!(section.contains("## away"));
+    assert!(!section.contains("- workspace:"), "{section}");
+    assert!(!section.contains("/elsewhere"), "{section}");
+    let orphaned = FixtureTree {
+        nodes: vec![node(
+            "child-1",
+            AgentKind::Child,
+            "root",
+            vec![cap("fs.read")],
+        )],
+    };
+    let section = roster(&orphaned, "root").await.expect("roster");
+    assert!(section.contains("## child-1"));
+    assert!(!section.contains("- workspace:"), "{section}");
 }

@@ -286,6 +286,7 @@ fn mem_row(agent: &str, id: &str, status: &str) -> MemoryIndexRow {
         memory_id: id.into(),
         epistemic_status: status.into(),
         updated_at: "2026-06-06T00:00:00Z".into(),
+        ..Default::default()
     }
 }
 

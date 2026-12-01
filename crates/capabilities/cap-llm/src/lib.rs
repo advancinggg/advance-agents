@@ -66,6 +66,8 @@ pub(crate) mod executor;
 pub(crate) mod stream;
 // MODULE-010 S6 — a turn's requests stay inside the model's window.
 pub(crate) mod turn_fit;
+// MODULE-009 — the bounds of a turn's tool loop.
+pub(crate) mod turn_loop;
 
 #[cfg(test)]
 mod agent_cli_tests;

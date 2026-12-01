@@ -316,6 +316,9 @@ impl SqliteIndex for WatchedIndex {
         self.inner
             .set_task_brief_embedding(agent_id, task_id, brief, embedding, model)
     }
+    fn delete_memory(&self, agent_id: &str, memory_id: &str) -> Result<(), IndexUnavailable> {
+        self.inner.delete_memory(agent_id, memory_id)
+    }
     fn forget_agent(&self, agent_id: &str) -> Result<(), IndexUnavailable> {
         self.inner.forget_agent(agent_id)
     }

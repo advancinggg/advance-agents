@@ -667,6 +667,72 @@ fn held_contains_completed_match(matchers: &[HoldMatcher], canon: &[u8]) -> Resu
     Ok(false)
 }
 
+/// Can the END of the canonical feed still grow into a Block/Redact match? True when the walk
+/// of some first-byte candidate reaches the end and can still go on ([`live_at_end`]): a
+/// viable prefix, or a completed match a further byte extends. A candidate whose match a later
+/// byte closed does not count, unlike in [`hold_split_point`], which holds a completed match
+/// too. Every candidate is walked, as in [`held_contains_completed_match`]: one that matched and
+/// died says nothing of the others.
+///
+/// This answers the question of a text released WHOLE, as a redaction is (MODULE-020's delta
+/// hub): may the text after it complete or extend a secret begun in it? It changes none of the
+/// held-region rules above.
+///
+/// `Err(())` (budget exhausted) = fail CLOSED.
+fn end_can_grow(matchers: &[HoldMatcher], canon: &[u8]) -> Result<bool, ()> {
+    // Sized as the completed-match sweep: every candidate is walked to its end or its death.
+    let mut budget = canon
+        .len()
+        .saturating_mul(16)
+        .saturating_mul(matchers.len().max(1))
+        .saturating_add(1024 * 1024);
+    for (i, &b) in canon.iter().enumerate() {
+        for m in matchers {
+            if !m.first_bytes[b as usize] {
+                continue;
+            }
+            match live_at_end(&m.dfa, &canon[i..], &mut budget) {
+                None => return Err(()),
+                Some(true) => return Ok(true),
+                Some(false) => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the anchored walk of `dfa` over `hay` can still go on past its end. A walk that dies
+/// on the way cannot (dead states are absorbing); one that quits counts as one that can (fail
+/// closed). A match is reported one byte late: a match a byte after it closed leaves the walk
+/// in a match state from which every byte leads to the dead state, and that walk cannot go on.
+/// Every other state at the end counts as one that can: a viable prefix, a match a further byte
+/// extends, and, on the safe side, a fixed-length match the last byte completed, whose report
+/// waits for the next byte. `None` = budget exhausted.
+fn live_at_end(dfa: &dense::DFA<Vec<u32>>, hay: &[u8], budget: &mut usize) -> Option<bool> {
+    let input = Input::new(hay).anchored(Anchored::Yes);
+    let mut state = match dfa.start_state_forward(&input) {
+        Ok(s) => s,
+        Err(_) => return Some(true),
+    };
+    for &b in hay {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        state = dfa.next_state(state, b);
+        if dfa.is_dead_state(state) {
+            return Some(false);
+        }
+        if dfa.is_quit_state(state) {
+            return Some(true);
+        }
+    }
+    if dfa.is_match_state(state) {
+        return Some((0..=u8::MAX).any(|b| !dfa.is_dead_state(dfa.next_state(state, b))));
+    }
+    Some(true)
+}
+
 /// Checked cumulative scan ledger. `u128` preserves banked credit across
 /// 32-bit/64-bit targets; any arithmetic overflow fails CLOSED instead of
 /// saturating one side and disabling the subtraction predicate.
@@ -693,6 +759,22 @@ pub fn decoded_region_has_completed_match(
     let matchers = hold_matchers()?;
     let (canon, _map, _tail) = canonical_map_with_limit(buf, max_canonical_bytes)?;
     held_contains_completed_match(matchers, &canon)
+}
+
+/// Decoded-layer facade (MODULE-020's delta hub): can the END of `buf` still grow into a
+/// Block/Redact match, so that text after it may complete or extend a secret begun inside it?
+/// For a text a consumer releases WHOLE, as a redaction is: [`decoded_hold_split`] holds a
+/// completed match too, so it would hold every redaction's input; this leaves out the matches a
+/// later byte closed. A trailing incomplete UTF-8 sequence counts as growing.
+///
+/// `Err(())` = fail CLOSED (matcher build failure, canonical overflow, exhausted budget).
+pub fn decoded_end_can_grow(buf: &[u8], max_canonical_bytes: usize) -> Result<bool, ()> {
+    let matchers = hold_matchers()?;
+    let (canon, _map, tail_partial) = canonical_map_with_limit(buf, max_canonical_bytes)?;
+    if tail_partial.is_some() {
+        return Ok(true);
+    }
+    end_can_grow(matchers, &canon)
 }
 
 fn checked_scan_ledger(
@@ -2902,5 +2984,30 @@ mod tests {
         // Fullwidth E (3 raw bytes at offset 5) canonicalizes to one byte
         // mapping to raw 5.
         assert_eq!(map[2], 5);
+    }
+
+    #[test]
+    fn decoded_end_can_grow_leaves_out_closed_matches() {
+        let grows = |s: &str| decoded_end_can_grow(s.as_bytes(), MAX_CANONICAL_SCAN_BYTES).unwrap();
+        // Nothing that could begin a secret.
+        assert!(!grows("plain words, nothing more."));
+        // A possible secret's start at the end.
+        assert!(grows("then AKIA12"));
+        assert!(grows("then Bear"));
+        // A match a further byte extends.
+        assert!(grows("use Bearer eyJhbGciOiJIUzI1"));
+        // A match a later byte closed: the hold split holds it, this does not.
+        let closed = "use Bearer eyJhbGciOiJIUzI1 to sign in.";
+        let split = decoded_hold_split(closed.as_bytes(), MAX_CANONICAL_SCAN_BYTES).unwrap();
+        assert!(split < closed.len());
+        assert!(!grows(closed));
+        // Closed by the last byte: its match state leads only to the dead state.
+        assert!(!grows("use Bearer eyJhbGciOiJIUzI1!"));
+        // A secret's start a closed match took with it, running on to the end.
+        assert!(grows("Authorization: Basic sk-proj-abc"));
+        // A closed match, then a possible secret's start.
+        assert!(grows("Bearer eyJabc! then AKIA"));
+        // A trailing incomplete UTF-8 sequence.
+        assert!(decoded_end_can_grow(b"done \xE2\x82", MAX_CANONICAL_SCAN_BYTES).unwrap());
     }
 }

@@ -11,9 +11,10 @@
 //! prompts.
 //!
 //! Each Child carries status (including Terminated / Failed, so a parent
-//! can see a child that hung), workspace path, optional `template_ref`,
-//! capability ids, and the child's `AGENTS.md` when the identity port
-//! can read it.
+//! can see a child that hung), its workspace as a path relative to the
+//! parent's (the parent's fs tools take paths relative to its own
+//! workspace), optional `template_ref`, capability ids, and the child's
+//! `AGENTS.md` when the identity port can read it.
 
 use advance_shared_types::agent_tree::{AgentId, AgentKind, AgentStatus};
 use advance_shared_types::traits::AgentTreeSnapshot;
@@ -75,14 +76,29 @@ pub async fn format_available_children_section_with_aliases(
             _ => continue,
         }
         let name = sanitize_description(&data.handle_of(&node.id));
-        let workspace = sanitize_description(&node.workspace_path.display().to_string());
+        // The child's workspace as the parent's fs tools name it: relative to the parent's
+        // own workspace, where a child is spawned. One outside it, or a parent the tree does
+        // not show, gets no line, so the prompt shows no host path.
+        let workspace = data
+            .nodes
+            .iter()
+            .find(|n| Some(&n.id) == node.parent.as_ref())
+            .and_then(|parent| {
+                node.workspace_path
+                    .strip_prefix(&parent.workspace_path)
+                    .ok()
+            })
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| sanitize_description(&relative.display().to_string()));
         let caps = sanitize_description(&join_caps_capped(&node.capabilities));
         if !blocks.is_empty() {
             blocks.push('\n');
         }
         blocks.push_str(&format!("## {name}\n"));
         blocks.push_str(&format!("- status: {}\n", status_label(&node.status)));
-        blocks.push_str(&format!("- workspace: {workspace}\n"));
+        if let Some(workspace) = &workspace {
+            blocks.push_str(&format!("- workspace: {workspace}\n"));
+        }
         if let Some(template) = node.template_ref.as_deref() {
             let safe = sanitize_description(template);
             if !safe.trim().is_empty() {

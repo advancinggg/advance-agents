@@ -2784,6 +2784,11 @@ pub(crate) async fn wire_capabilities_inner(
     // Lane E3: the built `DataStore`, handed to the Client API's entities family below.
     let mut data_store_for_api: Option<Arc<cap_data::DataStore>> = None;
     let mut meta_maintainer: Option<Arc<MetaMaintainer>> = None;
+    // The model-facing `read` sizes its page to the window of the model the agent chats on
+    // (MODULE-002). The gateway that knows it is built below: the page size reads it through
+    // this slot once it is set, and is the smallest page until then.
+    let read_page_gateway: Arc<std::sync::OnceLock<Arc<LlmGateway>>> =
+        Arc::new(std::sync::OnceLock::new());
     if let Some((resolver, schema)) = fs_handles {
         // cap-fs git_sync consumes the SHARED queue handle (clone) when present.
         let git_sync: Option<Arc<dyn GitSync>> = git_queue_handle.clone().map(|queue| {
@@ -2810,7 +2815,26 @@ pub(crate) async fn wire_capabilities_inner(
             git_sync.clone(),
             Arc::clone(&maintainer),
         );
-        crate::callables::register_fs_callables(&*builder.callable_registry(), &*registry);
+        let page_gateway = Arc::clone(&read_page_gateway);
+        crate::callables::register_fs_callables(
+            &*builder.callable_registry(),
+            &*registry,
+            crate::callables::FsReadPaging {
+                resolver: Arc::clone(&resolver),
+                emitter: event_bus_dyn.clone(),
+                page_tokens: Arc::new(move |agent_id: &str| {
+                    crate::callables::read_page_tokens(page_gateway.get().and_then(|gateway| {
+                        let chat = gateway.chat_model_for(agent_id)?;
+                        match chat.window {
+                            Some((window, _)) => Some(window as usize),
+                            None => advance_shared_types::model_window::family_context_window(
+                                &chat.model,
+                            ),
+                        }
+                    }))
+                }),
+            },
+        );
         data_fs_parts = Some(crate::data_wiring::DataFsParts {
             workspace_root: workspace.to_path_buf(),
             resolver,
@@ -3300,6 +3324,12 @@ pub(crate) async fn wire_capabilities_inner(
                         max_canonical,
                     )
                 });
+            // A redaction's input is judged by whether its end could still grow into a secret
+            // (MODULE-020): the hold split holds the redacted match itself.
+            let grows: advance_client_api::DeltaEndCanGrow =
+                Arc::new(|buf: &[u8], max_canonical: usize| {
+                    cap_http::canonical_facade::decoded_end_can_grow(buf, max_canonical)
+                });
             Arc::new(
                 advance_client_api::deltas::LlmDeltaHub::new(
                     Some(det),
@@ -3307,7 +3337,8 @@ pub(crate) async fn wire_capabilities_inner(
                     clock,
                     Some(observer),
                 )
-                .with_completed_match_sweep(sweep),
+                .with_completed_match_sweep(sweep)
+                .with_end_can_grow(grows),
             )
         };
         llm_delta_hub_opt = Some(Arc::clone(&llm_delta_hub));
@@ -3364,6 +3395,8 @@ pub(crate) async fn wire_capabilities_inner(
         // moves one into the host-fn handlers (all clones share the one gateway,
         // so its per-agent assembled-context store is the same on both sides).
         llm_gateway = Some(gateway.clone());
+        // From here on the model-facing `read` sizes its page by this gateway's chat model.
+        let _ = read_page_gateway.set(gateway.clone());
         {
             let mut fallback = Vec::new();
             for name in [

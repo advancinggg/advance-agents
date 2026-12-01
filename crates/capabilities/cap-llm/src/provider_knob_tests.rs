@@ -514,9 +514,10 @@ async fn a_reasoning_only_answer_is_an_empty_reply_on_generate_and_the_buffered_
     }
 }
 
-/// `content: null` without reasoning output or tool calls is still a malformed answer.
+/// `content: null` without reasoning output or tool calls is an answer with empty text (owner
+/// decision 2026-11-22), not a failed call.
 #[tokio::test]
-async fn a_null_answer_without_reasoning_or_tool_calls_is_still_invalid() {
+async fn a_null_answer_without_reasoning_or_tool_calls_is_an_empty_answer() {
     let rig = rig(&reasoner(""));
     rig.chain.push_response(
         CHAT_PATH,
@@ -525,10 +526,13 @@ async fn a_null_answer_without_reasoning_or_tool_calls_is_still_invalid() {
             "usage": {"prompt_tokens": 9, "completion_tokens": 0},
         }))),
     );
-    assert_eq!(
-        rig.gateway.generate(ctx("think")).await,
-        Err(LlmError::ProviderError("invalid response shape".into()))
-    );
+    let response = rig
+        .gateway
+        .generate(ctx("think"))
+        .await
+        .expect("an empty answer");
+    assert_eq!(response.text, "");
+    assert!(response.tool_calls.is_empty());
 }
 
 /// The 16-token first-open preflight passes against a reasoning model whose whole budget goes

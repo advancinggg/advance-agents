@@ -48,6 +48,7 @@ use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, OptionalExtension};
 
+use crate::content_index::{ContentIndexRow, ContentStamp, ContentVector};
 use crate::sqlite_index::{
     IndexUnavailable, MemoryIndexRow, SqliteIndex, TaskIndexRow, TurnIndexRow,
 };
@@ -85,11 +86,38 @@ CREATE TABLE IF NOT EXISTS cap_memory_index (
     memory_id        TEXT NOT NULL,
     epistemic_status TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
+    content          TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL DEFAULT '',
+    embedding        BLOB,
+    embedding_model  TEXT,
+    access_count     INTEGER NOT NULL DEFAULT 0,
+    last_accessed    TEXT,
     PRIMARY KEY (agent_id, memory_id)
 );
+-- `id` is the rowid the keyword rows pair with: as an INTEGER PRIMARY KEY, it never changes,
+-- not even in a VACUUM.
+CREATE TABLE IF NOT EXISTS cap_content_index (
+    id              INTEGER PRIMARY KEY,
+    agent_id        TEXT    NOT NULL,
+    path            TEXT    NOT NULL,
+    preview         TEXT    NOT NULL,
+    modified        TEXT    NOT NULL,
+    size            INTEGER NOT NULL,
+    embedding       BLOB,
+    embedding_model TEXT,
+    access_count    INTEGER NOT NULL DEFAULT 0,
+    last_accessed   TEXT,
+    updated_at      TEXT    NOT NULL,
+    UNIQUE (agent_id, path)
+);
+-- The keyword index of the file rows (PRD §8.2 `content_fts`): its rowid is the file row's.
+CREATE VIRTUAL TABLE IF NOT EXISTS cap_content_fts USING fts5(path, preview);
 CREATE INDEX IF NOT EXISTS idx_cap_turn_agent   ON cap_turn_index(agent_id);
 CREATE INDEX IF NOT EXISTS idx_cap_task_agent   ON cap_task_index(agent_id);
 CREATE INDEX IF NOT EXISTS idx_cap_memory_agent ON cap_memory_index(agent_id);
+-- The order a recall read and the catch-up take an agent's file rows in.
+CREATE INDEX IF NOT EXISTS idx_cap_content_recent
+    ON cap_content_index(agent_id, modified DESC, path);
 -- The order an agent's turn rows are read in (a recall read, the upkeep of their
 -- vectors): its newest rows are found without sorting all of them.
 CREATE INDEX IF NOT EXISTS idx_cap_turn_recent
@@ -184,7 +212,19 @@ impl RusqliteSqliteIndex {
         // ... and one created before task rows were kept per agent still has the
         // `task_id`-only key. Runs after the column exists: the rebuild copies it.
         ensure_task_rows_per_agent(&mut conn)?;
+        // ... and one created before knowledge entries were recalled lacks the columns
+        // recall reads (MODULE-010 ⑮).
+        crate::sqlite_index_content::ensure_memory_recall_columns(&conn)?;
         Ok(Self { pool })
+    }
+
+    /// A connection of the pool.
+    pub(crate) fn conn(
+        &self,
+    ) -> Result<r2d2::PooledConnection<SqliteConnectionManager>, SqliteIndexError> {
+        self.pool
+            .get()
+            .map_err(|e| SqliteIndexError::Pool(e.to_string()))
     }
 
     // ── Public fallible ops (CW3). The infallible trait methods below delegate
@@ -250,29 +290,6 @@ impl RusqliteSqliteIndex {
                 row.brief_snapshot,
                 brief_blob,
                 row.brief_embedding_model,
-            ],
-        )
-        .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn try_upsert_memory(&self, row: &MemoryIndexRow) -> Result<(), SqliteIndexError> {
-        let conn = self
-            .pool
-            .get()
-            .map_err(|e| SqliteIndexError::Pool(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO cap_memory_index
-               (agent_id, memory_id, epistemic_status, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(agent_id, memory_id) DO UPDATE SET
-               epistemic_status = excluded.epistemic_status,
-               updated_at       = excluded.updated_at",
-            params![
-                row.agent_id,
-                row.memory_id,
-                row.epistemic_status,
-                row.updated_at
             ],
         )
         .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
@@ -494,7 +511,18 @@ impl RusqliteSqliteIndex {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
-        for table in ["cap_turn_index", "cap_task_index", "cap_memory_index"] {
+        tx.execute(
+            "DELETE FROM cap_content_fts WHERE rowid IN
+               (SELECT rowid FROM cap_content_index WHERE agent_id = ?1)",
+            params![agent_id],
+        )
+        .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
+        for table in [
+            "cap_turn_index",
+            "cap_task_index",
+            "cap_memory_index",
+            "cap_content_index",
+        ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE agent_id = ?1"),
                 params![agent_id],
@@ -503,25 +531,6 @@ impl RusqliteSqliteIndex {
         }
         tx.commit()
             .map_err(|e| SqliteIndexError::Sql(e.to_string()))
-    }
-
-    pub fn try_get_memory(
-        &self,
-        agent_id: &str,
-        memory_id: &str,
-    ) -> Result<Option<MemoryIndexRow>, SqliteIndexError> {
-        let conn = self
-            .pool
-            .get()
-            .map_err(|e| SqliteIndexError::Pool(e.to_string()))?;
-        conn.query_row(
-            "SELECT agent_id, memory_id, epistemic_status, updated_at
-             FROM cap_memory_index WHERE agent_id = ?1 AND memory_id = ?2",
-            params![agent_id, memory_id],
-            row_to_memory,
-        )
-        .optional()
-        .map_err(|e| SqliteIndexError::Sql(e.to_string()))
     }
 
     pub fn try_list_turns(&self, agent_id: &str) -> Result<Vec<TurnIndexRow>, SqliteIndexError> {
@@ -586,23 +595,6 @@ impl RusqliteSqliteIndex {
             .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
         collect_rows(rows)
     }
-
-    pub fn try_list_memory(&self, agent_id: &str) -> Result<Vec<MemoryIndexRow>, SqliteIndexError> {
-        let conn = self
-            .pool
-            .get()
-            .map_err(|e| SqliteIndexError::Pool(e.to_string()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT agent_id, memory_id, epistemic_status, updated_at
-                 FROM cap_memory_index WHERE agent_id = ?1",
-            )
-            .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![agent_id], row_to_memory)
-            .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
-        collect_rows(rows)
-    }
 }
 
 impl SqliteIndex for RusqliteSqliteIndex {
@@ -641,6 +633,12 @@ impl SqliteIndex for RusqliteSqliteIndex {
     }
     fn list_memory_for_agent(&self, agent_id: &str) -> Vec<MemoryIndexRow> {
         self.try_list_memory(agent_id).unwrap_or_default()
+    }
+    fn try_list_memory_rows(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<MemoryIndexRow>, IndexUnavailable> {
+        self.try_list_memory(agent_id).map_err(unavailable)
     }
     fn count_turns_for_agent(&self, agent_id: &str) -> usize {
         self.try_count_rows(Rows::Turns, agent_id)
@@ -699,6 +697,122 @@ impl SqliteIndex for RusqliteSqliteIndex {
     fn forget_agent(&self, agent_id: &str) -> Result<(), IndexUnavailable> {
         self.try_forget_agent(agent_id).map_err(unavailable)
     }
+    fn list_memory_not_of_model(
+        &self,
+        agent_id: &str,
+        model: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryIndexRow>, IndexUnavailable> {
+        self.try_list_memory_not_of_model(agent_id, model, limit)
+            .map_err(unavailable)
+    }
+    fn list_memory_vectors(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+    ) -> Result<Vec<MemoryIndexRow>, IndexUnavailable> {
+        self.try_list_memory_vectors(agent_id, model)
+            .map_err(unavailable)
+    }
+    fn set_memory_embedding(
+        &self,
+        agent_id: &str,
+        memory_id: &str,
+        content: &str,
+        embedding: &[f32],
+        model: &str,
+    ) -> Result<bool, IndexUnavailable> {
+        self.try_set_memory_embedding(agent_id, memory_id, content, embedding, model)
+            .map_err(unavailable)
+    }
+    fn touch_memory(
+        &self,
+        agent_id: &str,
+        memory_ids: &[String],
+        at: &str,
+    ) -> Result<(), IndexUnavailable> {
+        self.try_touch_memory(agent_id, memory_ids, at)
+            .map_err(unavailable)
+    }
+    fn delete_memory(&self, agent_id: &str, memory_id: &str) -> Result<(), IndexUnavailable> {
+        self.try_delete_memory(agent_id, memory_id)
+            .map_err(unavailable)
+    }
+    fn move_memory_rows(
+        &self,
+        from: &str,
+        to: &str,
+        memory_ids: &[String],
+    ) -> Result<usize, IndexUnavailable> {
+        self.try_move_memory_rows(from, to, memory_ids)
+            .map_err(unavailable)
+    }
+    fn keeps_content(&self) -> bool {
+        true
+    }
+    fn upsert_content(&self, row: ContentIndexRow) -> Result<(), IndexUnavailable> {
+        self.try_upsert_content(&row).map_err(unavailable)
+    }
+    fn get_content(
+        &self,
+        agent_id: &str,
+        path: &str,
+    ) -> Result<Option<ContentIndexRow>, IndexUnavailable> {
+        self.try_get_content(agent_id, path).map_err(unavailable)
+    }
+    fn delete_content(&self, agent_id: &str, path: &str) -> Result<(), IndexUnavailable> {
+        self.try_delete_content(agent_id, path).map_err(unavailable)
+    }
+    fn list_content_stamps(&self, agent_id: &str) -> Result<Vec<ContentStamp>, IndexUnavailable> {
+        self.try_list_content_stamps(agent_id).map_err(unavailable)
+    }
+    fn list_content_vectors(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        window: usize,
+    ) -> Result<Vec<ContentVector>, IndexUnavailable> {
+        self.try_list_content_vectors(agent_id, model, window)
+            .map_err(unavailable)
+    }
+    fn search_content_keywords(
+        &self,
+        agent_id: &str,
+        keywords: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>, IndexUnavailable> {
+        self.try_search_content_keywords(agent_id, keywords, limit)
+            .map_err(unavailable)
+    }
+    fn touch_content(
+        &self,
+        agent_id: &str,
+        paths: &[String],
+        at: &str,
+    ) -> Result<(), IndexUnavailable> {
+        self.try_touch_content(agent_id, paths, at)
+            .map_err(unavailable)
+    }
+    fn list_content_not_of_model(
+        &self,
+        agent_id: &str,
+        model: &str,
+        limit: usize,
+    ) -> Result<Vec<ContentIndexRow>, IndexUnavailable> {
+        self.try_list_content_not_of_model(agent_id, model, limit)
+            .map_err(unavailable)
+    }
+    fn set_content_embedding(
+        &self,
+        agent_id: &str,
+        path: &str,
+        preview: &str,
+        embedding: &[f32],
+        model: &str,
+    ) -> Result<bool, IndexUnavailable> {
+        self.try_set_content_embedding(agent_id, path, preview, embedding, model)
+            .map_err(unavailable)
+    }
 }
 
 /// A failed read or write, as the seam reports it ([`IndexUnavailable`]).
@@ -737,7 +851,7 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskIndexRow> {
 }
 
 /// Whether `table` has a column named `column`.
-fn has_column(
+pub(crate) fn has_column(
     conn: &rusqlite::Connection,
     table: &str,
     column: &str,
@@ -848,16 +962,7 @@ fn ensure_task_rows_per_agent(conn: &mut rusqlite::Connection) -> Result<(), Sql
         .map_err(|e| SqliteIndexError::Sql(e.to_string()))
 }
 
-fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryIndexRow> {
-    Ok(MemoryIndexRow {
-        agent_id: r.get(0)?,
-        memory_id: r.get(1)?,
-        epistemic_status: r.get(2)?,
-        updated_at: r.get(3)?,
-    })
-}
-
-fn collect_rows<T>(
+pub(crate) fn collect_rows<T>(
     rows: impl Iterator<Item = rusqlite::Result<T>>,
 ) -> Result<Vec<T>, SqliteIndexError> {
     let mut out = Vec::new();
@@ -910,7 +1015,7 @@ const TURNS_NOT_OF_MODEL_SQL: &str =
 /// for `Y`. With it a text is blank to a query exactly when it is blank to the
 /// rest of this crate — the two can never drift apart, whatever a later Unicode
 /// version calls whitespace.
-fn whitespace() -> &'static str {
+pub(crate) fn whitespace() -> &'static str {
     static WHITESPACE: OnceLock<String> = OnceLock::new();
     WHITESPACE.get_or_init(|| {
         (0..=u32::from(char::MAX))
@@ -921,7 +1026,7 @@ fn whitespace() -> &'static str {
 }
 
 /// Encode `&[f32]` as a little-endian byte BLOB.
-fn embedding_to_blob(emb: &[f32]) -> Vec<u8> {
+pub(crate) fn embedding_to_blob(emb: &[f32]) -> Vec<u8> {
     let mut v = Vec::with_capacity(emb.len() * 4);
     for f in emb {
         v.extend_from_slice(&f.to_le_bytes());
@@ -931,7 +1036,7 @@ fn embedding_to_blob(emb: &[f32]) -> Vec<u8> {
 
 /// Decode a little-endian f32 BLOB back into a `Vec<f32>` (ignores a trailing
 /// partial chunk, which a well-formed BLOB never has).
-fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
+pub(crate) fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
     blob.chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
@@ -977,6 +1082,7 @@ mod tests {
             memory_id: id.into(),
             epistemic_status: status.into(),
             updated_at: "2026-06-06T00:00:00Z".into(),
+            ..Default::default()
         }
     }
 
@@ -1041,6 +1147,95 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ix = RusqliteSqliteIndex::open(db(&dir)).unwrap();
         crate::sqlite_index::conformance::keeps_task_rows_per_agent(&ix);
+    }
+
+    #[test]
+    fn memory_rows_keep_what_recall_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = RusqliteSqliteIndex::open(db(&dir)).unwrap();
+        crate::sqlite_index::conformance::keeps_what_recall_reads_of_an_entry(&ix);
+    }
+
+    #[test]
+    fn memory_rows_move_with_the_entries_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = RusqliteSqliteIndex::open(db(&dir)).unwrap();
+        crate::sqlite_index::conformance::moves_the_rows_of_entries_handed_over(&ix);
+    }
+
+    #[test]
+    fn a_write_merges_into_the_row_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = RusqliteSqliteIndex::open(db(&dir)).unwrap();
+        crate::sqlite_index::conformance::merges_a_write_into_the_row_it_holds(&ix);
+    }
+
+    #[test]
+    fn file_rows_and_their_keywords_go_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = RusqliteSqliteIndex::open(db(&dir)).unwrap();
+        crate::sqlite_index::conformance::keeps_the_rows_of_files(&ix);
+        // The keywords of a forgotten agent's rows are gone from the file, not hidden.
+        let conn = rusqlite::Connection::open(db(&dir)).unwrap();
+        let entries: i64 = conn
+            .query_row("SELECT count(*) FROM cap_content_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(entries, 1);
+    }
+
+    /// An index written before knowledge entries were recalled — a memory table of four
+    /// columns and no file tables — opens with the new columns, its rows reading with no
+    /// text, no vector and no access, and with the file tables; opening it again changes
+    /// nothing.
+    #[test]
+    fn open_adds_what_recall_reads_to_an_older_index() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let conn = rusqlite::Connection::open(db(&dir)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cap_memory_index (
+                     agent_id TEXT NOT NULL, memory_id TEXT NOT NULL,
+                     epistemic_status TEXT NOT NULL, updated_at TEXT NOT NULL,
+                     PRIMARY KEY (agent_id, memory_id));
+                 INSERT INTO cap_memory_index
+                     VALUES ('agent:r', 'm-1', 'active', '2026-05-22T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let older = MemoryIndexRow {
+            agent_id: "agent:r".into(),
+            memory_id: "m-1".into(),
+            epistemic_status: "active".into(),
+            updated_at: "2026-05-22T00:00:00Z".into(),
+            ..Default::default()
+        };
+        let ix = RusqliteSqliteIndex::open(db(&dir)).unwrap();
+        assert_eq!(ix.get_memory("agent:r", "m-1"), Some(older.clone()));
+        assert!(
+            ix.list_memory_not_of_model("agent:r", "embed-a", 10)
+                .unwrap()
+                .is_empty(),
+            "a row with no text has nothing to embed"
+        );
+        ix.upsert_content(ContentIndexRow {
+            agent_id: "agent:r".into(),
+            path: "a.md".into(),
+            preview: "alpha".into(),
+            modified: "2026-05-22T00:00:00.000000000Z".into(),
+            size: 5,
+            updated_at: "2026-05-22T00:00:00Z".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(ix);
+        let ix = RusqliteSqliteIndex::open(db(&dir)).unwrap();
+        assert_eq!(ix.get_memory("agent:r", "m-1"), Some(older));
+        assert_eq!(
+            ix.search_content_keywords("agent:r", &["alpha".to_string()], 10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

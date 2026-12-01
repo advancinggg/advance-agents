@@ -22,7 +22,10 @@ use wasmtime::component::Val;
 use crate::gateway::{ChatMessage, ChatResponse, ChatRole, ToolCall, TranscriptMode};
 use crate::host_fn::{AgentLlmGenerateHandler, AgentLlmPollStreamHandler, AgentLlmStreamHandler};
 use crate::stream::StreamRegistry;
-use crate::test_support::{test_gateway_with, MockEventBusEmit, MockHttpSecurityChain};
+use crate::test_support::{
+    fixture_runtime_config, test_gateway_with, test_gateway_with_config, MockEventBusEmit,
+    MockHttpSecurityChain,
+};
 
 const AGENT: &str = "agent-transcript";
 const TURN: &str = "turn-1";
@@ -98,6 +101,405 @@ fn fresh_val(prompt: &str) -> Val {
         ("prompt".into(), Val::String(prompt.into())),
         ("params".into(), params),
     ])
+}
+
+/// A `fresh` request that offers the catalog's callables.
+fn fresh_callables_val(prompt: &str) -> Val {
+    let params = Val::Option(Some(Box::new(Val::Record(vec![
+        (
+            "transcript".into(),
+            Val::Option(Some(Box::new(Val::Enum("fresh".into())))),
+        ),
+        (
+            "callables".into(),
+            Val::Option(Some(Box::new(Val::Variant("all".into(), None)))),
+        ),
+    ]))));
+    Val::Record(vec![
+        ("prompt".into(), Val::String(prompt.into())),
+        ("params".into(), params),
+    ])
+}
+
+/// A `continue` request that offers the catalog's callables.
+fn callables_val(prompt: &str) -> Val {
+    let params = Val::Option(Some(Box::new(Val::Record(vec![(
+        "callables".into(),
+        Val::Option(Some(Box::new(Val::Variant("all".into(), None)))),
+    )]))));
+    Val::Record(vec![
+        ("prompt".into(), Val::String(prompt.into())),
+        ("params".into(), params),
+    ])
+}
+
+/// A catalog of one tool.
+struct OneTool;
+
+impl crate::callables::CallableCatalogPort for OneTool {
+    fn list_for_agent(&self, _agent_id: &str) -> Vec<crate::gateway::ToolDefinition> {
+        vec![crate::gateway::ToolDefinition {
+            name: "read".into(),
+            description: "Read a file.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+        }]
+    }
+}
+
+/// A gateway whose turns make at most `limit` model calls, offering [`OneTool`].
+fn gateway_with_turn_limit(
+    chain: &Arc<MockHttpSecurityChain>,
+    limit: u32,
+) -> Arc<crate::gateway::LlmGateway> {
+    let mut config = fixture_runtime_config();
+    config.run_budget.model_calls_per_turn = Some(limit);
+    let gw = test_gateway_with_config(
+        Arc::new(MockEventBusEmit::default()),
+        Arc::clone(chain),
+        config,
+    );
+    gw.set_callable_catalog(Arc::new(OneTool));
+    gw
+}
+
+/// The guest-visible `parsed-output` of a generate result.
+fn parsed_output(result: &[Val]) -> Option<Vec<u8>> {
+    let [Val::Result(Ok(Some(response)))] = result else {
+        panic!("expected generate Ok, got {result:?}");
+    };
+    let Val::Record(fields) = response.as_ref() else {
+        panic!("llm-response is a record: {response:?}");
+    };
+    match &fields.iter().find(|(name, _)| name == "parsed-output")?.1 {
+        Val::Option(Some(bytes)) => match bytes.as_ref() {
+            Val::List(items) => Some(
+                items
+                    .iter()
+                    .map(|v| match v {
+                        Val::U8(b) => *b,
+                        other => panic!("byte: {other:?}"),
+                    })
+                    .collect(),
+            ),
+            other => panic!("parsed-output bytes: {other:?}"),
+        },
+        _ => None,
+    }
+}
+
+/// The request bodies the provider got, as JSON.
+fn sent_bodies(chain: &MockHttpSecurityChain) -> Vec<Value> {
+    chain
+        .call_log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).expect("chat body is JSON"))
+        .collect()
+}
+
+fn last_message(body: &Value) -> Value {
+    body["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .cloned()
+        .expect("a message")
+}
+
+/// MODULE-009 — the call that reaches the turn's limit of model calls goes without tools and
+/// ends with the note that asks for an answer from the results; a tool call its provider
+/// returns anyway reaches neither the guest nor the transcript, and the loop stays closed.
+#[tokio::test]
+async fn the_call_that_reaches_the_turns_limit_goes_without_tools() {
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    for i in 0..4 {
+        chain.push_response(
+            "/v1/chat/completions",
+            Ok(ok_tools(
+                &format!("call_{i}"),
+                "read",
+                &format!(r#"{{"path":"{i}.md"}}"#),
+            )),
+        );
+    }
+    let gw = gateway_with_turn_limit(&chain, 3);
+    let handler = AgentLlmGenerateHandler {
+        gateway: Arc::clone(&gw),
+        turn_cost: None,
+    };
+    let ctx = turn_ctx();
+    for i in 0..2 {
+        let prompt = if i == 0 { "read the files" } else { "" };
+        let out = handler
+            .call(ctx.clone(), vec![callables_val(prompt)], 1)
+            .await
+            .unwrap();
+        assert!(
+            parsed_output(&out).is_some(),
+            "call {} asks for a read",
+            i + 1
+        );
+        gw.record_tool_result(AGENT, TURN, &format!("call_{i}"), "read", "text");
+    }
+    for call in [3, 4] {
+        let out = handler
+            .call(ctx.clone(), vec![callables_val("")], 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            parsed_output(&out),
+            None,
+            "call {call} hands the guest no tool call"
+        );
+    }
+
+    let bodies = sent_bodies(&chain);
+    assert_eq!(bodies.len(), 4);
+    for (i, body) in bodies.iter().enumerate() {
+        assert_eq!(
+            body.get("tools").is_some(),
+            i < 2,
+            "call {} carries the tool only under the limit: {body}",
+            i + 1
+        );
+    }
+    for body in &bodies[2..] {
+        let last = last_message(body);
+        assert_eq!(last["role"], "user", "{last}");
+        let note = last["content"].as_str().unwrap();
+        assert!(
+            note.starts_with("[runtime] This turn has made 3 model calls, its limit, so this reply has no tools."),
+            "{note}"
+        );
+        assert!(note.contains("reply \"continue\""), "{note}");
+    }
+    // The note is not recorded, and the closing replies record no tool call.
+    gw.end_turn(AGENT, TURN);
+    let recorded = gw.take_turn_transcript(AGENT);
+    assert!(
+        recorded.iter().all(|m| !m.content.starts_with("[runtime]")),
+        "{recorded:?}"
+    );
+    let calls: Vec<usize> = recorded
+        .iter()
+        .filter(|m| m.role == ChatRole::Assistant)
+        .map(|m| m.tool_calls.len())
+        .collect();
+    assert_eq!(calls, vec![1, 1, 0, 0]);
+}
+
+/// MODULE-009 — three alike tool calls in a row put a note on the next call, once; five close
+/// the loop. Failed calls in a row do the same.
+#[tokio::test]
+async fn alike_and_failed_tool_calls_in_a_row_get_a_note_then_close_the_loop() {
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    for i in 0..6 {
+        chain.push_response(
+            "/v1/chat/completions",
+            Ok(ok_tools(&format!("call_{i}"), "read", r#"{"path":"a.md"}"#)),
+        );
+    }
+    let gw = gateway_with_turn_limit(&chain, 200);
+    let handler = AgentLlmGenerateHandler {
+        gateway: Arc::clone(&gw),
+        turn_cost: None,
+    };
+    let ctx = turn_ctx();
+    for i in 0..6 {
+        let prompt = if i == 0 { "read a.md" } else { "" };
+        handler
+            .call(ctx.clone(), vec![callables_val(prompt)], 1)
+            .await
+            .unwrap();
+        gw.record_tool_result(AGENT, TURN, &format!("call_{i}"), "read", "same text");
+    }
+    let bodies = sent_bodies(&chain);
+    let notes: Vec<Option<String>> = bodies
+        .iter()
+        .map(|b| {
+            let last = last_message(b);
+            last["content"]
+                .as_str()
+                .filter(|c| c.starts_with("[runtime]"))
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(notes[..3], [None, None, None]);
+    assert!(notes[3]
+        .as_deref()
+        .unwrap()
+        .starts_with("[runtime] The last 3 tool calls were read with the same arguments."));
+    assert_eq!(notes[4], None, "one note a streak");
+    assert!(notes[5]
+        .as_deref()
+        .unwrap()
+        .starts_with("[runtime] The last 5 tool calls were read with the same arguments, so this reply has no tools."));
+    assert!(bodies[5].get("tools").is_none());
+
+    // Failed results in a row.
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    for i in 0..6 {
+        chain.push_response(
+            "/v1/chat/completions",
+            Ok(ok_tools(
+                &format!("call_{i}"),
+                "read",
+                &format!(r#"{{"path":"{i}.md"}}"#),
+            )),
+        );
+    }
+    let gw = gateway_with_turn_limit(&chain, 200);
+    let handler = AgentLlmGenerateHandler {
+        gateway: Arc::clone(&gw),
+        turn_cost: None,
+    };
+    for i in 0..6 {
+        let prompt = if i == 0 { "read them" } else { "" };
+        handler
+            .call(ctx.clone(), vec![callables_val(prompt)], 1)
+            .await
+            .unwrap();
+        gw.record_tool_outcome(AGENT, TURN, &format!("call_{i}"), "read", "not found", true);
+    }
+    let bodies = sent_bodies(&chain);
+    let last = |i: usize| {
+        last_message(&bodies[i])["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    assert!(
+        last(3).starts_with("[runtime] The last 3 tool calls failed."),
+        "{}",
+        last(3)
+    );
+    assert!(
+        last(5).starts_with("[runtime] The last 5 tool calls failed, so this reply has no tools."),
+        "{}",
+        last(5)
+    );
+}
+
+/// The content of `body`'s last message, or "".
+fn last_content(body: &Value) -> String {
+    last_message(body)["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// MODULE-009 — a call in `fresh` mode is no part of the turn's loop: it is not counted, keeps
+/// its tools, and keeps its tool calls after the loop closed; the results of its tool calls do
+/// not count toward the failed streak. A `continue` call past the turn's limit is not made.
+#[tokio::test]
+async fn a_fresh_call_is_no_part_of_the_turns_loop() {
+    let ctx = turn_ctx();
+    // The failed results of fresh calls' tool calls.
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    for i in 0..6 {
+        chain.push_response(
+            "/v1/chat/completions",
+            Ok(ok_tools(
+                &format!("fresh_{i}"),
+                "read",
+                &format!(r#"{{"path":"{i}.md"}}"#),
+            )),
+        );
+    }
+    let gw = gateway_with_turn_limit(&chain, 200);
+    let handler = AgentLlmGenerateHandler {
+        gateway: Arc::clone(&gw),
+        turn_cost: None,
+    };
+    for i in 0..5 {
+        let out = handler
+            .call(ctx.clone(), vec![fresh_callables_val("side")], 1)
+            .await
+            .unwrap();
+        assert!(parsed_output(&out).is_some(), "fresh call {i}");
+        gw.record_tool_outcome(
+            AGENT,
+            TURN,
+            &format!("fresh_{i}"),
+            "read",
+            "not found",
+            true,
+        );
+    }
+    handler
+        .call(ctx.clone(), vec![callables_val("main")], 1)
+        .await
+        .unwrap();
+    let bodies = sent_bodies(&chain);
+    assert!(bodies.iter().all(|b| b.get("tools").is_some()));
+    assert!(
+        !last_content(&bodies[5]).starts_with("[runtime]"),
+        "they do not count: {}",
+        bodies[5]
+    );
+
+    // A limit of 1.
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    for id in ["fresh_0", "main_0", "fresh_1"] {
+        chain.push_response(
+            "/v1/chat/completions",
+            Ok(ok_tools(id, "read", r#"{"path":"a.md"}"#)),
+        );
+    }
+    let gw = gateway_with_turn_limit(&chain, 1);
+    let handler = AgentLlmGenerateHandler {
+        gateway: Arc::clone(&gw),
+        turn_cost: None,
+    };
+    let call = |val: Val| {
+        let handler = &handler;
+        let ctx = ctx.clone();
+        async move { handler.call(ctx, vec![val], 1).await.unwrap() }
+    };
+    // A fresh call is not counted: the first `continue` call is the closing one.
+    assert!(parsed_output(&call(fresh_callables_val("side")).await).is_some());
+    let closing = call(callables_val("main")).await;
+    assert_eq!(parsed_output(&closing), None, "its tool call is dropped");
+    // A fresh call after it keeps its tools and its tool call.
+    assert!(parsed_output(&call(fresh_callables_val("side")).await).is_some());
+    // A `continue` call past the limit is not made.
+    match call(callables_val("")).await.as_slice() {
+        [Val::Result(Err(Some(err)))] => assert!(
+            matches!(err.as_ref(), Val::Variant(case, _) if case == "budget-exceeded"),
+            "{err:?}"
+        ),
+        other => panic!("expected budget-exceeded, got {other:?}"),
+    }
+    // Nor is a `stream` call past it.
+    let stream = AgentLlmStreamHandler {
+        gateway: Arc::clone(&gw),
+        registry: Arc::new(StreamRegistry::new()),
+        turn_cost: None,
+    };
+    match stream
+        .call(ctx.clone(), vec![callables_val("")], 1)
+        .await
+        .unwrap()
+        .as_slice()
+    {
+        [Val::Result(Err(Some(err)))] => assert!(
+            matches!(err.as_ref(), Val::Variant(case, _) if case == "budget-exceeded"),
+            "{err:?}"
+        ),
+        other => panic!("expected budget-exceeded, got {other:?}"),
+    }
+    let bodies = sent_bodies(&chain);
+    assert_eq!(bodies.len(), 3, "no provider is asked past the limit");
+    assert!(bodies[0].get("tools").is_some());
+    assert!(!last_content(&bodies[0]).starts_with("[runtime]"));
+    assert!(bodies[1].get("tools").is_none());
+    assert!(last_content(&bodies[1])
+        .starts_with("[runtime] This turn has made 1 model call, its limit"));
+    assert!(bodies[2].get("tools").is_some());
+    assert!(!last_content(&bodies[2]).starts_with("[runtime]"));
 }
 
 fn expect_ok(result: &[Val]) {

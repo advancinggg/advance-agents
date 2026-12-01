@@ -162,6 +162,9 @@ struct AgentTranscript {
     /// after every message the turn records: the next call of the turn reads the marks instead
     /// of judging the transcript again.
     marks: Vec<L0Mark>,
+    /// MODULE-009 — the turn's tool loop: its model calls and its streaks of alike and of
+    /// failed tool calls ([`crate::turn_loop`]).
+    turn_loop: crate::turn_loop::TurnLoop,
 }
 
 impl AgentTranscript {
@@ -171,6 +174,7 @@ impl AgentTranscript {
             messages: Vec::new(),
             failed: std::collections::BTreeSet::new(),
             marks: Vec::new(),
+            turn_loop: crate::turn_loop::TurnLoop::default(),
         }
     }
 
@@ -3371,16 +3375,21 @@ impl LlmGateway {
             .entry(agent_id.to_string())
             .or_insert_with(|| AgentTranscript::new(scope));
         if slot.scope != scope {
-            slot.scope = scope.to_string();
-            slot.messages.clear();
-            slot.failed.clear();
+            *slot = AgentTranscript::new(scope);
         }
         if !prompt.is_empty() {
             slot.messages.push(ChatMessage::new(ChatRole::User, prompt));
         }
+        // MODULE-009: a closed loop's call went without tools, so its reply asks for none.
+        let calls = if slot.turn_loop.closed() {
+            Vec::new()
+        } else {
+            response.tool_calls.clone()
+        };
+        slot.turn_loop.observe_calls(&calls);
         slot.messages.push(ChatMessage::assistant_with_calls(
             response.text.clone(),
-            response.tool_calls.clone(),
+            calls,
         ));
         slot.mark_l0();
     }
@@ -3424,10 +3433,9 @@ impl LlmGateway {
             .entry(agent_id.to_string())
             .or_insert_with(|| AgentTranscript::new(scope));
         if slot.scope != scope {
-            slot.scope = scope.to_string();
-            slot.messages.clear();
-            slot.failed.clear();
+            *slot = AgentTranscript::new(scope);
         }
+        slot.turn_loop.observe_result(call_id, is_error);
         let msg = if pending_tool_call(&slot.messages, call_id) {
             ChatMessage::tool(call_id, content)
         } else {
@@ -3442,6 +3450,68 @@ impl LlmGateway {
         }
         slot.messages.push(msg);
         slot.mark_l0();
+    }
+
+    /// MODULE-009 — plan the next guest call of `agent_id`'s turn `scope` within the bounds of
+    /// the turn's tool loop ([`crate::turn_loop`]), of at most `run-budget.model-calls-per-turn`
+    /// calls: a call past them is refused ([`crate::turn_loop::CallPlan::refused`]). A call in
+    /// `fresh` mode, or with no transcript scope, is no part of a loop and goes as it is.
+    pub(crate) fn plan_turn_call(
+        &self,
+        agent_id: &str,
+        scope: Option<&str>,
+        mode: TranscriptMode,
+    ) -> crate::turn_loop::CallPlan {
+        let Some(scope) = scope.filter(|s| !s.is_empty() && mode == TranscriptMode::Continue)
+        else {
+            return crate::turn_loop::CallPlan::default();
+        };
+        let limit = self.config_provider.current().run_budget.turn_model_calls();
+        let mut guard = self
+            .transcripts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = guard
+            .entry(agent_id.to_string())
+            .or_insert_with(|| AgentTranscript::new(scope));
+        if slot.scope != scope {
+            *slot = AgentTranscript::new(scope);
+        }
+        slot.turn_loop.before_call(limit)
+    }
+
+    /// MODULE-009 — whether the tool loop of `agent_id`'s turn `scope` is closed: its calls go
+    /// without tools ([`crate::turn_loop`]).
+    pub(crate) fn turn_loop_closed(&self, agent_id: &str, scope: Option<&str>) -> bool {
+        let Some(scope) = scope else {
+            return false;
+        };
+        self.transcripts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(agent_id)
+            .is_some_and(|slot| slot.scope == scope && slot.turn_loop.closed())
+    }
+
+    /// MODULE-009 — a call of a closed tool loop went without tools, so its response asks for
+    /// no tool call: one the provider returned anyway is dropped, with its envelope, before the
+    /// turn records the response or the guest reads it, and the guest's loop ends there. A call
+    /// in `fresh` mode is no part of the loop: it kept its tools, and keeps its tool calls.
+    pub(crate) fn drop_tool_calls_of_closed_loop(
+        &self,
+        ctx: &LlmRequestContext,
+        response: &mut ChatResponse,
+    ) {
+        if response.tool_calls.is_empty()
+            || ctx.transcript != TranscriptMode::Continue
+            || !self.turn_loop_closed(&ctx.agent_id, ctx.transcript_scope.as_deref())
+        {
+            return;
+        }
+        if response.parsed_output == tool_calls_parsed_output(&response.tool_calls) {
+            response.parsed_output = None;
+        }
+        response.tool_calls.clear();
     }
 
     /// End the transcript for `(agent_id, scope)` if it is the active slot, and clear the
@@ -3666,8 +3736,10 @@ impl LlmGateway {
                 cost_usd: outcome.event_cost,
             }),
         );
-        self.maybe_record_generate(ctx, &outcome.response);
-        Ok(outcome.response)
+        let mut response = outcome.response;
+        self.drop_tool_calls_of_closed_loop(ctx, &mut response);
+        self.maybe_record_generate(ctx, &response);
+        Ok(response)
     }
 
     fn emit_hop_error(&self, ctx: &LlmRequestContext, model: &str, err: &LlmError) {
@@ -5456,7 +5528,7 @@ impl LlmGateway {
 
         let capped_text = truncate_text_at_char_boundary(&outcome.text, MAX_ENCODED_TEXT_BYTES);
         let latency_ms = start.elapsed().as_millis() as u64;
-        let response = ChatResponse {
+        let mut response = ChatResponse {
             text: capped_text,
             model: outcome.model,
             input_tokens: clamped_in,
@@ -5465,6 +5537,7 @@ impl LlmGateway {
             parsed_output,
             tool_calls: outcome.tool_calls,
         };
+        self.drop_tool_calls_of_closed_loop(&ctx, &mut response);
         self.maybe_record_generate(&ctx, &response);
         self.note_chat_served(ctx.caller, &ctx.agent_id, &resolved.id);
         Ok(ReadyStream {

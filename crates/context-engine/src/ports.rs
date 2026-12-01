@@ -231,11 +231,12 @@ pub trait TaskIndexPort: Send + Sync {
         n: usize,
     ) -> Result<Vec<TaskHit>, PortError>;
 
-    /// The agent's current task: the task its latest turn ran in, as the one of its tasks
-    /// with the latest `last_turn_at`. A default partition and a task of the `auto:`
-    /// namespace are never the current task. `None` when the agent has none, or the index
-    /// cannot say (the default). A turn routing cannot settle runs in it (MODULE-010
-    /// §1.4.2).
+    /// The agent's current task: the task of its latest turn that ran in a task, as the one
+    /// of its tasks with the latest `last_turn_at`. A default partition and a task of the
+    /// `auto:` namespace are no task: a turn there (a system or control message, an
+    /// automatic run) leaves the current task as it was. `None` when the agent has none, or
+    /// the index cannot say (the default). A turn routing cannot settle runs in it, and a
+    /// message no task matches may follow it up (MODULE-010 §1.4.2).
     async fn current_task(&self, agent_id: &str) -> Result<Option<String>, PortError> {
         let _ = agent_id;
         Ok(None)
@@ -248,12 +249,22 @@ pub trait EmbeddingPort: Send + Sync {
     async fn embed(&self, text: &str) -> Result<Vec<f32>, PortError>;
 }
 
-/// Stands in for CONTRACT-081 light-model completion (MODULE-009). Used ONLY
-/// as the residual tie-break in [`crate::task_router`] when ≥2 candidates
-/// share the same `last_turn_at`. Returns the chosen `task_id`.
+/// Stands in for CONTRACT-081 light-model completion (MODULE-009), for task routing (PRD
+/// §11.3.1): the residual tie-break in [`crate::task_router`] when ≥2 candidates share the
+/// same `last_turn_at` ([`Self::pick_one`]), and the follow-up judgement of a message no task
+/// matched ([`Self::is_follow_up`]).
 #[async_trait]
 pub trait LightLlmFallbackPort: Send + Sync {
+    /// The chosen `task_id`, of `candidates`.
     async fn pick_one(&self, query: &str, candidates: &[String]) -> Result<String, PortError>;
+
+    /// Whether `query`, a message no task matched, follows up the agent's previous turn
+    /// (`previous`: [`crate::follow_up::previous_turn_excerpt`]) rather than starting a new
+    /// topic. Default: `Err`, the port cannot judge, and routing starts a new task.
+    async fn is_follow_up(&self, query: &str, previous: &str) -> Result<bool, PortError> {
+        let _ = (query, previous);
+        Err(PortError("no follow-up judgement".into()))
+    }
 }
 
 /// Deliberate one-of-five-method narrowing of CONTRACT-101
@@ -689,8 +700,9 @@ pub struct RuntimeInfoView {
     pub agent_kind: Option<String>,
     /// Parent handle for a non-root agent.
     pub parent_agent: Option<String>,
-    /// Display form of the agent workspace (never an absolute host path on the
-    /// client side; the composition root decides what to show).
+    /// How the prompt names the agent's workspace, the root its fs tools resolve paths
+    /// against. They take paths relative to it and refuse absolute ones, so the
+    /// composition roots show it as `.`, never as a host path.
     pub workspace: Option<String>,
     /// Declared capability names (`.agent/config.yaml`), sorted at render.
     pub capabilities: Vec<String>,
