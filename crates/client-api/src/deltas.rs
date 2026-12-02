@@ -46,9 +46,16 @@ pub(crate) const DELTA_DROPPED_RANGES_CAP: usize = 64;
 /// Egress scan step bound: the release candidate is the maximal prefix of pending WHOLE
 /// frames within this bound, or ONE larger frame alone.
 pub(crate) const DELTA_SCAN_STEP_BYTES: usize = 64 * 1024;
-/// cap-http `MAX_HOLD_BYTES` mirror: a computed hold at/over this degrades the span to
-/// `Blocked` (closed-with-progress; never a stall).
-pub(crate) const DELTA_MAX_HOLD_BYTES: usize = 256 * 1024;
+/// The most a scan step may keep: a step that would keep this much or more degrades the span to
+/// `Blocked` (closed-with-progress; never a stall). A step keeps whole frames, from the one its
+/// hold begins in (a held redaction, its whole input), and the cap weighs them. It is one scan
+/// step below the window, which caps pending with what a step keeps in it: a cap at the window
+/// (cap-http's `MAX_HOLD_BYTES`, 256 KiB) is reached only when frames fill the window to the
+/// byte, and otherwise the frames dropped at admission would stall the stream behind a hold
+/// that never reaches it. Below the cap, a frame of up to one scan step always fits beside what
+/// a step keeps. The stream's closing step, which the completed-match sweep settles, keeps
+/// nothing, and the cap does not weigh it.
+pub(crate) const DELTA_MAX_HOLD_BYTES: usize = DELTA_WINDOW_BYTES - DELTA_SCAN_STEP_BYTES;
 /// Facade budget passed to the injected `decoded_hold_split` closure (§2.4 pin ii).
 pub(crate) const DELTA_MAX_CANONICAL_BYTES: usize = 4 * 1024 * 1024;
 /// Page assembly bound (multi-item); a single INDIVISIBLE item may exceed it and ships
@@ -107,6 +114,13 @@ pub type DeltaHoldSplit = Arc<dyn Fn(&[u8], usize) -> Result<usize, ()> + Send +
 /// rule): does the input hold a COMPLETED Block/Redact match? Consulted only at the end of a
 /// complete stream, before the tail it held back is released. `Err` fails closed (`Blocked`).
 pub type DeltaCompletedMatchSweep = Arc<dyn Fn(&[u8], usize) -> Result<bool, ()> + Send + Sync>;
+/// Injected end-growth check for the input of a redaction, which a step releases whole
+/// (composition root wraps `cap_http::canonical_facade::decoded_end_can_grow`): can the input's
+/// END still grow into a Block/Redact match (a possible secret's start running on to it, or a
+/// match a further byte extends), a match a later byte closed left out? `Err` fails closed
+/// (`Blocked`). Without it the hold split stands in; cap-http's holds a completed match too, so
+/// a redaction would then wait for the stream's closing step.
+pub type DeltaEndCanGrow = Arc<dyn Fn(&[u8], usize) -> Result<bool, ()> + Send + Sync>;
 /// Injected observer (production: tracing-backed at the cli root; absent ⇒ no-op).
 pub type DeltaObserver = Arc<dyn Fn(HubEvent) + Send + Sync>;
 
@@ -462,9 +476,16 @@ struct EntryState {
     /// input (blocked, collapsed by a redaction, or over the hold cap), or it released text
     /// from an input that skipped a seq. The text after a consumed input may hold the rest
     /// of a secret whose start went with it, and a seq that fills the skipped one later
-    /// changes the text that step judged. Such a stream never closes: its held tail stays
-    /// held.
+    /// would change the text that step judged (the hub drops it, `judged_to`, so the stream
+    /// misses it). Such a stream never closes: its held tail stays held.
     scan_broken: bool,
+    /// One past the last seq of the last step that released text. That step judged the text
+    /// below it without any seq it skipped, and released part of it: a skipped seq that comes
+    /// later is dropped and counted, as one below the floor is, so the text a reader puts
+    /// together is the text the scan judged, in order. Admitted, it would join the held tail
+    /// and be scanned without the released text before it, which may hold the start of a
+    /// secret that the late seq completes.
+    judged_to: u64,
     /// The hub evicted the stream (`finalize_evicted_entry`) and dropped the text it had not
     /// released, its held tail with it. A reader or a publisher that took the entry just
     /// before its removal may still reach it, but no scan of it releases anything more: the
@@ -490,6 +511,7 @@ impl EntryState {
             terminal: None,
             closes_at: None,
             scan_broken: false,
+            judged_to: 0,
             finalized: false,
             linger_deadline_ms: None,
         }
@@ -589,6 +611,7 @@ pub struct LlmDeltaHub {
     detector: Option<Arc<dyn LeakDetector>>,
     hold_split: Option<DeltaHoldSplit>,
     completed_match_sweep: Option<DeltaCompletedMatchSweep>,
+    end_can_grow: Option<DeltaEndCanGrow>,
     clock: Arc<dyn Clock>,
     observer: Option<DeltaObserver>,
     timing: DeltaTiming,
@@ -604,8 +627,13 @@ enum Disposition {
     /// Clean/Warned: release input frames wholly below `ceiling` (rounded OUTWARD to frame
     /// boundaries); the rest is retained as the live hold.
     Release { ceiling: usize, warned: bool },
-    /// Redacted: the WHOLE input collapses; one synthetic item per contiguous seen run.
+    /// Redacted: the WHOLE input collapses; one synthetic item per contiguous seen run. Only
+    /// when neither the replacement nor the end of its input could still grow into a secret,
+    /// or at the stream's end once the sweep finds no completed match in the replacement.
     Collapse { replacement: String },
+    /// Redacted, the replacement or the end of its input could still grow into a secret: the
+    /// whole input joins the live hold, and the next step scans it again with the text after it.
+    Hold,
     /// Blocked (incl. `scan_overflow`, facade `Err`, hold-cap overflow): drop the span
     /// fail-closed, count it, advance the frontier — never a stall.
     Blocked,
@@ -682,6 +710,7 @@ impl LlmDeltaHub {
             detector,
             hold_split,
             completed_match_sweep: None,
+            end_can_grow: None,
             clock,
             observer,
             timing,
@@ -703,6 +732,15 @@ impl LlmDeltaHub {
     /// a stream whose `Terminal` is not complete.
     pub fn with_completed_match_sweep(mut self, sweep: DeltaCompletedMatchSweep) -> Self {
         self.completed_match_sweep = Some(sweep);
+        self
+    }
+
+    /// Attach the end-growth check a redaction's input is judged by ([`DeltaEndCanGrow`]).
+    /// With it, a redaction collapses once neither its replacement nor the end of its input
+    /// could still grow into a secret. Without it the hold split stands in, which with
+    /// cap-http's geometry keeps a redaction to the stream's closing step.
+    pub fn with_end_can_grow(mut self, grows: DeltaEndCanGrow) -> Self {
+        self.end_can_grow = Some(grows);
         self
     }
 
@@ -821,6 +859,14 @@ impl LlmDeltaHub {
             }
             if seq < st.floor {
                 // First-time content the window can no longer serve: dropped AND counted.
+                st.record_drop(seq);
+                return;
+            }
+            if seq < st.judged_to {
+                // A seq the last step that released text skipped (`judged_to`): that step
+                // judged the text without it, so it is dropped AND counted, as one below the
+                // floor is. A gap-fill that arrives while a step is in flight is not: the step
+                // commits nothing then (`commit_step` bails), and the next one scans it in place.
                 st.record_drop(seq);
                 return;
             }
@@ -1065,36 +1111,38 @@ impl LlmDeltaHub {
                         Err(()) => Disposition::Blocked,
                         Ok(split) => {
                             let hold = input.len().saturating_sub(split.min(input.len()));
-                            if hold >= DELTA_MAX_HOLD_BYTES {
-                                // Hold-cap overflow (pin xiii): closed with progress.
-                                Disposition::Blocked
-                            } else if hold > 0 && closing {
+                            match &self.completed_match_sweep {
                                 // The stream's end: the held tail is released whole unless the
                                 // sweep finds a COMPLETED match (cap-llm's EOF rule, never
                                 // trusting the whole-string Clean). A hit or an `Err` blocks the
                                 // step's whole input: the tail, and the text before it in this
                                 // step, which a reader that read before the end has already.
                                 // (cap-llm, which releases its head as it goes, clears only its
-                                // hold.) Without a sweep the tail stays held.
-                                match &self.completed_match_sweep {
-                                    Some(sweep) => {
-                                        match sweep(input.as_bytes(), DELTA_MAX_CANONICAL_BYTES) {
-                                            Ok(false) => Disposition::Release {
-                                                ceiling: input.len(),
-                                                warned,
-                                            },
-                                            Ok(true) | Err(()) => Disposition::Blocked,
+                                // hold.) The step keeps nothing, so the hold cap does not weigh
+                                // it. Without a sweep the tail stays held.
+                                Some(sweep) if hold > 0 && closing => {
+                                    match sweep(input.as_bytes(), DELTA_MAX_CANONICAL_BYTES) {
+                                        Ok(false) => Disposition::Release {
+                                            ceiling: input.len(),
+                                            warned,
+                                        },
+                                        Ok(true) | Err(()) => Disposition::Blocked,
+                                    }
+                                }
+                                _ => {
+                                    // The step keeps the frames from the one the hold begins
+                                    // in, whole: the cap weighs them, as the window does.
+                                    let kept = input.len()
+                                        - whole_frames_below(&frames, input.len() - hold).1;
+                                    if kept >= DELTA_MAX_HOLD_BYTES {
+                                        // Hold-cap overflow (pin xiii): closed with progress.
+                                        Disposition::Blocked
+                                    } else {
+                                        Disposition::Release {
+                                            ceiling: input.len() - hold,
+                                            warned,
                                         }
                                     }
-                                    None => Disposition::Release {
-                                        ceiling: input.len() - hold,
-                                        warned,
-                                    },
-                                }
-                            } else {
-                                Disposition::Release {
-                                    ceiling: input.len() - hold,
-                                    warned,
                                 }
                             }
                         }
@@ -1105,8 +1153,50 @@ impl LlmDeltaHub {
                         // Replacement-expansion guard (round 5): degrade to Block.
                         Disposition::Blocked
                     } else {
-                        Disposition::Collapse {
-                            replacement: redacted,
+                        // The replacement goes out whole, so the hold geometry applies to it: a
+                        // tail of it that could still begin a secret must not reach a reader
+                        // before the text after it is scanned with it. The end of the text the
+                        // replacement was scanned from is judged too: a redaction may take a
+                        // secret's start with it (a match whose characters run on into it), or
+                        // end in an open-ended match the next frame goes on with, and the rest of
+                        // that secret, scanned alone, is no match. That end is judged by the
+                        // end-growth check, which leaves out the matches a later byte closed: the
+                        // hold geometry holds a completed match too, so it would hold every
+                        // redaction's input (without the check it stands in, and cap-http's then
+                        // keeps a redaction to the stream's closing step). A replacement maps to
+                        // its whole input, never to part of it, so when either could still grow
+                        // the step holds that input whole, and the next step scans it again with
+                        // the text after it. At the stream's end neither can grow: the sweep
+                        // settles the replacement, as it settles a held tail, and without the
+                        // sweep the input stays held.
+                        let replacement_grows =
+                            hold_split(redacted.as_bytes(), DELTA_MAX_CANONICAL_BYTES)
+                                .map(|split| split < redacted.len());
+                        let input_grows = match &self.end_can_grow {
+                            Some(grows) => grows(input.as_bytes(), DELTA_MAX_CANONICAL_BYTES),
+                            None => hold_split(input.as_bytes(), DELTA_MAX_CANONICAL_BYTES)
+                                .map(|split| split < input.len()),
+                        };
+                        match (replacement_grows, input_grows, &self.completed_match_sweep) {
+                            (Err(()), _, _) | (_, Err(()), _) => Disposition::Blocked,
+                            (Ok(false), Ok(false), _) => Disposition::Collapse {
+                                replacement: redacted,
+                            },
+                            // The stream's end: the sweep settles the replacement. The step
+                            // keeps nothing, so the hold cap does not weigh it.
+                            (_, _, Some(sweep)) if closing => {
+                                match sweep(redacted.as_bytes(), DELTA_MAX_CANONICAL_BYTES) {
+                                    Ok(false) => Disposition::Collapse {
+                                        replacement: redacted,
+                                    },
+                                    Ok(true) | Err(()) => Disposition::Blocked,
+                                }
+                            }
+                            // Hold-cap overflow (pin xiii), as for a held tail.
+                            _ if input.len() >= DELTA_MAX_HOLD_BYTES => Disposition::Blocked,
+                            // Held whole until the text after it settles its end; without a
+                            // sweep, at the stream's end, for good.
+                            _ => Disposition::Hold,
                         }
                     }
                 }
@@ -1283,16 +1373,7 @@ fn commit_step(
         Disposition::Release { ceiling, warned } => {
             // Frames wholly below the ceiling release; the retained region rounds OUTWARD
             // to frame boundaries (a frame not wholly inside is retained whole).
-            let mut cum = 0usize;
-            let mut release_count = 0usize;
-            for (_, len) in frames {
-                if cum + len <= ceiling {
-                    cum += len;
-                    release_count += 1;
-                } else {
-                    break;
-                }
-            }
+            let (release_count, _) = whole_frames_below(frames, ceiling);
             if release_count == 0 {
                 // Whole input became the live hold. The viable tail is released only by the
                 // last step of a stream whose `Terminal` was complete, and only with the
@@ -1301,9 +1382,10 @@ fn commit_step(
                 st.hold_end_seq = Some(span.1);
                 return StepResult::HeldAll;
             }
-            // Text judged across a skipped seq: a seq that fills the gap later changes the text
-            // this step judged, so the stream no longer closes. (A step that holds its whole
-            // input releases nothing, and the next one scans the filled gap with it.)
+            // Text judged across a skipped seq: a seq that fills the gap later would change the
+            // text this step judged, so the hub drops it (`judged_to`) and the stream no longer
+            // closes. (A step that holds its whole input releases nothing, and the next one
+            // scans the filled gap with it.)
             if frames[0].0 != st.floor
                 || frames
                     .windows(2)
@@ -1311,6 +1393,7 @@ fn commit_step(
             {
                 st.scan_broken = true;
             }
+            st.judged_to = st.judged_to.max(span.1.saturating_add(1));
             let kind = if warned {
                 ItemKind::Warned
             } else {
@@ -1343,11 +1426,31 @@ fn commit_step(
             commit_consume_all(st, frames, span, ItemKind::Redacted, replacement);
             StepResult::Committed
         }
+        Disposition::Hold => {
+            // The whole input joins the live hold, as when a release keeps every frame.
+            st.hold_end_seq = Some(span.1);
+            StepResult::HeldAll
+        }
         Disposition::Blocked => {
             commit_consume_all(st, frames, span, ItemKind::Blocked, String::new());
             StepResult::Committed
         }
     }
+}
+
+/// The frames of a step's input wholly below `ceiling`, from its start: how many, and their
+/// bytes. A release rounds outward to frame boundaries: a frame not wholly below is kept whole.
+fn whole_frames_below(frames: &[(u64, usize)], ceiling: usize) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (_, len) in frames {
+        if bytes + len > ceiling {
+            break;
+        }
+        bytes += len;
+        count += 1;
+    }
+    (count, bytes)
 }
 
 /// Consume the WHOLE input span, minting ONE synthetic seq-range item per CONTIGUOUS seen
@@ -1392,8 +1495,10 @@ fn commit_consume_all(
     }
     st.hold_end_seq = None;
     st.floor = span.1.saturating_add(1);
-    // The input went whole, with any start of a secret at its end: the text after it is
-    // scanned without that start, so the stream no longer closes.
+    // The input went whole, and the text after it is scanned without it, so the stream no
+    // longer closes: a blocked input may end in a secret's start. A redacted one is treated
+    // alike, conservatively: the end check judged its end, but only for the patterns of the
+    // hold set, and a stream that held a secret keeps its tail held.
     st.scan_broken = true;
     st.evict_released_head_to_fit();
 }
@@ -1699,6 +1804,57 @@ mod tests {
                 .rposition(|w| w == needle)
                 .unwrap_or(b.len());
             Ok(pos)
+        })
+    }
+    /// Hold from the earliest point whose suffix could still grow into `key`: the exact
+    /// viable-prefix split for that one literal.
+    fn viable_prefix_of(key: &'static str) -> DeltaHoldSplit {
+        Arc::new(move |b: &[u8], _max: usize| {
+            let key = key.as_bytes();
+            Ok((0..b.len())
+                .find(|&at| b.len() - at < key.len() && key.starts_with(&b[at..]))
+                .unwrap_or(b.len()))
+        })
+    }
+
+    const TOKEN: &str = "Bearer eyJhbGciOiJIUzI1NiJ9";
+    const KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+
+    /// Redacts [`TOKEN`] and blocks [`KEY`] wherever a scanned text holds them, as a real
+    /// detector treats any input that holds its patterns.
+    struct ContentDetector;
+
+    impl LeakDetector for ContentDetector {
+        fn scan(&self, text: &str, _context: ScanContext) -> ScanResult {
+            if text.contains(KEY) {
+                ScanResult::Blocked {
+                    findings: vec![finding("key")],
+                }
+            } else if text.contains(TOKEN) {
+                ScanResult::Redacted {
+                    redacted: text.replace(TOKEN, "[REDACTED]"),
+                    findings: vec![finding("token")],
+                }
+            } else {
+                ScanResult::Clean
+            }
+        }
+        fn scan_headers(&self, _headers: &[(String, String)]) -> ScanResult {
+            ScanResult::Clean
+        }
+    }
+
+    /// A hub that redacts [`TOKEN`], blocks [`KEY`] and holds what could still grow into it.
+    fn redacting_hub(sweep: Option<DeltaCompletedMatchSweep>) -> Arc<LlmDeltaHub> {
+        let hub = LlmDeltaHub::new(
+            Some(Arc::new(ContentDetector) as Arc<dyn LeakDetector>),
+            Some(viable_prefix_of(KEY)),
+            Arc::new(TestClock::new(1_000_000)) as Arc<dyn Clock>,
+            None,
+        );
+        Arc::new(match sweep {
+            Some(sweep) => hub.with_completed_match_sweep(sweep),
+            None => hub,
         })
     }
 
@@ -2735,12 +2891,13 @@ mod tests {
         );
     }
 
-    // Isolating mutations: closing a stream after a step that released text from an input that
-    // skipped a seq, or not marking that step. The step scanned seqs 0, 1 and 3, released seq 0
-    // and held the rest. Seq 2, sent after it, fills the gap inside the held tail and completes
-    // a key that starts in the released seq 0 (the needle stands for a key whose middle reads
-    // as a held start). No scan sees that key whole, so releasing the tail at the end would
-    // complete it for a reader.
+    // Isolating mutation: admitting a seq that a step which released text skipped (no drop is
+    // counted). The step scanned seqs 0, 1 and 3, released seq 0 and held the rest. Seq 2, sent
+    // after it, would fill the gap inside the held tail and complete a key that starts in the
+    // released seq 0 (the needle stands for a key whose middle reads as a held start). No scan
+    // sees that key whole, so the hub drops seq 2, and the stream, missing it, never closes:
+    // the tail stays held. (Marking that step, and closing only a stream that took every seq
+    // below its end, are second guards here: each alone keeps the tail held.)
     #[test]
     fn u12c_a_gap_a_step_released_across_keeps_the_tail_held() {
         let (sweep, calls) = counting_sweep(Ok(false));
@@ -2763,7 +2920,11 @@ mod tests {
         terminal_complete(&hub, "s", 4);
         let p = hub.read_page("s", 0);
         assert_eq!(joined_text(&p), "see ghp_XYZ", "the tail is held");
-        assert_eq!((p.dropped_count, p.rejected_count), (0, 0));
+        assert_eq!(
+            (p.dropped_count, p.rejected_count),
+            (1, 0),
+            "seq 2 is dropped"
+        );
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -2772,10 +2933,11 @@ mod tests {
     }
 
     // Isolating mutation: not marking a step whose input a redaction collapsed (the mark on the
-    // blocked step alone). The replacement keeps a second key's start; the next frame holds the
-    // key's rest and ends in a held start. Releasing it at the end would complete the key for a
-    // reader. (A hold over its cap, a hold split's `Err` and `scan_overflow` block the step, as
-    // the detector does in the test above.)
+    // blocked step alone). Neither the replacement nor the text it was scanned from ends in what
+    // could begin a secret, so the step collapses at once; what the redaction took, the hub
+    // cannot see. The next frame ends in a held start: the stream no longer closes, so its end
+    // does not release it. (A hold over its cap, a hold split's `Err` and `scan_overflow` block
+    // the step, as a detector's block does.)
     #[test]
     fn u12c_a_step_whose_input_a_redaction_collapsed_keeps_the_next_tail_held() {
         let (sweep, calls) = counting_sweep(Ok(false));
@@ -2783,7 +2945,7 @@ mod tests {
         let hub = Arc::new(
             LlmDeltaHub::new(
                 Some(ScriptedDetector::scripted(vec![ScanResult::Redacted {
-                    redacted: "x [REDACTED] second AKIAIOSFOD".to_string(),
+                    redacted: "x [REDACTED]".to_string(),
                     findings: vec![finding("bearer")],
                 }])),
                 Some(hold_from_needle(b"AKIA")),
@@ -2793,14 +2955,9 @@ mod tests {
             .with_completed_match_sweep(sweep),
         );
         begin(&hub, "a", "s");
-        delta(
-            &hub,
-            "s",
-            0,
-            "x Bearer eyJhbGciOiJIUzI1NiJ9 second AKIAIOSFOD",
-        );
+        delta(&hub, "s", 0, "x Bearer eyJhbGciOiJIUzI1NiJ9");
         let p = hub.read_page("s", 0);
-        assert_eq!(joined_text(&p), "x [REDACTED] second AKIAIOSFOD");
+        assert_eq!(joined_text(&p), "x [REDACTED]");
         assert_eq!(p.redacted_count, 1);
         delta(&hub, "s", 1, "NN7EXAMPLE then AKIA");
         terminal_complete(&hub, "s", 2);
@@ -2812,6 +2969,301 @@ mod tests {
             0,
             "never swept"
         );
+    }
+
+    /// Blocks [`KEY`] wherever a scanned text holds it, and redacts `Bearer ` with the run of
+    /// letters and digits after it: a match that runs on into a key the token meets with no
+    /// space between.
+    struct GreedyTokenDetector;
+
+    impl LeakDetector for GreedyTokenDetector {
+        fn scan(&self, text: &str, _context: ScanContext) -> ScanResult {
+            if text.contains(KEY) {
+                return ScanResult::Blocked {
+                    findings: vec![finding("key")],
+                };
+            }
+            let Some(at) = text.find("Bearer ") else {
+                return ScanResult::Clean;
+            };
+            let rest = &text[at + "Bearer ".len()..];
+            let run = rest
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(rest.len());
+            ScanResult::Redacted {
+                redacted: format!("{}[REDACTED]{}", &text[..at], &rest[run..]),
+                findings: vec![finding("token")],
+            }
+        }
+        fn scan_headers(&self, _headers: &[(String, String)]) -> ScanResult {
+            ScanResult::Clean
+        }
+    }
+
+    // ── a redaction whose input ends in what could begin a secret is held whole ───────────────
+    // Isolating mutation: judging the replacement's end alone. The redaction takes the key's
+    // start with it, so its replacement ends in nothing that could begin a secret; collapsed at
+    // once, it would leave the key's rest to the next frame, which, scanned alone, is no match.
+    #[test]
+    fn a_redaction_whose_input_ends_in_a_possible_secret_start_is_held_whole() {
+        let hub = Arc::new(LlmDeltaHub::new(
+            Some(Arc::new(GreedyTokenDetector) as Arc<dyn LeakDetector>),
+            Some(viable_prefix_of(KEY)),
+            Arc::new(TestClock::new(1_000_000)) as Arc<dyn Clock>,
+            None,
+        ));
+        begin(&hub, "a", "s");
+        delta(&hub, "s", 0, "x Bearer eyJhbGciOiJIUzI1NiJ9AKIAIOSFOD");
+        let p = hub.read_page("s", 0);
+        assert!(p.deltas.is_empty(), "held whole: {:?}", joined_text(&p));
+        delta(&hub, "s", 1, "NN7EXAMPLE then done.");
+        let p = hub.read_page("s", 0);
+        assert!(
+            !joined_text(&p).contains("NN7EXAMPLE"),
+            "no part of the key reaches a reader: {:?}",
+            joined_text(&p)
+        );
+        assert_eq!(p.rejected_count, 2, "both seqs go with the key");
+    }
+
+    /// A hub wired as the composition root wires it: cap-http's detector, hold split and
+    /// completed-match sweep, and, when `grows`, its end-growth check.
+    fn production_geometry_hub(grows: bool) -> Arc<LlmDeltaHub> {
+        use cap_http::canonical_facade as cf;
+        let hold: DeltaHoldSplit = Arc::new(|b: &[u8], max: usize| cf::decoded_hold_split(b, max));
+        let sweep: DeltaCompletedMatchSweep =
+            Arc::new(|b: &[u8], max: usize| cf::decoded_region_has_completed_match(b, max));
+        let hub = LlmDeltaHub::new(
+            Some(Arc::new(cap_http::DefaultLeakDetector::new()) as Arc<dyn LeakDetector>),
+            Some(hold),
+            Arc::new(TestClock::new(1_000_000)) as Arc<dyn Clock>,
+            None,
+        )
+        .with_completed_match_sweep(sweep);
+        Arc::new(if grows {
+            hub.with_end_can_grow(Arc::new(|b: &[u8], max: usize| {
+                cf::decoded_end_can_grow(b, max)
+            }))
+        } else {
+            hub
+        })
+    }
+
+    // ── with cap-http's geometry, a redaction collapses once its match is closed ──────────────
+    // Isolating mutation: judging the input's end by the hold split, which holds the redacted
+    // match itself, so every redaction would wait for the stream's closing step.
+    #[test]
+    fn with_the_production_geometry_a_closed_redaction_collapses_before_the_end() {
+        let hub = production_geometry_hub(true);
+        begin(&hub, "a", "s");
+        // A frame that ends inside the token: held whole, as the token may go on.
+        delta(&hub, "s", 0, "Use Bearer eyJhbGciOiJIUzI1");
+        assert!(
+            hub.read_page("s", 0).deltas.is_empty(),
+            "the token may go on"
+        );
+        // Its rest, and words: the token is closed, so the redaction collapses at once.
+        delta(&hub, "s", 1, "NiJ9 to sign in.");
+        let p = hub.read_page("s", 0);
+        assert_eq!(joined_text(&p), "Use [REDACTED] to sign in.");
+        assert_eq!(p.redacted_count, 2);
+        // The text after it is released as it comes.
+        delta(&hub, "s", 2, " Then go on.");
+        assert_eq!(
+            joined_text(&hub.read_page("s", 0)),
+            "Use [REDACTED] to sign in. Then go on."
+        );
+    }
+
+    // ── with cap-http's geometry, a key a redaction took the start of is held ─────────────────
+    // Isolating mutation: collapsing on the replacement's end alone. The Basic header's match
+    // closes at `sk`, taking the start of an API key with it; the key's rest comes next.
+    #[test]
+    fn with_the_production_geometry_a_key_a_redaction_took_the_start_of_is_held() {
+        let hub = production_geometry_hub(true);
+        begin(&hub, "a", "s");
+        delta(&hub, "s", 0, "Authorization: Basic sk-proj-abc");
+        assert!(hub.read_page("s", 0).deltas.is_empty(), "held whole");
+        delta(&hub, "s", 1, "defghijklmnopqrstuvwxyz0123 then done.");
+        let p = hub.read_page("s", 0);
+        assert!(!joined_text(&p).contains("defgh"), "{:?}", joined_text(&p));
+        assert_eq!(p.rejected_count, 2, "the key blocks both seqs");
+    }
+
+    // ── without the end-growth check, cap-http's hold split stands in ──────────────────────────
+    // It holds the redacted match itself, so the redaction waits for the stream's closing step,
+    // where the sweep settles it.
+    #[test]
+    fn without_the_end_check_a_redaction_waits_for_the_closing_step() {
+        let hub = production_geometry_hub(false);
+        begin(&hub, "a", "s");
+        delta(&hub, "s", 0, "Use Bearer eyJhbGciOiJIUzI1NiJ9 to sign in.");
+        assert!(hub.read_page("s", 0).deltas.is_empty(), "held to the end");
+        terminal_complete(&hub, "s", 1);
+        assert_eq!(
+            joined_text(&hub.read_page("s", 0)),
+            "Use [REDACTED] to sign in."
+        );
+    }
+
+    // ── a redaction whose replacement ends in what could begin a secret is held whole ─────────
+    // Isolating mutation: collapsing such an input at once. Its replacement would give a reader
+    // the key's start, and the next frame, scanned alone, the key's rest.
+    #[test]
+    fn a_redaction_ending_in_a_possible_secret_start_is_held_whole() {
+        let hub = redacting_hub(None);
+        let first = format!("x {TOKEN} second AKIAIOSFOD");
+        // The key's rest comes next: the input, scanned again with it, holds the whole key.
+        begin(&hub, "a", "key");
+        delta(&hub, "key", 0, &first);
+        let p = hub.read_page("key", 0);
+        assert!(p.deltas.is_empty(), "held whole: {:?}", joined_text(&p));
+        assert_eq!((p.redacted_count, p.rejected_count), (0, 0));
+        delta(&hub, "key", 1, "NN7EXAMPLE then done.");
+        let p = hub.read_page("key", 0);
+        assert_eq!(joined_text(&p), "", "no part of the key reaches a reader");
+        assert_eq!(p.rejected_count, 2, "both seqs go with the key");
+        // Words come next: the input, scanned again with them, collapses whole.
+        begin(&hub, "a", "words");
+        delta(&hub, "words", 0, &first);
+        assert!(hub.read_page("words", 0).deltas.is_empty(), "held whole");
+        delta(&hub, "words", 1, " then done.");
+        let p = hub.read_page("words", 0);
+        assert_eq!(joined_text(&p), "x [REDACTED] second AKIAIOSFOD then done.");
+        assert_eq!(p.redacted_count, 2);
+        assert_eq!((p.deltas[0].from_seq, p.deltas[0].to_seq), (0, 1));
+    }
+
+    // ── a held redaction is settled at a complete end by the sweep ─────────────────────────────
+    // Isolating mutations: releasing it at the end without the sweep, or past a sweep hit or
+    // error; never releasing it at the end; releasing it at an end that is not complete.
+    #[test]
+    fn a_held_redaction_is_settled_at_a_complete_end() {
+        let first = format!("x {TOKEN} second AKIAIOSFOD");
+        // The page after the stream's end; `read_first` reads (and holds) before the end comes.
+        let ended = |sweep: Option<DeltaCompletedMatchSweep>, complete: bool, read_first: bool| {
+            let hub = redacting_hub(sweep);
+            begin(&hub, "a", "s");
+            delta(&hub, "s", 0, &first);
+            if read_first {
+                assert!(
+                    hub.read_page("s", 0).deltas.is_empty(),
+                    "held before the end"
+                );
+            }
+            if complete {
+                terminal_complete(&hub, "s", 1);
+            } else {
+                terminal(&hub, "s", 1);
+            }
+            hub.read_page("s", 0)
+        };
+        for read_first in [true, false] {
+            let (sweep, calls) = counting_sweep(Ok(false));
+            let p = ended(Some(sweep), true, read_first);
+            assert_eq!(
+                joined_text(&p),
+                "x [REDACTED] second AKIAIOSFOD",
+                "no completed match: released whole (read first: {read_first})"
+            );
+            assert_eq!(p.redacted_count, 1);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let p = ended(None, true, read_first);
+            assert!(p.deltas.is_empty(), "without the sweep it stays held");
+        }
+        for verdict in [Ok(true), Err(())] {
+            let (sweep, _) = counting_sweep(verdict);
+            let p = ended(Some(sweep), true, false);
+            assert_eq!(
+                (joined_text(&p).as_str(), p.rejected_count),
+                ("", 1),
+                "a sweep {verdict:?} blocks it"
+            );
+        }
+        let (sweep, calls) = counting_sweep(Ok(false));
+        let p = ended(Some(sweep), false, false);
+        assert!(
+            p.deltas.is_empty(),
+            "an end that is not complete releases nothing"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "never swept"
+        );
+    }
+
+    // ── a held redaction at the hold cap is blocked ────────────────────────────────────────────
+    // Isolating mutation: holding it past the cap.
+    #[test]
+    fn a_held_redaction_at_the_hold_cap_is_blocked() {
+        let input = |len: usize| {
+            let (head, tail) = (format!("x {TOKEN} "), " second AKIAIOSFOD");
+            format!("{head}{}{tail}", "y".repeat(len - head.len() - tail.len()))
+        };
+        let hub = redacting_hub(None);
+        begin(&hub, "a", "under");
+        delta(&hub, "under", 0, &input(DELTA_MAX_HOLD_BYTES - 1));
+        let p = hub.read_page("under", 0);
+        assert!(p.deltas.is_empty(), "under the cap it is held");
+        assert_eq!(p.rejected_count, 0);
+        begin(&hub, "a", "at");
+        delta(&hub, "at", 0, &input(DELTA_MAX_HOLD_BYTES));
+        let p = hub.read_page("at", 0);
+        assert_eq!(
+            (joined_text(&p).as_str(), p.rejected_count),
+            ("", 1),
+            "at the cap it is blocked"
+        );
+    }
+
+    // ── a seq that a step which released text skipped is dropped ───────────────────────────────
+    // Isolating mutation: admitting it. The step scanned seqs 0, 1 and 3, released seq 0 with a
+    // key's start and held the rest (the needle stands for a hold that starts after that start).
+    // Seq 2 holds the key's middle: admitted, it would join the held tail, be scanned without
+    // the start, and go out with that tail, completing the key for a reader.
+    #[test]
+    fn a_seq_a_releasing_step_skipped_is_dropped() {
+        let (hub, _, _) = hub_with(
+            Some(ScriptedDetector::blocking_on(KEY)),
+            Some(hold_from_needle(b"NN")),
+        );
+        begin(&hub, "a", "s");
+        delta(&hub, "s", 0, "ok AKIAIOSFOD");
+        delta(&hub, "s", 1, "NN");
+        delta(&hub, "s", 3, " then");
+        assert_eq!(joined_text(&hub.read_page("s", 0)), "ok AKIAIOSFOD");
+        delta(&hub, "s", 2, "7EXAMPLE");
+        delta(&hub, "s", 4, " NN.");
+        let p = hub.read_page("s", 0);
+        assert_eq!(item_seqs(&p), vec![0, 1, 3]);
+        assert_eq!(joined_text(&p), "ok AKIAIOSFODNN then");
+        assert_eq!(p.dropped_count, 1, "seq 2 is dropped and counted");
+    }
+
+    // ── a gap that a step held across, releasing nothing, is filled ────────────────────────────
+    // Isolating mutation: dropping a seq inside the held tail whatever the steps released. No
+    // step judged text without seq 1 and released it, so seq 1 joins the hold and goes out in
+    // order.
+    #[test]
+    fn a_gap_a_holding_step_skipped_is_filled() {
+        // An input of 4 bytes or fewer is held whole; a longer one releases whole.
+        let split: DeltaHoldSplit =
+            Arc::new(|b: &[u8], _max: usize| if b.len() <= 4 { Ok(0) } else { Ok(b.len()) });
+        let (hub, _, _) = hub_with(Some(ScriptedDetector::clean()), Some(split));
+        begin(&hub, "a", "s");
+        delta(&hub, "s", 0, "a");
+        delta(&hub, "s", 2, "c");
+        assert!(
+            hub.read_page("s", 0).deltas.is_empty(),
+            "the step holds its whole input"
+        );
+        delta(&hub, "s", 1, "b");
+        delta(&hub, "s", 3, "dd");
+        let p = hub.read_page("s", 0);
+        assert_eq!(item_seqs(&p), vec![0, 1, 2, 3]);
+        assert_eq!(joined_text(&p), "abcdd");
+        assert_eq!(p.dropped_count, 0);
     }
 
     // Isolating mutations: scanning a stream after its eviction, or only keeping it from
@@ -3227,10 +3679,11 @@ mod tests {
             delta(&hub, "s", seq, &chunk); // 256 KiB pending — the whole window
         }
         let p = hub.read_page("s", 0);
-        // Steps: hold grows 64K → 128K → 192K; the 4th step's computed hold reaches
-        // 256 KiB = MAX_HOLD_BYTES → the span degrades to Blocked (closed WITH progress).
+        // Steps: hold grows 64K → 128K; the 3rd step's computed hold reaches
+        // 192 KiB = DELTA_MAX_HOLD_BYTES → the span degrades to Blocked (closed WITH
+        // progress). The 4th frame starts a hold of its own.
         assert_eq!(
-            p.rejected_count, 4,
+            p.rejected_count, 3,
             "whole over-held span dropped fail-closed"
         );
         assert!(joined_text(&p).is_empty());
@@ -3239,7 +3692,95 @@ mod tests {
         delta(&hub, "s", 4, "next");
         let p2 = hub.read_page("s", 0);
         assert!(!p2.absent);
-        assert_eq!(p2.rejected_count, 4, "no further rejects; entry alive");
+        assert_eq!(p2.rejected_count, 3, "no further rejects; entry alive");
+        assert_eq!(p2.dropped_count, 0);
+    }
+
+    // ── a hold reaches its cap when frames do not fill the window to the byte ─────────────────
+    // Isolating mutation: a cap at the window. Frames of 50 000 bytes fill it to 250 000 bytes:
+    // with the cap there, the hold never reaches it, the next frame is dropped at admission, and
+    // the stream stalls behind the hold.
+    #[test]
+    fn a_hold_reaches_its_cap_when_frames_do_not_fill_the_window() {
+        let (hub, _, _) = hub_with(Some(ScriptedDetector::clean()), Some(hold_all_split()));
+        begin(&hub, "a", "s");
+        let chunk = "x".repeat(50_000);
+        for seq in 0..6 {
+            delta(&hub, "s", seq, &chunk);
+            // A reader reads as the stream goes.
+            let _ = hub.read_page("s", 0);
+        }
+        let p = hub.read_page("s", 0);
+        assert_eq!(p.dropped_count, 0, "every frame fits");
+        assert_eq!(
+            p.rejected_count, 4,
+            "the hold that reached the cap is blocked"
+        );
+        assert!(joined_text(&p).is_empty());
+    }
+
+    // ── a hold is weighed by the whole frames it keeps ─────────────────────────────────────────
+    // Isolating mutation: weighing the hold itself. A hold that begins at the end of a large
+    // frame keeps that frame whole: below the cap by its own bytes, it fills the window with the
+    // frames after it, and the next frame would be dropped behind it.
+    #[test]
+    fn a_hold_is_weighed_by_the_whole_frames_it_keeps() {
+        let (hub, _, _) = hub_with(
+            Some(ScriptedDetector::clean()),
+            Some(hold_from_needle(b"AKIA")),
+        );
+        begin(&hub, "a", "s");
+        let chunk = "x".repeat(60_000);
+        let held = format!("{}AKIA", "x".repeat(59_996));
+        // A reader reads as the stream goes, on from what it read: the released text the hub
+        // lets go to fit its window is text it has read.
+        let (mut from, mut text, mut rejected) = (0, String::new(), 0);
+        for (seq, frame) in [&chunk, &held, &chunk, &chunk, &chunk, &chunk]
+            .into_iter()
+            .enumerate()
+        {
+            delta(&hub, "s", seq as u64, frame);
+            let p = read_on(&hub, "s", &mut from, &mut text);
+            assert_eq!(p.dropped_count, 0, "every frame fits (seq {seq})");
+            rejected += p.rejected_count;
+        }
+        assert_eq!(rejected, 4, "the frames the hold kept are blocked");
+        assert_eq!(text.len(), 120_000, "the frames around them go out");
+    }
+
+    // ── the stream's closing step keeps nothing ─────────────────────────────────────────────
+    // Isolating mutation: weighing the closing step against the hold cap. A last frame of the
+    // cap or more, whose end could begin a secret, is settled at a complete end by the sweep, as
+    // a smaller one is: released whole when it finds no secret.
+    #[test]
+    fn a_last_frame_of_the_cap_or_more_is_settled_by_the_sweep() {
+        let (sweep, calls) = counting_sweep(Ok(false));
+        let hub = akia_hub_with_sweep(Some(sweep));
+        begin(&hub, "a", "s");
+        let last = format!("{} then AKIA", "x".repeat(DELTA_MAX_HOLD_BYTES));
+        delta(&hub, "s", 0, &last);
+        terminal_complete(&hub, "s", 1);
+        let (mut from, mut text) = (0, String::new());
+        let p = read_on(&hub, "s", &mut from, &mut text);
+        assert_eq!(text, last, "released whole");
+        assert_eq!((p.rejected_count, p.dropped_count), (0, 0));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "swept");
+    }
+
+    // Isolating mutation: weighing a redaction's closing step against the hold cap. A redaction
+    // of the cap or more at the stream's end is settled by the sweep: its replacement goes out.
+    #[test]
+    fn a_redaction_of_the_cap_or_more_at_the_end_is_settled_by_the_sweep() {
+        let (sweep, _) = counting_sweep(Ok(false));
+        let hub = redacting_hub(Some(sweep));
+        begin(&hub, "a", "s");
+        let filler = "x".repeat(DELTA_MAX_HOLD_BYTES);
+        delta(&hub, "s", 0, &format!("{filler} {TOKEN} then AKIA"));
+        terminal_complete(&hub, "s", 1);
+        let (mut from, mut text) = (0, String::new());
+        let p = read_on(&hub, "s", &mut from, &mut text);
+        assert_eq!(text, format!("{filler} [REDACTED] then AKIA"));
+        assert_eq!((p.redacted_count, p.rejected_count), (1, 0));
     }
 
     // ── U-23 non-finite `cost_usd` ⇒ Some + 0.0 + observer event ─────────

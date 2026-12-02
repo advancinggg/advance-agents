@@ -51,7 +51,11 @@ pub struct ClientContextSection {
 /// How the turn was routed.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ClientContextRouting {
-    /// `search` | `llm` | `current` (the agent's current task: routing could not settle one).
+    /// `search` (the similarity search settled the task) | `llm` (the light model did: it broke
+    /// a tie, or judged whether a message no task matched follows up the agent's current task) |
+    /// `follow-up` (a message no task matched stayed in the agent's current task, with no model
+    /// call: it is short, or opens with a follow-up phrase) | `current` (the agent's current
+    /// task: routing could not settle one).
     pub method: String,
     /// Top-1 task similarity behind the decision (`0` when no task matched / no routing ran).
     pub confidence: f32,

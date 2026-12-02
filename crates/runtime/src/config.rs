@@ -240,6 +240,27 @@ pub struct RunBudgetConfig {
     /// limit. The universal per-session turn-count bound.
     #[serde(rename = "default-rounds-limit", default)]
     pub default_rounds_limit: Option<u32>,
+    /// The model calls one turn of an agent makes, at most (MODULE-009): the call that reaches
+    /// it goes without tools, so the model answers from the results it has, and a call past it
+    /// is not made. `None` = [`DEFAULT_TURN_MODEL_CALLS`]; read through
+    /// [`RunBudgetConfig::turn_model_calls`].
+    #[serde(rename = "model-calls-per-turn", default)]
+    pub model_calls_per_turn: Option<u32>,
+}
+
+/// The model calls a turn makes when `run-budget.model-calls-per-turn` names none.
+pub const DEFAULT_TURN_MODEL_CALLS: u32 = 200;
+/// The most model calls a turn makes, whatever `run-budget.model-calls-per-turn` names.
+pub const MAX_TURN_MODEL_CALLS: u32 = 1000;
+
+impl RunBudgetConfig {
+    /// The model calls one turn makes: `model-calls-per-turn`, held to
+    /// `1..=`[`MAX_TURN_MODEL_CALLS`], else [`DEFAULT_TURN_MODEL_CALLS`].
+    pub fn turn_model_calls(&self) -> u32 {
+        self.model_calls_per_turn
+            .unwrap_or(DEFAULT_TURN_MODEL_CALLS)
+            .clamp(1, MAX_TURN_MODEL_CALLS)
+    }
 }
 
 /// /dev Phase-2 Step-3 — `channels.*` configuration section (MODULE-016 §2.10).

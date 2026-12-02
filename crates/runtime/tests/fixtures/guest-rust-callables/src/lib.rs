@@ -6,10 +6,14 @@
 //!   2. calls `generate` with `callables: all` and `transcript: continue`;
 //!   3. if `parsed-output` is the host envelope `{"tool_calls":[...]}`,
 //!      dispatches each call through `invoke-callable`;
-//!   4. repeats with an empty prompt until the envelope is empty, or 8 rounds;
-//!   5. if the 8th round still returned tool calls, invokes them, then performs
-//!      ONE closing `generate("", callables: none, transcript: continue)` so
-//!      the model must answer in text (ADR 2026-10-24 D7 / A2).
+//!   4. repeats with an empty prompt until the envelope is empty. The host
+//!      bounds the loop (MODULE-009): the call that reaches the turn's limit of
+//!      model calls (`run-budget.model-calls-per-turn`, 200 by default, 1000 at
+//!      most) goes without tools, so its reply carries no envelope;
+//!   5. if `MAX_ROUNDS` rounds, a backstop above the host's highest limit,
+//!      still returned tool calls, invokes them, then performs ONE closing
+//!      `generate("", callables: none, transcript: continue)` so the model must
+//!      answer in text (ADR 2026-10-24 D7 / A2).
 //!
 //! No text parsing, no DSML. WIT `llm-response` stays 6 fields; tool calls
 //! travel in `parsed-output`. Host bindgen world ≠ guest world — only the
@@ -30,7 +34,8 @@ use exports::advance::runtime::runnable::Guest as RunnableGuest;
 
 struct CallablesGuest;
 
-const MAX_ROUNDS: usize = 8;
+/// A backstop above the host's highest limit of model calls a turn (1000, MODULE-009).
+const MAX_ROUNDS: usize = 1024;
 
 struct Call {
     id: String,

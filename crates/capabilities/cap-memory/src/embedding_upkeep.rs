@@ -5,7 +5,8 @@
 //! not change — a turn's digest, a task's brief — because its vector is missing
 //! or comes from another model than the one the agent's queries are made with
 //! now (a reader compares vectors of one model only, so until then the row is
-//! invisible to recall and to task routing).
+//! invisible to recall and to task routing); and embedding a knowledge entry's
+//! text and a file of the workspace, which only catch-up embeds (MODULE-010 ⑮).
 //!
 //! Catch-up is the part that could turn one failing provider, or an agent whose
 //! provider keeps changing, into a stream of requests. So it is paced here, per
@@ -44,7 +45,8 @@ use std::time::{Duration, SystemTime};
 /// How long catch-up rests (see the module doc for what starts a rest).
 pub const EMBEDDING_REST: Duration = Duration::from_secs(600);
 
-/// Rows — task briefs and turn digests together — given a vector per turn end.
+/// Rows — task briefs, turn digests, knowledge entries and files together — given a
+/// vector per turn end.
 /// Each is one embedding request made while the agent's next turn waits for the
 /// post-processor, so the number is small; the most recent rows go first.
 pub const VECTORS_PER_TURN_END: usize = 8;
@@ -72,6 +74,10 @@ pub enum VectorRow {
     Task { task_id: String },
     /// The digest of a turn.
     Turn { task_id: String, turn: u32 },
+    /// A knowledge entry's text.
+    Memory { memory_id: String },
+    /// A file of the workspace: its path and its preview.
+    Content { path: String },
 }
 
 /// Where the text a row holds stands with catch-up.

@@ -33,7 +33,9 @@
 //! The task comes first (PRD §11.3.1: the task is settled, then the context is
 //! assembled for it). A message that names its task keeps it. A user or agent
 //! message that names none is routed by the `TaskRouter`: to the existing task
-//! it matches, or to a new task minted for it ([`mint_task_id`]). Every reader
+//! it matches; when it matches none, to the agent's current task if it follows up
+//! the agent's latest turn there ([`crate::follow_up`]), else to a new task minted
+//! for it ([`mint_task_id`]). Every reader
 //! (task summary, decomposition, recall, history) then reads that task, and
 //! [`AssemblyResult::task_id`] hands it to the agent loop, which binds it onto
 //! the message. When routing cannot settle a task (a blank prompt, no usable
@@ -62,6 +64,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::boundary_marker::layer2_wrap;
+use crate::follow_up::{head, is_plain_follow_up, previous_turn_excerpt, JUDGED_MESSAGE_CHARS};
 use crate::history_select::{select, Granularity, Selected, TASK_TURN_CANDIDATES};
 use crate::inventory::{HostFnInventoryReader, NativeToolsPort, NeverNativeTools};
 use crate::knowledge_map::KNOWLEDGE_MAP_MAX_TOKENS;
@@ -81,7 +84,8 @@ use crate::recall_section::{
 };
 use crate::staleness::check_and_demote;
 use crate::task_router::{
-    TaskRouter, TaskRoutingDecision, ROUTING_METHOD_CURRENT, ROUTING_METHOD_SEARCH,
+    TaskRouter, TaskRoutingDecision, ROUTING_METHOD_CURRENT, ROUTING_METHOD_FOLLOW_UP,
+    ROUTING_METHOD_LLM, ROUTING_METHOD_SEARCH,
 };
 use crate::tier1::{build_tier1a, build_tier1b};
 use crate::tier1_children::format_available_children_section_with_aliases;
@@ -454,13 +458,26 @@ struct RoutedTask {
     /// No existing task was chosen: a new one was minted, or the turn stays in
     /// the default partition.
     is_new_task: bool,
-    /// [`ROUTING_METHOD_SEARCH`] | [`crate::task_router::ROUTING_METHOD_LLM`] |
+    /// [`ROUTING_METHOD_SEARCH`] | [`ROUTING_METHOD_LLM`] | [`ROUTING_METHOD_FOLLOW_UP`] |
     /// [`ROUTING_METHOD_CURRENT`].
     method: String,
-    /// The top-1 similarity behind the decision (`0.0` when no routing settled it).
+    /// The top-1 similarity behind the decision (`0.0` when no similarity settled it: no
+    /// routing ran, or a message no task matched stayed in the current task as a follow-up).
     confidence: f32,
     /// Routing ran and settled the task: a new one, or an existing one.
     routed: bool,
+}
+
+/// How PRD §11.3.1 step 3 settles a message no task matched.
+enum FollowUp {
+    /// It follows up the agent's latest turn, and the turn runs in that turn's task: the
+    /// agent's current task. `method`: [`ROUTING_METHOD_FOLLOW_UP`] | [`ROUTING_METHOD_LLM`].
+    Stays {
+        task_id: String,
+        method: &'static str,
+    },
+    /// It starts a new task. `judged`: the light model judged it a new topic.
+    NewTopic { judged: bool },
 }
 
 /// The message kinds a turn is routed for: what a user sends, and what another
@@ -486,9 +503,11 @@ impl ContextAssemblerImpl {
     /// - A message that names its task keeps it, without routing. An empty or blank
     ///   name names none.
     /// - A user or agent message with a usable query embedding is routed: to the
-    ///   existing task it matches, or to a task minted for it. A reply is routed as
-    ///   any message: the task of the message it answers travels as its context
-    ///   (PRD §9.2), when that message named one.
+    ///   existing task it matches. One that matches none stays in the agent's current
+    ///   task when it follows up the agent's latest turn
+    ///   ([`Self::follow_up_of_current_task`]), and runs in a task minted for it
+    ///   otherwise. A reply is routed as any message: the task of the message it
+    ///   answers travels as its context (PRD §9.2), when that message named one.
     /// - A user or agent message routing cannot settle (a blank prompt, no usable
     ///   embedding, a routing failure — no task brief of the query's embedding model
     ///   among them: §2.8 "fall back", not "abort") runs in the agent's current task
@@ -528,15 +547,30 @@ impl ContextAssemblerImpl {
         );
         match router.route_task_detailed(&ctx.agent_id, &ctx.prompt).await {
             Ok(outcome) => {
-                let (task_id, is_new_task) = match outcome.decision {
-                    TaskRoutingDecision::Existing(task_id) => (task_id, false),
-                    TaskRoutingDecision::NewTask => (mint_task_id(), true),
+                let (task_id, is_new_task, method, confidence) = match outcome.decision {
+                    TaskRoutingDecision::Existing(task_id) => {
+                        (task_id, false, outcome.method, outcome.confidence)
+                    }
+                    TaskRoutingDecision::NewTask => match self.follow_up_of_current_task(ctx).await
+                    {
+                        FollowUp::Stays { task_id, method } => (task_id, false, method, 0.0),
+                        FollowUp::NewTopic { judged } => (
+                            mint_task_id(),
+                            true,
+                            if judged {
+                                ROUTING_METHOD_LLM
+                            } else {
+                                outcome.method
+                            },
+                            outcome.confidence,
+                        ),
+                    },
                 };
                 RoutedTask {
                     task_id: Some(task_id),
                     is_new_task,
-                    method: outcome.method.to_string(),
-                    confidence: outcome.confidence,
+                    method: method.to_string(),
+                    confidence,
                     routed: true,
                 }
             }
@@ -547,16 +581,63 @@ impl ContextAssemblerImpl {
         }
     }
 
-    /// The agent's current task as the turn's task, when the task index names one. No
-    /// routing settled it, so no `task.*` event goes out for it.
-    async fn in_current_task(&self, agent_id: &str) -> Option<RoutedTask> {
-        let task_id = self
-            .task_index
+    /// The agent's current task ([`TaskIndexPort::current_task`]): never a blank id, nor an
+    /// `auto:` task; `None` when the index names none or fails.
+    async fn current_task_id(&self, agent_id: &str) -> Option<String> {
+        self.task_index
             .current_task(agent_id)
             .await
             .ok()
             .flatten()
-            .filter(|id| !id.trim().is_empty() && !id.starts_with("auto:"))?;
+            .filter(|id| !id.trim().is_empty() && !id.starts_with("auto:"))
+    }
+
+    /// PRD §11.3.1 step 3: a message no task matched stays in the agent's current task (the
+    /// task of its latest turn that ran in a task) as a follow-up when it is short, or opens
+    /// with a follow-up phrase and is not long ([`is_plain_follow_up`]), with no model call;
+    /// else when the light model, shown
+    /// that turn ([`previous_turn_excerpt`]) and the message's first
+    /// [`JUDGED_MESSAGE_CHARS`] characters, judges it one. It starts a new task when the
+    /// light model judges it a new topic, and also when the agent has no current task, when
+    /// the task's latest turn holds no text, and when the judgement fails.
+    async fn follow_up_of_current_task(&self, ctx: &AssemblyContext) -> FollowUp {
+        let Some(current) = self.current_task_id(&ctx.agent_id).await else {
+            return FollowUp::NewTopic { judged: false };
+        };
+        let message = ctx.prompt.trim();
+        if is_plain_follow_up(message) {
+            return FollowUp::Stays {
+                task_id: current,
+                method: ROUTING_METHOD_FOLLOW_UP,
+            };
+        }
+        let previous = self
+            .recent_turns
+            .read_recent_turns(&ctx.agent_id, &current, 1)
+            .await
+            .ok()
+            .and_then(|turns| turns.last().and_then(previous_turn_excerpt));
+        let Some(previous) = previous else {
+            return FollowUp::NewTopic { judged: false };
+        };
+        match self
+            .light_llm
+            .is_follow_up(&head(message, JUDGED_MESSAGE_CHARS), &previous)
+            .await
+        {
+            Ok(true) => FollowUp::Stays {
+                task_id: current,
+                method: ROUTING_METHOD_LLM,
+            },
+            Ok(false) => FollowUp::NewTopic { judged: true },
+            Err(_) => FollowUp::NewTopic { judged: false },
+        }
+    }
+
+    /// The agent's current task as the turn's task, when the task index names one. No
+    /// routing settled it, so no `task.*` event goes out for it.
+    async fn in_current_task(&self, agent_id: &str) -> Option<RoutedTask> {
+        let task_id = self.current_task_id(agent_id).await?;
         Some(RoutedTask {
             task_id: Some(task_id),
             is_new_task: false,
@@ -568,10 +649,11 @@ impl ContextAssemblerImpl {
 
     /// PRD §15.3.4: `task.created` when routing settled a new task (`agent_id`, `task_id`,
     /// `title` — `Task <id>`, as the post-processor titles a new task's `summary.yaml`),
-    /// `task.routed` when it settled an existing one (`agent_id`,
-    /// `task_id`, `confidence`: the top-1 similarity). Nothing when no routing ran (the
-    /// message named its task, or the turn stays in the default partition). The events
-    /// carry the turn's trace and hang below its chain root.
+    /// `task.routed` when it settled an existing one (`agent_id`, `task_id`, `confidence`: the
+    /// top-1 similarity; 0 for a message no task matched that stayed in the current task as a
+    /// follow-up). Nothing when no routing ran (the message named its task, routing could not
+    /// settle one, or the turn stays in the default partition). The events carry the turn's
+    /// trace and hang below its chain root.
     fn emit_task_routing(&self, ctx: &AssemblyContext, routed: &RoutedTask) {
         let Some(task_id) = routed.task_id.as_deref().filter(|_| routed.routed) else {
             return;

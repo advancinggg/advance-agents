@@ -247,10 +247,14 @@ impl ProviderAdapter for OpenAiAdapter {
         {
             return Err(LlmError::ProviderError("in-band error frame".into()));
         }
-        let delta = value["choices"][0]["delta"]["content"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        // A model that refuses streams its refusal in `refusal`: it is the answer's text, as
+        // in an answer that is not streamed.
+        let delta = ["content", "refusal"].into_iter().find_map(|key| {
+            value["choices"][0]["delta"][key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
         let finish_reason = value["choices"][0]["finish_reason"]
             .as_str()
             .map(str::to_string);
@@ -295,17 +299,29 @@ impl ProviderAdapter for OpenAiAdapter {
             let value: Value = serde_json::from_slice(body)
                 .map_err(|_| LlmError::ProviderError("invalid response shape".into()))?;
             let message = &value["choices"][0]["message"];
+            if !message.is_object() {
+                return Err(LlmError::ProviderError("invalid response shape".into()));
+            }
             let tool_calls = parse_message_tool_calls(message);
-            // `content` is JSON null when the model returns only tool_calls, and when a
-            // reasoning model spends its whole budget reasoning (`reasoning_content` /
-            // `reasoning` set, typically with finish_reason "length"): both are answers with
-            // empty text. A null `content` with neither is still a malformed answer.
-            let text = match message["content"].as_str() {
-                Some(content) => content.to_string(),
-                None if !tool_calls.is_empty() => String::new(),
-                // `Index` yields `Null` for an absent key too.
-                None if message["content"].is_null() && has_reasoning(message) => String::new(),
-                None => return Err(LlmError::ProviderError("invalid response shape".into())),
+            // `content` is JSON null (or absent: `Index` yields `Null` for an absent key) when
+            // the model returns only tool_calls, when a reasoning model spends its whole budget
+            // reasoning, and when the model has nothing to add (DeepSeek answers so, after tool
+            // results, on a call without tools): each is an answer with empty text. A model that
+            // refuses says so in `refusal`, which is then its answer; an answer the service
+            // filtered out (`finish_reason` `content_filter`) is none, and fails the call, as a
+            // null `content` did before. A `content` that is neither a string nor null is
+            // malformed, unless tool calls carry the answer.
+            let refusal = message["refusal"].as_str().filter(|r| !r.trim().is_empty());
+            let filtered = value["choices"][0]["finish_reason"].as_str() == Some("content_filter");
+            let text = match (&message["content"], refusal) {
+                (Value::String(content), _) => content.clone(),
+                (Value::Null, Some(refusal)) => refusal.to_string(),
+                (Value::Null, None) if filtered && tool_calls.is_empty() => {
+                    return Err(LlmError::ProviderError("content filtered".into()));
+                }
+                (Value::Null, None) => String::new(),
+                _ if !tool_calls.is_empty() => String::new(),
+                _ => return Err(LlmError::ProviderError("invalid response shape".into())),
             };
             let model = value["model"].as_str().unwrap_or("").to_string();
             // Round-AUDIT-5 C1 fix: missing usage fields MUST NOT silently
@@ -864,6 +880,23 @@ mod tests {
     }
 
     #[test]
+    fn t_openai_parse_sse_refusal_is_the_answers_text() {
+        let event = OpenAiAdapter
+            .parse_sse_frame(&data_frame(
+                r#"{"choices":[{"delta":{"content":null,"refusal":"I can't help with that."}}]}"#,
+            ))
+            .unwrap();
+        assert_eq!(event.delta.as_deref(), Some("I can't help with that."));
+        // Content comes first when a chunk holds both.
+        let both = OpenAiAdapter
+            .parse_sse_frame(&data_frame(
+                r#"{"choices":[{"delta":{"content":"Sure.","refusal":"No."}}]}"#,
+            ))
+            .unwrap();
+        assert_eq!(both.delta.as_deref(), Some("Sure."));
+    }
+
+    #[test]
     fn t_openai_parse_sse_tool_call_deltas() {
         let adapter = OpenAiAdapter;
         let open = adapter
@@ -929,15 +962,44 @@ mod tests {
     }
 
     #[test]
-    fn t_openai_parse_chat_response_null_content_without_reasoning_or_tools_stays_invalid() {
+    fn t_openai_parse_chat_response_null_content_is_an_empty_answer() {
+        // A null or absent `content` is an answer with empty text, with or without reasoning
+        // beside it (owner decision 2026-11-22: DeepSeek answers so after tool results).
         for body in [
-            // Round-AUDIT-5 intent: a null answer is not silently an empty one.
             br#"{"choices":[{"message":{"content":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
             br#"{"choices":[{"message":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
-            // Empty or non-string reasoning is no reasoning.
             br#"{"choices":[{"message":{"content":null,"reasoning_content":""},"finish_reason":"length"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
             br#"{"choices":[{"message":{"content":null,"reasoning":{"text":"x"}},"finish_reason":"length"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
-            // A non-null, non-string content is malformed even beside reasoning.
+        ] {
+            match OpenAiAdapter.parse_chat_response(200, body) {
+                Ok(outcome) => {
+                    assert_eq!(outcome.text, "", "{}", String::from_utf8_lossy(body));
+                    assert!(outcome.tool_calls.is_empty());
+                }
+                other => panic!("{}: {other:?}", String::from_utf8_lossy(body)),
+            }
+        }
+        // A refusal is the answer.
+        let refused = br#"{"choices":[{"message":{"content":null,"refusal":"I can't help with that."},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#;
+        assert_eq!(
+            OpenAiAdapter
+                .parse_chat_response(200, refused)
+                .map(|outcome| outcome.text),
+            Ok("I can't help with that.".to_string())
+        );
+        // An answer the service filtered out is none.
+        let filtered = br#"{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#;
+        assert_eq!(
+            OpenAiAdapter
+                .parse_chat_response(200, filtered)
+                .map(|outcome| outcome.text),
+            Err(LlmError::ProviderError("content filtered".into()))
+        );
+        // No message, or a `content` that is neither a string nor null, is still malformed.
+        for body in [
+            br#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
+            br#"{"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
+            br#"{"choices":[{"message":"x","finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
             br#"{"choices":[{"message":{"content":7,"reasoning_content":"x"},"finish_reason":"length"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#.as_slice(),
         ] {
             match OpenAiAdapter.parse_chat_response(200, body) {

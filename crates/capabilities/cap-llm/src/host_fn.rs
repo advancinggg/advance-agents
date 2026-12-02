@@ -29,7 +29,9 @@ use wasmtime::component::Val;
 
 use crate::callables::CallableSelection;
 use crate::error::LlmError;
-use crate::gateway::{ChatParams, ChatResponse, LlmGateway, LlmRequestContext, TranscriptMode};
+use crate::gateway::{
+    ChatMessage, ChatParams, ChatResponse, ChatRole, LlmGateway, LlmRequestContext, TranscriptMode,
+};
 use crate::stream::{PollOutcome, StreamRegistry};
 
 // Versioned (`@0.1.0`) to match the canonical WIT package `advance:runtime@0.1.0`: a wit-bindgen
@@ -461,6 +463,12 @@ pub(crate) fn encode_llm_error(err: &LlmError) -> Val {
     )
 }
 
+/// MODULE-009 — what a guest call past its turn's limit of model calls
+/// (`run-budget.model-calls-per-turn`) gets: no provider is asked.
+fn turn_limit_reached() -> LlmError {
+    LlmError::BudgetExceeded("the turn's model-call limit is reached".into())
+}
+
 /// Encode a `Result<ChatResponse, LlmError>` as a WIT `result<llm-response,
 /// llm-error>` `Val`.
 pub(crate) fn encode_llm_result(result: Result<ChatResponse, LlmError>) -> Val {
@@ -643,6 +651,25 @@ impl HostFunctionHandler for AgentLlmGenerateHandler {
                     return Ok(vec![encode_llm_result(Err(e))]);
                 }
             };
+            // MODULE-009: the turn's tool loop stays within its bounds. The call that closes it
+            // goes without tools and ends with the note that says why; a streak's note rides on
+            // the call after it; a call past the turn's limit is not made.
+            let plan = gateway.plan_turn_call(
+                &ctx.agent_id,
+                ctx.transcript_scope.as_deref(),
+                req.transcript,
+            );
+            if plan.refused {
+                let err = turn_limit_reached();
+                gateway.observe_guest_visible_error(&ctx.agent_id, Some(&err));
+                return Ok(vec![encode_llm_result(Err(err))]);
+            }
+            if plan.tools_off {
+                params.tools = None;
+            }
+            if let Some(note) = plan.note {
+                guest.messages.push(ChatMessage::new(ChatRole::User, note));
+            }
             // MODULE-010 S6: the request fits the model's window before it is sent.
             gateway.fit_guest_request(&ctx.agent_id, &mut guest, &params);
             let seed_len = guest.seed_len;
@@ -727,6 +754,25 @@ impl HostFunctionHandler for AgentLlmStreamHandler {
                     return Ok(vec![encode_stream_result(Err(e))]);
                 }
             };
+            // MODULE-009: the turn's tool loop stays within its bounds. The call that closes it
+            // goes without tools and ends with the note that says why; a streak's note rides on
+            // the call after it; a call past the turn's limit is not made.
+            let plan = gateway.plan_turn_call(
+                &ctx.agent_id,
+                ctx.transcript_scope.as_deref(),
+                req.transcript,
+            );
+            if plan.refused {
+                let err = turn_limit_reached();
+                gateway.observe_guest_visible_error(&ctx.agent_id, Some(&err));
+                return Ok(vec![encode_stream_result(Err(err))]);
+            }
+            if plan.tools_off {
+                params.tools = None;
+            }
+            if let Some(note) = plan.note {
+                guest.messages.push(ChatMessage::new(ChatRole::User, note));
+            }
             // MODULE-010 S6: the request fits the model's window before it is sent.
             gateway.fit_guest_request(&ctx.agent_id, &mut guest, &params);
             let seed_len = guest.seed_len;
@@ -826,13 +872,14 @@ impl HostFunctionHandler for AgentLlmPollStreamHandler {
             // returning, so stream_finish runs without holding the lock.
             let chunk = match registry.poll_live(handle, &ctx.agent_id).await {
                 PollOutcome::Delta(delta) => encode_stream_chunk(Some(delta), false, None),
-                PollOutcome::Done(ready) => {
+                PollOutcome::Done(mut ready) => {
                     // S4 live: terminal llm.response + phase already emitted by settlement winner (plan Δ3).
                     // The Done carries the full buffer text + metadata for the WIT terminal chunk.
                     // (Buffered legacy path would call stream_finish here; live path does not.)
                     // ADR 2026-10-24 D4: the live stream records onto the turn
                     // transcript at Done (buffered streams record in
                     // `finish_buffered_stream`).
+                    gateway.drop_tool_calls_of_closed_loop(&ready.ctx, &mut ready.response);
                     gateway.maybe_record_generate(&ready.ctx, &ready.response);
                     encode_stream_chunk(None, true, Some(&ready.response))
                 }

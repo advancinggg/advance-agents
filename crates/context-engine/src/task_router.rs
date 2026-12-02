@@ -227,9 +227,14 @@ impl TaskRouter {
 /// `AssemblyResult.routing_method` value when the decision came from the task
 /// index similarity search (incl. the deterministic `last_turn_at` tie-break).
 pub const ROUTING_METHOD_SEARCH: &str = "search";
-/// `AssemblyResult.routing_method` value when the residual tie was broken by
-/// the light-LLM fallback.
+/// `AssemblyResult.routing_method` value when the light model settled the task: it broke the
+/// residual tie, or it judged a message no task matched a follow-up of the agent's current task
+/// or a new topic (PRD §11.3.1 step 3, [`crate::follow_up`]).
 pub const ROUTING_METHOD_LLM: &str = "llm";
+/// `AssemblyResult.routing_method` value when a message no task matched stays in the agent's
+/// current task as a follow-up on its face, with no model call: it is short, or it opens with a
+/// follow-up phrase (PRD §11.3.1 step 3, [`crate::follow_up::is_plain_follow_up`]).
+pub const ROUTING_METHOD_FOLLOW_UP: &str = "follow-up";
 /// `AssemblyResult.routing_method` value when the turn runs in the agent's current
 /// task because routing could not settle one (MODULE-010 §1.4.2): a blank prompt, no
 /// usable query embedding, a routing failure (no task brief of the query's embedding

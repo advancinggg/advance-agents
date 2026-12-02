@@ -34,9 +34,11 @@ pub struct OpenAiResponsesAdapter;
 /// Static-reason non-200 mapper for the Responses backend (ADR 2026-07-22
 /// "no upstream bytes in errors" — CONTRACT-111 Invariant 7). Unlike the
 /// shared OpenAI Chat mapper, this NEVER echoes upstream body bytes: it
-/// classifies by status + a bounded, hardcoded type probe only. 400s carry
-/// a context-overflow type detector so the retry classifier can route
-/// `ContextTooLong` correctly, but the reason string is static.
+/// classifies by status + a bounded, hardcoded type probe only. A 400 is an
+/// overflow refusal when the shared check says so
+/// ([`crate::providers::is_context_overflow_refusal`]), so the retry classifier
+/// routes `ContextTooLong` and the request gets its one shrink-and-retry
+/// (MODULE-010 §2.8), but the reason string is static.
 fn map_status_static(status: u16, body: &[u8]) -> LlmError {
     // A plan-usage code selects its fixed reason before the status is looked at: a usage
     // limit arrives as a 429 and must not become a retried `RateLimited`. The code only
@@ -47,17 +49,13 @@ fn map_status_static(status: u16, body: &[u8]) -> LlmError {
     }
     match status {
         400 => {
-            // The exact type literal only, no message probe — under the transient veto every
-            // 400 path applies (MODULE-009): a transient code beside the literal makes the body
-            // contradictory, and it stays `ProviderError`.
-            if let Ok(v) = serde_json::from_slice::<Value>(body) {
-                if v["error"]["type"].as_str() == Some("context_length_exceeded")
-                    && !crate::providers::is_transient_error_type_5xx(
-                        v["error"]["code"].as_str().unwrap_or(""),
-                    )
-                {
-                    return LlmError::ContextTooLong("context too long".into());
-                }
+            // The overflow check every 400 path shares (MODULE-009): the overflow type or code in
+            // any spelling (OpenAI sends `invalid_request_error` with the code
+            // `context_length_exceeded`), or an invalid request whose message says the prompt is
+            // too long. A transient type or code beside it makes the body contradictory, and it
+            // stays `ProviderError`.
+            if crate::providers::is_context_overflow_refusal(body) {
+                return LlmError::ContextTooLong("context too long".into());
             }
             LlmError::ProviderError("http 400".into())
         }
@@ -76,10 +74,9 @@ fn map_status_static(status: u16, body: &[u8]) -> LlmError {
             // intra-backend split (the Responses EMBED path reaches openai's
             // mapper transitively and already accepted the type). With it,
             // the 5xx arm is more permissive than this adapter's own 400
-            // arm (exact-type-only, no message probe — kept byte-identical
-            // per the lane's 400-path obligation; /spec territory to
-            // change): every NON-CONTRADICTORY body the 400 arm accepts is
-            // accepted here — the canonical type cannot trip the transient
+            // arm (the shared overflow check, whose message probe needs an
+            // invalid request around it): every NON-CONTRADICTORY body the
+            // 400 arm accepts is accepted here — the canonical type cannot trip the transient
             // gate on its own field, but a transient literal in the OTHER
             // structured field vetoes acceptance per the documented conflict
             // rule (providers/mod.rs): self-contradictory bodies are not the
@@ -618,7 +615,7 @@ mod tests {
 
     /// L3-T7b (responses arm) — the pinned residual. Since audit round 4 the
     /// 5xx arm is strictly MORE permissive than this adapter's own 400 arm
-    /// (which requires the exact type and probes no message): the 5xx arm
+    /// (whose message probe needs an invalid request around it): the 5xx arm
     /// accepts the normalized type OR an overflow-complete message, and the
     /// canonical type cannot trip the transient gate — the deliberate,
     /// disclosed asymmetry of the type-distrusting 5xx design.
@@ -676,17 +673,26 @@ mod tests {
         }
     }
 
-    /// Audit round 5 — 400-arm shape controls: the subset invariant rests on
-    /// the 400 arm staying exact-type-only with no message probe; pin that
-    /// shape so a future widening trips a test instead of silently inverting
-    /// the disclosed geometry.
+    /// A 400 is an overflow refusal by the check every 400 path shares: the real
+    /// OpenAI envelope (an invalid request whose CODE names the overflow), the
+    /// type in another spelling, and an invalid request whose message says the
+    /// prompt is too long. A message alone, with no invalid request around it,
+    /// is no overflow.
     #[test]
-    fn t_grok3_responses_400_shape_exact_type_only_no_message_probe() {
-        let kebab = br#"{"error":{"type":"context-length-exceeded","message":"too long"}}"#;
-        assert!(matches!(
-            map_status_static(400, kebab),
-            LlmError::ProviderError(msg) if msg == "http 400"
-        ));
+    fn responses_400_recognises_an_overflow_by_the_shared_check() {
+        for body in [
+            br#"{"error":{"message":"Your input exceeds the context window of this model.","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}"#.as_slice(),
+            br#"{"error":{"type":"context-length-exceeded","message":"too long"}}"#.as_slice(),
+            br#"{"error":{"message":"This model's maximum context length is 32768 tokens. However, your prompt contains at least 32769 input tokens.","type":"invalid_request_error","param":null,"code":null}}"#.as_slice(),
+        ] {
+            let mapped = map_status_static(400, body);
+            assert!(
+                matches!(&mapped, LlmError::ContextTooLong(msg) if msg == "context too long"),
+                "{}: {mapped:?}",
+                String::from_utf8_lossy(body)
+            );
+            assert!(!crate::retry::classify_retryable(&mapped));
+        }
         let message_only = br#"{"error":{"message":"prompt is too long for the context window"}}"#;
         assert!(matches!(
             map_status_static(400, message_only),

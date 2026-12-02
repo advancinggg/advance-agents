@@ -55,6 +55,7 @@ fn run_config_from_maps_caps() {
         default_token_limit: Some(1000),
         default_cost_limit_usd: Some(5.0),
         default_rounds_limit: Some(3),
+        model_calls_per_turn: None,
     };
     let rc = run_config_from(&cfg);
     assert_eq!(rc.token_limit, Some(1000));

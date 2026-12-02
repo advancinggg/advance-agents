@@ -1344,7 +1344,9 @@ async fn try_spawn_agent_loop(
                 .to_string()
             }),
             parent_agent: agent_tree.parent_of(&cap_agent_id),
-            workspace: Some(workspace.display().to_string()),
+            // The root the fs tools resolve paths against, shown as `.`: they take paths
+            // relative to it and refuse absolute ones, so the prompt shows no host path.
+            workspace: Some(".".to_string()),
             capabilities: declared_cap_names.clone(),
             mode: Some(
                 if channels_active {

@@ -74,6 +74,7 @@
 pub mod assembler;
 pub mod boundary_marker;
 pub mod corpus_ingest;
+pub mod follow_up;
 pub mod history_select;
 pub mod inventory;
 pub mod knowledge_map;
@@ -144,7 +145,8 @@ pub use sanitize::{attach_flags_to_record, layer1_flag};
 pub use staleness::{check_and_demote, is_turn_stale, StalenessCheckError, MAX_TRACKED_PATHS};
 pub use task_router::{
     ContextError, TaskRouter, TaskRoutingDecision, TaskRoutingOutcome, AMBIGUITY_GAP,
-    ROUTING_METHOD_CURRENT, ROUTING_METHOD_LLM, ROUTING_METHOD_SEARCH, TASK_MATCH_THRESHOLD,
+    ROUTING_METHOD_CURRENT, ROUTING_METHOD_FOLLOW_UP, ROUTING_METHOD_LLM, ROUTING_METHOD_SEARCH,
+    TASK_MATCH_THRESHOLD,
 };
 pub use tier1::{build_tier1a, build_tier1b};
 pub use tier1_children::{

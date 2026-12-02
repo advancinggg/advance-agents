@@ -25,7 +25,9 @@
 //! - A turn runs in the task routing settles: an agent's first routed turn starts a task
 //!   (`task.created`) and is logged under it, a turn as close to that task as can be joins
 //!   it (`task.routed`), and a turn far from every task starts its own and recalls the other
-//!   tasks' turns and briefs.
+//!   tasks' turns and briefs — unless it follows up the agent's latest turn: a short one
+//!   stays in that turn's task with no model call, and a longer one stays there when the
+//!   light model judges it a follow-up.
 //! - Deleting an agent removes what the home's index holds under its id, and nothing of
 //!   another agent.
 //! - The prompt budget is the window of the model the agent chats on: the window its entry
@@ -60,8 +62,8 @@ use serde_json::{json, Value};
 #[path = "support/context_home.rs"]
 mod context_home;
 use context_home::{
-    contents, give_child_the_default_driver, is_extraction, recalled_turns, recalls, text_of,
-    Agent, Client,
+    contents, give_child_the_default_driver, is_extraction, recalled_context, recalled_turns,
+    recalls, text_of, Agent, Client,
 };
 
 /// The entry the root agent chats with.
@@ -100,9 +102,13 @@ struct Sent {
 ///   stored row is as close as can be to any query, and every turn an agent routes joins
 ///   the task its first routed turn started. A peer that embeds digests apart
 ///   ([`Self::embed_digests_apart`]) answers every text but a scripted digest with
-///   [`QUERY_VECTOR`] instead: every routed turn then starts a task of its own, and recall
-///   finds the earlier turns as other tasks' turns. Either way, whether a row is recalled
-///   depends only on whether a vector was stored and may be compared, never on ranking.
+///   [`QUERY_VECTOR`] instead: no routed turn then matches a task, so each starts a task of
+///   its own unless it follows up the agent's latest turn, and recall finds the earlier turns
+///   as other tasks' turns. Either way, whether a row is recalled depends only on whether a
+///   vector was stored and may be compared, never on ranking.
+/// - Task routing's follow-up judgement of a message no task matched is answered `new`, or
+///   `follow-up` for a message scripted as one ([`Peer::judging`]), and recorded apart from
+///   the other chat requests ([`Peer::judgements`]).
 /// - The turn of a prompt scripted to read a file calls `read` on it in its first round and
 ///   answers with the scripted conclusion once the result is back.
 struct Peer {
@@ -122,6 +128,11 @@ struct Peer {
     apart: AtomicBool,
     /// Whether every embedding request is refused ([`Self::refuse_embeddings`]).
     refuse_embeddings: AtomicBool,
+    /// The messages task routing's follow-up judgement is answered `follow-up` for; it is
+    /// answered `new` for every other.
+    follow_ups: Vec<&'static str>,
+    /// The follow-up judgements asked, apart from [`Self::chats`].
+    judgements: Mutex<Vec<Sent>>,
     chats: Mutex<Vec<Sent>>,
     embeddings: Mutex<Vec<Sent>>,
 }
@@ -167,9 +178,23 @@ impl Peer {
             refuse_once: Mutex::new(Vec::new()),
             apart: AtomicBool::new(false),
             refuse_embeddings: AtomicBool::new(false),
+            follow_ups: Vec::new(),
+            judgements: Mutex::new(Vec::new()),
             chats: Mutex::new(Vec::new()),
             embeddings: Mutex::new(Vec::new()),
         })
+    }
+
+    /// A peer whose follow-up judgement calls each of `follow_ups` a follow-up.
+    fn judging(turns: &[(&'static str, &'static str)], follow_ups: &[&'static str]) -> Arc<Self> {
+        let mut peer = Self::scripted(turns, &[], &[]);
+        Arc::get_mut(&mut peer).expect("not shared yet").follow_ups = follow_ups.to_vec();
+        peer
+    }
+
+    /// The follow-up judgements asked so far.
+    fn judgements(&self) -> Vec<Sent> {
+        self.judgements.lock().unwrap().clone()
     }
 
     /// A peer whose `loops` prompts read several files one after the other, and whose
@@ -188,6 +213,8 @@ impl Peer {
             refuse_once: Mutex::new(refuse_once.to_vec()),
             apart: AtomicBool::new(false),
             refuse_embeddings: AtomicBool::new(false),
+            follow_ups: Vec::new(),
+            judgements: Mutex::new(Vec::new()),
             chats: Mutex::new(Vec::new()),
             embeddings: Mutex::new(Vec::new()),
         })
@@ -316,6 +343,20 @@ impl HttpExecutor for Peer {
                 self.embeddings.lock().unwrap().push(sent);
                 json_response(200, json!({ "data": [{ "embedding": vector }] }))
             }
+            "v1/chat/completions" if is_follow_up_judgement(&sent.body) => {
+                let asked = last_user(&sent.body);
+                let message = asked
+                    .split_once("New message: ")
+                    .and_then(|(_, rest)| rest.split_once("\n\n"))
+                    .map_or("", |(message, _)| message);
+                let verdict = if self.follow_ups.contains(&message) {
+                    "follow-up"
+                } else {
+                    "new"
+                };
+                self.judgements.lock().unwrap().push(sent);
+                json_response(200, text_completion(verdict))
+            }
             "v1/chat/completions" => {
                 if let Some(response) = self.read_loop_step(&sent) {
                     self.chats.lock().unwrap().push(sent);
@@ -385,6 +426,12 @@ fn messages_of(body: &Value) -> Vec<Value> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+/// Whether a chat body is task routing's follow-up judgement (MODULE-010 §1.4.2): it asks
+/// for one word, `follow-up` or `new`.
+fn is_follow_up_judgement(body: &Value) -> bool {
+    last_user(body).contains("Reply with one word: follow-up or new.")
 }
 
 /// The content of the last user message of a chat body.
@@ -1296,6 +1343,7 @@ async fn a_deleted_agent_hands_its_knowledge_over_to_its_parent() {
     .await;
     give_child_the_default_driver(&home, HELPER);
     let memory_root = home.home().join(".agent/memory");
+    let paths = host_paths(home.home());
 
     let ids = Arc::new(Mutex::new(None));
     let noted = ids.clone();
@@ -1303,6 +1351,8 @@ async fn a_deleted_agent_hands_its_knowledge_over_to_its_parent() {
     serve(&home, peer, |client| async move {
         client.child_turn(HELPER_MAILBOX, HELPER_FIRST_PROMPT).await;
         client.context_with_turns(Agent::Child(HELPER), 1).await;
+        // ⑦ names the child's workspace `.` too (MODULE-010 §1.4.3).
+        assert_names_no_host_path(&peer.turn_prompt(HELPER_FIRST_PROMPT), &paths);
         let root_id = client.listed_id(Agent::Root).await.expect("the root");
         let helper_id = client
             .listed_id(Agent::Child(HELPER))
@@ -1317,11 +1367,34 @@ async fn a_deleted_agent_hands_its_knowledge_over_to_its_parent() {
             held.contains(HELPER_FACT),
             "the helper's fact is held under its id: {held}"
         );
+        // The helper's turn end gives the fact's memory row its vector (the catch-up): wait
+        // for it, so that the delete below hands over a row that has one.
+        let index = RusqliteSqliteIndex::open(knowledge_dir.join("index.sqlite"))
+            .expect("the home's index");
+        let deadline = Instant::now() + WAIT;
+        while !index
+            .list_memory_for_agent(&helper_id)
+            .iter()
+            .any(|row| row.content.contains(HELPER_FACT) && row.embedding.is_some())
+        {
+            assert!(Instant::now() < deadline, "the helper's fact got no vector");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(index);
 
         client.delete_child(HELPER).await;
         assert_eq!(client.listed_id(Agent::Child(HELPER)).await, None);
-        // The root's next turn ends: its memory rows mirror what it took over.
+        // The root's next turn recalls what it took over, as its own (⑮): the memory row
+        // came over with the fact, its vector with it.
         client.turn(ROOT_MAILBOX, ROOT_PROMPT).await;
+        let prompt = peer.turn_prompt(ROOT_PROMPT);
+        assert!(
+            recalled_context(&prompt)
+                .iter()
+                .any(|line| line.contains(HELPER_FACT)),
+            "the root recalls the helper's fact: {prompt}"
+        );
+        // Its turn ends: its memory rows mirror what it took over.
         client.context_with_turns(Agent::Root, 1).await;
         *noted.lock().unwrap() = Some((root_id, helper_id));
     })
@@ -1383,6 +1456,104 @@ async fn a_deleted_agent_hands_its_knowledge_over_to_its_parent() {
         "the root's memory rows mirror the fact it took over: {rows:?}"
     );
     assert!(index.list_memory_for_agent(&helper_id).is_empty());
+}
+
+const SHED_PROMPT: &str = "the shed key hangs by the back door";
+const SHED_DIGEST: &str = "The user said where the shed key hangs.";
+const SHED_SECOND_PROMPT: &str = "where is the shed key?";
+const SHED_SECOND_DIGEST: &str = "The user asked where the shed key is.";
+const SHED_FILE: &str = "notes/shed.md";
+const SHED_NOTE: &str = "The shed key hangs on the hook by the back door.";
+
+/// ⑮ (MODULE-010): a file of the agent's workspace is indexed once a turn ends, and a later
+/// turn recalls it, with its path, under `# Recalled Context`; what the file holds is
+/// embedded on the agent's own entry, with that entry's model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_of_the_workspace_is_recalled_by_a_later_turn() {
+    let home = memory_home(
+        &[],
+        &[(
+            MAIN,
+            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+        )],
+        &["provider: main"],
+    );
+    let note = home.home().join(SHED_FILE);
+    std::fs::create_dir_all(note.parent().expect("a directory")).expect("notes");
+    std::fs::write(&note, SHED_NOTE).expect("the note");
+    let peer = &Peer::new(&[
+        (SHED_PROMPT, SHED_DIGEST),
+        (SHED_SECOND_PROMPT, SHED_SECOND_DIGEST),
+    ]);
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, SHED_PROMPT).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        let first = peer.turn_prompt(SHED_PROMPT);
+        assert!(
+            recalled_context(&first).is_empty(),
+            "nothing is indexed before a turn has ended: {first}"
+        );
+
+        client.turn(ROOT_MAILBOX, SHED_SECOND_PROMPT).await;
+        client.context_with_turns(Agent::Root, 2).await;
+        let second = peer.turn_prompt(SHED_SECOND_PROMPT);
+        assert!(
+            recalled_context(&second)
+                .iter()
+                .any(|line| line.contains(SHED_FILE) && line.contains(SHED_NOTE)),
+            "the second turn recalls the file: {second}"
+        );
+        assert_embedded_only_on(peer, &[SHED_NOTE], MAIN_HOST, "main-embed");
+    })
+    .await;
+}
+
+/// The forms a host path of `root` can take in a prompt: as it was given, and resolved.
+fn host_paths(root: &Path) -> Vec<String> {
+    let mut paths = vec![root.display().to_string()];
+    if let Ok(resolved) = root.canonicalize() {
+        paths.push(resolved.display().to_string());
+    }
+    paths
+}
+
+/// Assert `prompt` names the workspace `.` and holds none of `paths`.
+fn assert_names_no_host_path(prompt: &str, paths: &[String]) {
+    assert!(
+        prompt.contains(
+            "- workspace: `.` (file paths the tools take are relative to it, such as \
+             `notes/plan.md`; an absolute path is refused)\n"
+        ),
+        "the workspace is `.`: {prompt}"
+    );
+    for path in paths {
+        assert!(
+            !prompt.contains(path.as_str()),
+            "no host path {path:?}: {prompt}"
+        );
+    }
+}
+
+/// ⑦ names the root's workspace `.` (MODULE-010 §1.4.3): the fs tools take paths relative to
+/// it, so the prompt shows no host path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_prompt_names_the_workspace_relative_to_itself() {
+    let home = memory_home(
+        &[],
+        &[(
+            MAIN,
+            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+        )],
+        &["provider: main"],
+    );
+    let paths = host_paths(home.home());
+    let peer = &Peer::new(&[(SHED_PROMPT, SHED_DIGEST)]);
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, SHED_PROMPT).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        assert_names_no_host_path(&peer.turn_prompt(SHED_PROMPT), &paths);
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1730,8 +1901,9 @@ fn root_task_names(home: &FixtureHome) -> Vec<String> {
 /// it, and the turn is logged under `.agent/tasks/active/<id>/`. A second turn as close to
 /// that task's brief as can be joins it (`task.routed`): it carries the first turn whole in
 /// its recent window and recalls nothing. From then on the peer embeds digests apart: a
-/// third turn, far from every task, starts a task of its own and recalls the first task's
-/// two turns under `# Related Turns` and its brief under `# Related Task Briefs`. A fourth
+/// third turn, far from every task, is judged a new topic, starts a task of its own and
+/// recalls the first task's two turns under `# Related Turns` and its brief under
+/// `# Related Task Briefs`. A fourth
 /// turn, while the embedder refuses, cannot be routed: it runs in the agent's current task,
 /// the task of its latest turn (the third's), as the index rows the post-processor wrote
 /// name it, with no task event.
@@ -1862,6 +2034,18 @@ async fn a_turn_runs_in_the_task_routing_settles() {
             Some(&json!(other)),
             "{context}"
         );
+        // No task matched it, and the light model judged it a new topic.
+        assert_eq!(
+            context.pointer("/latest/routing/method"),
+            Some(&json!("llm")),
+            "{context}"
+        );
+        let judged = peer.judgements();
+        assert_eq!(judged.len(), 1, "{judged:#?}");
+        assert!(
+            contents(&judged[0].body).contains(&format!("New message: {ROUTE_THIRD_PROMPT}\n")),
+            "{judged:#?}"
+        );
         let third = peer.turn_prompt(ROUTE_THIRD_PROMPT);
         let recalled = recalled_turns(&third);
         assert_eq!(recalled.len(), 2, "the first task's two turns: {third}");
@@ -1923,6 +2107,175 @@ async fn a_turn_runs_in_the_task_routing_settles() {
     let mut both = vec![task, other];
     both.sort();
     assert_eq!(root_task_names(&home), both);
+}
+
+const FOLLOW_WHY_PROMPT: &str = "why nine?";
+const FOLLOW_WHY_DIGEST: &str = "The user asked why the vents open at nine.";
+const FOLLOW_ROOF_PROMPT: &str = "check that the van has a roof rack for the crates";
+const FOLLOW_ROOF_DIGEST: &str = "The user asked whether the van has a roof rack.";
+
+/// PRD §11.3.1 step 3 on the production composition. Once the peer embeds digests apart, no
+/// message matches a task's brief. A short follow-up then stays in the task of the agent's
+/// latest turn, with no model call (`routing_method` `follow-up`, `task.routed` with a
+/// confidence of 0), and its prompt carries the turn it follows. A longer message goes to the
+/// light model, on the agent's own entry, with that turn: judged a new topic, it starts a task
+/// of its own (`llm`); judged a follow-up, it stays in the task of the latest turn (`llm`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_up_no_task_matches_stays_in_the_task_of_the_previous_turn() {
+    let home = memory_home(
+        &[],
+        &[(
+            MAIN,
+            entry(
+                MAIN,
+                MAIN_HOST,
+                &[
+                    "embedding-model: main-embed",
+                    "model-context-windows: { main-chat: 1048576 }",
+                ],
+            ),
+        )],
+        &["provider: main"],
+    );
+    let peer = &Peer::judging(
+        &[
+            (ROUTE_FIRST_PROMPT, ROUTE_FIRST_DIGEST),
+            (FOLLOW_WHY_PROMPT, FOLLOW_WHY_DIGEST),
+            (ROUTE_THIRD_PROMPT, ROUTE_THIRD_DIGEST),
+            (FOLLOW_ROOF_PROMPT, FOLLOW_ROOF_DIGEST),
+        ],
+        &[FOLLOW_ROOF_PROMPT],
+    );
+    let at = &home;
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, ROUTE_FIRST_PROMPT).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        let created = wait_home_events(at, "task.created", 1).await;
+        let first = created[0]["payload"]["task_id"]
+            .as_str()
+            .expect("a task id")
+            .to_string();
+
+        // A short follow-up matches no brief, and stays in the task of the latest turn.
+        peer.embed_digests_apart();
+        client.turn(ROOT_MAILBOX, FOLLOW_WHY_PROMPT).await;
+        let context = client.context_with_turns(Agent::Root, 2).await;
+        assert_eq!(
+            context.pointer("/latest/task_id"),
+            Some(&json!(first)),
+            "{context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/routing/method"),
+            Some(&json!("follow-up")),
+            "{context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/routing/is_new_task"),
+            Some(&json!(false)),
+            "{context}"
+        );
+        let routed = wait_home_events(at, "task.routed", 1).await;
+        assert_eq!(routed[0]["payload"]["task_id"], json!(first), "{routed:#?}");
+        assert_eq!(
+            routed[0]["payload"]["confidence"].as_f64(),
+            Some(0.0),
+            "{routed:#?}"
+        );
+        assert!(peer.judgements().is_empty(), "no model call");
+        let why = peer.turn_prompt(FOLLOW_WHY_PROMPT);
+        let (_, recent) = why
+            .split_once("# Recent Turns")
+            .unwrap_or_else(|| panic!("the recent window: {why}"));
+        assert!(
+            recent.contains(ROUTE_FIRST_PROMPT),
+            "the turn it follows: {why}"
+        );
+
+        // A longer message the light model judges a new topic starts a task of its own.
+        client.turn(ROOT_MAILBOX, ROUTE_THIRD_PROMPT).await;
+        let context = client.context_with_turns(Agent::Root, 3).await;
+        let created = wait_home_events(at, "task.created", 2).await;
+        let van = created[1]["payload"]["task_id"]
+            .as_str()
+            .expect("a task id")
+            .to_string();
+        assert!(is_minted_task_id(&van) && van != first, "{created:#?}");
+        assert_eq!(
+            context.pointer("/latest/task_id"),
+            Some(&json!(van)),
+            "{context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/routing/method"),
+            Some(&json!("llm")),
+            "{context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/routing/is_new_task"),
+            Some(&json!(true)),
+            "{context}"
+        );
+        // It was judged, on the agent's own entry, by the latest turn: the short follow-up.
+        let judged = peer.judgements();
+        assert_eq!(judged.len(), 1, "{judged:#?}");
+        assert_eq!(judged[0].host, MAIN_HOST);
+        // The judgement leaves room for the reasoning a model spends before its one word:
+        // measured on the managed model, up to 56 tokens with the word.
+        let budget = judged[0].body["max_tokens"].as_u64().unwrap_or(0);
+        assert!(budget >= 2 * 56, "max_tokens {budget}");
+        let asked = contents(&judged[0].body);
+        let request = asked
+            .lines()
+            .find(|line| line.starts_with("Request: "))
+            .unwrap_or_else(|| panic!("the latest turn's request: {asked}"));
+        assert!(request.contains(FOLLOW_WHY_PROMPT), "{asked}");
+        assert!(
+            asked.contains(&format!("New message: {ROUTE_THIRD_PROMPT}\n")),
+            "{asked}"
+        );
+
+        // A longer message the light model judges a follow-up stays in the latest turn's task.
+        client.turn(ROOT_MAILBOX, FOLLOW_ROOF_PROMPT).await;
+        let context = client.context_with_turns(Agent::Root, 4).await;
+        assert_eq!(
+            context.pointer("/latest/task_id"),
+            Some(&json!(van)),
+            "{context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/routing/method"),
+            Some(&json!("llm")),
+            "{context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/routing/is_new_task"),
+            Some(&json!(false)),
+            "{context}"
+        );
+        let routed = wait_home_events(at, "task.routed", 2).await;
+        assert_eq!(routed[1]["payload"]["task_id"], json!(van), "{routed:#?}");
+        let judged = peer.judgements();
+        assert_eq!(judged.len(), 2, "{judged:#?}");
+        let asked = contents(&judged[1].body);
+        let request = asked
+            .lines()
+            .find(|line| line.starts_with("Request: "))
+            .unwrap_or_else(|| panic!("the latest turn's request: {asked}"));
+        assert!(request.contains(ROUTE_THIRD_PROMPT), "{asked}");
+        let roof = peer.turn_prompt(FOLLOW_ROOF_PROMPT);
+        let (_, recent) = roof
+            .split_once("# Recent Turns")
+            .unwrap_or_else(|| panic!("the recent window: {roof}"));
+        assert!(
+            recent.contains(ROUTE_THIRD_PROMPT),
+            "the turn it follows: {roof}"
+        );
+        assert_eq!(home_events(at, "task.created").len(), 2, "no third task");
+    })
+    .await;
+
+    assert_eq!(root_task_names(&home).len(), 2);
 }
 
 // ---------------------------------------------------------------------------

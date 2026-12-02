@@ -114,6 +114,15 @@ pub fn is_extraction(body: &Value) -> bool {
     contents(body).contains("memory-extraction assistant")
 }
 
+/// A light-model call of task routing (MODULE-010 §1.4.2): the follow-up judgement, which asks
+/// for one word, `follow-up` or `new`, or the tie-break, which asks for a task id. Each quotes
+/// the message it routes.
+pub fn is_routing_judgement(body: &Value) -> bool {
+    let text = contents(body);
+    text.contains("Reply with one word: follow-up or new.")
+        || text.contains("Reply with only the chosen task id.")
+}
+
 /// The turns an assembled prompt recalls from the agent's other tasks: the items of its
 /// `# Related Turns` section (MODULE-010 §1.4.3 ⑯) — a `- {task}#turn-{n} ({score}) —
 /// {digest}` line for each turn recalled as its digest, then a `## Turn {n} of {task} ·
@@ -129,6 +138,19 @@ pub fn recalled_turns(prompt: &str) -> Vec<&str> {
     section
         .lines()
         .filter(|line| line.starts_with("- ") || line.starts_with("## Turn "))
+        .collect()
+}
+
+/// The lines of `prompt`'s `# Recalled Context` section (⑮): the files and the knowledge
+/// entries recall found, one `- ` line each.
+pub fn recalled_context(prompt: &str) -> Vec<&str> {
+    let Some((_, section)) = prompt.split_once("# Recalled Context\n") else {
+        return Vec::new();
+    };
+    let section = section.split("\n# ").next().unwrap_or_default();
+    section
+        .lines()
+        .filter(|line| line.starts_with("- "))
         .collect()
 }
 

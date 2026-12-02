@@ -132,7 +132,9 @@ pub struct AssemblyContext {
 #[serde(deny_unknown_fields)]
 pub struct AssemblyResult {
     pub messages: Vec<LlmMessage>,
-    /// "search" | "llm" | "current" (the agent's current task: routing could not settle one).
+    /// "search" | "llm" | "follow-up" (a message no task matched stayed in the agent's current
+    /// task, with no model call: it is short, or opens with a follow-up phrase) | "current" (the
+    /// agent's current task: routing could not settle one).
     pub routing_method: String,
     pub routing_confidence: f32,
     pub is_new_task: bool,

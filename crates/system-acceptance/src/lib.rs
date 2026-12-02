@@ -3940,7 +3940,10 @@ async fn boot_loopback_for_sut(
                 ),
                 None => advance_client_api::LlmDeltaHub::new(Some(det), Some(hold), clock, None),
             }
-            .with_completed_match_sweep(sweep),
+            .with_completed_match_sweep(sweep)
+            .with_end_can_grow(Arc::new(|buf: &[u8], max_canonical: usize| {
+                cap_http::canonical_facade::decoded_end_can_grow(buf, max_canonical)
+            })),
         );
         let lp = llm_loopback::LoopbackLlm::start_with_tee(
             responses, budget, repetition, bus, agent_id, hub,

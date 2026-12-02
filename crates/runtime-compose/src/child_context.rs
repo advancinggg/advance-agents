@@ -155,7 +155,9 @@ pub fn attach_child_context(
         runtime_version: deps.runtime_version.clone(),
         agent_kind: Some("child".to_string()),
         parent_agent: agent_tree.parent_of(cap_agent_id),
-        workspace: Some(workspace.display().to_string()),
+        // The root the fs tools resolve paths against, shown as `.`: they take paths
+        // relative to it and refuse absolute ones, so the prompt shows no host path.
+        workspace: Some(".".to_string()),
         capabilities: declared_caps.to_vec(),
         mode: Some("child-serve".to_string()),
         llm_provider: deps.llm_provider.clone(),

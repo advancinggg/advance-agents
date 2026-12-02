@@ -118,7 +118,16 @@ pub(crate) fn test_gateway_with(
     bus: Arc<MockEventBusEmit>,
     chain: Arc<MockHttpSecurityChain>,
 ) -> Arc<LlmGateway> {
-    let cfg_provider = Arc::new(MockRuntimeConfigProvider::new(fixture_runtime_config()));
+    test_gateway_with_config(bus, chain, fixture_runtime_config())
+}
+
+/// [`test_gateway_with`] on a caller-supplied runtime config.
+pub(crate) fn test_gateway_with_config(
+    bus: Arc<MockEventBusEmit>,
+    chain: Arc<MockHttpSecurityChain>,
+    config: advance_runtime::config::RuntimeConfig,
+) -> Arc<LlmGateway> {
+    let cfg_provider = Arc::new(MockRuntimeConfigProvider::new(config));
     let rep_guard = no_op_repetition_guard();
     let budget = Arc::new(MockRunBudget::default());
     let mut gw = LlmGateway::new(

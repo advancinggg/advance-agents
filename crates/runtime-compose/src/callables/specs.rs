@@ -19,8 +19,13 @@ const FS_NS: &str = "advance:runtime/agent-fs@0.1.0";
 const MEMORY_NS: &str = "advance:runtime/agent-memory@0.1.0";
 const GENUI_NS: &str = "advance:runtime/agent-genui@0.1.0";
 
-/// Register model-facing fs callables: write / read / list / delete / scan / mkdir.
-pub fn register_fs_callables(callables: &dyn CallableRegistry, hosts: &dyn HostRegistry) {
+/// Register model-facing fs callables: write / read / list / delete / scan / mkdir. `read`
+/// reads a page of a text file ([`super::fs_read`]); the others wrap their host fns.
+pub fn register_fs_callables(
+    callables: &dyn CallableRegistry,
+    hosts: &dyn HostRegistry,
+    read: super::fs_read::FsReadPaging,
+) {
     register_one(
         callables,
         hosts,
@@ -40,8 +45,20 @@ pub fn register_fs_callables(callables: &dyn CallableRegistry, hosts: &dyn HostR
         false,
         EncodeKind::FsWrite,
     );
+    // `read` stands where the fs host fns stand: beside a registered `fs.read`, under its
+    // function identity for the grant check.
+    if find_handler(hosts, "fs", "read").is_some() {
+        callables.register(CallableSpec {
+            capability: "fs".into(),
+            name: "read".into(),
+            description: super::fs_read::READ_DESCRIPTION.into(),
+            parameters: super::fs_read::read_parameters(),
+            idempotent: true,
+            original_function: format!("{FS_NS}::read"),
+            handler: Arc::new(super::fs_read::PagedRead::new(read)),
+        });
+    }
     for (name, desc, idempotent) in [
-        ("read", "Read the file at the given path.", true),
         (
             "list",
             "List entries in the directory at the given path.",
@@ -309,6 +326,12 @@ fn val_to_outcome(call_id: String, results: Vec<Val>) -> CallableOutcome {
             is_error: false,
         },
     }
+}
+
+/// What a failed fs call says to the model: the `fs-error` variant, as every fs callable
+/// returns it.
+pub(super) fn fs_error_content(err: &cap_fs::error::FsError) -> String {
+    val_to_string(&cap_fs::error::fs_error_to_val(err))
 }
 
 fn val_to_string(val: &Val) -> String {

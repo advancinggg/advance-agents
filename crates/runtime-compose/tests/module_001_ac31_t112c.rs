@@ -417,6 +417,7 @@ async fn module_001_ac31_t112c_l1_denied_call_refused_then_allowed_call_runs() {
     let probe_a = Arc::new(ComposeProbe::new());
     let ext_a = FixtureExtension::standard();
     let rec_a = ext_a.record();
+    let baseline = alive_tasks();
     let rt_a = compose(
         home.options(Arc::new(MemoryComposeLog::new()), Arc::clone(&probe_a)),
         vec![ext_a.arc()],
@@ -443,7 +444,10 @@ async fn module_001_ac31_t112c_l1_denied_call_refused_then_allowed_call_runs() {
         "fixture:probe/host@0.1.0::call"
     );
     assert_eq!(checked[0]["payload"]["agent_id"], root);
-    assert_gone_for_home(&probe_a, home.home(), None).await;
+    // Every task of the first composition ends before the second composes, so the second is
+    // weighed against the count read before the first: one still ending would be counted in a
+    // count read now, and the check would wait for it to stay.
+    assert_gone_for_home(&probe_a, home.home(), Some(baseline)).await;
 
     home.rewrite_agent_config(&[
         CapDecl::Granted("fs"),
@@ -454,7 +458,6 @@ async fn module_001_ac31_t112c_l1_denied_call_refused_then_allowed_call_runs() {
     let probe_b = Arc::new(ComposeProbe::new());
     let ext_b = FixtureExtension::standard();
     let rec_b = ext_b.record();
-    let baseline = alive_tasks();
     let rt_b = compose(
         home.options(Arc::new(MemoryComposeLog::new()), Arc::clone(&probe_b)),
         vec![ext_b.arc()],
@@ -905,6 +908,7 @@ async fn module_001_ac31_t112e_host_function_panic_mid_turn_is_contained_and_nex
     let probe = Arc::new(ComposeProbe::new());
     let ext = FixtureExtension::standard();
     let rec = ext.record();
+    let baseline = alive_tasks();
     let rt = compose(
         home.options(Arc::new(log.clone()), Arc::clone(&probe)),
         vec![ext.arc()],
@@ -935,10 +939,12 @@ async fn module_001_ac31_t112e_host_function_panic_mid_turn_is_contained_and_nex
     }
     assert_eq!(rec.host_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     rt.shutdown().await.expect("shutdown");
-    assert_gone_for_home(&probe, home.home(), None).await;
+    // Every task of the first composition ends before the second composes, so the second is
+    // weighed against the count read before the first: one still ending would be counted in a
+    // count read now, and the check would wait for it to stay.
+    assert_gone_for_home(&probe, home.home(), Some(baseline)).await;
 
     let probe = Arc::new(ComposeProbe::new());
-    let baseline = alive_tasks();
     let rt = compose(
         home.options(Arc::new(MemoryComposeLog::new()), Arc::clone(&probe)),
         vec![FixtureExtension::standard().arc()],
@@ -984,6 +990,7 @@ async fn module_001_ac31_t112e_trapping_host_function_panic_fails_the_turn_and_n
     let probe = Arc::new(ComposeProbe::new());
     let ext = FixtureExtension::standard();
     let rec = ext.record();
+    let baseline = alive_tasks();
     let rt = compose(
         home.options(Arc::new(log.clone()), Arc::clone(&probe)),
         vec![ext.arc()],
@@ -1042,13 +1049,15 @@ async fn module_001_ac31_t112e_trapping_host_function_panic_fails_the_turn_and_n
     for text in log.lines().into_iter().map(|line| line.text).chain(errors) {
         assert!(!text.contains("fixture host function panic"), "{text}");
     }
-    assert_gone_for_home(&probe, home.home(), None).await;
+    // Every task of the first composition ends before the second composes, so the second is
+    // weighed against the count read before the first: one still ending would be counted in a
+    // count read now, and the check would wait for it to stay.
+    assert_gone_for_home(&probe, home.home(), Some(baseline)).await;
 
     // A guest trap destroys the Store too. The next turn revives it and enters the guest.
     let probe = Arc::new(ComposeProbe::new());
     let ext = FixtureExtension::standard();
     let rec = ext.record();
-    let baseline = alive_tasks();
     let rt = compose(
         home.options(Arc::new(MemoryComposeLog::new()), Arc::clone(&probe)),
         vec![ext.arc()],

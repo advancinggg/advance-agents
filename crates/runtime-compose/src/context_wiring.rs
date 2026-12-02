@@ -109,6 +109,8 @@ use cap_skills::extract_skill_summary;
 // in `vlm_indexer`) for the recall corpus's workspace-content walk — no duplication.
 use crate::vlm_indexer::{confine, read_capped_bytes};
 
+mod recalled;
+
 // ─────────────────────────────────────────────────────────────────────────
 // Hermetic stub ports (the 7 data ports — empty/None/safe-default).
 // ─────────────────────────────────────────────────────────────────────────
@@ -425,13 +427,13 @@ const RECALL_MIN_SIMILARITY: f32 = 0.3;
 
 /// The context assembler's read side over the cap-memory SQLite index the
 /// live post-processor writes at every turn end (`cap_turn_index` /
-/// `cap_task_index`, BLOB embeddings). ONE struct implements the three
-/// embedding-backed ports:
+/// `cap_task_index` / `cap_memory_index` / `cap_content_index`, BLOB embeddings).
+/// ONE struct implements the three embedding-backed ports:
 ///
-/// - [`UnifiedSearchPort`] → `# Recalled Context`: cosine over the agent's
-///   turn digests (snippet = the digest) and task briefs (snippet = the
-///   brief), top-K above [`RECALL_MIN_SIMILARITY`]. The coordinator drops the
-///   current task's turns.
+/// - [`UnifiedSearchPort`] → recall: cosine over the agent's turn digests
+///   (snippet = the digest) and task briefs (snippet = the brief), top-K above
+///   [`RECALL_MIN_SIMILARITY`] — the coordinator drops the current task's turns —,
+///   and ⑮'s knowledge entries and files of the workspace (`recalled`).
 /// - [`TaskIndexPort`] → task routing: cosine over the task briefs (the
 ///   per-agent `_agent-*` default partitions are not routable tasks and are
 ///   skipped).
@@ -454,6 +456,9 @@ pub struct SqliteIndexRecall {
     /// The tasks' turn indexes, which hold what the retention formula weighs; `None` → the
     /// turns recall finds are unscored (they load as their digests).
     history: Option<Arc<CapMemoryHistoryReader>>,
+    /// The agent's workspace, whose files ⑮ recalls only as the index read them
+    /// ([`Self::with_workspace_root`]); `None` → no file is checked.
+    workspace_root: Option<std::path::PathBuf>,
 }
 
 /// The model a search binds stored vectors to.
@@ -489,6 +494,7 @@ impl SqliteIndexRecall {
             query_aliases: query_aliases.to_vec(),
             query_model: None,
             history: None,
+            workspace_root: None,
         }
     }
 
@@ -500,6 +506,15 @@ impl SqliteIndexRecall {
     /// its chat provider).
     pub fn with_query_model(mut self, source: QueryVectorModel) -> Self {
         self.query_model = Some(source);
+        self
+    }
+
+    /// Recall a file of the agent's workspace (`root`) only as the index read it: one whose
+    /// size or modification time is not what its row records — changed, replaced or gone
+    /// since the turn end that scanned it — is no hit until the next scan reads it again.
+    /// Production always sets this.
+    pub fn with_workspace_root(mut self, root: &std::path::Path) -> Self {
+        self.workspace_root = Some(root.to_path_buf());
         self
     }
 
@@ -631,15 +646,18 @@ fn parse_rfc3339(s: &str) -> Option<std::time::SystemTime> {
 impl SqliteIndexRecall {
     /// Recall over the index (PRD §11.3.1 `unified_search`): other tasks' turns — the
     /// [`RECALL_MAX_TURNS`] most similar to the query from [`RECALL_MIN_SIMILARITY`] up,
-    /// each scored by retention — and the briefs of the [`RECALL_MAX_TASKS`] most similar
-    /// tasks from the same similarity up. `exclude` (the task the turn runs in) is left out
-    /// before the lists are cut. A default partition's turns (the turns no task was settled
-    /// for: every turn from before turns ran in tasks, a control, system or auto message's,
-    /// and one routing could not settle while the agent had no task) are recalled as any
-    /// other task's; a default partition is no related task.
+    /// each scored by retention —, the briefs of the [`RECALL_MAX_TASKS`] most similar
+    /// tasks from the same similarity up, and ⑮'s knowledge entries and files of the
+    /// workspace (`recalled`), which count the read as an access. `exclude` (the task the
+    /// turn runs in) is left out of the turns and the tasks before the lists are cut. A
+    /// default partition's turns (the turns no task was settled for: every turn from before
+    /// turns ran in tasks, a control, system or auto message's, and one routing could not
+    /// settle while the agent had no task) are recalled as any other task's; a default
+    /// partition is no related task.
     fn search_excluding(
         &self,
         agent_id: &str,
+        query: &str,
         query_embedding: &[f32],
         exclude: Option<&str>,
     ) -> UnifiedSearchResult {
@@ -684,11 +702,17 @@ impl SqliteIndexRecall {
         tasks.retain(|t| t.similarity >= RECALL_MIN_SIMILARITY);
         tasks.truncate(RECALL_MAX_TASKS);
 
+        // ⑮ (PRD §11.3.2): the knowledge entries and the files, which no task holds.
+        let now = chrono::Utc::now();
+        let memories = self.memory_hits(query_embedding, &query_model, now);
+        let contents = self.content_hits(query, query_embedding, &query_model, now);
+        self.touch(&memories, &contents, now);
+
         UnifiedSearchResult {
             tasks,
             turns,
-            contents: Vec::new(),
-            memories: Vec::new(),
+            contents,
+            memories,
         }
     }
 }
@@ -698,10 +722,10 @@ impl UnifiedSearchPort for SqliteIndexRecall {
     async fn search(
         &self,
         agent_id: &str,
-        _query: &str,
+        query: &str,
         query_embedding: &[f32],
     ) -> Result<UnifiedSearchResult, PortError> {
-        Ok(self.search_excluding(agent_id, query_embedding, None))
+        Ok(self.search_excluding(agent_id, query, query_embedding, None))
     }
 
     /// Other tasks' turns and briefs: the task the turn runs in is left out before the
@@ -710,7 +734,7 @@ impl UnifiedSearchPort for SqliteIndexRecall {
     async fn search_other_tasks(
         &self,
         agent_id: &str,
-        _query: &str,
+        query: &str,
         query_embedding: &[f32],
         current_task_id: Option<&str>,
     ) -> Result<UnifiedSearchResult, PortError> {
@@ -718,7 +742,7 @@ impl UnifiedSearchPort for SqliteIndexRecall {
             Some(task) => Some(task.to_string()),
             None => cap_memory::default_task_partition(&self.write_agent_id),
         };
-        Ok(self.search_excluding(agent_id, query_embedding, current.as_deref()))
+        Ok(self.search_excluding(agent_id, query, query_embedding, current.as_deref()))
     }
 
     /// PRD §11.3.5 "同 Task 较早历史": the task's latest [`MAX_INDEX_SCAN_ROWS`] turn rows
@@ -868,10 +892,11 @@ impl TaskIndexPort for SqliteIndexRecall {
         Ok(hits)
     }
 
-    /// The agent's task with the latest `last_turn_at`. Every turn end writes its task's
-    /// row (MODULE-011 Step 8), so that is the task its latest turn ran in. A default
-    /// partition, an `auto:` task and a row whose time does not parse are no current task;
-    /// a tie in time goes to the greater task id.
+    /// The task of the agent's latest turn that ran in a task: of its tasks, the one with the
+    /// latest `last_turn_at`, which every turn end writes (MODULE-011 Step 8). A default
+    /// partition and an `auto:` task are no task: a turn there (a system or control message,
+    /// an automatic run) leaves the current task as it was. A row whose time does not parse
+    /// is passed by; a tie in time goes to the greater task id.
     async fn current_task(&self, agent_id: &str) -> Result<Option<String>, PortError> {
         if !self.known(agent_id) {
             return Ok(None);
@@ -996,11 +1021,15 @@ impl LightLlmFallbackPort for StubLightLlm {
     }
 }
 
-/// Production residual tie-break: a short `chat()` that must return one of
-/// the candidate task ids. Chat errors / unparseable replies fall back to
-/// the first candidate so routing never aborts the turn.
+/// Production light model for task routing (PRD §11.3.1), a short `chat()` each:
+/// - the residual tie-break, which must return one of the candidate task ids. Chat errors /
+///   unparseable replies fall back to the first candidate so routing never aborts the turn;
+/// - the follow-up judgement of a message no task matched, which answers `follow-up` or `new`.
+///   A chat error, an answer that names neither, or no answer within
+///   [`FOLLOW_UP_JUDGEMENT_SECS`] is an `Err`: routing starts a new task.
 ///
-/// The request carries the agent's query, so it is made as that agent
+/// Each answer may come after the model's reasoning, which shares its token budget
+/// ([`ROUTING_MAX_TOKENS`]). The request carries the agent's query, so it is made as that agent
 /// ([`cap_llm::AgentGateway`]): on the entry its own turns chat with.
 pub struct GatewayLightLlm {
     gateway: cap_llm::AgentGateway,
@@ -1012,6 +1041,69 @@ impl GatewayLightLlm {
         Self {
             gateway: gateway.for_agent(agent_id),
         }
+    }
+}
+
+/// The tokens a routing call may spend: a reasoning model reasons before it answers, and the
+/// reasoning counts. Measured on the managed DeepSeek model, the follow-up judgement spends 32
+/// to 56 tokens, reasoning included; a budget of 32 cut off most of its answers.
+pub(crate) const ROUTING_MAX_TOKENS: u32 = 256;
+
+/// How long the follow-up judgement may take before routing starts a new task without it: the
+/// turn waits for it.
+pub(crate) const FOLLOW_UP_JUDGEMENT_SECS: u64 = 10;
+
+/// The follow-up judgement's request: the previous exchange, the new message, and the question.
+pub(crate) fn follow_up_prompt(query: &str, previous: &str) -> String {
+    format!(
+        "Below are the previous exchange of a conversation and a new message.\n\n\
+         {previous}\n\n\
+         New message: {query}\n\n\
+         Does the new message follow up the previous exchange (it asks about it, goes on with it, \
+         or refers back to it), or does it start a new topic? Reply with one word: follow-up or \
+         new."
+    )
+}
+
+/// The follow-up judgement's answer: `follow-up` (`true`) or `new` (`false`), the one of the two
+/// it holds as a word (`follow-up`, `followup` or `follow up`; `new`), case and punctuation
+/// aside. `None`: it holds both (an answer that repeats the choice: "Follow-up or new: new"),
+/// neither, or a word of negation wherever it stands — an answer that may say the opposite of
+/// the word it holds ("Not a follow-up.", "New? No — it follows up.") is no answer. The words of
+/// negation are English, as the prompt is: a word that ends in "n't" (either apostrophe), and
+/// those of `NEGATIONS`; a negation in other words is not seen. A `None` starts a new task, as a
+/// `new` does.
+pub(crate) fn read_follow_up_verdict(text: &str) -> Option<bool> {
+    const NEGATIONS: &[&str] = &[
+        "not", "no", "nope", "never", "neither", "nor", "none", "nothing", "nobody", "nowhere",
+        "cannot", "without", "hardly", "scarcely",
+        // The contractions of "not" written without their apostrophe ("n't" ends the others).
+        "isnt", "arent", "wasnt", "werent", "dont", "doesnt", "didnt", "cant", "wont", "wouldnt",
+        "shouldnt", "couldnt", "hasnt", "havent", "hadnt", "mustnt", "neednt", "mightnt", "shant",
+        "aint",
+    ];
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '\''))
+        .map(|word| word.trim_matches(|c: char| c == '-' || c == '\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let follow_up_at = |i: usize| {
+        matches!(words[i], "follow-up" | "followup")
+            || (words[i] == "follow" && words.get(i + 1) == Some(&"up"))
+    };
+    if words
+        .iter()
+        .any(|word| word.ends_with("n't") || NEGATIONS.contains(word))
+    {
+        return None;
+    }
+    let follows_up = (0..words.len()).any(follow_up_at);
+    let new = words.contains(&"new");
+    match (follows_up, new) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
     }
 }
 
@@ -1045,7 +1137,7 @@ impl LightLlmFallbackPort for GatewayLightLlm {
              Reply with only the chosen task id."
         );
         let params = cap_llm::ChatParams {
-            max_tokens: Some(32),
+            max_tokens: Some(ROUTING_MAX_TOKENS),
             temperature: Some(0.0),
             ..Default::default()
         };
@@ -1064,6 +1156,35 @@ impl LightLlmFallbackPort for GatewayLightLlm {
         {
             Ok(resp) => Ok(pick_routing_candidate(&resp.text, candidates)),
             Err(_) => Ok(candidates[0].clone()),
+        }
+    }
+
+    async fn is_follow_up(&self, query: &str, previous: &str) -> Result<bool, PortError> {
+        let params = cap_llm::ChatParams {
+            max_tokens: Some(ROUTING_MAX_TOKENS),
+            temperature: Some(0.0),
+            ..Default::default()
+        };
+        let call = self.gateway.chat(
+            vec![cap_llm::ChatMessage {
+                role: cap_llm::ChatRole::User,
+                content: follow_up_prompt(query, previous),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            }],
+            params,
+        );
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(FOLLOW_UP_JUDGEMENT_SECS),
+            call,
+        )
+        .await
+        {
+            Ok(Ok(resp)) => read_follow_up_verdict(&resp.text).ok_or_else(|| {
+                PortError("the follow-up judgement named neither follow-up nor new".into())
+            }),
+            Ok(Err(e)) => Err(PortError(format!("follow-up judgement failed: {e}"))),
+            Err(_) => Err(PortError("follow-up judgement timed out".into())),
         }
     }
 }
@@ -2736,6 +2857,11 @@ pub fn build_context_assembler_for_agent_production(
                             Some(history) => recall.with_task_history(history.clone()),
                             None => recall,
                         };
+                        // The files it finds are checked against the workspace.
+                        let recall = match workspace_root {
+                            Some(root) => recall.with_workspace_root(root),
+                            None => recall,
+                        };
                         // Stored vectors are compared only with a query of the
                         // SAME model (the agent's model follows its chat provider
                         // and can change under a long-lived index): the model of
@@ -4074,6 +4200,55 @@ mod tests {
     }
 
     #[test]
+    fn the_follow_up_verdict_is_the_one_word_an_answer_holds() {
+        for (answer, verdict) in [
+            ("follow-up", Some(true)),
+            ("Follow-up.", Some(true)),
+            ("  **follow-up**", Some(true)),
+            ("follow up", Some(true)),
+            ("Followup", Some(true)),
+            ("new", Some(false)),
+            ("New topic", Some(false)),
+            ("It is a follow-up", Some(true)),
+            ("This starts a new topic", Some(false)),
+            ("Following the exchange, this is new.", Some(false)),
+            ("It is a follow-up, not new", None),
+            // An answer that repeats the choice, or turns a word around, is no answer.
+            ("Follow-up or new: new", None),
+            ("New? No \u{2014} it follows up.", None),
+            ("follow-up, since it goes on with the plan", Some(true)),
+            // A negation may turn the word it holds around: no answer.
+            ("Not a follow-up.", None),
+            ("It isn\u{2019}t new", None),
+            ("I don't think it's a follow-up.", None),
+            ("It can\u{2019}t be new", None),
+            ("This cannot be new", None),
+            ("No, it is new.", None),
+            ("I wouldn't call it a follow-up.", None),
+            ("It hasn\u{2019}t been a follow-up", None),
+            ("It shouldnt count as a follow-up", None),
+            ("None of it is a follow-up.", None),
+            ("Nothing to follow up", None),
+            ("A separate question, without any follow-up", None),
+            ("Hardly a follow-up", None),
+            // A word that only ends in "nt" is no negation.
+            ("The current plan's follow-up", Some(true)),
+            ("Newly asked: unsure", None),
+            ("", None),
+            ("unsure", None),
+        ] {
+            assert_eq!(read_follow_up_verdict(answer), verdict, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_follow_up_prompt_holds_the_exchange_and_the_message() {
+        let prompt = follow_up_prompt("and the cost?", "Request: plan it\nAnswer: done");
+        assert!(prompt.contains("Request: plan it\nAnswer: done\n\nNew message: and the cost?"));
+        assert!(prompt.ends_with("Reply with one word: follow-up or new."));
+    }
+
+    #[test]
     fn pick_routing_candidate_prefers_exact_then_contained() {
         let cands = vec!["task-a".into(), "task-b".into()];
         assert_eq!(pick_routing_candidate("task-b", &cands), "task-b");
@@ -4252,9 +4427,9 @@ task_syntheses:
         );
     }
 
-    /// The current task is the agent's task with the latest `last_turn_at`: not a default
-    /// partition, not an `auto:` task, not another agent's. An agent with no task has none,
-    /// and so has one the port does not serve.
+    /// The current task is the agent's task with the latest `last_turn_at`: a later turn in
+    /// a default partition or an `auto:` task leaves it as it was, and another agent's task
+    /// is not its. An agent with no task has none, and so has one the port does not serve.
     #[tokio::test]
     async fn sqlite_index_recall_names_the_task_of_the_agents_latest_turn() {
         let idx = Arc::new(InMemorySqliteIndex::default());

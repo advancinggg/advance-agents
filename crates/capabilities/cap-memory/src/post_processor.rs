@@ -13,6 +13,7 @@
 //! write (Step 7), SQLite index upserts (Step 8), and L6 hot-path evaluation
 //! (Step 9) are `waived_scope` for slice B and remain trace-only stubs.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -29,6 +30,10 @@ use uuid::Uuid;
 use std::time::Duration;
 
 use crate::clock::Clock;
+use crate::content_index::{
+    content_embedding_text, read_preview, scan_workspace, ContentIndexRow, ContentStamp, Preview,
+    ReadFailures, ScannedFile, CONTENT_READS_PER_SCAN,
+};
 use crate::cooldown::FailureCooldown;
 use crate::embedder::{Embedder, EmbedderError, StubEmbedder};
 use crate::embedding_upkeep::{
@@ -44,8 +49,8 @@ use crate::l6::lease::{LeaseDecision, LeaseStore};
 use crate::l6::trigger::{L6TriggerEvaluator, L6TriggerState};
 use crate::reconcile::{MemoryAction, Reconciler, SimilarityIndex};
 use crate::sqlite_index::{
-    InMemorySqliteIndex, IndexUnavailable, MemoryIndexRow, SqliteIndex, TaskIndexRow, TurnIndexRow,
-    RECENT_TURN_WINDOW,
+    is_recallable_status, InMemorySqliteIndex, IndexUnavailable, MemoryIndexRow, SqliteIndex,
+    TaskIndexRow, TurnIndexRow, RECENT_TURN_WINDOW,
 };
 use crate::store::MemoryStore;
 use crate::summary::{Summary, SummaryMeta};
@@ -169,6 +174,10 @@ pub struct Components {
     // change): rests after a failed request or a model change. Process memory;
     // clones of this bundle share it. See `embedding_upkeep`. ──
     pub embedding_upkeep: Arc<EmbeddingUpkeep>,
+    // ── The files of each agent's workspace whose last read failed: a scan reads them
+    // after the others, the one whose read failed longest ago first
+    // (`content_index::ReadFailures`). Process memory; clones of this bundle share it. ──
+    pub read_failures: Arc<ReadFailures>,
     // ── Slice G (m011-slice-g): L6 cursor store shared between Step-5a flush
     // (via `L6Runnable.cursor_store`) and WIT `rollback-memory` reset (via
     // `RollbackMemoryHandler.cursor_store`). See AC-18 cap-memory-half closure
@@ -240,6 +249,7 @@ impl std::fmt::Debug for Components {
             .field("sqlite_index", &"<SqliteIndex>")
             .field("embedder", &"<Embedder>")
             .field("embedding_upkeep", &"<EmbeddingUpkeep>")
+            .field("read_failures", &"<ReadFailures>")
             .field("cursor_store", &"<L6CursorStore>")
             .field("tasks_root", &self.tasks_root)
             .field("workspace_root", &self.workspace_root)
@@ -372,6 +382,7 @@ impl Components {
             sqlite_index: Arc::new(InMemorySqliteIndex::default()),
             embedder: Arc::new(StubEmbedder),
             embedding_upkeep: Arc::new(EmbeddingUpkeep::new()),
+            read_failures: Arc::default(),
             // Slice G (m011-slice-g): L6 cursor store seam default.
             // Signature UNCHANGED — body-only default-injection (slice-F
             // precedent). Future runtime-assembly slice MUST share this Arc
@@ -471,6 +482,7 @@ impl Components {
             sqlite_index: Arc::new(InMemorySqliteIndex::default()),
             embedder: Arc::new(StubEmbedder),
             embedding_upkeep: Arc::new(EmbeddingUpkeep::new()),
+            read_failures: Arc::default(),
             // Slice G (m011-slice-g): L6 cursor store seam default.
             // Signature UNCHANGED — body-only default-injection. Future
             // runtime-assembly slice MUST share this Arc with L6Runnable::new's
@@ -751,8 +763,9 @@ impl Components {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Give a few of `agent_id`'s rows — task briefs and turn digests — a vector
-    /// of the model its queries are made with now, and say how many got one.
+    /// Give a few of `agent_id`'s rows — task briefs, turn digests, knowledge entries and
+    /// the files of its workspace — a vector of the model its queries are made with now, and
+    /// say how many got one.
     ///
     /// A reader compares stored vectors with a query of the SAME model only. So a
     /// row whose vector is missing (its request failed, or nothing could embed
@@ -770,6 +783,12 @@ impl Components {
     /// - turn rows only among the [`RECENT_TURN_WINDOW`] most recent (what a
     ///   reader scans): the cost of a model change is bounded by the window and
     ///   the number of tasks, never by the length of the history;
+    /// - after the turn rows, the knowledge entries recall can find, the newest
+    ///   first, then the files with a preview, the most recently modified first
+    ///   (MODULE-010 ⑮). Their first vector comes from here as well: neither
+    ///   [`Self::sync_memory_index`] nor [`Self::sync_content_index`] makes a
+    ///   request, so a turn end that writes many of them costs no more requests
+    ///   than any other;
     /// - only the vector and its model are written
     ///   ([`SqliteIndex::set_task_brief_embedding`],
     ///   [`SqliteIndex::set_turn_embedding`]), and only while the row still holds
@@ -818,8 +837,18 @@ impl Components {
                 index
                     .list_turns_not_of_model(agent_id, &model, RECENT_TURN_WINDOW, limit)
                     .map(|turns| (tasks, turns))
+            })
+            .and_then(|(tasks, turns)| {
+                index
+                    .list_memory_not_of_model(agent_id, &model, limit)
+                    .map(|memories| (tasks, turns, memories))
+            })
+            .and_then(|(tasks, turns, memories)| {
+                index
+                    .list_content_not_of_model(agent_id, &model, limit)
+                    .map(|contents| (tasks, turns, memories, contents))
             });
-        let (tasks, turns) = match listed {
+        let (tasks, turns, memories, contents) = match listed {
             Ok(listed) => listed,
             Err(e) => {
                 // What is left is not known, which is not "nothing is left": the
@@ -841,6 +870,8 @@ impl Components {
                 let view = views.view(&row.task_id, row.turn);
                 StaleRow::Turn(row, view)
             }))
+            .chain(memories.into_iter().map(StaleRow::Memory))
+            .chain(contents.into_iter().map(StaleRow::Content))
         {
             match upkeep.standing(agent_id, &row.key(), &row.text()) {
                 Standing::Open => open.push(row),
@@ -853,12 +884,13 @@ impl Components {
             upkeep.settle(agent_id);
             return Ok(0);
         }
-        // Open rows: the briefs, then the digests, each the most recently written
-        // first. Then the rows put off, the one put off longest ago first.
+        // Open rows: the briefs, then the digests, then the knowledge entries, then the
+        // files, each the most recent first. Then the rows put off, the one put off longest
+        // ago first.
         open.sort_by(|a, b| {
-            a.is_turn()
-                .cmp(&b.is_turn())
-                .then_with(|| b.updated_at().cmp(a.updated_at()))
+            a.rank()
+                .cmp(&b.rank())
+                .then_with(|| b.recency().cmp(a.recency()))
         });
         put_off.sort_by_key(|(place, _)| *place);
         let rows = open
@@ -977,23 +1009,182 @@ impl Components {
         }
     }
 
-    /// Slice F (AC-24, REQ-159): mirror every entry's [`MemoryStatus`] into a
-    /// [`MemoryIndexRow.epistemic_status`] row via [`MemoryStatus::as_str`].
-    /// Iterates `self.store.list(agent_id)`. No embedding involvement
-    /// (memory_index rows are non-vector). Each row's `updated_at` is
-    /// computed independently inside the loop (per-row timestamp, matching
-    /// the convention of `sync_turn_index` / `sync_task_index` /
-    /// `bump_turn_reference`) so a future delta-since-X query against the
-    /// memory_index can distinguish individual row writes within a batch.
+    /// MODULE-011 AC-24 (REQ-159) and recall's ⑮ (MODULE-010): mirror the agent's knowledge
+    /// entries into its memory rows — each entry's [`MemoryStatus`] (via
+    /// [`MemoryStatus::as_str`]), its text and its creation time. A row is written when it is
+    /// new or one of these changed, at its own `updated_at` (per-row timestamp, matching the
+    /// convention of `sync_turn_index` / `sync_task_index` / `bump_turn_reference`); it keeps
+    /// its vector while its text is the same — a new text drops it — and its access counts
+    /// always. The vector comes with the catch-up ([`Self::heal_vectors`]), for an entry recall
+    /// can find ([`is_recallable_status`]) that has a text. The row of an entry the store no
+    /// longer holds (compacted away, or handed over to the agent's heir) goes. The rows are
+    /// listed before the entries: a row moved in meanwhile from a terminated agent whose
+    /// entries the agent took over (`SqliteIndex::move_memory_rows`) is never taken for the
+    /// row of an entry gone, and the write of a row the listing did not show keeps what the
+    /// row holds ([`crate::SqliteIndex::upsert_memory`]). When the rows cannot be listed, the sync
+    /// writes nothing: the next turn end syncs them.
     pub fn sync_memory_index(&self, agent_id: &str) {
+        let Ok(listed) = self.sqlite_index.try_list_memory_rows(agent_id) else {
+            return;
+        };
+        let mut rows: HashMap<String, MemoryIndexRow> = listed
+            .into_iter()
+            .map(|row| (row.memory_id.clone(), row))
+            .collect();
         for entry in self.store.list(agent_id) {
+            let status = entry.status.as_str();
+            let prev = rows.remove(&entry.id);
+            let unchanged = prev.as_ref().is_some_and(|row| {
+                row.epistemic_status == status
+                    && row.content == entry.content
+                    && row.created_at == entry.created_at
+            });
+            let (embedding, embedding_model, access_count, last_accessed) = match prev {
+                Some(row) if row.content == entry.content => (
+                    row.embedding,
+                    row.embedding_model,
+                    row.access_count,
+                    row.last_accessed,
+                ),
+                Some(row) => (None, None, row.access_count, row.last_accessed),
+                None => (None, None, 0, None),
+            };
+            if is_recallable_status(status) && !entry.content.trim().is_empty() {
+                self.embedding_upkeep.row_written(
+                    agent_id,
+                    &VectorRow::Memory {
+                        memory_id: entry.id.clone(),
+                    },
+                    &entry.content,
+                    embedding_model.as_deref(),
+                );
+            }
+            if unchanged {
+                continue;
+            }
             self.sqlite_index.upsert_memory(MemoryIndexRow {
                 agent_id: agent_id.to_owned(),
-                memory_id: entry.id.clone(),
-                epistemic_status: entry.status.as_str().to_owned(),
+                memory_id: entry.id,
+                epistemic_status: status.to_owned(),
                 updated_at: utc_now_string(&*self.clock),
+                content: entry.content,
+                created_at: entry.created_at,
+                embedding,
+                embedding_model,
+                access_count,
+                last_accessed,
             });
         }
+        for gone in rows.into_keys() {
+            // Best effort, as every write of this sync: a row left behind goes at the next.
+            let _ = self.sqlite_index.delete_memory(agent_id, &gone);
+        }
+    }
+
+    /// Keep `agent_id`'s content index (PRD §8.2 `content_index`; MODULE-010 ⑮) in step with
+    /// its workspace ([`Self::workspace_root`]): see [`crate::content_index`] for what a scan
+    /// looks at, reads and forgets. A file read again keeps its row's vector while its preview
+    /// is the same — a new preview drops it — and its access counts always; the vector comes
+    /// with the catch-up ([`Self::heal_vectors`]). Does nothing without a workspace root, or
+    /// with an index that keeps no file rows. `Err`: the index could not be read or written;
+    /// what the scan had not written then waits for the next turn end.
+    pub fn sync_content_index(&self, agent_id: &str) -> Result<(), IndexUnavailable> {
+        let Some(root) = self.workspace_root.as_deref() else {
+            return Ok(());
+        };
+        let index = self.sqlite_index.as_ref();
+        if !index.keeps_content() {
+            return Ok(());
+        }
+        let scan = scan_workspace(root);
+        let stamps: HashMap<String, ContentStamp> = index
+            .list_content_stamps(agent_id)?
+            .into_iter()
+            .map(|stamp| (stamp.path.clone(), stamp))
+            .collect();
+        let mut changed: Vec<(Option<u64>, &ScannedFile)> = scan
+            .files
+            .iter()
+            .filter(|file| {
+                stamps
+                    .get(&file.path)
+                    .is_none_or(|stamp| stamp.modified != file.modified || stamp.size != file.size)
+            })
+            .map(|file| (self.read_failures.failed(agent_id, &file.path), file))
+            .collect();
+        // The most recently modified first: the files a scan has no time for are the oldest.
+        // A file whose last read failed comes after the rest, so files that cannot be read do
+        // not take the reads of those that can; of those, the one whose read failed longest ago
+        // first, so each is tried again in turn and one that became readable is read.
+        changed.sort_by(|(a_failed, a), (b_failed, b)| {
+            a_failed
+                .cmp(b_failed)
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        for (_, file) in changed.into_iter().take(CONTENT_READS_PER_SCAN) {
+            let preview = match read_preview(&file.full) {
+                Ok(Preview::Text(text)) => text,
+                // No text: the row records the file as it is now, with no preview, so it is
+                // not read again until it changes.
+                Ok(Preview::NotText) => String::new(),
+                // Nothing that may be read now (no permission yet, too many open files, a
+                // symlink in its place): no row is written, so the next scan tries the file
+                // again, after the files whose read did not fail. A row it had stays, and
+                // recall passes it by while the file differs from it.
+                Err(_) => {
+                    self.read_failures.record(agent_id, &file.path, true);
+                    continue;
+                }
+            };
+            self.read_failures.record(agent_id, &file.path, false);
+            let prev = index.get_content(agent_id, &file.path)?;
+            let (embedding, embedding_model, access_count, last_accessed) = match prev {
+                Some(row) if row.preview == preview => (
+                    row.embedding,
+                    row.embedding_model,
+                    row.access_count,
+                    row.last_accessed,
+                ),
+                Some(row) => (None, None, row.access_count, row.last_accessed),
+                None => (None, None, 0, None),
+            };
+            if !preview.is_empty() {
+                self.embedding_upkeep.row_written(
+                    agent_id,
+                    &VectorRow::Content {
+                        path: file.path.clone(),
+                    },
+                    &content_embedding_text(&file.path, &preview),
+                    embedding_model.as_deref(),
+                );
+            }
+            index.upsert_content(ContentIndexRow {
+                agent_id: agent_id.to_owned(),
+                path: file.path.clone(),
+                preview,
+                modified: file.modified.clone(),
+                size: file.size,
+                embedding,
+                embedding_model,
+                access_count,
+                last_accessed,
+                updated_at: utc_now_string(&*self.clock),
+            })?;
+        }
+        let seen: HashSet<&str> = scan.files.iter().map(|file| file.path.as_str()).collect();
+        self.read_failures.retain_seen(agent_id, &seen);
+        for path in stamps.keys().filter(|path| !seen.contains(path.as_str())) {
+            // A scan that saw the whole workspace saw every file there is; one that did not
+            // drops only the rows of files no longer there.
+            let gone = scan.complete
+                || !std::fs::symlink_metadata(root.join(path))
+                    .is_ok_and(|meta| meta.file_type().is_file());
+            if gone {
+                index.delete_content(agent_id, path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Slice F (AC-31, REQ-230): bump `reference_count` of an existing
@@ -1083,6 +1274,10 @@ enum StaleRow {
     Task(TaskIndexRow),
     /// A turn row, and the collapsed view read back for it ([`TurnViews`]).
     Turn(TurnIndexRow, String),
+    /// A knowledge entry's row (MODULE-010 ⑮).
+    Memory(MemoryIndexRow),
+    /// A file's row (MODULE-010 ⑮).
+    Content(ContentIndexRow),
 }
 
 impl StaleRow {
@@ -1095,28 +1290,46 @@ impl StaleRow {
                 task_id: row.task_id.clone(),
                 turn: row.turn,
             },
+            StaleRow::Memory(row) => VectorRow::Memory {
+                memory_id: row.memory_id.clone(),
+            },
+            StaleRow::Content(row) => VectorRow::Content {
+                path: row.path.clone(),
+            },
         }
     }
 
-    /// Whether the row is a turn's (else a task's brief).
-    fn is_turn(&self) -> bool {
-        matches!(self, StaleRow::Turn(..))
+    /// Where the row's kind goes in a pass: a task's brief, a turn's digest, a knowledge
+    /// entry, a file.
+    fn rank(&self) -> u8 {
+        match self {
+            StaleRow::Task(_) => 0,
+            StaleRow::Turn(..) => 1,
+            StaleRow::Memory(_) => 2,
+            StaleRow::Content(_) => 3,
+        }
     }
 
-    /// When the row was last written.
-    fn updated_at(&self) -> &str {
+    /// When the row's text came to be — the row of a task or a turn last written, the entry
+    /// created, the file last modified —, what rows of one kind are ordered by.
+    fn recency(&self) -> &str {
         match self {
             StaleRow::Task(row) => &row.updated_at,
             StaleRow::Turn(row, _) => &row.updated_at,
+            StaleRow::Memory(row) => &row.created_at,
+            StaleRow::Content(row) => &row.modified,
         }
     }
 
     /// The text the row's vector is computed from — what the turn end that wrote
-    /// the row embedded, as far as the view could be read back.
+    /// the row embedded, as far as the view could be read back; an entry's text; a
+    /// file's path and preview.
     fn text(&self) -> String {
         match self {
             StaleRow::Task(row) => row.brief_snapshot.clone(),
             StaleRow::Turn(row, view) => turn_embedding_text(&row.digest, view),
+            StaleRow::Memory(row) => row.content.clone(),
+            StaleRow::Content(row) => content_embedding_text(&row.path, &row.preview),
         }
     }
 
@@ -1145,6 +1358,12 @@ impl StaleRow {
                 vector,
                 model,
             ),
+            StaleRow::Memory(row) => {
+                index.set_memory_embedding(agent_id, &row.memory_id, &row.content, vector, model)
+            }
+            StaleRow::Content(row) => {
+                index.set_content_embedding(agent_id, &row.path, &row.preview, vector, model)
+            }
         }
     }
 }
@@ -2075,9 +2294,12 @@ impl PostProcessor {
         }
         let task_synced = components.sync_task_index(&artifacts.summary).await;
         components.sync_memory_index(write_id);
+        // ⑮ (MODULE-010): the workspace's files, read before the catch-up embeds them.
+        let content_synced = components.sync_content_index(write_id);
         let caught_up = components.heal_vectors(write_id).await;
         turn_synced?;
         task_synced?;
+        content_synced.map_err(CatchUpError::from)?;
         caught_up?;
         Ok(())
     }
