@@ -128,6 +128,7 @@ fn make_components(
         write_agent_id: None,
         l6_handler: None,
         description_indexer: None,
+        relation_judge: None,
     }
 }
 

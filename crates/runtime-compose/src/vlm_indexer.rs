@@ -727,6 +727,7 @@ mod tests {
             ],
             knowledge: vec![],
             digest: None,
+            ..Default::default()
         };
         let extractor = Arc::new(StubBatchExtractor::with_extraction(extraction));
         let reconciler =

@@ -76,6 +76,40 @@ fn agent_memory_wit_registers_under_capability_memory() {
     }
 }
 
+/// PRD §11.1.2: `remember()` writes the entry as outside a task (`task_origin` null, the
+/// `_manual` source at turn 0), and notes its id, so that the turn's end traces it to the
+/// turn when the turn ran in a task.
+#[tokio::test]
+async fn remember_writes_the_manual_source_and_notes_the_entry() {
+    let (reg, store) = registry_with_store();
+    let specs = reg.lookup(CAPABILITY);
+    let remember = spec_named(&specs, "remember");
+    let r = remember
+        .handler
+        .call(
+            ctx_for("a"),
+            vec![
+                Val::String("the build runs nightly".into()),
+                Val::List(vec![]),
+            ],
+            1,
+        )
+        .await
+        .expect("remember dispatch ok");
+    let id = match &r[0] {
+        Val::Result(Ok(Some(payload))) => match payload.as_ref() {
+            Val::String(id) => id.clone(),
+            other => panic!("expected the entry's id, got {other:?}"),
+        },
+        other => panic!("expected Val::Result(Ok(Some(String))), got {other:?}"),
+    };
+    let entry = store.get("a", &id).expect("the entry");
+    assert_eq!(entry.task_origin, None);
+    assert_eq!(entry.sources, vec![cap_memory::MemorySource::manual()]);
+    assert_eq!(store.take_remembered("a"), vec![id]);
+    assert!(store.take_remembered("a").is_empty(), "taken once");
+}
+
 #[tokio::test]
 async fn remember_then_recall_round_trip() {
     let (reg, _store) = registry_with_store();

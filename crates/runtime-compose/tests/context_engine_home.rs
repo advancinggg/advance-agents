@@ -41,6 +41,10 @@
 //! - The next turns carry the last turns of the task whole — the prompt, each tool call, its
 //!   result, the reply — until a file a turn read changes: that turn is then carried as its
 //!   digest.
+//! - The turn-end extraction judges the turn and classes what it brought: a fact and a
+//!   preference become knowledge entries traced to the turn, as does what the turn wrote
+//!   with `remember()`; a finding and a decision go to the task's summary; the turn's index
+//!   entry carries the judgement.
 //!
 //! A turn is awaited to its END — the reply and the whole turn-end pipeline — before
 //! anything it sent is looked at, so no request it makes is missed.
@@ -62,8 +66,8 @@ use serde_json::{json, Value};
 #[path = "support/context_home.rs"]
 mod context_home;
 use context_home::{
-    contents, give_child_the_default_driver, is_extraction, recalled_context, recalled_turns,
-    recalls, text_of, Agent, Client,
+    contents, give_child_the_default_driver, is_extraction, is_reconcile, recalled_context,
+    recalled_turns, recalls, text_of, Agent, Client,
 };
 
 /// The entry the root agent chats with.
@@ -78,6 +82,9 @@ const WAIT: Duration = Duration::from_secs(90);
 
 /// The id of the `read` call a scripted read makes.
 const READ_CALL_ID: &str = "call_read_scripted";
+
+/// The id of the `remember` call a scripted turn makes.
+const REMEMBER_CALL_ID: &str = "call_remember_scripted";
 
 // ---------------------------------------------------------------------------
 // The scripted peer
@@ -116,6 +123,12 @@ struct Peer {
     turns: Vec<(&'static str, &'static str)>,
     /// `(prompt, a fact the extraction of its turn yields)`.
     facts: Vec<(&'static str, &'static str)>,
+    /// `(prompt, more of the extraction's answer for its turn)`: its keys are added to the
+    /// answer, and its `knowledge` items after the scripted facts.
+    judged: Vec<(&'static str, Value)>,
+    /// `(prompt, what its turn remembers)`: the turn calls `remember` in its first round and
+    /// answers once the result is back.
+    remembers: Vec<(&'static str, &'static str)>,
     /// `(prompt, the path its turn reads, the conclusion it answers with)`.
     reads: Vec<(&'static str, &'static str, &'static str)>,
     /// `(prompt, the paths its turn reads one after the other, the conclusion it answers
@@ -135,6 +148,15 @@ struct Peer {
     judgements: Mutex<Vec<Sent>>,
     chats: Mutex<Vec<Sent>>,
     embeddings: Mutex<Vec<Sent>>,
+    /// `(a text, a vector)`: an embedding request for a text that holds it is answered with
+    /// the vector, before anything else.
+    vectors: Vec<(&'static str, [f32; 2])>,
+    /// `(a new fact, a relation object)`: the turn end's relation judgement (PRD §11.5.1) of
+    /// a pair whose NEW text is the fact is answered with the object (`relation`, and
+    /// `merged`); any other pair gets no answer.
+    relations: Vec<(&'static str, Value)>,
+    /// The relation judgements asked, apart from [`Self::chats`].
+    reconciles: Mutex<Vec<Sent>>,
 }
 
 /// The vector the peer answers an embedding request with — but a query's, once it embeds
@@ -173,6 +195,8 @@ impl Peer {
         Arc::new(Self {
             turns: turns.to_vec(),
             facts: facts.to_vec(),
+            judged: Vec::new(),
+            remembers: Vec::new(),
             reads: reads.to_vec(),
             loops: Vec::new(),
             refuse_once: Mutex::new(Vec::new()),
@@ -182,6 +206,9 @@ impl Peer {
             judgements: Mutex::new(Vec::new()),
             chats: Mutex::new(Vec::new()),
             embeddings: Mutex::new(Vec::new()),
+            vectors: Vec::new(),
+            relations: Vec::new(),
+            reconciles: Mutex::new(Vec::new()),
         })
     }
 
@@ -190,6 +217,41 @@ impl Peer {
         let mut peer = Self::scripted(turns, &[], &[]);
         Arc::get_mut(&mut peer).expect("not shared yet").follow_ups = follow_ups.to_vec();
         peer
+    }
+
+    /// A peer whose extraction of each `judged` prompt's turn answers more ([`Self::judged`]
+    /// field), and whose `remembers` prompts' turns call `remember`.
+    fn judged(
+        turns: &[(&'static str, &'static str)],
+        judged: &[(&'static str, Value)],
+        remembers: &[(&'static str, &'static str)],
+    ) -> Arc<Self> {
+        let mut peer = Self::scripted(turns, &[], &[]);
+        let inner = Arc::get_mut(&mut peer).expect("not shared yet");
+        inner.judged = judged.to_vec();
+        inner.remembers = remembers.to_vec();
+        peer
+    }
+
+    /// A peer for the turn end's reconcile (PRD §11.4 steps 4–5): `judged` as
+    /// [`Self::judged`], the texts that hold a `vectors` key embedded with its vector, and
+    /// the relation judgement answered by `relations`.
+    fn reconciling(
+        turns: &[(&'static str, &'static str)],
+        judged: &[(&'static str, Value)],
+        vectors: &[(&'static str, [f32; 2])],
+        relations: &[(&'static str, Value)],
+    ) -> Arc<Self> {
+        let mut peer = Self::judged(turns, judged, &[]);
+        let inner = Arc::get_mut(&mut peer).expect("not shared yet");
+        inner.vectors = vectors.to_vec();
+        inner.relations = relations.to_vec();
+        peer
+    }
+
+    /// The relation judgements asked so far.
+    fn reconciles(&self) -> Vec<Sent> {
+        self.reconciles.lock().unwrap().clone()
     }
 
     /// The follow-up judgements asked so far.
@@ -208,6 +270,8 @@ impl Peer {
         Arc::new(Self {
             turns: turns.to_vec(),
             facts: Vec::new(),
+            judged: Vec::new(),
+            remembers: Vec::new(),
             reads: reads.to_vec(),
             loops: loops.to_vec(),
             refuse_once: Mutex::new(refuse_once.to_vec()),
@@ -217,6 +281,9 @@ impl Peer {
             judgements: Mutex::new(Vec::new()),
             chats: Mutex::new(Vec::new()),
             embeddings: Mutex::new(Vec::new()),
+            vectors: Vec::new(),
+            relations: Vec::new(),
+            reconciles: Mutex::new(Vec::new()),
         })
     }
 
@@ -335,13 +402,34 @@ impl HttpExecutor for Peer {
             "v1/embeddings" => {
                 let input = text_of(&sent.body, "input");
                 let digest = self.turns.iter().any(|(_, digest)| input.contains(digest));
-                let vector = if self.apart.load(Ordering::SeqCst) && !digest {
+                let vector = if let Some((_, vector)) =
+                    self.vectors.iter().find(|(text, _)| input.contains(text))
+                {
+                    *vector
+                } else if self.apart.load(Ordering::SeqCst) && !digest {
                     QUERY_VECTOR
                 } else {
                     DIGEST_VECTOR
                 };
                 self.embeddings.lock().unwrap().push(sent);
                 json_response(200, json!({ "data": [{ "embedding": vector }] }))
+            }
+            "v1/chat/completions" if is_reconcile(&sent.body) => {
+                let asked = last_user(&sent.body);
+                let mut relations = Vec::new();
+                for (pair, new) in reconcile_pairs(&asked).iter().enumerate() {
+                    if let Some((_, relation)) = self.relations.iter().find(|(fact, _)| new == fact)
+                    {
+                        let mut answer = relation.clone();
+                        answer["pair"] = json!(pair);
+                        relations.push(answer);
+                    }
+                }
+                self.reconciles.lock().unwrap().push(sent);
+                json_response(
+                    200,
+                    text_completion(&json!({ "relations": relations }).to_string()),
+                )
             }
             "v1/chat/completions" if is_follow_up_judgement(&sent.body) => {
                 let asked = last_user(&sent.body);
@@ -362,6 +450,20 @@ impl HttpExecutor for Peer {
                     self.chats.lock().unwrap().push(sent);
                     return Ok(response);
                 }
+                let remember = self
+                    .remembers
+                    .iter()
+                    .filter(|_| !is_extraction(&sent.body))
+                    .find(|(prompt, _)| last_user(&sent.body).contains(prompt));
+                if let Some((_, content)) = remember {
+                    if !answered_since_last_user(&sent.body) {
+                        self.chats.lock().unwrap().push(sent);
+                        return Ok(json_response(
+                            200,
+                            tool_call(REMEMBER_CALL_ID, "remember", &json!({ "content": content })),
+                        ));
+                    }
+                }
                 let read = self
                     .reads
                     .iter()
@@ -380,14 +482,28 @@ impl HttpExecutor for Peer {
                         .iter()
                         .find(|(prompt, _)| turn.contains(prompt))
                         .map_or("an unscripted turn", |(_, digest)| digest);
-                    let knowledge: Vec<Value> = self
+                    let mut knowledge: Vec<Value> = self
                         .facts
                         .iter()
                         .filter(|(prompt, _)| turn.contains(prompt))
-                        .map(|(_, fact)| json!({ "content": fact, "kind": "fact" }))
+                        .map(|(_, fact)| json!({ "content": fact, "class": "cross_task" }))
                         .collect();
-                    json!({ "digest": digest, "knowledge": knowledge, "descriptions": [] })
-                        .to_string()
+                    let mut answer = json!({ "digest": digest, "descriptions": [] });
+                    for (_, more) in self
+                        .judged
+                        .iter()
+                        .filter(|(prompt, _)| turn.contains(prompt))
+                    {
+                        for (key, value) in more.as_object().expect("an object") {
+                            if key == "knowledge" {
+                                knowledge.extend(value.as_array().expect("a list").iter().cloned());
+                            } else {
+                                answer[key.as_str()] = value.clone();
+                            }
+                        }
+                    }
+                    answer["knowledge"] = Value::Array(knowledge);
+                    answer.to_string()
                 } else {
                     "noted".to_string()
                 };
@@ -432,6 +548,32 @@ fn messages_of(body: &Value) -> Vec<Value> {
 /// for one word, `follow-up` or `new`.
 fn is_follow_up_judgement(body: &Value) -> bool {
     last_user(body).contains("Reply with one word: follow-up or new.")
+}
+
+/// The pairs a relation judgement asks about, in order — the stored fact's text and the new
+/// one's — read from the prompt's JSON array (the block after its first blank line).
+fn asked_pairs(asked: &str) -> Vec<(String, String)> {
+    asked
+        .split("\n\n")
+        .nth(1)
+        .and_then(|array| serde_json::from_str::<Vec<Value>>(array).ok())
+        .unwrap_or_default()
+        .iter()
+        .map(|pair| {
+            let text = |key: &str| {
+                pair.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            (text("existing"), text("new"))
+        })
+        .collect()
+}
+
+/// The NEW text of each pair a relation judgement asks about, in order.
+fn reconcile_pairs(asked: &str) -> Vec<String> {
+    asked_pairs(asked).into_iter().map(|(_, new)| new).collect()
 }
 
 /// The content of the last user message of a chat body.
@@ -490,8 +632,13 @@ fn read_call(path: &str) -> Value {
 
 /// A chat completion that calls `read` on `path`, as the call `id`.
 fn read_call_as(id: &str, path: &str) -> Value {
+    tool_call(id, "read", &json!({ "path": path }))
+}
+
+/// A chat completion that calls the tool `name` with `arguments`, as the call `id`.
+fn tool_call(id: &str, name: &str, arguments: &Value) -> Value {
     json!({
-        "id": "chatcmpl-read",
+        "id": "chatcmpl-tool",
         "object": "chat.completion",
         "model": "scripted-model",
         "choices": [{
@@ -502,7 +649,7 @@ fn read_call_as(id: &str, path: &str) -> Value {
                 "tool_calls": [{
                     "id": id,
                     "type": "function",
-                    "function": { "name": "read", "arguments": json!({ "path": path }).to_string() }
+                    "function": { "name": name, "arguments": arguments.to_string() }
                 }]
             },
             "finish_reason": "tool_calls"
@@ -2669,4 +2816,388 @@ async fn a_deleted_childs_history_stays_when_its_archive_fails() {
     let log =
         std::fs::read_to_string(task.join("llm-turns.jsonl")).expect("the helper's turn log stays");
     assert!(log.contains(HELPER_FIRST_PROMPT), "{log}");
+}
+
+// ---------------------------------------------------------------------------
+// What a turn adds to knowledge is classed and traced to it
+// ---------------------------------------------------------------------------
+
+const JUDGED_PROMPT: &str = "from now on, write the weekly report in YAML";
+const JUDGED_DIGEST: &str = "The user asked for the weekly report in YAML.";
+const JUDGED_FACT: &str = "The weekly report goes to the planning group every Friday.";
+const JUDGED_FINDING: &str = "The current report draft has three sections.";
+const JUDGED_PREFERENCE: &str = "The user wants reports written in YAML.";
+const JUDGED_DECISION: &str = "Weekly reports are written in YAML.";
+const REMEMBERED: &str = "The planning group meets in room 4.";
+
+/// PRD §11.1.2, §11.2.1, §11.4 step 6: the turn-end extraction judges the turn and classes
+/// what it brought. A fact and a preference become knowledge entries traced to the turn
+/// (its task and its turn), a finding and a decision go to the task's summary, and the
+/// turn's index entry carries the judgement. What the turn wrote with `remember()` is
+/// traced to the turn too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_turn_adds_to_knowledge_is_classed_and_traced_to_it() {
+    // An embedding model, so that routing settles the turn into a task of its own: a turn in
+    // the agent's default partition has no task to trace its entries to.
+    let home = memory_home(
+        &[],
+        &[(
+            MAIN,
+            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+        )],
+        &["provider: main"],
+    );
+    let peer = &Peer::judged(
+        &[(JUDGED_PROMPT, JUDGED_DIGEST)],
+        &[(
+            JUDGED_PROMPT,
+            json!({
+                "importance": "critical",
+                "has_user_correction": true,
+                "has_decision": true,
+                "key_decisions": [JUDGED_DECISION],
+                "knowledge": [
+                    { "content": JUDGED_FACT, "class": "cross_task" },
+                    { "content": JUDGED_FINDING, "class": "task_specific" },
+                    { "content": JUDGED_PREFERENCE, "class": "preference" },
+                ],
+            }),
+        )],
+        &[(JUDGED_PROMPT, REMEMBERED)],
+    );
+    let root = Arc::new(Mutex::new(None));
+    let noted = root.clone();
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, JUDGED_PROMPT).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        *noted.lock().unwrap() = client.listed_id(Agent::Root).await;
+    })
+    .await;
+    let root_id = root.lock().unwrap().clone().expect("the root's id");
+
+    // The turn's index entry and its task's summary.
+    let dir = root_task_dir(&home);
+    let task = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the task's id")
+        .to_string();
+    assert!(is_minted_task_id(&task), "the turn ran in a task: {task}");
+    let entries = turn_entries(&dir);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["importance"], json!("critical"));
+    assert_eq!(entries[0]["has_user_correction"], json!(true));
+    assert_eq!(entries[0]["has_decision"], json!(true));
+    let summary: Value = serde_yml::from_str(
+        &std::fs::read_to_string(dir.join("summary.yaml")).expect("the summary"),
+    )
+    .expect("the summary parses");
+    assert_eq!(
+        summary["key_decisions"],
+        json!([{ "turn": 1, "content": JUDGED_DECISION }])
+    );
+    assert_eq!(
+        summary["findings"],
+        json!([{ "content": JUDGED_FINDING, "confidence": "medium", "turn": 1 }])
+    );
+
+    // The knowledge, as it is on disk.
+    let store = cap_memory::MemoryStore::open(
+        home.home().join(".agent/memory"),
+        cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT,
+    )
+    .expect("the home's knowledge");
+    let held = store.list(&root_id);
+    let find = |content: &str| {
+        held.iter()
+            .find(|entry| entry.content == content)
+            .unwrap_or_else(|| panic!("{content:?} is not held: {held:?}"))
+            .clone()
+    };
+    let traced = vec![cap_memory::MemorySource::TaskTurn {
+        task_id: task.clone(),
+        turn: 1,
+    }];
+    let fact = find(JUDGED_FACT);
+    assert_eq!(fact.entry_type, cap_memory::MemoryType::Fact);
+    assert_eq!(fact.task_origin.as_deref(), Some(task.as_str()));
+    assert_eq!(fact.sources, traced);
+    let preference = find(JUDGED_PREFERENCE);
+    assert_eq!(
+        preference.entry_type,
+        cap_memory::MemoryType::UserPreference
+    );
+    assert_eq!(preference.sources, traced);
+    let remembered = find(REMEMBERED);
+    assert_eq!(remembered.task_origin.as_deref(), Some(task.as_str()));
+    assert_eq!(
+        remembered.sources, traced,
+        "remember() wrote it during the turn"
+    );
+    assert!(
+        held.iter().all(|entry| entry.content != JUDGED_FINDING),
+        "a finding is no knowledge entry: {held:?}"
+    );
+}
+
+const RECONCILE_TURNS: [(&str, &str); 5] = [
+    (
+        "note the plot plan for the season",
+        "The user described the plot plan.",
+    ),
+    (
+        "say the plot plan again",
+        "The user repeated the plot plan.",
+    ),
+    ("the plot plan changed", "The user changed the plot plan."),
+    ("add to the plot plan", "The user added to the plot plan."),
+    (
+        "one more thing about the plot",
+        "The user mentioned the plot again.",
+    ),
+];
+const BUDGET_FACT: &str = "The garden budget is 4200 euros.";
+const BUDGET_AGAIN: &str = "The budget for the garden is 4200 euros.";
+const BUDGET_CHANGED: &str = "The garden budget is now 5000 euros.";
+const BUDGET_MORE: &str = "The garden budget also covers the tools.";
+const BUDGET_MERGED: &str = "The garden budget is 5000 euros and covers the tools.";
+const FENCE_FILE: &str = "notes/fence.md";
+const FENCE_FACT: &str = "The fence is painted green.";
+const PLOT_PREFERENCE: &str = "The user wants plot plans as tables.";
+/// The vector of every text about the budget: apart from [`DIGEST_VECTOR`] (and from
+/// [`FENCE_VECTOR`]), so no file holds a budget fact and routing never sees one.
+const BUDGET_VECTOR: [f32; 2] = [0.8, -0.6];
+/// The vector of every text about the fence: the fence note's and the fence fact's.
+const FENCE_VECTOR: [f32; 2] = [-0.6, -0.8];
+
+/// PRD §11.4 steps 4–5 and §11.5 through the production builder: a new fact the agent holds
+/// already in other words is judged a duplicate and skipped, one that contradicts a stored
+/// fact supersedes it, one that adds to a stored fact supersedes it with the merged text (and
+/// the sources of both), a fact a workspace file holds is not stored, and a preference or a
+/// fact in the same words as a stored one is skipped without a model call. Each judgement
+/// names the stored fact and the new one, and Step 8 stores a new fact's row with the vector
+/// Step 4 asked for, without asking again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_turn_end_skips_supersedes_and_merges_what_its_facts_repeat() {
+    let home = memory_home(
+        &[],
+        &[(
+            MAIN,
+            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+        )],
+        &["provider: main"],
+    );
+    let note = home.home().join(FENCE_FILE);
+    std::fs::create_dir_all(note.parent().expect("a directory")).expect("notes");
+    std::fs::write(&note, format!("{FENCE_FACT}\n")).expect("the note");
+    let fact = |content: &str| json!({ "content": content, "class": "cross_task" });
+    let preference = json!({ "content": PLOT_PREFERENCE, "class": "preference" });
+    let peer = &Peer::reconciling(
+        &RECONCILE_TURNS,
+        &[
+            (
+                RECONCILE_TURNS[0].0,
+                json!({ "knowledge": [fact(BUDGET_FACT), preference.clone()] }),
+            ),
+            (
+                RECONCILE_TURNS[1].0,
+                json!({ "knowledge": [fact(BUDGET_AGAIN)] }),
+            ),
+            (
+                RECONCILE_TURNS[2].0,
+                json!({ "knowledge": [fact(BUDGET_CHANGED)] }),
+            ),
+            (
+                RECONCILE_TURNS[3].0,
+                json!({ "knowledge": [fact(BUDGET_MORE)] }),
+            ),
+            (
+                RECONCILE_TURNS[4].0,
+                json!({ "knowledge": [fact(FENCE_FACT), preference, fact(BUDGET_MERGED)] }),
+            ),
+        ],
+        &[("budget", BUDGET_VECTOR), ("painted green", FENCE_VECTOR)],
+        &[
+            (BUDGET_AGAIN, json!({ "relation": "duplicate" })),
+            (BUDGET_CHANGED, json!({ "relation": "contradiction" })),
+            (
+                BUDGET_MORE,
+                json!({ "relation": "supplement", "merged": BUDGET_MERGED }),
+            ),
+        ],
+    );
+    let root = Arc::new(Mutex::new(None));
+    let noted = root.clone();
+    serve(&home, peer, |client| async move {
+        for (turn, (prompt, _)) in (1u64..).zip(RECONCILE_TURNS.iter()) {
+            client.turn(ROOT_MAILBOX, prompt).await;
+            client.context_with_turns(Agent::Root, turn).await;
+        }
+        *noted.lock().unwrap() = client.listed_id(Agent::Root).await;
+    })
+    .await;
+    let root_id = root.lock().unwrap().clone().expect("the root's id");
+    let task = root_task_dir(&home)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the task's id")
+        .to_string();
+
+    // One judgement per turn end that found a stored fact like a new one: turns 2–4.
+    let asked: Vec<String> = peer
+        .reconciles()
+        .iter()
+        .map(|sent| last_user(&sent.body))
+        .collect();
+    let pairs = [
+        (BUDGET_FACT, BUDGET_AGAIN),
+        (BUDGET_FACT, BUDGET_CHANGED),
+        (BUDGET_CHANGED, BUDGET_MORE),
+    ];
+    assert_eq!(asked.len(), pairs.len(), "{asked:#?}");
+    for (prompt, (existing, new)) in asked.iter().zip(pairs) {
+        assert_eq!(
+            asked_pairs(prompt),
+            vec![(existing.to_string(), new.to_string())],
+            "{prompt}"
+        );
+    }
+
+    // The knowledge, as it is on disk.
+    let store = cap_memory::MemoryStore::open(
+        home.home().join(".agent/memory"),
+        cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT,
+    )
+    .expect("the home's knowledge");
+    let held = store.list(&root_id);
+    let with = |content: &str| -> Vec<cap_memory::MemoryEntry> {
+        held.iter()
+            .filter(|entry| entry.content == content)
+            .cloned()
+            .collect()
+    };
+    let one = |content: &str| {
+        let found = with(content);
+        assert_eq!(found.len(), 1, "one entry says {content:?}: {held:#?}");
+        found[0].clone()
+    };
+    for never in [BUDGET_AGAIN, BUDGET_MORE, FENCE_FACT] {
+        assert!(with(never).is_empty(), "{never:?} is not stored: {held:#?}");
+    }
+    let first = one(BUDGET_FACT);
+    let changed = one(BUDGET_CHANGED);
+    let merged = one(BUDGET_MERGED);
+    assert_eq!(first.status, cap_memory::MemoryStatus::Superseded);
+    assert_eq!(
+        first.supersession_reason,
+        Some(cap_memory::SupersessionReason::Contradiction)
+    );
+    assert_eq!(first.superseded_by.as_deref(), Some(changed.id.as_str()));
+    assert_eq!(changed.status, cap_memory::MemoryStatus::Superseded);
+    assert_eq!(
+        changed.supersession_reason,
+        Some(cap_memory::SupersessionReason::Merge)
+    );
+    assert_eq!(changed.superseded_by.as_deref(), Some(merged.id.as_str()));
+    assert_eq!(merged.status, cap_memory::MemoryStatus::Active);
+    let turn = |turn: u32| cap_memory::MemorySource::TaskTurn {
+        task_id: task.clone(),
+        turn,
+    };
+    assert_eq!(merged.sources, vec![turn(3), turn(4)], "{merged:?}");
+    assert_eq!(merged.task_origin.as_deref(), Some(task.as_str()));
+    let active_facts: Vec<&cap_memory::MemoryEntry> = held
+        .iter()
+        .filter(|entry| entry.is_active && entry.entry_type == cap_memory::MemoryType::Fact)
+        .collect();
+    assert_eq!(active_facts.len(), 1, "{active_facts:#?}");
+    let preference = one(PLOT_PREFERENCE);
+    assert_eq!(
+        preference.entry_type,
+        cap_memory::MemoryType::UserPreference
+    );
+
+    // Step 8 stored each new fact's row with the vector Step 4 asked for.
+    let asked_for = |text: &str| {
+        peer.embeddings()
+            .iter()
+            .filter(|sent| text_of(&sent.body, "input").contains(text))
+            .count()
+    };
+    assert_eq!(asked_for(BUDGET_FACT), 1, "turn 1's fact was embedded once");
+    assert_eq!(
+        asked_for(BUDGET_CHANGED),
+        1,
+        "turn 3's fact was embedded once"
+    );
+    assert_eq!(
+        asked_for(FENCE_FACT),
+        2,
+        "the note's row, and turn 5's fact"
+    );
+}
+
+const PREFERRING_PROMPT: &str = "use tables when you compare things";
+const PREFERRING_DIGEST: &str = "The user asked for tables in comparisons.";
+const LATER_PROMPT: &str = "compare the two seed suppliers";
+const LATER_DIGEST: &str = "The user asked to compare seed suppliers.";
+const RESTARTED_PROMPT: &str = "compare the two watering plans";
+const RESTARTED_DIGEST: &str = "The user asked to compare watering plans.";
+const TABLE_PREFERENCE: &str = "The user wants comparisons written as tables.";
+
+/// PRD §11.3.2 ⑧ through the production builder: a preference a turn end learnt is in the
+/// next turn's system prompt — read at that assembly, so without a restart — under its own
+/// header; after a restart it is still there, and not among ⑨'s knowledge topics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learnt_preference_is_in_the_next_turns_system_prompt() {
+    let home = memory_home(
+        &[],
+        &[(MAIN, entry(MAIN, MAIN_HOST, &[]))],
+        &["provider: main"],
+    );
+    let peer = &Peer::judged(
+        &[
+            (PREFERRING_PROMPT, PREFERRING_DIGEST),
+            (LATER_PROMPT, LATER_DIGEST),
+            (RESTARTED_PROMPT, RESTARTED_DIGEST),
+        ],
+        &[(
+            PREFERRING_PROMPT,
+            json!({ "knowledge": [{ "content": TABLE_PREFERENCE, "class": "preference" }] }),
+        )],
+        &[],
+    );
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, PREFERRING_PROMPT).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        client.turn(ROOT_MAILBOX, LATER_PROMPT).await;
+        client.context_with_turns(Agent::Root, 2).await;
+    })
+    .await;
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, RESTARTED_PROMPT).await;
+        client.context_with_turns(Agent::Root, 3).await;
+    })
+    .await;
+
+    let first = peer.turn_prompt(PREFERRING_PROMPT);
+    assert!(
+        !first.contains("# User Preferences"),
+        "nothing learnt yet: {first}"
+    );
+    for prompt in [LATER_PROMPT, RESTARTED_PROMPT] {
+        let sent = peer.turn_prompt(prompt);
+        let section = sent
+            .split("# User Preferences\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("⑧ is in the turn of {prompt:?}: {sent}"));
+        assert!(
+            section.contains(&format!("- {TABLE_PREFERENCE}\n")),
+            "{section}"
+        );
+        assert!(
+            !sent.contains(&format!(": {TABLE_PREFERENCE}")),
+            "not a ⑨ topic as well: {sent}"
+        );
+    }
 }

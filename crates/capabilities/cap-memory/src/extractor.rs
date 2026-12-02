@@ -17,6 +17,7 @@ use advance_shared_types::mailbox::{ActionResult, Message};
 use async_trait::async_trait;
 
 use crate::knowledge::MemoryEntry;
+use crate::turn_index::Importance;
 
 /// Borrow bundle handed to the extractor. All three fields share lifetime `'a`;
 /// extractor implementations MUST NOT retain them past the async return.
@@ -41,6 +42,22 @@ pub struct Extraction {
     /// a deterministic mechanical digest. Additive `Option` field so every
     /// existing `..Default::default()` construction site stays valid.
     pub digest: Option<String>,
+    /// How much the turn matters (PRD §11.2.1 `importance`), as the extraction judged
+    /// it. `None` on the fallback path, which Step 7 records as `normal` (PRD §11.4
+    /// step 2).
+    pub importance: Option<Importance>,
+    /// Whether the user corrected the agent in the turn (PRD §11.2.1
+    /// `has_user_correction`).
+    pub has_user_correction: bool,
+    /// Whether the turn settled a decision (PRD §11.2.1 `has_decision`).
+    pub has_decision: bool,
+    /// What the extraction classed `task_specific` (PRD §11.1.2): findings that matter
+    /// to the turn's task only. Step 7 adds them to the task's `summary.yaml`
+    /// `findings`; they never reach `knowledge.jsonl` (PRD §11.4 step 6).
+    pub findings: Vec<String>,
+    /// The decisions the turn settled, one sentence each. Step 7 adds them to the
+    /// task's `summary.yaml` `key_decisions` (PRD §11.4 step 6).
+    pub key_decisions: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +196,7 @@ mod tests {
             descriptions: vec![],
             knowledge: vec![fixture_entry()],
             digest: None,
+            ..Default::default()
         };
         let stub = StubBatchExtractor::with_extraction(extraction);
         let msg = fixture_message();

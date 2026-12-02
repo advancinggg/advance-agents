@@ -303,9 +303,9 @@ pub fn append_turn_log_known(
     marks: &[L0Mark],
 ) -> std::io::Result<(u32, LogOffset)> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
-        return Err(std::io::Error::other(format!(
-            "refusing a turn log that is not a regular file: {path:?}"
-        )));
+        return Err(std::io::Error::other(
+            "refusing a turn log that is not a regular file",
+        ));
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(true);
@@ -317,9 +317,9 @@ pub fn append_turn_log_known(
     let mut file = options.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(std::io::Error::other(format!(
-            "refusing a turn log that is not a regular file: {path:?}"
-        )));
+        return Err(std::io::Error::other(
+            "refusing a turn log that is not a regular file",
+        ));
     }
     let identity = log_identity(&meta);
     let scan = match known.get(path).filter(|log| log.identity == identity) {

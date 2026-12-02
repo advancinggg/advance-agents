@@ -2163,6 +2163,7 @@ fn extraction() -> Extraction {
             sources: vec![],
         }],
         digest: Some("Refactored the tokenizer".into()),
+        ..Default::default()
     }
 }
 

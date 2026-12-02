@@ -137,7 +137,26 @@ pub enum MemorySource {
     },
 }
 
+/// The task id of the synthetic source `remember()` gives an entry written outside a task
+/// (PRD §11.1.2, the `remember()` sources rule).
+pub const MANUAL_SOURCE_TASK: &str = "_manual";
+
 impl MemorySource {
+    /// The synthetic source `remember()` gives an entry written outside a task (PRD
+    /// §11.1.2): `task-turn`, task [`MANUAL_SOURCE_TASK`], turn 0. It takes no part in
+    /// staleness, so such an entry never becomes orphaned (the PRD's accepted limit).
+    pub fn manual() -> Self {
+        MemorySource::TaskTurn {
+            task_id: MANUAL_SOURCE_TASK.to_string(),
+            turn: 0,
+        }
+    }
+
+    /// Whether this is [`Self::manual`].
+    pub fn is_manual(&self) -> bool {
+        matches!(self, MemorySource::TaskTurn { task_id, turn: 0 } if task_id == MANUAL_SOURCE_TASK)
+    }
+
     /// Validate the nested invariants of this source (currently: only
     /// `FileRef.line_range`'s ordering). Useful when a caller
     /// deserializes a `MemorySource` directly (not through a
@@ -306,10 +325,11 @@ impl<'de> Deserialize<'de> for MemorySource {
 
 /// Single record of `knowledge.jsonl`. 13 fields per MODULE-011 §1.3.2.
 ///
-/// **Schema shape**: `#[serde(deny_unknown_fields)]` locks the top-level
-/// key set, and the hand-rolled [`MemorySource`] [`Deserialize`] further
-/// locks each variant's inner key set. Unknown JSON keys raise a
-/// `serde::de::Error` rather than silently passing through.
+/// **Schema shape**: a top-level key this build does not know is ignored, so a
+/// row a later build wrote with a field added still reads, and the store it is
+/// in still opens (MODULE-011 §1.3.2); the row is rewritten without that key.
+/// The hand-rolled [`MemorySource`] [`Deserialize`] still locks each variant's
+/// inner key set: a source with a key it does not know is an error.
 ///
 /// **Invariants are NOT enforced at deserialize time** — Slice A
 /// scaffolds the schema only. Consumers reading `MemoryEntry` from
@@ -333,7 +353,6 @@ impl<'de> Deserialize<'de> for MemorySource {
 /// specify them; future slices that wire I/O paths SHOULD pin
 /// per-field caps consistent with each consumer's threat model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryEntry {
     pub id: String,
     pub agent_id: String,
@@ -641,13 +660,10 @@ mod tests {
         }
     }
 
-    /// Defensive negative assertion: an unknown JSON key (e.g. the
-    /// non-persisted `freshness` enum from PRD §11.1.2) fails to
-    /// deserialize because `MemoryEntry` is `#[serde(deny_unknown_fields)]`.
-    /// AC-23's full verification (which also requires a query-time
-    /// `Freshness::compute` function) is out of scope for Slice A.
+    /// A top-level key this build does not know (here `freshness`, which PRD §11.1.2
+    /// never persists) is ignored: the row reads, and writing it back leaves the key out.
     #[test]
-    fn entry_rejects_unknown_field() {
+    fn entry_ignores_unknown_field() {
         let fixture = r#"{
           "id": "mem-042",
           "agent_id": "research",
@@ -664,11 +680,11 @@ mod tests {
           "sources": [],
           "freshness": "stale"
         }"#;
-        let result: Result<MemoryEntry, _> = serde_json::from_str(fixture);
-        assert!(
-            result.is_err(),
-            "expected deserialize to fail on unknown field, got {result:?}"
-        );
+        let entry: MemoryEntry = serde_json::from_str(fixture).expect("an unknown key is ignored");
+        assert_eq!(entry.id, "mem-042");
+        assert_eq!(entry.content, "x");
+        let json = serde_json::to_string(&entry).expect("serialize");
+        assert!(!json.contains("freshness"), "{json}");
     }
 
     #[test]
@@ -1222,5 +1238,32 @@ mod tests {
             !json.contains("\"freshness\""),
             "MemoryEntry JSON must not contain `freshness` key, got: {json}"
         );
+    }
+
+    #[test]
+    fn the_manual_source_is_task_manual_turn_0() {
+        let manual = MemorySource::manual();
+        assert_eq!(
+            manual,
+            MemorySource::TaskTurn {
+                task_id: "_manual".into(),
+                turn: 0
+            }
+        );
+        assert!(manual.is_manual());
+        for other in [
+            MemorySource::TaskTurn {
+                task_id: "_manual".into(),
+                turn: 1,
+            },
+            MemorySource::TaskTurn {
+                task_id: "t1".into(),
+                turn: 0,
+            },
+        ] {
+            assert!(!other.is_manual(), "{other:?}");
+        }
+        let line = serde_json::to_string(&manual).unwrap();
+        assert_eq!(line, r#"{"kind":"task-turn","task_id":"_manual","turn":0}"#);
     }
 }

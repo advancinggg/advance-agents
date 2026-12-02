@@ -99,6 +99,7 @@ pub mod tier2_skills;
 pub mod tier3;
 pub mod turn_embed;
 pub mod unified_search;
+pub mod user_preferences;
 pub mod vector_search;
 pub mod warning_queue;
 
@@ -116,7 +117,7 @@ pub use ports::{
     AgentIdentityReader, ContentHit, DecompositionReader, EmbeddingPort, KnowledgeMap,
     KnowledgeMapReader, KnowledgeTopic, LightLlmFallbackPort, MemoryHit, PortError,
     SkillSummaryEntry, SkillSummaryReader, SubtaskView, TaskHit, TaskIndexPort, TaskSynthesis,
-    TurnHit, UnifiedSearchPort, UnifiedSearchResult,
+    TurnHit, UnifiedSearchPort, UnifiedSearchResult, UserPreference,
 };
 pub use recall_section::{MAX_RELATED_TASK_BRIEFS, RELATED_TASK_MIN_THRESHOLD};
 // Runtime-info sections + the per-turn assembly report (Client API inspector).
@@ -176,6 +177,10 @@ pub use turn_embed::{
     YAML_WRITER_PREFIX,
 };
 pub use unified_search::UnifiedSearchCoordinator;
+pub use user_preferences::{
+    build_user_preferences_section, USER_PREFERENCES_MAX_LINES, USER_PREFERENCES_MAX_TOKENS,
+    USER_PREFERENCE_MAX_CHARS,
+};
 pub use warning_queue::WarningQueue;
 
 // Data-port pre-build (2026-06-08) — dep-light REAL implementations of the

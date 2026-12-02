@@ -5,6 +5,9 @@
 //! with a `_meta` block tracking per-frequency update cursors. Slice A
 //! scaffolds the schema only; per-frequency update gating (AC-28) is
 //! deferred to a later slice.
+//!
+//! A key this build does not know is ignored wherever it appears, so a summary a later
+//! build wrote with a field added still reads; the next write leaves the key out.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +21,6 @@ use crate::turn_index::Importance;
 /// enums — PRD §11.1.2 enumerates allowed status / profile values, but
 /// enum tightening is deferred to a future slice per Risk Assessment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct SummaryMeta {
     pub task_id: String,
     pub agent_id: String,
@@ -48,7 +50,6 @@ pub enum Confidence {
 /// A noteworthy decision recorded at a specific turn. MODULE-011 §1.3.3
 /// `key_decisions[]`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct KeyDecision {
     pub turn: u32,
     pub content: String,
@@ -57,7 +58,6 @@ pub struct KeyDecision {
 /// A research / analysis finding linked to its origin turn. MODULE-011
 /// §1.3.3 `findings[]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Finding {
     pub content: String,
     pub confidence: Confidence,
@@ -67,7 +67,6 @@ pub struct Finding {
 /// An error + correction event. MODULE-011 §1.3.3
 /// `errors_and_corrections[]`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Correction {
     pub turn: u32,
     pub content: String,
@@ -86,7 +85,6 @@ pub struct Correction {
 /// pinned by PRD §11.2 in this slice. Future I/O-wiring slices SHOULD
 /// impose per-field caps consistent with their threat model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Summary {
     #[serde(rename = "_meta")]
     pub meta: SummaryMeta,
@@ -115,7 +113,84 @@ pub const DECISIONS_UPDATE_THRESHOLD: u32 = 5;
 /// cadence tier.
 pub const STATE_UPDATE_THRESHOLD: u32 = 10;
 
+/// The most `key_decisions` a summary keeps (PRD §11.2); past it the oldest goes.
+pub const MAX_KEY_DECISIONS: usize = 15;
+
+/// The most `findings` a summary keeps (PRD §11.2); past it the oldest goes.
+pub const MAX_FINDINGS: usize = 20;
+
+/// The longest a decision or a finding the post-processor adds may be, in characters; a
+/// longer one is cut, so the summary stays near the size its full form is read at (PRD
+/// §11.3.2 ⑭, about 3–5K tokens).
+pub const MAX_SUMMARY_ITEM_CHARS: usize = 1024;
+
+/// `content` trimmed and cut to [`MAX_SUMMARY_ITEM_CHARS`] characters, or `None` when
+/// nothing is left.
+fn summary_item(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(match trimmed.char_indices().nth(MAX_SUMMARY_ITEM_CHARS) {
+        Some((cut, _)) => format!("{}…", trimmed[..cut].trim_end()),
+        None => trimmed.to_string(),
+    })
+}
+
+/// The form two items are compared in: whitespace runs read as one space.
+fn same_item(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
 impl Summary {
+    /// Add a decision the turn `turn` settled (PRD §11.4 step 6). An empty one, or one the
+    /// summary already holds, is skipped; past [`MAX_KEY_DECISIONS`] the oldest goes.
+    /// Returns whether it was added.
+    pub fn add_key_decision(&mut self, turn: u32, content: &str) -> bool {
+        let Some(content) = summary_item(content) else {
+            return false;
+        };
+        if self
+            .key_decisions
+            .iter()
+            .any(|d| same_item(&d.content, &content))
+        {
+            return false;
+        }
+        self.key_decisions.push(KeyDecision { turn, content });
+        if self.key_decisions.len() > MAX_KEY_DECISIONS {
+            let excess = self.key_decisions.len() - MAX_KEY_DECISIONS;
+            self.key_decisions.drain(..excess);
+        }
+        true
+    }
+
+    /// Add a finding of the turn `turn` (PRD §11.4 step 6: what the extraction classed
+    /// `task_specific`). An empty one, or one the summary already holds, is skipped; past
+    /// [`MAX_FINDINGS`] the oldest goes. Returns whether it was added.
+    pub fn add_finding(&mut self, turn: u32, content: &str, confidence: Confidence) -> bool {
+        let Some(content) = summary_item(content) else {
+            return false;
+        };
+        if self
+            .findings
+            .iter()
+            .any(|f| same_item(&f.content, &content))
+        {
+            return false;
+        }
+        self.findings.push(Finding {
+            content,
+            confidence,
+            turn,
+        });
+        if self.findings.len() > MAX_FINDINGS {
+            let excess = self.findings.len() - MAX_FINDINGS;
+            self.findings.drain(..excess);
+        }
+        true
+    }
+
     /// MODULE-011 §1.4 AC-28 (REQ-229): should the `brief` field be refreshed
     /// on the current turn?
     ///
@@ -502,5 +577,59 @@ turn: 1
         assert!(s.should_update_brief(turn, Importance::Critical));
         assert!(s.should_update_decisions(turn, Importance::Critical));
         assert!(s.should_update_state(turn, Importance::Critical, false));
+    }
+
+    #[test]
+    fn add_key_decision_skips_empty_and_repeated_and_keeps_the_newest() {
+        let mut s = summary_with_cursors(0, 0, 0);
+        s.key_decisions.clear();
+        assert!(
+            !s.add_key_decision(1, "   "),
+            "an empty decision is skipped"
+        );
+        assert!(s.add_key_decision(1, " Use YAML "));
+        assert_eq!(
+            s.key_decisions,
+            vec![KeyDecision {
+                turn: 1,
+                content: "Use YAML".into()
+            }]
+        );
+        assert!(
+            !s.add_key_decision(2, "Use\tYAML"),
+            "the same words again are skipped"
+        );
+        let last = MAX_KEY_DECISIONS as u32 + 1;
+        for turn in 2..=last {
+            assert!(s.add_key_decision(turn, &format!("decision {turn}")));
+        }
+        assert_eq!(s.key_decisions.len(), MAX_KEY_DECISIONS);
+        assert_eq!(s.key_decisions[0].content, "decision 2", "the oldest went");
+        assert_eq!(s.key_decisions.last().unwrap().turn, last);
+    }
+
+    #[test]
+    fn add_finding_cuts_a_long_one_and_keeps_the_newest() {
+        let mut s = summary_with_cursors(0, 0, 0);
+        s.findings.clear();
+        let long = "é".repeat(MAX_SUMMARY_ITEM_CHARS + 5);
+        assert!(s.add_finding(1, &long, Confidence::Medium));
+        let kept = &s.findings[0].content;
+        assert_eq!(
+            kept.chars().count(),
+            MAX_SUMMARY_ITEM_CHARS + 1,
+            "cut at the cap, then marked"
+        );
+        assert!(kept.ends_with('…'), "{kept}");
+        assert!(
+            !s.add_finding(2, &long, Confidence::High),
+            "the same finding again is skipped"
+        );
+        let last = MAX_FINDINGS as u32 + 1;
+        for turn in 2..=last {
+            assert!(s.add_finding(turn, &format!("finding {turn}"), Confidence::Low));
+        }
+        assert_eq!(s.findings.len(), MAX_FINDINGS);
+        assert_eq!(s.findings[0].content, "finding 2", "the oldest went");
     }
 }

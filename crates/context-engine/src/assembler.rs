@@ -105,6 +105,7 @@ use crate::tier3::{
     bound_tier3_turns, family_context_window, model_context_window, recent_l0_turns,
     response_reserve, select_progressive_mode, ProgressiveMode,
 };
+use crate::user_preferences::{build_user_preferences_section, USER_PREFERENCES_MAX_TOKENS};
 use crate::warning_queue::{is_valid_agent_id, WarningQueue};
 use advance_shared_types::context::{EPOCH_SUMMARY_HEADING, RECENT_TURN_DIGESTS_HEADING};
 
@@ -938,8 +939,9 @@ impl ContextAssembler for ContextAssemblerImpl {
             }
         }
 
-        // ── Tier 1b (dynamic): runtime state ⑦/⑧ → child roster ⑥ (direct
-        // Child only; omitted when empty) → knowledge-map section ⑨ (AC-16;
+        // ── Tier 1b (dynamic): runtime state ⑦ → child roster ⑥ (direct
+        // Child only; omitted when empty) → user preferences ⑧ (read at each
+        // assembly; omitted when none) → knowledge-map section ⑨ (AC-16;
         // the §1.3.3 ⑨ 500-token hard cap is enforced inside
         // `build_knowledge_map_section`).
         let mut tier1b = Vec::new();
@@ -957,6 +959,15 @@ impl ContextAssembler for ContextAssemblerImpl {
         .await
         {
             tier1b.push(system(roster));
+        }
+        let preferences = self
+            .knowledge_map_reader
+            .user_preferences(&ctx.agent_id)
+            .await;
+        if let Some(section) =
+            build_user_preferences_section(&preferences, USER_PREFERENCES_MAX_TOKENS)
+        {
+            tier1b.push(system(section));
         }
         tier1b.extend(
             build_tier1b(

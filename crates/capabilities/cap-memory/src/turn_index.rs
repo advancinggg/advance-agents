@@ -4,13 +4,15 @@
 //! used for progressive context loading. Slice A scaffolds the schema +
 //! serde round-trip only; L1 vector embedding (AC-19), L3 epoch trigger
 //! (AC-20), and reference_count sync-back (AC-31) are deferred.
+//!
+//! A key this build does not know is ignored wherever it appears, so an index a later
+//! build wrote with a field added still reads; the next write leaves the key out.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// `_meta` block for the turn-index. Tracks the latest epoch boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnIndexMeta {
     pub last_epoch_turn: u32,
     pub last_epoch_at: String,
@@ -24,7 +26,6 @@ pub struct TurnIndexMeta {
 /// `{"start_line": 100, "end_line": 50}` can be rejected at the caller's
 /// boundary (Adversarial Round 2 fix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LogOffset {
     pub start_line: u32,
     pub end_line: u32,
@@ -53,7 +54,6 @@ pub enum Importance {
 /// Read-file blob snapshot captured at turn boundary. Used by L6 stale
 /// detection to compare `blob_id` against the current MODULE-002 entry.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ReadFileVersion {
     pub path: String,
     pub blob_id: String,
@@ -62,7 +62,6 @@ pub struct ReadFileVersion {
 /// Per-turn index entry. MODULE-011 §1.3.4 `turns[]`. Carries L0
 /// `collapsed_view` + L2 `digest` + token counters + git fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnEntry {
     pub turn: u32,
     pub timestamp: String,
@@ -220,7 +219,6 @@ pub fn apply_turn_digest(
 
 /// L3 recurring-pattern observation aggregated across an epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RecurringPattern {
     pub pattern: String,
     pub occurrences: Vec<u32>,
@@ -228,7 +226,6 @@ pub struct RecurringPattern {
 
 /// L3 preference-signal observation aggregated across an epoch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PreferenceSignal {
     pub signal: String,
     pub related_turns: Vec<u32>,
@@ -237,7 +234,6 @@ pub struct PreferenceSignal {
 
 /// L3 correction-drift observation aggregated across an epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CorrectionDrift {
     pub from: String,
     pub to: String,
@@ -251,7 +247,6 @@ pub struct CorrectionDrift {
 /// `turns.0 <= turns.1` (Adversarial Round 3 fix; closes the parity
 /// gap with `LineRange::validate` and `LogOffset::validate`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Epoch {
     pub id: String,
     /// Inclusive `[first_turn, last_turn]` 2-tuple.
@@ -295,7 +290,6 @@ impl Epoch {
 /// adding cross-entry consistency checks may want to validate epoch
 /// `turns` ordering similarly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnIndex {
     #[serde(rename = "_meta")]
     pub meta: TurnIndexMeta,
@@ -701,6 +695,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("Refactored the auth module to use magic-link sessions.".into()),
+            ..Default::default()
         };
         let git = GitAssociation {
             git_commit: "abc1234".into(),
@@ -733,6 +728,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("Read the pricing CSV; no files changed.".into()),
+            ..Default::default()
         };
         let git = GitAssociation::none();
         assert!(git.is_empty());
@@ -753,6 +749,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: None,
+            ..Default::default()
         };
         assert_eq!(build_turn_digest(&none_digest), MECHANICAL_TURN_DIGEST);
         // Whitespace-only digest is also treated as absent → mechanical.
@@ -760,6 +757,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("   ".into()),
+            ..Default::default()
         };
         let mech = build_turn_digest(&blank_digest);
         assert_eq!(mech, MECHANICAL_TURN_DIGEST);
@@ -781,6 +779,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("line one\n\nline two\twith\ttabs   and   spaces".into()),
+            ..Default::default()
         };
         let d = build_turn_digest(&multiline);
         assert!(!d.contains('\n') && !d.contains('\t'));
@@ -792,6 +791,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("a".repeat(MAX_TURN_DIGEST_BYTES + 100)),
+            ..Default::default()
         };
         let d = build_turn_digest(&huge);
         assert!(
@@ -808,6 +808,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("€".repeat(200)),
+            ..Default::default()
         };
         let d = build_turn_digest(&multibyte);
         assert!(d.len() <= MAX_TURN_DIGEST_BYTES + 3);
@@ -822,6 +823,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("Refactored auth to magic-link.".into()),
+            ..Default::default()
         };
         assert_eq!(build_turn_digest(&normal), "Refactored auth to magic-link.");
 
@@ -831,6 +833,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("a\u{2028}b\u{2029}c".into()),
+            ..Default::default()
         };
         let d = build_turn_digest(&uniline);
         assert_eq!(d, "a b c");
@@ -842,6 +845,7 @@ epochs:
             descriptions: vec![],
             knowledge: vec![],
             digest: Some("\u{0}\u{1}\u{7}".into()),
+            ..Default::default()
         };
         assert_eq!(build_turn_digest(&pure_control), MECHANICAL_TURN_DIGEST);
     }

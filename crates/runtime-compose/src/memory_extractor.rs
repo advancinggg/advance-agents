@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use cap_llm::{ChatMessage, ChatParams, ChatRole, LlmGatewayInternal};
 use cap_memory::{
     BatchExtractor, BatchExtractorError, DescriptionUpdate, Extraction, ExtractionContext,
-    MemoryEntry, MemoryStatus, MemoryType,
+    Importance, MemoryEntry, MemoryStatus, MemoryType,
 };
 
 /// Prompt-projection budgets (bytes). Bound the prompt size (respects the §1.6
@@ -27,8 +27,11 @@ const PROMPT_MSG_PAYLOAD_BUDGET: usize = 4096;
 const PROMPT_ACTION_BUDGET: usize = 512;
 const PROMPT_MAX_ACTIONS: usize = 16;
 
-/// Per-call chat token budget (light extraction).
-const EXTRACTION_MAX_TOKENS: u32 = 512;
+/// Per-call chat token budget (light extraction). A reasoning model reasons inside it
+/// before it answers, and an answer cut short fails the schema, which costs the turn its
+/// knowledge (the fallback); the answer carries the turn's importance, its two flags, its
+/// decisions and the classed items as well as the digest (PRD §11.4 step 2).
+const EXTRACTION_MAX_TOKENS: u32 = 1024;
 
 /// JSON Schema the extraction LLM output is validated against via
 /// `cap_llm::try_parse_and_validate` (which also enforces a 256 KiB input cap).
@@ -55,6 +58,14 @@ const EXTRACTION_SCHEMA: &str = r#"{
         "required": ["path", "description"]
       }
     },
+    "importance": { "type": "string", "enum": ["critical", "notable", "normal"] },
+    "has_user_correction": { "type": "boolean" },
+    "has_decision": { "type": "boolean" },
+    "key_decisions": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "type": "string", "maxLength": 1024 }
+    },
     "knowledge": {
       "type": "array",
       "maxItems": 64,
@@ -63,7 +74,7 @@ const EXTRACTION_SCHEMA: &str = r#"{
         "properties": {
           "content": { "type": "string", "maxLength": 8192 },
           "tags": { "type": "array", "maxItems": 32, "items": { "type": "string", "maxLength": 128 } },
-          "kind": { "type": "string", "enum": ["fact", "user-preference"] }
+          "class": { "type": "string", "enum": ["task_specific", "cross_task", "preference"] }
         },
         "required": ["content"]
       }
@@ -76,6 +87,14 @@ const EXTRACTION_SCHEMA: &str = r#"{
 struct ExtractionDto {
     #[serde(default)]
     digest: Option<String>,
+    #[serde(default)]
+    importance: Option<String>,
+    #[serde(default)]
+    has_user_correction: bool,
+    #[serde(default)]
+    has_decision: bool,
+    #[serde(default)]
+    key_decisions: Vec<String>,
     #[serde(default)]
     descriptions: Vec<DescriptionDto>,
     #[serde(default)]
@@ -93,8 +112,9 @@ struct KnowledgeDto {
     content: String,
     #[serde(default)]
     tags: Vec<String>,
+    /// PRD §11.1.2 `extraction_class`; an item without one is `cross_task`.
     #[serde(default)]
-    kind: Option<String>,
+    class: Option<String>,
 }
 
 /// Production `BatchExtractor` (MODULE-011 AC-43). Holds the gateway as a TRAIT
@@ -142,8 +162,20 @@ impl LlmBatchExtractor {
             ));
         }
         s.push_str(
-            "\nExtract a single-sentence `digest` of this turn, plus any durable `knowledge` \
-             items (non-file insights) and file `descriptions`. Respond ONLY with JSON matching the schema.",
+            "\nExtract a single-sentence `digest` of this turn. Judge the turn: `importance` is \
+             `critical` when it changes where the task is going (a decision or a correction that \
+             matters), `notable` when it brings new information or an instruction from the user, \
+             else `normal`; `has_user_correction` is true when the user corrected the assistant; \
+             `has_decision` is true when the turn settled a decision, and each decision it settled \
+             goes into `key_decisions` as one sentence. List the durable `knowledge` the turn \
+             brought that no workspace file holds, each with its `class`: `task_specific` for what \
+             matters only to the work of this task, `cross_task` for an insight worth keeping \
+             beyond it, `preference` for how the user likes things done. Write each item as one \
+             plain sentence that states the fact or the preference itself as it now stands (for \
+             something that changed, only its new state: not what it was before, nor that it \
+             changed), not when or how to apply it. Leave out greetings, acknowledgements and \
+             general knowledge. Give file `descriptions` for the files the turn created or \
+             changed. Respond ONLY with JSON matching the schema.",
         );
         s
     }
@@ -207,15 +239,23 @@ impl BatchExtractor for LlmBatchExtractor {
         let created_at = cap_memory::clock_now_rfc3339_z(&cap_memory::SystemClock);
         let task_origin = ctx.msg.context.as_ref().and_then(|c| c.task_id.clone());
 
+        // PRD §11.1.2: `task_specific` goes to the task's summary as a finding, never to
+        // knowledge.jsonl; `cross_task` is stored as a fact, `preference` as a user preference.
         let mut knowledge = Vec::with_capacity(dto.knowledge.len());
+        let mut findings = Vec::new();
         for k in dto.knowledge {
+            let entry_type = match k.class.as_deref() {
+                Some("task_specific") => {
+                    findings.push(k.content);
+                    continue;
+                }
+                Some("preference") => MemoryType::UserPreference,
+                _ => MemoryType::Fact,
+            };
             let entry = MemoryEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent_id: ctx.agent_id.to_string(),
-                entry_type: match k.kind.as_deref() {
-                    Some("user-preference") => MemoryType::UserPreference,
-                    _ => MemoryType::Fact,
-                },
+                entry_type,
                 content: k.content,
                 tags: k.tags,
                 created_at: created_at.clone(),
@@ -249,6 +289,16 @@ impl BatchExtractor for LlmBatchExtractor {
             descriptions,
             knowledge,
             digest: dto.digest,
+            importance: match dto.importance.as_deref() {
+                Some("critical") => Some(Importance::Critical),
+                Some("notable") => Some(Importance::Notable),
+                Some("normal") => Some(Importance::Normal),
+                _ => None,
+            },
+            has_user_correction: dto.has_user_correction,
+            has_decision: dto.has_decision,
+            findings,
+            key_decisions: dto.key_decisions,
         })
     }
 }
@@ -334,7 +384,7 @@ mod tests {
     /// EXCLUDES `new_state` and previews the message payload.
     #[tokio::test]
     async fn t51_valid_output_maps_to_extraction_and_prompt_excludes_new_state() {
-        let json = r#"{"digest":"Refactored the tokenizer","knowledge":[{"content":"the tokenizer is now table-driven","tags":["parser"],"kind":"fact"}],"descriptions":[{"path":"src/tok.rs","description":"table-driven tokenizer"}]}"#;
+        let json = r#"{"digest":"Refactored the tokenizer","knowledge":[{"content":"the tokenizer is now table-driven","tags":["parser"],"class":"cross_task"}],"descriptions":[{"path":"src/tok.rs","description":"table-driven tokenizer"}]}"#;
         let extractor = LlmBatchExtractor::new(gw(Ok(json.to_string())), None);
         let m = msg();
         let r = res();
@@ -353,6 +403,16 @@ mod tests {
             prompt.contains("refactor the tokenizer"),
             "payload preview present"
         );
+        // Each item says the fact itself, in one sentence, and a changed one only as it now
+        // stands: the form the reconcile's vectors compare best (PRD §11.5.1).
+        assert!(
+            prompt.contains("Write each item as one plain sentence"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("only its new state: not what it was before, nor that it changed"),
+            "{prompt}"
+        );
         assert!(prompt.len() < 64 * 1024, "prompt is bounded");
 
         let ex = extractor.extract(&ctx).await.expect("valid output → Ok");
@@ -363,6 +423,62 @@ mod tests {
         assert_eq!(ex.knowledge[0].entry_type, MemoryType::Fact);
         assert_eq!(ex.descriptions.len(), 1);
         assert_eq!(ex.descriptions[0].path, "src/tok.rs");
+    }
+
+    /// PRD §11.1.2 / §11.2.1: each item's class routes it — `task_specific` to the task's
+    /// findings, `preference` to a user preference, `cross_task` (or no class) to a fact —
+    /// and the turn's judgement and decisions come back with the digest. A judgement or a
+    /// class outside the schema's words fails the schema, as any answer outside it does.
+    #[tokio::test]
+    async fn t51c_classes_route_items_and_the_judgement_comes_back() {
+        let json = r#"{"digest":"Switched the reports to YAML","importance":"critical","has_user_correction":true,"has_decision":true,"key_decisions":["Reports are written in YAML from now on"],"knowledge":[{"content":"the export has 12 rows","class":"task_specific"},{"content":"the user wants YAML reports","class":"preference"},{"content":"the staging host is slow on Mondays","class":"cross_task"},{"content":"the build runs nightly"}]}"#;
+        let extractor = LlmBatchExtractor::new(gw(Ok(json.to_string())), None);
+        let m = msg();
+        let r = res();
+        let ctx = ExtractionContext {
+            agent_id: "agent:root",
+            msg: &m,
+            result: &r,
+        };
+        let ex = extractor.extract(&ctx).await.expect("valid output → Ok");
+        assert_eq!(ex.importance, Some(Importance::Critical));
+        assert!(ex.has_user_correction && ex.has_decision);
+        assert_eq!(
+            ex.key_decisions,
+            vec!["Reports are written in YAML from now on".to_string()]
+        );
+        assert_eq!(ex.findings, vec!["the export has 12 rows".to_string()]);
+        let kinds: Vec<(&str, MemoryType)> = ex
+            .knowledge
+            .iter()
+            .map(|e| (e.content.as_str(), e.entry_type))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("the user wants YAML reports", MemoryType::UserPreference),
+                ("the staging host is slow on Mondays", MemoryType::Fact),
+                ("the build runs nightly", MemoryType::Fact),
+            ]
+        );
+
+        // No judgement: none is made up.
+        let plain = LlmBatchExtractor::new(gw(Ok(r#"{"digest":"d"}"#.to_string())), None);
+        let ex = plain.extract(&ctx).await.expect("valid output → Ok");
+        assert_eq!(ex.importance, None);
+        assert!(!ex.has_user_correction && !ex.has_decision);
+        assert!(ex.key_decisions.is_empty() && ex.findings.is_empty());
+
+        for bad in [
+            r#"{"digest":"d","importance":"urgent"}"#,
+            r#"{"digest":"d","knowledge":[{"content":"x","class":"task"}]}"#,
+        ] {
+            let extractor = LlmBatchExtractor::new(gw(Ok(bad.to_string())), None);
+            match extractor.extract(&ctx).await {
+                Err(BatchExtractorError::LlmFailure(_)) => {}
+                other => panic!("{bad}: expected LlmFailure, got {other:?}"),
+            }
+        }
     }
 
     /// T52 (AC-43, fuzz): malformed outputs + transport errors ALL map to
@@ -415,7 +531,7 @@ mod tests {
 
         // 65 knowledge entries (> maxItems 64) → schema-invalid.
         let many: String = (0..65)
-            .map(|i| format!(r#"{{"content":"k{i}","kind":"fact"}}"#))
+            .map(|i| format!(r#"{{"content":"k{i}","class":"cross_task"}}"#))
             .collect::<Vec<_>>()
             .join(",");
         let flood = format!(r#"{{"digest":"d","knowledge":[{many}]}}"#);
@@ -433,7 +549,7 @@ mod tests {
 
         // Control: an at-cap (64-entry), well-formed response still succeeds.
         let ok_many: String = (0..64)
-            .map(|i| format!(r#"{{"content":"k{i}","kind":"fact"}}"#))
+            .map(|i| format!(r#"{{"content":"k{i}","class":"cross_task"}}"#))
             .collect::<Vec<_>>()
             .join(",");
         let ok = format!(r#"{{"digest":"d","knowledge":[{ok_many}]}}"#);

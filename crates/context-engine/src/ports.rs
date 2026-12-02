@@ -270,11 +270,29 @@ pub trait LightLlmFallbackPort: Send + Sync {
 /// Deliberate one-of-five-method narrowing of CONTRACT-101
 /// `MemoryStoreReader` (the full surface is
 /// `read_knowledge`/`read_summary`/`read_turn_index`/`read_knowledge_map`/
-/// `read_synthesis`). Slice B needs only `read_knowledge_map`. NOT a faithful
+/// `read_synthesis`). The assembler needs `read_knowledge_map` (⑨) and the agent's user
+/// preferences (⑧: a `read_knowledge` narrowed to them). NOT a faithful
 /// mirror — a narrowed seam (MODULE-010 §3.6 B1).
 #[async_trait]
 pub trait KnowledgeMapReader: Send + Sync {
     async fn read_knowledge_map(&self, agent_id: &str) -> Option<KnowledgeMap>;
+
+    /// The agent's user preferences (PRD §11.3.2 ⑧): its active `user-preference` entries,
+    /// read at each assembly. Default: none, and no ⑧ section.
+    async fn user_preferences(&self, agent_id: &str) -> Vec<UserPreference> {
+        let _ = agent_id;
+        Vec::new()
+    }
+}
+
+/// One of the agent's user preferences (PRD §11.3.2 ⑧, §11.5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserPreference {
+    pub content: String,
+    /// When it was learnt (RFC 3339, UTC): the newest are listed first.
+    pub created_at: String,
+    /// Its epistemic status is `contested`: L6 found it in tension with another entry.
+    pub contested: bool,
 }
 
 /// Stands in for the AGENTS.md identity read (MODULE-002 FS / MODULE-011).

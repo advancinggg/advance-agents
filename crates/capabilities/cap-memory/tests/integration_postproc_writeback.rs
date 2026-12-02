@@ -14,11 +14,11 @@ use advance_shared_types::memory::PostProcessorHook;
 use advance_shared_types::turn_log::{TranscriptMessage, TranscriptToolCall, TurnTranscriptSource};
 use cap_memory::{
     post_processor::{CANONICAL_STEPS, MAX_TASK_YAML_BYTES},
-    BatchExtractor, BatchExtractorError, Components, Extraction, FailureCooldown,
-    InMemorySimilarityIndex, LogOffset, MemoryEntry, MemoryStatus, MemoryStore, MemoryType,
-    MutableClock, PostProcessor, Reconciler, RusqliteSqliteIndex, SqliteIndex, StubBatchExtractor,
-    TurnEntry, TurnIndex, TurnIndexMeta, DEFAULT_MAX_ACTIVE_PER_AGENT, DEFAULT_THRESHOLD,
-    MECHANICAL_TURN_DIGEST,
+    BatchExtractor, BatchExtractorError, Components, Confidence, Extraction, FailureCooldown,
+    Importance, InMemorySimilarityIndex, KeyDecision, LogOffset, MemoryEntry, MemorySource,
+    MemoryStatus, MemoryStore, MemoryType, MutableClock, PostProcessor, Reconciler,
+    RusqliteSqliteIndex, SqliteIndex, StubBatchExtractor, Summary, TurnEntry, TurnIndex,
+    TurnIndexMeta, DEFAULT_MAX_ACTIVE_PER_AGENT, DEFAULT_THRESHOLD, MECHANICAL_TURN_DIGEST,
 };
 
 // ── fixtures ──
@@ -86,6 +86,7 @@ fn extraction(entry_agent_id: &str, digest: Option<&str>) -> Extraction {
             "the parser was refactored",
         )],
         digest: digest.map(str::to_string),
+        ..Default::default()
     }
 }
 
@@ -523,6 +524,14 @@ async fn t60a_oversize_turn_index_is_capped_not_deserialized() {
     );
     let ti = read_turn_index(&task_dir.join("turn-index.yaml"));
     assert_eq!(ti.turns.len(), 1, "fresh index started; one new turn");
+    // What it could not read is set aside, as it was, never overwritten.
+    let aside = set_aside(&task_dir, "turn-index.yaml");
+    assert_eq!(aside.len(), 1, "the oversize index is set aside: {aside:?}");
+    assert_eq!(
+        std::fs::metadata(&aside[0]).unwrap().len(),
+        big.len() as u64,
+        "the set-aside file is the index as it was"
+    );
 }
 
 #[tokio::test]
@@ -567,10 +576,18 @@ async fn t60b_invalid_turn_index_starts_fresh() {
     assert_eq!(
         ti.turns.len(),
         1,
-        "fresh index started (old invalid one discarded)"
+        "fresh index started (the old invalid one set aside)"
     );
     ti.validate_invariants()
         .expect("written index satisfies invariants");
+    let aside = set_aside(&task_dir, "turn-index.yaml");
+    assert_eq!(aside.len(), 1, "the invalid index is set aside: {aside:?}");
+    let kept: TurnIndex =
+        serde_yml::from_str(&std::fs::read_to_string(&aside[0]).unwrap()).unwrap();
+    assert_eq!(
+        kept.turns[0].turn, 7,
+        "the set-aside file is the index as it was"
+    );
 }
 
 fn bad_turn_entry() -> TurnEntry {
@@ -1094,4 +1111,591 @@ async fn t65_an_index_whose_archive_fails_keeps_its_entries() {
     let ti = read_turn_index(&dir.join("turn-index.yaml"));
     assert_eq!(ti.turns.len(), index.turns.len() + 1);
     assert_eq!(ti.turns[0].turn, 1);
+}
+
+/// The files `name` was set aside as in `dir` (`<name>.unreadable-<stamp>[-n]`), sorted.
+fn set_aside(dir: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let prefix = format!("{name}.unreadable-");
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn read_summary(p: &std::path::Path) -> Summary {
+    serde_yml::from_str(&std::fs::read_to_string(p).expect("read summary.yaml")).expect("parse")
+}
+
+/// A summary.yaml that does not parse is set aside, never overwritten, and a fresh one is
+/// written for the turn. Set aside again in the same second, it gets a file of its own.
+#[tokio::test]
+async fn t60e_unparseable_summary_is_set_aside() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let task_dir = root.join("tasks/t3");
+    std::fs::create_dir_all(&task_dir).unwrap();
+    std::fs::write(task_dir.join("summary.yaml"), "brief: [unclosed\n").unwrap();
+
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("d"),
+    )));
+    let pp = PostProcessor::with_components(
+        ok_components(store, extr)
+            .with_tasks_root(root.join("tasks"))
+            .with_write_agent_id("a"),
+    );
+    pp.run("a", &message(Some("t3")), &result())
+        .await
+        .expect("an unparseable summary does not fail the turn");
+
+    let s = read_summary(&task_dir.join("summary.yaml"));
+    assert_eq!(s.meta.turns_total, 1, "a fresh summary holds this turn");
+    let aside = set_aside(&task_dir, "summary.yaml");
+    assert_eq!(aside.len(), 1, "set aside, not overwritten: {aside:?}");
+    assert_eq!(
+        std::fs::read_to_string(&aside[0]).unwrap(),
+        "brief: [unclosed\n",
+        "the set-aside file is the summary as it was"
+    );
+
+    // The clock stands still: the same stamp again, and the first file is kept.
+    std::fs::write(task_dir.join("summary.yaml"), "brief: [unclosed again\n").unwrap();
+    pp.run("a", &message(Some("t3")), &result())
+        .await
+        .expect("run Ok");
+    let aside = set_aside(&task_dir, "summary.yaml");
+    assert_eq!(
+        aside.len(),
+        2,
+        "each set-aside keeps its own file: {aside:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&aside[0]).unwrap(),
+        "brief: [unclosed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&aside[1]).unwrap(),
+        "brief: [unclosed again\n"
+    );
+}
+
+/// A task file that cannot be read just now (here: no permission to read it) is neither set
+/// aside nor overwritten, and the other task file is not written either: the turn end goes
+/// on without them — the turn's knowledge and the workspace's files are indexed (Step 8) —,
+/// and a later one, able to read them again, adds its turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn t60g_a_task_file_that_cannot_be_read_now_is_left_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let task_dir = root.join("tasks/t5");
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("d"),
+    )));
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let components = ok_components(Arc::clone(&store), extr.clone())
+        .with_tasks_root(root.join("tasks"))
+        .with_workspace_root(workspace.clone())
+        .with_write_agent_id("a");
+    let index = components.sqlite_index();
+    let pp = PostProcessor::with_components(components);
+    pp.run("a", &message(Some("t5")), &result())
+        .await
+        .expect("turn 1");
+    let index_path = task_dir.join("turn-index.yaml");
+    let summary_path = task_dir.join("summary.yaml");
+    let index_before = std::fs::read(&index_path).expect("turn 1's index");
+    let summary_before = std::fs::read(&summary_path).expect("turn 1's summary");
+
+    // Turn 2 brings a fact of its own, and finds a new file in the workspace.
+    std::fs::write(workspace.join("notes.md"), "Notes on the lexer.").unwrap();
+    extr.set_response_ok(Extraction {
+        knowledge: vec![mem_entry("a", "k-2", "the lexer was split in two")],
+        digest: Some("d2".into()),
+        ..Default::default()
+    });
+    std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_anyway = std::fs::File::open(&index_path).is_ok();
+    if !readable_anyway {
+        pp.run("a", &message(Some("t5")), &result())
+            .await
+            .expect("the turn end goes on");
+    }
+    std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if readable_anyway {
+        // Run with the power to read any file (as root): nothing to witness here.
+        return;
+    }
+    assert!(set_aside(&task_dir, "turn-index.yaml").is_empty());
+    assert!(set_aside(&task_dir, "summary.yaml").is_empty());
+    assert_eq!(
+        std::fs::read(&index_path).unwrap(),
+        index_before,
+        "left as it is"
+    );
+    assert_eq!(
+        std::fs::read(&summary_path).unwrap(),
+        summary_before,
+        "the summary is not written either"
+    );
+    let rows = index.try_list_memory_rows("a").expect("the memory rows");
+    assert!(
+        rows.iter().any(|row| row.memory_id == "k-2"),
+        "the rest of the turn end went on: turn 2's fact is indexed: {rows:?}"
+    );
+    let files = index.list_content_stamps("a").expect("the file rows");
+    assert!(
+        files.iter().any(|file| file.path == "notes.md"),
+        "and the workspace's new file: {files:?}"
+    );
+
+    // Readable again: the next turn end adds its turn, the third.
+    pp.run("a", &message(Some("t5")), &result())
+        .await
+        .expect("turn 3");
+    let turns: Vec<u32> = read_turn_index(&index_path)
+        .turns
+        .iter()
+        .map(|entry| entry.turn)
+        .collect();
+    assert_eq!(turns, [1, 3]);
+    assert_eq!(read_summary(&summary_path).meta.turns_total, 2);
+}
+
+/// A summary.yaml that cannot be read just now while the turn-index.yaml can: the index is
+/// not written either, as both task files are read before either is written.
+#[cfg(unix)]
+#[tokio::test]
+async fn t60h_a_summary_that_cannot_be_read_now_keeps_the_index_as_it_is_too() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let task_dir = root.join("tasks/t6");
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("d"),
+    )));
+    let pp = PostProcessor::with_components(
+        ok_components(store, extr)
+            .with_tasks_root(root.join("tasks"))
+            .with_write_agent_id("a"),
+    );
+    pp.run("a", &message(Some("t6")), &result())
+        .await
+        .expect("turn 1");
+    let index_path = task_dir.join("turn-index.yaml");
+    let summary_path = task_dir.join("summary.yaml");
+    let index_before = std::fs::read(&index_path).expect("turn 1's index");
+
+    std::fs::set_permissions(&summary_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_anyway = std::fs::File::open(&summary_path).is_ok();
+    if !readable_anyway {
+        pp.run("a", &message(Some("t6")), &result())
+            .await
+            .expect("the turn end goes on");
+    }
+    std::fs::set_permissions(&summary_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if readable_anyway {
+        // Run with the power to read any file (as root): nothing to witness here.
+        return;
+    }
+    assert_eq!(
+        std::fs::read(&index_path).unwrap(),
+        index_before,
+        "the index is not written either"
+    );
+    assert!(set_aside(&task_dir, "turn-index.yaml").is_empty());
+    assert!(set_aside(&task_dir, "summary.yaml").is_empty());
+}
+
+/// A turn-index.yaml that cannot be used while the summary.yaml cannot be read just now:
+/// that turn end moves nothing aside and writes nothing. The next one, able to read the
+/// summary, moves the index aside and starts it afresh with its turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn t60i_an_unusable_index_waits_for_a_summary_that_cannot_be_read_now() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let task_dir = root.join("tasks/t7");
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("d"),
+    )));
+    let pp = PostProcessor::with_components(
+        ok_components(store, extr)
+            .with_tasks_root(root.join("tasks"))
+            .with_write_agent_id("a"),
+    );
+    pp.run("a", &message(Some("t7")), &result())
+        .await
+        .expect("turn 1");
+    let index_path = task_dir.join("turn-index.yaml");
+    let summary_path = task_dir.join("summary.yaml");
+    let summary_before = std::fs::read(&summary_path).expect("turn 1's summary");
+    std::fs::write(&index_path, "turns: [unclosed\n").unwrap();
+
+    std::fs::set_permissions(&summary_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_anyway = std::fs::File::open(&summary_path).is_ok();
+    if !readable_anyway {
+        pp.run("a", &message(Some("t7")), &result())
+            .await
+            .expect("the turn end goes on");
+    }
+    std::fs::set_permissions(&summary_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if readable_anyway {
+        // Run with the power to read any file (as root): nothing to witness here.
+        return;
+    }
+    assert!(
+        set_aside(&task_dir, "turn-index.yaml").is_empty(),
+        "not moved aside while nothing is written"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&index_path).unwrap(),
+        "turns: [unclosed\n"
+    );
+    assert_eq!(std::fs::read(&summary_path).unwrap(), summary_before);
+
+    pp.run("a", &message(Some("t7")), &result())
+        .await
+        .expect("turn 3");
+    let aside = set_aside(&task_dir, "turn-index.yaml");
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(
+        std::fs::read_to_string(&aside[0]).unwrap(),
+        "turns: [unclosed\n"
+    );
+    let turns: Vec<u32> = read_turn_index(&index_path)
+        .turns
+        .iter()
+        .map(|entry| entry.turn)
+        .collect();
+    assert_eq!(turns, [3], "started afresh with its turn");
+    assert_eq!(read_summary(&summary_path).meta.turns_total, 2);
+}
+
+/// A turn-index.yaml and a summary.yaml that a later build wrote, with keys this build
+/// does not know (at the top, in `_meta`, in a turn entry), still read: the turn is added
+/// to them, nothing is set aside, and the rewrite leaves the unknown keys out.
+#[tokio::test]
+async fn t60f_files_with_keys_this_build_does_not_know_still_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let task_dir = root.join("tasks/t4");
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("d"),
+    )));
+    let pp = PostProcessor::with_components(
+        ok_components(store, extr)
+            .with_tasks_root(root.join("tasks"))
+            .with_write_agent_id("a"),
+    );
+    pp.run("a", &message(Some("t4")), &result())
+        .await
+        .expect("turn 1");
+
+    let ti_path = task_dir.join("turn-index.yaml");
+    let s_path = task_dir.join("summary.yaml");
+    let ti_text = std::fs::read_to_string(&ti_path).unwrap();
+    assert!(
+        ti_text.contains("_meta:\n") && ti_text.contains("- turn: 1\n"),
+        "{ti_text}"
+    );
+    let ti_text = ti_text
+        .replacen("_meta:\n", "_meta:\n  future_meta: x\n", 1)
+        .replacen("- turn: 1\n", "- turn: 1\n  future_entry: y\n", 1)
+        + "future_top: z\n";
+    std::fs::write(&ti_path, ti_text).unwrap();
+    let s_text = std::fs::read_to_string(&s_path).unwrap();
+    assert!(s_text.contains("_meta:\n"), "{s_text}");
+    let s_text = s_text.replacen("_meta:\n", "_meta:\n  future_meta: x\n", 1) + "future_top: z\n";
+    std::fs::write(&s_path, s_text).unwrap();
+
+    pp.run("a", &message(Some("t4")), &result())
+        .await
+        .expect("turn 2");
+
+    assert!(set_aside(&task_dir, "turn-index.yaml").is_empty());
+    assert!(set_aside(&task_dir, "summary.yaml").is_empty());
+    let ti = read_turn_index(&ti_path);
+    assert_eq!(
+        ti.turns.iter().map(|t| t.turn).collect::<Vec<_>>(),
+        vec![1, 2],
+        "the earlier entry is kept"
+    );
+    assert_eq!(read_summary(&s_path).meta.turns_total, 2);
+    for p in [&ti_path, &s_path] {
+        let text = std::fs::read_to_string(p).unwrap();
+        assert!(
+            !text.contains("future_"),
+            "the rewrite leaves unknown keys out: {text}"
+        );
+    }
+}
+
+// ── MODULE-011-T74: the turn's judgement, its decisions and its findings (PRD §11.2.1, §11.4 step 6) ──
+
+fn judged(decisions: &[&str], findings: &[&str]) -> Extraction {
+    Extraction {
+        importance: Some(Importance::Critical),
+        has_user_correction: true,
+        key_decisions: decisions.iter().map(|s| s.to_string()).collect(),
+        findings: findings.iter().map(|s| s.to_string()).collect(),
+        ..extraction("a", Some("Switched the report to YAML"))
+    }
+}
+
+#[tokio::test]
+async fn t66_the_turns_judgement_decisions_and_findings_are_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let task_dir = root.join("tasks/t1");
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(judged(
+        &["Report in YAML from now on"],
+        &["The CSV export has 12 rows"],
+    )));
+    let extr_dyn: Arc<dyn BatchExtractor + Send + Sync> = extr.clone();
+    let pp = PostProcessor::with_components(
+        ok_components(Arc::clone(&store), extr_dyn)
+            .with_tasks_root(root.join("tasks"))
+            .with_write_agent_id("a"),
+    );
+    pp.run("a", &message(Some("t1")), &result())
+        .await
+        .expect("turn 1");
+
+    let ti = read_turn_index(&task_dir.join("turn-index.yaml"));
+    assert_eq!(ti.turns[0].importance, Importance::Critical);
+    assert!(ti.turns[0].has_user_correction);
+    assert!(
+        ti.turns[0].has_decision,
+        "a turn with a decision in key_decisions settled one"
+    );
+    let s = read_summary(&task_dir.join("summary.yaml"));
+    assert_eq!(
+        s.key_decisions,
+        vec![KeyDecision {
+            turn: 1,
+            content: "Report in YAML from now on".into()
+        }]
+    );
+    assert_eq!(s.findings.len(), 1);
+    assert_eq!(s.findings[0].content, "The CSV export has 12 rows");
+    assert_eq!(s.findings[0].confidence, Confidence::Medium);
+    assert_eq!(s.findings[0].turn, 1);
+    assert_eq!(s.meta.last_decisions_update, 1);
+    assert!(
+        store
+            .list("a")
+            .iter()
+            .all(|e| e.content != "The CSV export has 12 rows"),
+        "a task_specific finding never becomes a knowledge entry"
+    );
+
+    // Turn 2 says the same again (its whitespace differs): nothing is added twice, and
+    // the cursor stays where it was.
+    extr.set_response_ok(judged(
+        &["Report  in YAML\tfrom now on "],
+        &[" The CSV export has 12 rows"],
+    ));
+    pp.run("a", &message(Some("t1")), &result())
+        .await
+        .expect("turn 2");
+    let s = read_summary(&task_dir.join("summary.yaml"));
+    assert_eq!(s.key_decisions.len(), 1, "{:?}", s.key_decisions);
+    assert_eq!(s.findings.len(), 1, "{:?}", s.findings);
+    assert_eq!(s.meta.last_decisions_update, 1);
+    assert_eq!(s.meta.turns_total, 2);
+
+    // Turn 3 has no judgement (the fallback's shape): `normal`, no flags, nothing added.
+    extr.set_response_ok(extraction("a", Some("d3")));
+    pp.run("a", &message(Some("t1")), &result())
+        .await
+        .expect("turn 3");
+    let ti = read_turn_index(&task_dir.join("turn-index.yaml"));
+    let third = ti.turns.last().unwrap();
+    assert_eq!(third.importance, Importance::Normal);
+    assert!(!third.has_user_correction && !third.has_decision);
+}
+
+// ── MODULE-011-T74: what a turn adds is traced to it (PRD §11.1.2) ──
+
+#[tokio::test]
+async fn t67_extracted_entries_are_traced_to_their_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("d"),
+    )));
+    let extr_dyn: Arc<dyn BatchExtractor + Send + Sync> = extr.clone();
+    let pp = PostProcessor::with_components(
+        ok_components(Arc::clone(&store), extr_dyn)
+            .with_tasks_root(root.join("tasks"))
+            .with_write_agent_id("a"),
+    );
+
+    // In a task: the task is its origin, and the source names the task and the turn.
+    pp.run("a", &message(Some("t1")), &result())
+        .await
+        .expect("run in a task");
+    let in_task = store.get("a", "k-1").expect("the extracted entry");
+    assert_eq!(in_task.task_origin.as_deref(), Some("t1"));
+    assert_eq!(
+        in_task.sources,
+        vec![MemorySource::TaskTurn {
+            task_id: "t1".into(),
+            turn: 1
+        }]
+    );
+
+    // Outside a task: no origin; the source names the agent's partition and the turn.
+    let mut second = extraction("a", Some("d"));
+    second.knowledge[0].id = "k-2".into();
+    second.knowledge[0].content = "the lexer keeps line numbers".into();
+    extr.set_response_ok(second);
+    pp.run("a", &message(None), &result())
+        .await
+        .expect("run outside a task");
+    let outside = store.get("a", "k-2").expect("the second entry");
+    assert_eq!(outside.task_origin, None);
+    assert_eq!(
+        outside.sources,
+        vec![MemorySource::TaskTurn {
+            task_id: "_agent-a".into(),
+            turn: 1
+        }]
+    );
+
+    // The provenance is on disk: a store opened afresh reads it back.
+    drop(pp);
+    drop(store);
+    let reopened = MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap();
+    assert_eq!(reopened.get("a", "k-1").unwrap().sources, in_task.sources);
+}
+
+// ── MODULE-011-T74: what remember() wrote during a turn is traced to that turn (PRD §11.1.2) ──
+
+fn remembered(store: &MemoryStore, id: &str, content: &str) {
+    let mut e = mem_entry("a", id, content);
+    e.sources = vec![MemorySource::manual()];
+    store.insert("a", e).expect("insert");
+    store.note_remembered("a", id);
+}
+
+#[tokio::test]
+async fn t68_remembered_entries_take_the_turn_they_were_written_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".agent/memory");
+    let store = Arc::new(MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    let extr = Arc::new(StubBatchExtractor::with_extraction(Extraction {
+        digest: Some("d".into()),
+        ..Default::default()
+    }));
+    let pp = PostProcessor::with_components(
+        ok_components(Arc::clone(&store), extr)
+            .with_tasks_root(root.join("tasks"))
+            .with_write_agent_id("a"),
+    );
+
+    // Written during a turn in a task: traced to it at the turn's end.
+    remembered(&store, "m-1", "the user's name for the build is nightly");
+    // Noted, then forgotten before the turn ended: left as it is.
+    remembered(&store, "m-2", "the staging host is slow on Mondays");
+    store.forget("a", "m-2").expect("forget");
+    pp.run("a", &message(Some("t1")), &result())
+        .await
+        .expect("turn 1 of t1");
+    let m1 = store.get("a", "m-1").unwrap();
+    assert_eq!(m1.task_origin.as_deref(), Some("t1"));
+    assert_eq!(
+        m1.sources,
+        vec![MemorySource::TaskTurn {
+            task_id: "t1".into(),
+            turn: 1
+        }]
+    );
+    let m2 = store.get("a", "m-2").unwrap();
+    assert_eq!(
+        m2.sources,
+        vec![MemorySource::manual()],
+        "a forgotten entry is left alone"
+    );
+    assert_eq!(m2.task_origin, None);
+
+    // Written during a turn outside a task: it keeps `_manual`, turn 0 (the PRD's rule
+    // for a write outside a task).
+    remembered(&store, "m-3", "the user writes dates day first");
+    pp.run("a", &message(None), &result())
+        .await
+        .expect("a turn outside a task");
+    let m3 = store.get("a", "m-3").unwrap();
+    assert_eq!(m3.sources, vec![MemorySource::manual()]);
+    assert_eq!(m3.task_origin, None);
+
+    // Written during a turn that failed, in a task: traced to the failed turn, which is
+    // logged as the task's turn 2.
+    remembered(&store, "m-4", "the deploy key rotates monthly");
+    pp.turn_failed("a", &message(Some("t1"))).await;
+    let m4 = store.get("a", "m-4").unwrap();
+    assert_eq!(
+        m4.sources,
+        vec![MemorySource::TaskTurn {
+            task_id: "t1".into(),
+            turn: 2
+        }]
+    );
+
+    // A turn's end takes only what was written since the last one: m-1 is not traced
+    // again to t1's turn 3, nor is m-3, written during the turn outside a task.
+    pp.run("a", &message(Some("t1")), &result())
+        .await
+        .expect("turn 3 of t1");
+    assert_eq!(
+        store.get("a", "m-1").unwrap().sources[0],
+        MemorySource::TaskTurn {
+            task_id: "t1".into(),
+            turn: 1
+        }
+    );
+    let m3 = store.get("a", "m-3").unwrap();
+    assert_eq!(m3.sources, vec![MemorySource::manual()]);
+    assert_eq!(m3.task_origin, None);
+
+    // On disk.
+    drop(pp);
+    drop(store);
+    let reopened = MemoryStore::open(&root, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap();
+    assert_eq!(
+        reopened.get("a", "m-1").unwrap().task_origin.as_deref(),
+        Some("t1")
+    );
+    assert_eq!(
+        reopened.get("a", "m-4").unwrap().sources,
+        vec![MemorySource::TaskTurn {
+            task_id: "t1".into(),
+            turn: 2
+        }]
+    );
 }

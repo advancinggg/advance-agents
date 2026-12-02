@@ -75,6 +75,7 @@ fn components_with(
         descriptions,
         knowledge: vec![],
         digest: None,
+        ..Default::default()
     };
     let extractor = Arc::new(StubBatchExtractor::with_extraction(extraction));
     let similarity = Arc::new(InMemorySimilarityIndex::new());

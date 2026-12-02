@@ -2421,6 +2421,13 @@ pub(crate) fn build_live_post_processor(
         gateway.clone() as Arc<dyn advance_shared_types::turn_log::TurnTranscriptSource>
     )
     .with_write_agent_id(write_agent_id);
+    // PRD §11.5.1: a new fact is compared with the agent's stored facts, and the closest
+    // pairs are judged — duplicate, contradiction or supplement — as the agent, on its own
+    // route: one call at a turn end that found a pair.
+    let gw_judge: Arc<dyn cap_llm::LlmGatewayInternal + Send + Sync> = agent_gateway.clone();
+    components = components.with_relation_judge(Arc::new(
+        crate::memory_reconcile::LlmRelationJudge::new(gw_judge, None),
+    ));
     // Prefer the composition-root shared index (one writer for root + children).
     // Else open the on-disk rusqlite file; degrade to the in-memory default
     // (+ log) if `open` fails — never fail the turn pipeline.

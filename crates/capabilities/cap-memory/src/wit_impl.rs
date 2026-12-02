@@ -23,7 +23,7 @@ use wasmtime::component::Val;
 use crate::clock::{Clock, SystemClock};
 use crate::events;
 
-use crate::knowledge::{MemoryEntry, MemoryStatus, MemoryType};
+use crate::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType};
 use crate::l6::cursor::L6CursorStore;
 use crate::rollback::MemoryGitRestore;
 use crate::store::{ForgetError, MemoryStore};
@@ -384,10 +384,13 @@ impl HostFunctionHandler for RememberHandler {
                 status: MemoryStatus::Active,
                 supersession_reason: None,
                 cluster_id: None,
-                sources: vec![],
+                // PRD §11.1.2: written as outside a task; the turn's end traces it to the
+                // turn when the turn ran in a task (`MemoryStore::note_remembered`).
+                sources: vec![MemorySource::manual()],
             };
             match store.insert(&ctx.agent_id, entry) {
                 Ok(id) => {
+                    store.note_remembered(&ctx.agent_id, &id);
                     bus.emit(remember_ev);
                     Ok(ok_payload(Val::String(id)))
                 }

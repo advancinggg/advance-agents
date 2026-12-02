@@ -31,29 +31,31 @@ use std::time::Duration;
 
 use crate::clock::Clock;
 use crate::content_index::{
-    content_embedding_text, read_preview, scan_workspace, ContentIndexRow, ContentStamp, Preview,
-    ReadFailures, ScannedFile, CONTENT_READS_PER_SCAN,
+    content_embedding_text, read_preview, scan_workspace, ContentIndexRow, ContentStamp,
+    ContentVector, Preview, ReadFailures, ScannedFile, CONTENT_READS_PER_SCAN,
 };
 use crate::cooldown::FailureCooldown;
 use crate::embedder::{Embedder, EmbedderError, StubEmbedder};
 use crate::embedding_upkeep::{
     EmbeddingUpkeep, Standing, VectorRow, CATCH_UP_TIME, VECTORS_PER_TURN_END,
 };
-use crate::extractor::{
-    BatchExtractor, BatchExtractorError, DescriptionUpdate, Extraction, ExtractionContext,
-};
-use crate::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType};
+use crate::extractor::{BatchExtractor, BatchExtractorError, Extraction, ExtractionContext};
+use crate::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType, SupersessionReason};
 use crate::l6::cursor::L6CursorStore;
 use crate::l6::emit::L6Emitter;
 use crate::l6::lease::{LeaseDecision, LeaseStore};
 use crate::l6::trigger::{L6TriggerEvaluator, L6TriggerState};
-use crate::reconcile::{MemoryAction, Reconciler, SimilarityIndex};
+use crate::reconcile::{
+    cosine, merged_entry, same_text, FactRelation, MemoryAction, Reconciler, RelationJudge,
+    RelationQuestion, SimilarityIndex, FILE_DEDUPE_ROWS, FILE_DEDUPE_THRESHOLD,
+    RECONCILE_FACTS_PER_TURN_END,
+};
 use crate::sqlite_index::{
     is_recallable_status, InMemorySqliteIndex, IndexUnavailable, MemoryIndexRow, SqliteIndex,
     TaskIndexRow, TurnIndexRow, RECENT_TURN_WINDOW,
 };
 use crate::store::MemoryStore;
-use crate::summary::{Summary, SummaryMeta};
+use crate::summary::{Confidence, Summary, SummaryMeta};
 use crate::task_storage::{TASK_SUMMARY_FILENAME, TASK_TURN_INDEX_FILENAME};
 use crate::turn_index::{
     apply_turn_digest, GitAssociation, Importance, LogOffset, TurnEntry, TurnIndex, TurnIndexMeta,
@@ -216,6 +218,11 @@ pub struct Components {
     // makes the use-site `Send+Sync`, exactly like `l6_handler` above. See the
     // `DescriptionIndexer` trait doc + §3.8 note 20. ──
     pub description_indexer: Option<Arc<dyn DescriptionIndexer>>,
+    // ── PRD §11.5.1: the model call that tells how a new fact relates to the stored fact
+    // most like it (a gateway adapter, asked as the agent). `None` ⇒ Step 4 embeds nothing
+    // and Step 5 goes by the deterministic `reconciler`. The composition root sets it via
+    // `with_relation_judge`. ──
+    pub relation_judge: Option<Arc<dyn RelationJudge>>,
 }
 
 impl std::fmt::Debug for Components {
@@ -271,6 +278,10 @@ impl std::fmt::Debug for Components {
                     .description_indexer
                     .as_ref()
                     .map(|_| "<DescriptionIndexer>"),
+            )
+            .field(
+                "relation_judge",
+                &self.relation_judge.as_ref().map(|_| "<RelationJudge>"),
             )
             .finish()
     }
@@ -404,6 +415,7 @@ impl Components {
             // SAT-D: Step-3 stays a no-op by default; cli attaches via
             // `with_description_indexer`. Body-only injection, signature UNCHANGED.
             description_indexer: None,
+            relation_judge: None,
         }
     }
 
@@ -500,6 +512,7 @@ impl Components {
             // SAT-D: no Step-3 description indexer by default; cli attaches via
             // `with_description_indexer`.
             description_indexer: None,
+            relation_judge: None,
         }
     }
 
@@ -582,6 +595,15 @@ impl Components {
         self
     }
 
+    /// Wire the model call of PRD §11.5.1 ([`RelationJudge`]): Step 4 then embeds the turn's
+    /// facts and drops the ones a file holds, and Step 5 skips, supersedes or merges a fact
+    /// by its answer about the stored fact closest to it. Without one, Step 5 goes by the
+    /// deterministic [`Reconciler`].
+    pub fn with_relation_judge(mut self, judge: Arc<dyn RelationJudge>) -> Self {
+        self.relation_judge = Some(judge);
+        self
+    }
+
     // ────────────────────────────────────────────────────────────────────
     // Slice F — SQLite-index + Embedder seam-driving methods (AC-19/24/27/31)
     //
@@ -649,7 +671,9 @@ impl Components {
             turn: turn.turn,
         };
         match &failure {
-            Some(failure) => self.note_failed_embedding(agent_id, failure, row.clone(), &text),
+            Some(failure) => {
+                self.note_failed_embedding(agent_id, failure, row.clone(), &text);
+            }
             None if !embedded.0.is_empty() => self.embedding_upkeep.request_served(agent_id, &row),
             None => {}
         }
@@ -989,23 +1013,395 @@ impl Components {
         kept_from_its_vector.map_or(Ok(embedded), Err)
     }
 
+    /// Step 4's half of the relation-judged reconcile (see `PostProcessor::step_4_fs_dedup`):
+    /// mark the facts the agent holds in the same words already, or an earlier item of the
+    /// turn says; embed the others; drop the ones a file holds. When one of them got a vector,
+    /// embed the facts `remember()` wrote in the turn as well (`remembered`, those still
+    /// active): they have no row before Step 8, and Step 5 compares the turn's facts with them
+    /// as with any stored fact (PRD §11.5: the agent's knowledge holds no duplicate and no
+    /// contradiction). Returns their vectors.
+    ///
+    /// The requests — the turn's facts first, then the remembered ones, at most
+    /// [`RECONCILE_FACTS_PER_TURN_END`] together — are paced like the catch-up's
+    /// ([`crate::embedding_upkeep`]), since the agent's next turn waits for them: none while
+    /// catch-up rests (the service or the index is failing, or the agent's embedding model just
+    /// changed: a change is noticed here as well, [`EmbeddingUpkeep::may_catch_up`]); none
+    /// after a failure that starts a rest, nor after an answer with no vector (nothing embeds
+    /// now); none once Step 4 has run for [`CATCH_UP_TIME`], and all of them over by then — a
+    /// request still unanswered is cut off and counts as failed; and when requests were made
+    /// and none got a vector, catch-up rests (an answer with no vector is not counted, as in a
+    /// catch-up pass). A fact left without a vector is added as it is (Step 5), and the
+    /// catch-up embeds it later.
+    ///
+    /// A file holds a fact when the vector of its row, of the fact's model, is more than
+    /// [`FILE_DEDUPE_THRESHOLD`] like the fact's and the file on disk is still the one the row
+    /// was written from ([`file_row_is_current`]). A file the turn wrote or changed has no
+    /// such row before Step 8 and the catch-up give it one: it holds nothing yet.
+    async fn embed_new_facts(
+        &self,
+        agent_id: &str,
+        candidates: &mut Vec<Candidate>,
+        remembered: &[String],
+    ) -> Vec<RememberedVector> {
+        let held: Vec<MemoryEntry> = self
+            .store
+            .list(agent_id)
+            .into_iter()
+            .filter(|e| e.is_active && e.entry_type == MemoryType::Fact)
+            .collect();
+        let upkeep = &self.embedding_upkeep;
+        let started = self.clock.now();
+        let asking = match self.embedder.current_model() {
+            // Asked as the catch-up asks: a change of the model is noticed (and starts a rest).
+            Some(model) => upkeep.may_catch_up(agent_id, &model, started),
+            None => !upkeep.is_resting(agent_id, started),
+        };
+        let mut pace = Step4Pace {
+            started,
+            deadline: tokio::time::Instant::now() + CATCH_UP_TIME,
+            asking,
+            asked: 0,
+            served: 0,
+        };
+        let mut files: Option<(Option<String>, Vec<ContentVector>)> = None;
+        // The workspace as the scan resolved it, once a file is found like a fact.
+        let mut workspace: Option<Option<PathBuf>> = None;
+        let mut kept: Vec<Candidate> = Vec::with_capacity(candidates.len());
+        for mut candidate in std::mem::take(candidates) {
+            if candidate.entry.entry_type != MemoryType::Fact {
+                kept.push(candidate);
+                continue;
+            }
+            let text = candidate.entry.content.clone();
+            let known = held.iter().any(|e| same_text(&e.content, &text))
+                || kept.iter().any(|k| {
+                    k.entry.entry_type == MemoryType::Fact && same_text(&k.entry.content, &text)
+                });
+            if known {
+                candidate.known = true;
+                kept.push(candidate);
+                continue;
+            }
+            let row = VectorRow::Memory {
+                memory_id: candidate.entry.id.clone(),
+            };
+            let Some((vector, model)) = self.step_4_request(agent_id, row, &text, &mut pace).await
+            else {
+                kept.push(candidate);
+                continue;
+            };
+            if files.as_ref().is_none_or(|(of, _)| *of != model) {
+                let rows = self
+                    .sqlite_index
+                    .list_content_vectors(agent_id, model.as_deref(), FILE_DEDUPE_ROWS)
+                    .unwrap_or_default();
+                files = Some((model.clone(), rows));
+            }
+            let held_by_a_file = files.as_ref().is_some_and(|(_, rows)| {
+                rows.iter().any(|file| {
+                    cosine(&vector, &file.embedding) > FILE_DEDUPE_THRESHOLD
+                        && file_row_is_current(
+                            workspace
+                                .get_or_insert_with(|| {
+                                    self.workspace_root
+                                        .as_deref()
+                                        .and_then(|root| root.canonicalize().ok())
+                                })
+                                .as_deref(),
+                            file,
+                        )
+                })
+            });
+            if held_by_a_file {
+                eprintln!(
+                    "cap-memory post-processor Step 4: fact {} not stored: a file of the \
+                     workspace holds it",
+                    candidate.entry.id
+                );
+                continue;
+            }
+            candidate.vector = Some((vector, model));
+            kept.push(candidate);
+        }
+        *candidates = kept;
+        let mut vectors = Vec::new();
+        if candidates.iter().any(|c| c.vector.is_some()) {
+            for id in remembered {
+                let Some(entry) = held.iter().find(|e| e.id == *id) else {
+                    // Forgotten in the turn, or no fact.
+                    continue;
+                };
+                let row = VectorRow::Memory {
+                    memory_id: entry.id.clone(),
+                };
+                if let Some((vector, model)) = self
+                    .step_4_request(agent_id, row, &entry.content, &mut pace)
+                    .await
+                {
+                    vectors.push(RememberedVector {
+                        id: entry.id.clone(),
+                        text: entry.content.clone(),
+                        vector,
+                        model,
+                    });
+                }
+            }
+        }
+        if pace.asked > 0 && pace.served == 0 {
+            // Requests were made and no vector came of them: the next ones wait, as after a
+            // catch-up pass that got none.
+            upkeep.rest(agent_id, self.clock.now());
+        }
+        vectors
+    }
+
+    /// One of Step 4's embedding requests, for the text `text` of `row`, as
+    /// [`Self::embed_new_facts`] paces them: the vector and its model, or `None` when no
+    /// request is made (`pace` says none may be, or the text is blank) or none came of it.
+    async fn step_4_request(
+        &self,
+        agent_id: &str,
+        row: VectorRow,
+        text: &str,
+        pace: &mut Step4Pace,
+    ) -> Option<(Vec<f32>, Option<String>)> {
+        let running = self
+            .clock
+            .now()
+            .duration_since(pace.started)
+            .unwrap_or_default();
+        if !pace.asking
+            || running >= CATCH_UP_TIME
+            || pace.asked >= RECONCILE_FACTS_PER_TURN_END
+            || text.trim().is_empty()
+        {
+            return None;
+        }
+        let upkeep = &self.embedding_upkeep;
+        let answer = match tokio::time::timeout_at(
+            pace.deadline,
+            self.embedder.embed_recorded(text),
+        )
+        .await
+        {
+            Ok(answer) => answer,
+            Err(_out_of_time) => {
+                // Cut off: a failed request, and the last one Step 4 makes.
+                pace.asked += 1;
+                upkeep.request_failed(agent_id, row, text, self.clock.now());
+                pace.asking = false;
+                return None;
+            }
+        };
+        let (vector, model) = match answer {
+            Ok(embedded) => embedded,
+            Err(failure) => {
+                // The text is stored without a vector; catch-up asks for it later.
+                pace.asked += 1;
+                if self.note_failed_embedding(agent_id, &failure, row, text) {
+                    pace.asking = false;
+                }
+                return None;
+            }
+        };
+        if vector.is_empty() {
+            // Nothing embeds now. As in a catch-up pass, that is no request that failed: it ends
+            // the requests, and starts no rest.
+            pace.asking = false;
+            return None;
+        }
+        pace.asked += 1;
+        upkeep.request_served(agent_id, &row);
+        pace.served += 1;
+        Some((vector, model))
+    }
+
+    /// Step 5's decision for the turn's items (PRD §11.5), in their order:
+    ///
+    /// - A user preference the agent holds in the same words already ([`same_text`]), or an
+    ///   earlier item of the turn says, is skipped; any other is added, and supersedes none
+    ///   (§11.5.2).
+    /// - Without a relation judge, a fact goes by [`Reconciler::reconcile`]: the
+    ///   deterministic stand-in of a processor wired with no model.
+    /// - With one (§11.5.1), a fact Step 4 marked as held in the same words is skipped. One
+    ///   it embedded is compared with the agent's stored facts that have a vector of the same
+    ///   model ([`SqliteIndex::list_memory_vectors`], and the facts `remember()` wrote in the
+    ///   turn that Step 4 embedded, which have no row yet): the closest one, at least the
+    ///   reconciler's threshold away ([`Reconciler::threshold`], 0.85) and taken by no
+    ///   earlier fact of the turn, is asked about — all of the turn's pairs in one call.
+    ///   `duplicate` skips the fact; `contradiction` supersedes the stored fact with it;
+    ///   `supplement` supersedes the stored fact with [`merged_entry`]. With no stored fact
+    ///   that close, no vector, no answer for the pair, or a failed call, the fact is added.
+    ///
+    /// Also returns, for each fact stored in the words Step 4 embedded and each fact
+    /// `remember()` wrote in the turn that Step 4 embedded, that text and its vector (with the
+    /// model), for Step 8.
+    async fn reconcile_candidates(
+        &self,
+        agent_id: &str,
+        items: TurnItems,
+    ) -> (Vec<MemoryAction>, FreshVectors) {
+        let TurnItems {
+            candidates,
+            remembered,
+        } = items;
+        let stored = self.store.list(agent_id);
+        let stored_facts: HashMap<&str, &MemoryEntry> = stored
+            .iter()
+            .filter(|e| e.is_active && e.entry_type == MemoryType::Fact)
+            .map(|e| (e.id.as_str(), e))
+            .collect();
+        let mut fresh = FreshVectors::new();
+        let mut actions: Vec<MemoryAction> = Vec::with_capacity(candidates.len());
+        let mut added_preferences: Vec<String> = Vec::new();
+        let mut memories: Option<(Option<String>, Vec<MemoryIndexRow>)> = None;
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut questions: Vec<RelationQuestion> = Vec::new();
+        // For each question: where its fact's action stands, and the stored fact.
+        let mut asked: Vec<(usize, MemoryEntry)> = Vec::new();
+        for candidate in candidates {
+            let entry = candidate.entry;
+            if entry.entry_type == MemoryType::UserPreference {
+                let held = stored.iter().any(|e| {
+                    e.is_active
+                        && e.entry_type == MemoryType::UserPreference
+                        && same_text(&e.content, &entry.content)
+                }) || added_preferences
+                    .iter()
+                    .any(|added| same_text(added, &entry.content));
+                if held {
+                    actions.push(MemoryAction::Skip);
+                } else {
+                    added_preferences.push(entry.content.clone());
+                    actions.push(MemoryAction::Insert(entry));
+                }
+                continue;
+            }
+            if self.relation_judge.is_none() {
+                actions.push(self.reconciler.reconcile(agent_id, &entry));
+                continue;
+            }
+            if candidate.known {
+                actions.push(MemoryAction::Skip);
+                continue;
+            }
+            let Some((vector, model)) = candidate.vector else {
+                actions.push(MemoryAction::Insert(entry));
+                continue;
+            };
+            if memories.as_ref().is_none_or(|(of, _)| *of != model) {
+                let rows = self
+                    .sqlite_index
+                    .list_memory_vectors(agent_id, model.as_deref())
+                    .unwrap_or_default();
+                memories = Some((model.clone(), rows));
+            }
+            let threshold = self.reconciler.threshold();
+            let closest = memories.as_ref().and_then(|(_, rows)| {
+                rows.iter()
+                    .filter_map(|row| Some((row.memory_id.as_str(), row.embedding.as_deref()?)))
+                    // The facts `remember()` wrote in the turn: of this model, they have no row yet.
+                    .chain(
+                        remembered
+                            .iter()
+                            .filter(|r| r.model == model)
+                            .map(|r| (r.id.as_str(), r.vector.as_slice())),
+                    )
+                    .filter(|(id, _)| !taken.contains(*id))
+                    .filter_map(|(id, embedding)| {
+                        let fact = stored_facts.get(id)?;
+                        let similarity = cosine(&vector, embedding);
+                        (similarity >= threshold).then_some((similarity, *fact))
+                    })
+                    // The closest; of two as close, the one with the smaller id.
+                    .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.id.cmp(&a.1.id)))
+            });
+            fresh.insert(entry.id.clone(), (entry.content.clone(), vector, model));
+            match closest {
+                None => actions.push(MemoryAction::Insert(entry)),
+                Some((_, existing)) => {
+                    taken.insert(existing.id.clone());
+                    questions.push(RelationQuestion {
+                        existing: existing.content.clone(),
+                        new: entry.content.clone(),
+                    });
+                    asked.push((actions.len(), existing.clone()));
+                    // Decided by the answer below; added if there is none.
+                    actions.push(MemoryAction::Insert(entry));
+                }
+            }
+        }
+        // The rows of the facts `remember()` wrote in the turn are written with the vectors
+        // Step 4 asked for (Step 8).
+        for r in remembered {
+            fresh.entry(r.id).or_insert((r.text, r.vector, r.model));
+        }
+        let Some(judge) = self
+            .relation_judge
+            .as_ref()
+            .filter(|_| !questions.is_empty())
+        else {
+            return (actions, fresh);
+        };
+        let answers = match judge.judge(&questions).await {
+            Ok(answers) => answers,
+            Err(e) => {
+                eprintln!(
+                    "cap-memory post-processor Step 5: the relation judge gave no answer ({e}); \
+                     the turn's {} new facts with a stored fact like them are added as they are",
+                    questions.len()
+                );
+                Vec::new()
+            }
+        };
+        for (question, (at, existing)) in asked.into_iter().enumerate() {
+            let MemoryAction::Insert(entry) =
+                std::mem::replace(&mut actions[at], MemoryAction::Skip)
+            else {
+                continue;
+            };
+            actions[at] = match answers.get(question).cloned().flatten() {
+                None => MemoryAction::Insert(entry),
+                Some(FactRelation::Duplicate) => {
+                    fresh.remove(&entry.id);
+                    MemoryAction::Skip
+                }
+                Some(FactRelation::Contradiction) => MemoryAction::Supersede {
+                    old_id: existing.id,
+                    new_entry: entry,
+                    reason: SupersessionReason::Contradiction,
+                },
+                Some(FactRelation::Supplement { merged }) => {
+                    fresh.remove(&entry.id);
+                    MemoryAction::Supersede {
+                        old_id: existing.id.clone(),
+                        new_entry: merged_entry(&existing, &entry, merged),
+                        reason: SupersessionReason::Merge,
+                    }
+                }
+            };
+        }
+        (actions, fresh)
+    }
+
     /// An embedding request for the text `row` of `agent_id` holds failed. A text
     /// the service refused is set aside (catch-up does not ask about it again).
     /// Any other failure goes by what the request before it showed
     /// ([`EmbeddingUpkeep::request_failed`]): the text is put off, or — the
-    /// service is failing — catch-up rests.
+    /// service is failing — catch-up rests. Says whether catch-up rests now.
     fn note_failed_embedding(
         &self,
         agent_id: &str,
         failure: &EmbedderError,
         row: VectorRow,
         text: &str,
-    ) {
+    ) -> bool {
         if failure.is_about_the_text() {
             self.embedding_upkeep.set_aside(agent_id, row, text);
+            false
         } else {
             self.embedding_upkeep
-                .request_failed(agent_id, row, text, self.clock.now());
+                .request_failed(agent_id, row, text, self.clock.now())
         }
     }
 
@@ -1024,6 +1420,13 @@ impl Components {
     /// row holds ([`crate::SqliteIndex::upsert_memory`]). When the rows cannot be listed, the sync
     /// writes nothing: the next turn end syncs them.
     pub fn sync_memory_index(&self, agent_id: &str) {
+        self.sync_memory_index_with(agent_id, &FreshVectors::new());
+    }
+
+    /// [`Self::sync_memory_index`], writing the row of an entry new to the index with the
+    /// vector Step 4 asked for while the entry still holds the text it was asked for
+    /// (`fresh`: the entry's id → that text, the vector, its model).
+    fn sync_memory_index_with(&self, agent_id: &str, fresh: &FreshVectors) {
         let Ok(listed) = self.sqlite_index.try_list_memory_rows(agent_id) else {
             return;
         };
@@ -1047,7 +1450,12 @@ impl Components {
                     row.last_accessed,
                 ),
                 Some(row) => (None, None, row.access_count, row.last_accessed),
-                None => (None, None, 0, None),
+                None => match fresh.get(&entry.id) {
+                    Some((text, vector, model)) if *text == entry.content => {
+                        (Some(vector.clone()), model.clone(), 0, None)
+                    }
+                    _ => (None, None, 0, None),
+                },
             };
             if is_recallable_status(status) && !entry.content.trim().is_empty() {
                 self.embedding_upkeep.row_written(
@@ -1375,8 +1783,10 @@ impl StaleRow {
 /// digest alone: with no tasks root, a task id that is not one safe segment, a
 /// tasks root or task directory that is missing or a link (the task files a
 /// release before MODULE-010 B1 wrote stay where it wrote them), an index entry
-/// that is gone or was written for another agent, or a view longer than Step 7
-/// writes.
+/// that is gone or was written for another agent, a view longer than Step 7
+/// writes, or a `turn-index.yaml` that cannot be read just now (as at a turn end
+/// whose Step 7 could not read it). The vector such a turn then gets is of the model
+/// in use, and is kept.
 struct TurnViews<'a> {
     tasks_root: Option<&'a Path>,
     agent_id: &'a str,
@@ -1572,34 +1982,42 @@ fn confined_task_dir(tasks_root: &Path, task_id: &str) -> Option<PathBuf> {
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        eprintln!("cap-memory post-processor: refusing symlinked tasks root {tasks_root:?}; skipping write");
+        eprintln!("cap-memory post-processor: refusing a symlinked tasks root; skipping write");
         return None;
     }
     if let Err(e) = std::fs::create_dir_all(tasks_root) {
-        eprintln!("cap-memory post-processor: create tasks root {tasks_root:?} failed: {e}");
+        eprintln!("cap-memory post-processor: creating the tasks root failed: {e}");
         return None;
     }
     let dir = tasks_root.join(task_id);
     // Reject a pre-existing symlinked task dir outright.
     if let Ok(meta) = std::fs::symlink_metadata(&dir) {
         if meta.file_type().is_symlink() {
-            eprintln!("cap-memory post-processor: refusing symlinked task dir {dir:?}");
+            eprintln!(
+                "cap-memory post-processor: refusing the symlinked directory of task {task_id:?}"
+            );
             return None;
         }
     }
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("cap-memory post-processor: create task dir {dir:?} failed: {e}");
+        eprintln!(
+            "cap-memory post-processor: creating the directory of task {task_id:?} failed: {e}"
+        );
         return None;
     }
     // Canonical confinement: the realpath of the task dir MUST stay under the
     // realpath of the tasks root (catches any symlink in the chain that escapes).
     let (Ok(canon_root), Ok(canon_dir)) = (tasks_root.canonicalize(), dir.canonicalize()) else {
-        eprintln!("cap-memory post-processor: canonicalize failed for {dir:?}; skipping write");
+        eprintln!(
+            "cap-memory post-processor: resolving the directory of task {task_id:?} failed; \
+             skipping write"
+        );
         return None;
     };
     if !canon_dir.starts_with(&canon_root) {
         eprintln!(
-            "cap-memory post-processor: task dir {canon_dir:?} escapes the tasks root {canon_root:?}; skipping write"
+            "cap-memory post-processor: the directory of task {task_id:?} escapes the tasks \
+             root; skipping write"
         );
         return None;
     }
@@ -1654,6 +2072,60 @@ fn turn_index_yaml(index: &mut TurnIndex) -> Result<(String, Vec<TurnEntry>), Po
     }
 }
 
+/// A knowledge item of the turn on its way to the store (Steps 4–5).
+struct Candidate {
+    entry: MemoryEntry,
+    /// The vector Step 4 asked for its text, with the model that made it.
+    vector: Option<(Vec<f32>, Option<String>)>,
+    /// The agent holds a fact in the same words already, or an earlier item of the turn
+    /// says it (Step 4 did not embed it): Step 5 skips it.
+    known: bool,
+}
+
+/// For each fact Step 5 stored in the words Step 4 embedded: its id → that text, the vector
+/// and its model. Step 8 writes the fact's row with it.
+type FreshVectors = HashMap<String, (String, Vec<f32>, Option<String>)>;
+
+/// What Step 4 hands Step 5: the turn's knowledge items, and the facts `remember()` wrote in
+/// the turn that Step 4 embedded.
+#[derive(Default)]
+struct TurnItems {
+    candidates: Vec<Candidate>,
+    remembered: Vec<RememberedVector>,
+}
+
+/// A fact `remember()` wrote in the turn, with the vector Step 4 asked for its text and the
+/// model that made it. It has no row before Step 8, which writes the row with this vector.
+struct RememberedVector {
+    id: String,
+    text: String,
+    vector: Vec<f32>,
+    model: Option<String>,
+}
+
+/// How Step 4's requests stand ([`Components::embed_new_facts`]).
+struct Step4Pace {
+    started: SystemTime,
+    /// Real time: every request is over by then.
+    deadline: tokio::time::Instant,
+    asking: bool,
+    /// The requests made, an answer with no vector not counted (as in a catch-up pass).
+    asked: usize,
+    served: usize,
+}
+
+/// What Step 7 leaves Step 8.
+enum TaskFiles {
+    /// Step 7 wrote the task files: Step 8 indexes the turn and its task as well.
+    Written(Box<TurnArtifacts>),
+    /// A task file could not be read just now, so Step 7 wrote neither: Step 8 indexes the
+    /// rest of the turn end (the knowledge, the workspace's files, the catch-up).
+    LeftAsIs,
+    /// Nothing for Step 7 to write (no tasks root, a refused task id, a task directory that
+    /// cannot be made or resolved): Step 8 only marks its step.
+    NotWritten,
+}
+
 /// What Step 7 wrote, for Step 8: the task summary, the new turn entry, and the older
 /// turns that gained a reference (7b.iv).
 #[derive(Debug)]
@@ -1678,22 +2150,35 @@ fn read_capped_yaml(path: &Path) -> Option<String> {
     // hang the per-agent live turn), or a directory. Only a real regular file is read.
     if !lm.file_type().is_file() {
         eprintln!(
-            "cap-memory post-processor: refusing non-regular yaml leaf {path:?}; starting fresh"
+            "cap-memory post-processor: refusing {}, no regular file; starting fresh",
+            task_file_label(path)
         );
         return None;
     }
-    let f = std::fs::File::open(path).ok()?;
+    // The opened handle is checked again: a FIFO or a symlink swapped in since the look
+    // above is not read either.
+    let Some(f) = crate::task_storage::open_regular_file(path).ok()? else {
+        eprintln!(
+            "cap-memory post-processor: refusing {}, no regular file; starting fresh",
+            task_file_label(path)
+        );
+        return None;
+    };
     let mut s = String::new();
     if f.take(MAX_TASK_YAML_BYTES + 1)
         .read_to_string(&mut s)
         .is_err()
     {
-        eprintln!("cap-memory post-processor: read {path:?} failed/non-utf8; starting fresh");
+        eprintln!(
+            "cap-memory post-processor: reading {} failed (or it is not UTF-8); starting fresh",
+            task_file_label(path)
+        );
         return None;
     }
     if s.len() as u64 > MAX_TASK_YAML_BYTES {
         eprintln!(
-            "cap-memory post-processor: {path:?} exceeds {MAX_TASK_YAML_BYTES}-byte cap; starting fresh"
+            "cap-memory post-processor: {} exceeds the {MAX_TASK_YAML_BYTES}-byte cap; starting fresh",
+            task_file_label(path)
         );
         return None;
     }
@@ -1723,13 +2208,18 @@ fn load_turn_index(path: &Path) -> TurnIndex {
             Ok(()) => ti,
             Err(e) => {
                 eprintln!(
-                    "cap-memory post-processor: {path:?} failed validate_invariants ({e}); starting fresh"
+                    "cap-memory post-processor: {} fails validate_invariants ({e}); starting fresh",
+                    task_file_label(path)
                 );
                 empty_turn_index()
             }
         },
         Err(e) => {
-            eprintln!("cap-memory post-processor: {path:?} parse error ({e}); starting fresh");
+            eprintln!(
+                "cap-memory post-processor: {} {}; starting fresh",
+                task_file_label(path),
+                does_not_parse(&e)
+            );
             empty_turn_index()
         }
     }
@@ -1748,11 +2238,210 @@ fn default_summary() -> Summary {
     }
 }
 
-/// Load an existing `summary.yaml` (bounded) or a fresh default.
-fn load_summary(path: &Path) -> Summary {
-    read_capped_yaml(path)
-        .and_then(|s| serde_yml::from_str::<Summary>(&s).ok())
-        .unwrap_or_else(default_summary)
+/// Whether the file a content row of the agent's workspace describes is still the one the row
+/// was written from: under `workspace` (the workspace as the scan resolves it), the entry at
+/// the row's path — with no symlink on the way or at its end, as the scan reads a preview —
+/// is a regular file whose modification time is the one the row records
+/// ([`crate::content_index::modified_stamp`]). Without a workspace, or for a path that is not
+/// plain names below it (absolute, or with `.` or `..`), no row is.
+fn file_row_is_current(workspace: Option<&Path>, row: &ContentVector) -> bool {
+    let Some(workspace) = workspace else {
+        return false;
+    };
+    let relative = Path::new(&row.path);
+    let below = relative.components().next().is_some()
+        && relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    if !below {
+        return false;
+    }
+    let full = workspace.join(relative);
+    if full.canonicalize().ok().as_deref() != Some(full.as_path()) {
+        return false;
+    }
+    std::fs::symlink_metadata(&full)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .and_then(|meta| meta.modified().ok())
+        .is_some_and(|modified| crate::content_index::modified_stamp(modified) == row.modified)
+}
+
+/// What Step 7's read of a task file found.
+enum TaskFileRead {
+    /// The file's text.
+    Text(String),
+    /// A file Step 7 cannot use as one, and why.
+    Unusable(String),
+}
+
+/// Step 7's bounded read of the task file at `path` ([`MAX_TASK_YAML_BYTES`]): `Ok(None)`
+/// when there is none, an error when it could not be read just now (it could not be looked
+/// at, opened or read). A leaf that is no regular file is not read (a FIFO would block the
+/// turn end, a symlink would read what it points to): it is looked at before the open, and the
+/// opened handle is checked again ([`crate::task_storage::open_regular_file`]), so that
+/// neither kind swapped in between is read.
+fn read_task_file(path: &Path) -> std::io::Result<Option<TaskFileRead>> {
+    use std::io::Read as _;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(Some(TaskFileRead::Unusable("is no regular file".into())));
+    }
+    let file = match crate::task_storage::open_regular_file(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(Some(TaskFileRead::Unusable("is no regular file".into()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_TASK_YAML_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TASK_YAML_BYTES {
+        return Ok(Some(TaskFileRead::Unusable(format!(
+            "is over the {MAX_TASK_YAML_BYTES}-byte cap"
+        ))));
+    }
+    Ok(Some(match String::from_utf8(bytes) {
+        Ok(text) => TaskFileRead::Text(text),
+        Err(_) => TaskFileRead::Unusable("is not UTF-8".into()),
+    }))
+}
+
+/// A task file as a log line names it: its task directory and its name, never the host path.
+/// Both are printed escaped (`Debug`): a task id comes from the guest and may hold a line
+/// break or a terminal escape, which would let it forge a log line.
+fn task_file_label(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    match path.parent().and_then(Path::file_name) {
+        Some(task) => format!("task {task:?}: {name:?}"),
+        None => format!("{name:?}"),
+    }
+}
+
+/// Why a task file does not parse, as a log line says it: where, never what it holds.
+fn does_not_parse(e: &serde_yml::Error) -> String {
+    match e.location() {
+        Some(at) => format!(
+            "does not parse (line {}, column {})",
+            at.line(),
+            at.column()
+        ),
+        None => "does not parse".to_string(),
+    }
+}
+
+/// A task file Step 7 is about to rewrite, as read ([`read_for_rewrite`]).
+enum ForRewrite<T> {
+    /// It parsed.
+    Read(T),
+    /// There is none.
+    Absent,
+    /// It cannot be used (why, for the log line).
+    Unusable(String),
+}
+
+/// Step 7's read of a task file it is about to rewrite (MODULE-011 §1.3.3–§1.3.4): the
+/// file parsed by `parse`, none, or one it cannot use (no regular file, over
+/// [`MAX_TASK_YAML_BYTES`], not UTF-8, unparseable, or failing its invariants). A file that
+/// could not be read just now (too many open files, no permission, an I/O error) is `Err`,
+/// for a log line: it is left as it is. Nothing is moved here ([`settle_for_rewrite`]).
+fn read_for_rewrite<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<ForRewrite<T>, String> {
+    match read_task_file(path) {
+        Ok(None) => Ok(ForRewrite::Absent),
+        Ok(Some(TaskFileRead::Text(text))) => Ok(match parse(&text) {
+            Ok(value) => ForRewrite::Read(value),
+            Err(reason) => ForRewrite::Unusable(reason),
+        }),
+        Ok(Some(TaskFileRead::Unusable(reason))) => Ok(ForRewrite::Unusable(reason)),
+        Err(e) => Err(format!(
+            "{} cannot be read now ({e}); it is left as it is",
+            task_file_label(path)
+        )),
+    }
+}
+
+/// The task file at `path` as Step 7 rewrites it, once both task files are read: what
+/// [`read_for_rewrite`] read, or `fresh` when there was none or it could not be used — that
+/// one first moved aside ([`set_aside`]), so the rewrite that starts afresh never destroys
+/// what it could not read.
+fn settle_for_rewrite<T>(
+    read: ForRewrite<T>,
+    path: &Path,
+    clock: &dyn Clock,
+    fresh: impl FnOnce() -> T,
+) -> T {
+    match read {
+        ForRewrite::Read(value) => value,
+        ForRewrite::Absent => fresh(),
+        ForRewrite::Unusable(reason) => {
+            set_aside(path, clock, &reason);
+            fresh()
+        }
+    }
+}
+
+/// Move the task file at `path` aside, next to it, as `<name>.unreadable-<UTC time>` (with
+/// `-1`, `-2`, … when that name is taken). A rename moves the entry itself, never what a
+/// symlink points to. When it cannot be moved, stderr says so, and the rewrite replaces it.
+fn set_aside(path: &Path, clock: &dyn Clock, reason: &str) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let label = task_file_label(path);
+    let at: advance_shared_types::chrono::DateTime<advance_shared_types::chrono::Utc> =
+        clock.now().into();
+    let stamp = at.format("%Y%m%dT%H%M%SZ").to_string();
+    for n in 0..100u32 {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let aside_name = format!("{name}.unreadable-{stamp}{suffix}");
+        let aside = path.with_file_name(&aside_name);
+        if std::fs::symlink_metadata(&aside).is_ok() {
+            continue;
+        }
+        match std::fs::rename(path, &aside) {
+            Ok(()) => eprintln!(
+                "cap-memory post-processor: {label} {reason}; moved aside as {aside_name}, \
+                 starting fresh"
+            ),
+            Err(e) => eprintln!(
+                "cap-memory post-processor: {label} {reason}, and moving it aside failed ({e}); \
+                 starting fresh over it"
+            ),
+        }
+        return;
+    }
+    eprintln!(
+        "cap-memory post-processor: {label} {reason}, and no free name to move it to; \
+         starting fresh over it"
+    );
+}
+
+/// [`read_for_rewrite`] of a `turn-index.yaml`.
+fn read_turn_index_for_rewrite(path: &Path) -> Result<ForRewrite<TurnIndex>, String> {
+    read_for_rewrite(path, |text| {
+        let index = serde_yml::from_str::<TurnIndex>(text).map_err(|e| does_not_parse(&e))?;
+        index
+            .validate_invariants()
+            .map_err(|e| format!("fails validate_invariants ({e})"))?;
+        Ok(index)
+    })
+}
+
+/// [`read_for_rewrite`] of a `summary.yaml`.
+fn read_summary_for_rewrite(path: &Path) -> Result<ForRewrite<Summary>, String> {
+    read_for_rewrite(path, |text| {
+        serde_yml::from_str::<Summary>(text).map_err(|e| does_not_parse(&e))
+    })
 }
 
 /// Skeleton concrete impl of [`PostProcessorHook`]. Records each step's
@@ -1842,12 +2531,7 @@ impl PostProcessor {
         if components.cooldown.is_cooling_down(agent_id, now) {
             // Cooldown active — skip the LLM call but still run the fallback
             // so Step 5 has consistent input. AC-09 partial-degrade contract.
-            return Ok(Some(mechanical_digest_fallback(
-                agent_id,
-                msg,
-                result,
-                &*components.clock,
-            )));
+            return Ok(Some(mechanical_digest_fallback()));
         }
         let ctx = ExtractionContext {
             agent_id,
@@ -1858,12 +2542,7 @@ impl PostProcessor {
             Ok(extraction) => Ok(Some(extraction)),
             Err(BatchExtractorError::LlmFailure(_)) => {
                 components.cooldown.record_failure(agent_id, now);
-                Ok(Some(mechanical_digest_fallback(
-                    agent_id,
-                    msg,
-                    result,
-                    &*components.clock,
-                )))
+                Ok(Some(mechanical_digest_fallback()))
             }
             Err(BatchExtractorError::Invalid(e)) => Err(PostProcessorError::Invalid(e)),
         }
@@ -1944,40 +2623,44 @@ impl PostProcessor {
         Ok(())
     }
 
+    /// Step 4 (PRD §11.4 step 4): the turn's knowledge items, ready for Step 5. Each is set
+    /// to the bare `write_id` bucket (`MemoryStore::apply_action` rejects an entry whose
+    /// `agent_id != caller`; when `write_agent_id` is unset, `write_id ==` the `run()`
+    /// agent_id), traced to the turn when Step 0 logged it ([`turn_provenance`]: PRD §11.1.2
+    /// `task_origin` and a `task-turn` source), and rid of a tag the model chose that reads
+    /// as the store's provenance tag ([`crate::store::FROM_AGENT_TAG_PREFIX`], which only a
+    /// hand-over sets): the store would refuse the entry with it, and Step 5 would end the
+    /// turn's post-processing there.
+    ///
+    /// With a relation judge ([`Components::with_relation_judge`]), each fact is embedded —
+    /// the first [`RECONCILE_FACTS_PER_TURN_END`]; not one the agent holds in the same words
+    /// already ([`same_text`]), nor one an earlier item of the turn says — and a fact whose
+    /// vector is closer than [`FILE_DEDUPE_THRESHOLD`] to a file row's of the same model is
+    /// dropped: a file holds it. A failed request leaves the fact without a vector. When a
+    /// fact got a vector, the facts `remember()` wrote in the turn (`remembered`) are embedded
+    /// too: Step 5 compares the turn's facts with them as with the other stored facts.
     async fn step_4_fs_dedup(
-        &self,
-        _agent_id: &str,
-        _extraction: Option<&Extraction>,
-    ) -> Result<(), PostProcessorError> {
-        self.push(STEP_4);
-        // SQLite content_index lookup deferred (waived_scope: MODULE-004 wiring).
-        Ok(())
-    }
-
-    /// Step 5: reconciliation. For each `knowledge` entry, NORMALIZE its
-    /// `agent_id` to the resolved `write_id` (the BARE cap-id write bucket —
-    /// `MemoryStore::apply_action` rejects an entry whose `agent_id != caller`),
-    /// then `Reconciler::reconcile` → `MemoryStore::apply_action` (Insert /
-    /// Supersede / Skip). SAT-B: when `write_agent_id` is unset, `write_id ==`
-    /// the `run()` agent_id, so the normalize is a no-op vs the pre-SAT-B
-    /// behaviour (AC-10/AC-11 unaffected). `&ex.knowledge` is an immutable
-    /// borrow, so each entry is cloned before its `agent_id` is set. A tag the
-    /// model chose that reads as the store's provenance tag
-    /// ([`crate::store::FROM_AGENT_TAG_PREFIX`], which only a hand-over sets) is
-    /// dropped first, and the entry kept: the store would refuse the entry with
-    /// it, and this step would end the turn's post-processing there.
-    async fn step_5_memory_reconciliation(
         &self,
         write_id: &str,
         extraction: Option<&Extraction>,
-    ) -> Result<(), PostProcessorError> {
-        self.push(STEP_5);
+        logged: Option<&LoggedTurn>,
+        remembered: &[String],
+    ) -> Result<TurnItems, PostProcessorError> {
+        self.push(STEP_4);
         let (Some(ex), Some(components)) = (extraction, &self.components) else {
-            return Ok(());
+            return Ok(TurnItems::default());
         };
+        let provenance = logged.map(turn_provenance);
+        let mut candidates = Vec::with_capacity(ex.knowledge.len());
         for entry in &ex.knowledge {
             let mut e = entry.clone();
             e.agent_id = write_id.to_string();
+            if let Some((task_origin, source)) = &provenance {
+                if e.sources.is_empty() {
+                    e.task_origin = task_origin.clone();
+                    e.sources = vec![source.clone()];
+                }
+            }
             e.tags.retain(|tag| {
                 let reserved = crate::store::reads_as_handed_over(tag);
                 if reserved {
@@ -1989,13 +2672,46 @@ impl PostProcessor {
                 }
                 !reserved
             });
-            let action = components.reconciler.reconcile(write_id, &e);
-            // SAT-C (068): inspect the action BEFORE it is moved into
-            // `apply_action`, then increment the L6 ">=20 new entries"
-            // watermark only for a real materialized row (Insert or Supersede,
-            // NOT Skip) — both add a knowledge row / represent knowledge change.
-            // Recorded only after `apply_action` succeeds (a cap-rejected Insert
-            // `?`-returns before the increment). See §3.8 note 19(e).
+            candidates.push(Candidate {
+                entry: e,
+                vector: None,
+                known: false,
+            });
+        }
+        let remembered = if components.relation_judge.is_some() {
+            components
+                .embed_new_facts(write_id, &mut candidates, remembered)
+                .await
+        } else {
+            Vec::new()
+        };
+        Ok(TurnItems {
+            candidates,
+            remembered,
+        })
+    }
+
+    /// Step 5 (PRD §11.5): each item Step 4 left becomes an Insert, a Supersede or a Skip in
+    /// the agent's store ([`MemoryStore::apply_action`]; see
+    /// [`Components::reconcile_candidates`] for the decision).
+    ///
+    /// The L6 ">=20 new entries" watermark counts a real materialized row
+    /// (Insert or Supersede, NOT Skip), recorded only after `apply_action` succeeds (a
+    /// cap-rejected Insert `?`-returns before the increment). See §3.8 note 19(e).
+    ///
+    /// Returns the vectors Step 8 writes with the rows of the facts stored in the words Step
+    /// 4 embedded, and of the facts `remember()` wrote in the turn that Step 4 embedded.
+    async fn step_5_memory_reconciliation(
+        &self,
+        write_id: &str,
+        items: TurnItems,
+    ) -> Result<FreshVectors, PostProcessorError> {
+        self.push(STEP_5);
+        let Some(components) = &self.components else {
+            return Ok(FreshVectors::new());
+        };
+        let (actions, fresh) = components.reconcile_candidates(write_id, items).await;
+        for action in actions {
             let counts_new = matches!(
                 action,
                 MemoryAction::Insert(_) | MemoryAction::Supersede { .. }
@@ -2009,7 +2725,7 @@ impl PostProcessor {
                     .record_new_entry();
             }
         }
-        Ok(())
+        Ok(fresh)
     }
 
     async fn step_6_write_knowledge_jsonl(
@@ -2033,37 +2749,60 @@ impl PostProcessor {
     /// ([`fill_turn_features`]); the older turns it refers to gain a reference (7b.iv).
     /// The in-memory `summary_calls` / `turn_index_calls` counters are ALWAYS bumped
     /// (the slice-F pipeline-counter tests rely on this), independent of fs writes.
-    /// Returns the materialized artifacts for Step 8 (or `None` when trace-only / no
-    /// tasks root / a refused task id).
+    /// Returns what Step 8 indexes: the materialized artifacts, or that the task files were
+    /// left as they are, or that there was nothing to write (trace-only / no tasks root / a
+    /// refused task id).
     async fn step_7_update_summary_and_turn_index(
         &self,
         write_id: &str,
         msg: &Message,
         extraction: Option<&Extraction>,
         logged: Option<&LoggedTurn>,
-    ) -> Result<Option<TurnArtifacts>, PostProcessorError> {
+    ) -> Result<TaskFiles, PostProcessorError> {
         self.push(STEP_7);
         self.update_summary_inner();
         self.update_turn_index_inner();
 
         let Some(components) = &self.components else {
-            return Ok(None);
+            return Ok(TaskFiles::NotWritten);
         };
         // Step 0 resolved the task and its directory; without a tasks root, or for a
         // task id it refused, there is nothing to write.
         let Some(logged) = logged else {
-            return Ok(None);
+            return Ok(TaskFiles::NotWritten);
         };
         let Some(ex) = extraction else {
-            return Ok(None);
+            return Ok(TaskFiles::NotWritten);
         };
         let task_id = logged.task_id.clone();
         let turn_index_path = logged.task_dir.join(TASK_TURN_INDEX_FILENAME);
         let summary_path = logged.task_dir.join(TASK_SUMMARY_FILENAME);
         let ts = utc_now_string(&*components.clock);
 
+        // Both task files are read before either is moved aside or written. When one cannot
+        // be read just now, this turn end touches neither: they are left as they are (the turn
+        // keeps its turn-log record), the rest of the turn end goes on, and the next one reads
+        // them again.
+        let read = read_turn_index_for_rewrite(&turn_index_path).and_then(|turn_index| {
+            read_summary_for_rewrite(&summary_path).map(|summary| (turn_index, summary))
+        });
+        let (turn_index, summary) = match read {
+            Ok(read) => read,
+            Err(why) => {
+                eprintln!(
+                    "cap-memory post-processor Step 7: {why}; turn {} is not added to the \
+                     task's files",
+                    logged.turn
+                );
+                return Ok(TaskFiles::LeftAsIs);
+            }
+        };
+        let clock = &*components.clock;
+        let mut turn_index =
+            settle_for_rewrite(turn_index, &turn_index_path, clock, empty_turn_index);
+        let mut summary = settle_for_rewrite(summary, &summary_path, clock, default_summary);
+
         // ── turn-index.yaml (append one TurnEntry) ──
-        let mut turn_index = load_turn_index(&turn_index_path);
         let mut entry = TurnEntry {
             turn: logged.turn,
             timestamp: ts.clone(),
@@ -2074,10 +2813,12 @@ impl PostProcessor {
                 end_line: 0,
             },
             has_user_instruction: false,
-            has_user_correction: false,
+            // PRD §11.2.1: the extraction's judgement of the turn (Step 2); the fallback
+            // gives `normal` and no flags.
+            has_user_correction: ex.has_user_correction,
             has_tool_use: false,
-            has_decision: false,
-            importance: Importance::Normal,
+            has_decision: ex.has_decision || !ex.key_decisions.is_empty(),
+            importance: ex.importance.unwrap_or(Importance::Normal),
             // digest + git fields filled by `apply_turn_digest`, the rest by
             // `fill_turn_features` below.
             digest: String::new(),
@@ -2139,7 +2880,6 @@ impl PostProcessor {
             .map_err(|e| PostProcessorError::StorageError(e.to_string()))?;
 
         // ── summary.yaml (update _meta cursors) ──
-        let mut summary = load_summary(&summary_path);
         summary.meta.task_id = task_id.clone();
         summary.meta.agent_id = write_id.to_string();
         if summary.meta.title.is_empty() {
@@ -2159,9 +2899,8 @@ impl PostProcessor {
         // brief on the first digest-producing turn (empty brief) so the L4 reader is not
         // starved before turn 3 — the cadence governs refresh frequency, not the initial
         // population. `last_brief_update` advances ONLY on an actual refresh (correct
-        // `should_update_brief` cursor semantics). `entry.importance` is `Importance::Normal`
-        // in Step-7 (importance derivation is a separate deferred slice), so only the cadence
-        // / bootstrap legs are active here. Surfacing a non-empty brief lets the L4 reader
+        // `should_update_brief` cursor semantics). `entry.importance` is the extraction's
+        // judgement (`normal` on the fallback). Surfacing a non-empty brief lets the L4 reader
         // return it and the assembler render the `# Task Summary` section (skip-on-empty).
         let current_turn = summary.meta.turns_total;
         if !entry.digest.trim().is_empty()
@@ -2172,17 +2911,34 @@ impl PostProcessor {
             summary.meta.last_brief_update = current_turn;
         }
 
+        // ── summary.yaml key_decisions + findings (PRD §11.4 step 6) ──
+        // The decisions the turn settled, and what the extraction classed `task_specific`,
+        // go to the task's summary at every turn end: they come with the turn's extraction,
+        // which runs at every turn end anyway (the §11.3.3 cadence paces a summarizer's
+        // rewrite, and no call is made here). A finding gets `medium` confidence: the
+        // extraction does not judge it.
+        let mut items_added = false;
+        for decision in &ex.key_decisions {
+            items_added |= summary.add_key_decision(logged.turn, decision);
+        }
+        for finding in &ex.findings {
+            items_added |= summary.add_finding(logged.turn, finding, Confidence::Medium);
+        }
+        if items_added {
+            summary.meta.last_decisions_update = current_turn;
+        }
+
         let s_yaml = serde_yml::to_string(&summary).map_err(|e| {
             PostProcessorError::StorageError(format!("serialize summary.yaml: {e}"))
         })?;
         crate::persistence::atomic_write(&summary_path, s_yaml.as_bytes())
             .map_err(|e| PostProcessorError::StorageError(e.to_string()))?;
 
-        Ok(Some(TurnArtifacts {
+        Ok(TaskFiles::Written(Box::new(TurnArtifacts {
             summary,
             entry,
             referenced,
-        }))
+        })))
     }
 
     /// Step 0 (PRD §11.4 precondition — the turn log is on disk as soon as
@@ -2252,6 +3008,40 @@ impl PostProcessor {
         Some(logged)
     }
 
+    /// The entries `remember()` wrote since the agent's last turn end take the provenance
+    /// of the turn Step 0 logged when that turn ran in a task ([`turn_provenance`]; PRD
+    /// §11.1.2, the `remember()` sources rule). `remember()` writes them as outside a task
+    /// (`task_origin` `null`, the [`MemorySource::manual`] source), which is what they keep
+    /// when the turn ran in the agent's default partition, or when no turn was logged. A
+    /// failure is logged, and the turn goes on. Returns their ids, oldest first: Step 4
+    /// compares the turn's facts with them too (PRD §11.5).
+    fn claim_remembered(&self, write_id: &str, logged: Option<&LoggedTurn>) -> Vec<String> {
+        let Some(components) = &self.components else {
+            return Vec::new();
+        };
+        let ids = components.store.take_remembered(write_id);
+        let Some(logged) = logged.filter(|l| !is_default_task_partition(&l.task_id)) else {
+            return ids;
+        };
+        if ids.is_empty() {
+            return ids;
+        }
+        let (task_origin, source) = turn_provenance(logged);
+        if let Err(e) = components
+            .store
+            .set_turn_provenance(write_id, &ids, task_origin, source)
+        {
+            eprintln!(
+                "cap-memory post-processor: tracing {} remembered entries to turn {} of task {:?} \
+                 failed: {e:?}",
+                ids.len(),
+                logged.turn,
+                logged.task_id
+            );
+        }
+        ids
+    }
+
     fn update_summary_inner(&self) {
         let mut guard = self
             .summary_calls
@@ -2276,24 +3066,38 @@ impl PostProcessor {
     /// the task row and the memory rows are written either way, the failed vector
     /// is simply absent. Last, a few older rows whose vector a query cannot use
     /// are embedded again ([`Components::heal_vectors`]) — after this turn's own
-    /// rows, so they never wait on it. No Step-7 artifacts (trace-only /
-    /// skipped) ⇒ push-only (preserves tests).
+    /// rows, so they never wait on it. The row of a fact Step 5 stored in the words Step 4
+    /// embedded, or of a fact `remember()` wrote in the turn that Step 4 embedded, is written
+    /// with that vector (`fresh`), which is not asked for again. Task files Step 7 left as
+    /// they are ⇒ everything but the turn's and the task's rows and the references the turn
+    /// adds to older turns; nothing for Step 7 to write (no tasks root, a refused task id, a
+    /// task directory that cannot be made or resolved) ⇒ push-only: the next turn end that
+    /// writes rows writes the entries' rows, their vectors from catch-up.
     async fn step_8_sqlite_sync(
         &self,
         write_id: &str,
-        artifacts: Option<&TurnArtifacts>,
+        task_files: &TaskFiles,
+        fresh: &FreshVectors,
     ) -> Result<(), PostProcessorError> {
         self.push(STEP_8);
-        let (Some(components), Some(artifacts)) = (&self.components, artifacts) else {
+        let Some(components) = &self.components else {
             return Ok(());
         };
-        let turn_synced = components.sync_turn_index(write_id, &artifacts.entry).await;
-        // 7b.iv → Step 8: the rows of the older turns that gained a reference.
-        for turn in &artifacts.referenced {
-            components.bump_turn_reference(write_id, &artifacts.entry.task_id, *turn);
-        }
-        let task_synced = components.sync_task_index(&artifacts.summary).await;
-        components.sync_memory_index(write_id);
+        let (turn_synced, task_synced) = match task_files {
+            TaskFiles::NotWritten => return Ok(()),
+            // The task files hold no entry of this turn to index the turn and the task from.
+            TaskFiles::LeftAsIs => (Ok(()), Ok(())),
+            TaskFiles::Written(artifacts) => {
+                let turn_synced = components.sync_turn_index(write_id, &artifacts.entry).await;
+                // 7b.iv → Step 8: the rows of the older turns that gained a reference.
+                for turn in &artifacts.referenced {
+                    components.bump_turn_reference(write_id, &artifacts.entry.task_id, *turn);
+                }
+                let task_synced = components.sync_task_index(&artifacts.summary).await;
+                (turn_synced, task_synced)
+            }
+        };
+        components.sync_memory_index_with(write_id, fresh);
         // ⑮ (MODULE-010): the workspace's files, read before the catch-up embeds them.
         let content_synced = components.sync_content_index(write_id);
         let caught_up = components.heal_vectors(write_id).await;
@@ -2369,51 +3173,15 @@ impl PostProcessor {
     }
 }
 
-/// Mechanical-digest fallback used by Step 2 when the LLM call fails OR the
-/// cooldown window is active. Synthesizes a minimal `Extraction` (no LLM call)
-/// satisfying `MemoryEntry::validate_invariants` by construction.
-///
-/// Round-13 adversarial-fix #9: the fallback content used to embed
-/// `msg.payload.len()` and `result.actions.len()` — a side-channel that
-/// disclosed sensitive payload sizes (e.g. PII document byte count) into the
-/// persistent memory store, retrievable via `recall("mechanical-digest")`.
-/// The content is now an opaque marker; observability of the failure path
-/// belongs on MODULE-019 EventBus, not in the memory content.
-///
-/// Slice m011-mem-product: `created_at` now comes from the injected
-/// [`crate::clock::Clock`] via the shared [`crate::clock::clock_now_rfc3339_z`]
-/// helper (the SAME second-granularity `Z`-form the remember-handler uses),
-/// replacing the hardcoded `"1970-01-01T00:00:00Z"` (the AC-42 follow-up
-/// mechanical-digest half — see §3.6 `created_at` row / §3.8 note 16(c)). The
-/// `Extraction.digest` is `None` here: the degraded path has no LLM-derived
-/// turn digest, so AC-38's `build_turn_digest` synthesizes a mechanical
-/// single-sentence digest downstream (T50-c).
-fn mechanical_digest_fallback(
-    agent_id: &str,
-    _msg: &Message,
-    _result: &ActionResult,
-    clock: &dyn crate::clock::Clock,
-) -> Extraction {
-    let entry = MemoryEntry {
-        id: Uuid::new_v4().to_string(),
-        agent_id: agent_id.to_string(),
-        entry_type: MemoryType::Fact,
-        content: "mechanical-digest fallback (LLM unavailable)".to_string(),
-        tags: vec!["mechanical-digest".into(), "fallback".into()],
-        created_at: crate::clock::clock_now_rfc3339_z(clock),
-        task_origin: None,
-        is_active: true,
-        superseded_by: None,
-        status: MemoryStatus::Active,
-        supersession_reason: None,
-        cluster_id: None,
-        sources: vec![],
-    };
-    Extraction {
-        descriptions: Vec::<DescriptionUpdate>::new(),
-        knowledge: vec![entry],
-        digest: None,
-    }
+/// The extraction of a turn Step 2 could not extract (the LLM call failed, or the
+/// cooldown holds it back): nothing but the turn itself, so that the later steps still
+/// run (AC-09 partial degrade). Its digest is `None`, which Step 7 records as the
+/// mechanical digest ([`crate::turn_index::build_turn_digest`], T50-c), and it judges
+/// nothing, which Step 7 records as `normal` with no flags. It adds no knowledge entry:
+/// the failure is reported by its log line and the turn's mechanical digest, not by a
+/// row in the agent's knowledge (PRD §11.1: knowledge holds what was learned).
+fn mechanical_digest_fallback() -> Extraction {
+    Extraction::default()
 }
 
 /// SAT-D Step-3: build a file-description `MemoryEntry` for the store so the
@@ -2454,6 +3222,18 @@ fn build_file_description_entry(
     }
 }
 
+/// What a turn adds to the agent's knowledge is traced to it (PRD §11.1.2): `task_origin`
+/// is the task the turn ran in, `None` in the agent's default partition (no task), and the
+/// `task-turn` source names the task directory and the turn in its log either way.
+fn turn_provenance(logged: &LoggedTurn) -> (Option<String>, MemorySource) {
+    let task_origin = (!is_default_task_partition(&logged.task_id)).then(|| logged.task_id.clone());
+    let source = MemorySource::TaskTurn {
+        task_id: logged.task_id.clone(),
+        turn: logged.turn,
+    };
+    (task_origin, source)
+}
+
 /// Compatibility shim — production callers can synthesize a "now" SystemTime
 /// without depending on `SystemTime::now()` directly (useful in tests).
 #[allow(dead_code)]
@@ -2479,16 +3259,18 @@ impl PostProcessorHook for PostProcessor {
             .and_then(|c| c.write_agent_id.as_deref())
             .unwrap_or(agent_id);
         let logged = self.step_0_log_turn(write_id, msg, false);
+        let remembered = self.claim_remembered(write_id, logged.as_ref());
         self.step_1_collect_changes(agent_id, msg, result).await?;
         let extraction = self.step_2_batch_llm_call(agent_id, msg, result).await?;
         self.step_3_writeback_descriptions(write_id, extraction.as_ref())
             .await?;
-        self.step_4_fs_dedup(write_id, extraction.as_ref()).await?;
-        self.step_5_memory_reconciliation(write_id, extraction.as_ref())
+        let items = self
+            .step_4_fs_dedup(write_id, extraction.as_ref(), logged.as_ref(), &remembered)
             .await?;
+        let fresh = self.step_5_memory_reconciliation(write_id, items).await?;
         self.step_6_write_knowledge_jsonl(write_id, extraction.as_ref())
             .await?;
-        let artifacts = self
+        let task_files = self
             .step_7_update_summary_and_turn_index(
                 write_id,
                 msg,
@@ -2499,7 +3281,7 @@ impl PostProcessorHook for PostProcessor {
         // Step 8 fails only on an embedding request (its rows are written either
         // way). Step 9 does not read the vector index, so that failure is reported
         // after Step 9 ran — it must not also cost the turn its L6 evaluation.
-        let index_synced = self.step_8_sqlite_sync(write_id, artifacts.as_ref()).await;
+        let index_synced = self.step_8_sqlite_sync(write_id, &task_files, &fresh).await;
         // Step 9 uses the BARE `write_id`, NOT the run() messaging agent_id
         // (SAT-C / audit r1 fix): now that Step-9 DISPATCHES into the L6
         // runnable, the runnable lists/commits the agent's MEMORY bucket — which
@@ -2523,6 +3305,24 @@ impl PostProcessorHook for PostProcessor {
             .as_ref()
             .and_then(|c| c.write_agent_id.as_deref())
             .unwrap_or(agent_id);
-        let _ = self.step_0_log_turn(write_id, msg, true);
+        let logged = self.step_0_log_turn(write_id, msg, true);
+        self.claim_remembered(write_id, logged.as_ref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A task id may hold a line break or a terminal escape: a log line prints it escaped, so
+    /// it cannot forge another line.
+    #[test]
+    fn a_task_file_is_named_escaped() {
+        let label = task_file_label(Path::new(
+            "/home/tasks/t-1\nforged\u{1b}[0m/turn-index.yaml",
+        ));
+        assert!(!label.contains(|c: char| c.is_control()), "{label}");
+        assert!(label.starts_with("task \"t-1\\nforged"), "{label}");
+        assert!(label.ends_with(": \"turn-index.yaml\""), "{label}");
     }
 }

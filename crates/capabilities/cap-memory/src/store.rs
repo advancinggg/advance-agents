@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime};
 
 use advance_shared_types::memory::PostProcessorError;
 
-use crate::knowledge::{MemoryEntry, MemoryStatus, MemoryType};
+use crate::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType};
 use crate::persistence::{
     KnowledgeJsonlStore, PersistError, DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
     DEFAULT_MAX_INACTIVE_PER_AGENT,
@@ -289,6 +289,9 @@ pub struct MemoryStore {
     /// Per-agent per-entry last-access timestamp (slice C — feeds
     /// `zero_access_30d` in the health snapshot's single O(N) pass).
     access: Mutex<HashMap<String, HashMap<String, SystemTime>>>,
+    /// Per-agent ids of the entries `remember()` wrote that no turn end has traced to its
+    /// turn yet ([`Self::note_remembered`], [`Self::take_remembered`]). In-process only.
+    remembered: Mutex<HashMap<String, Vec<String>>>,
     /// The cap on an agent's active entries of its own ([`own_active`]: those handed over
     /// to it not counted): an insert, and a supersede of an inactive entry, are refused once
     /// they reach it (MODULE-011 §3.6).
@@ -318,6 +321,7 @@ impl MemoryStore {
             inner: Mutex::new(HashMap::new()),
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
+            remembered: Mutex::new(HashMap::new()),
             max_active_per_agent: DEFAULT_MAX_ACTIVE_PER_AGENT,
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
@@ -330,6 +334,7 @@ impl MemoryStore {
             inner: Mutex::new(HashMap::new()),
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
+            remembered: Mutex::new(HashMap::new()),
             max_active_per_agent,
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
@@ -353,6 +358,7 @@ impl MemoryStore {
             inner: Mutex::new(HashMap::new()),
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
+            remembered: Mutex::new(HashMap::new()),
             max_active_per_agent,
             max_inactive_per_agent,
             max_inactive_bytes_per_agent,
@@ -398,6 +404,7 @@ impl MemoryStore {
             inner: Mutex::new(buckets),
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
+            remembered: Mutex::new(HashMap::new()),
             max_active_per_agent,
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
@@ -685,6 +692,60 @@ impl MemoryStore {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The first `limit` active entries of `agent_id` that `keep` accepts, in the order they
+    /// were inserted. Unlike [`Self::list`], only the entries returned are cloned.
+    pub fn active_entries(
+        &self,
+        agent_id: &str,
+        limit: usize,
+        keep: impl Fn(&MemoryEntry) -> bool,
+    ) -> Vec<MemoryEntry> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(agent_id)
+            .map(|bucket| {
+                bucket
+                    .iter()
+                    .filter(|e| e.is_active && keep(e))
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The `limit` newest active entries of `agent_id` that `keep` accepts, the newest first:
+    /// by `created_at`, and of two created at once, the one inserted later first. Only the
+    /// entries returned are cloned.
+    pub fn newest_active_entries(
+        &self,
+        agent_id: &str,
+        limit: usize,
+        keep: impl Fn(&MemoryEntry) -> bool,
+    ) -> Vec<MemoryEntry> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bucket) = guard.get(agent_id) else {
+            return Vec::new();
+        };
+        let mut matching: Vec<(usize, &MemoryEntry)> = bucket
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_active && keep(e))
+            .collect();
+        matching.sort_by(|(i, a), (j, b)| b.created_at.cmp(&a.created_at).then_with(|| j.cmp(i)));
+        matching
+            .into_iter()
+            .take(limit)
+            .map(|(_, e)| e.clone())
+            .collect()
     }
 
     /// Slice B's `recall-at`: `created_at <= timestamp` (lexicographic on
@@ -1203,6 +1264,82 @@ impl MemoryStore {
         Ok(())
     }
 
+    /// Note that `remember()` wrote the entry `id` for `agent_id`, so that the agent's next
+    /// turn end traces it to its turn (PRD §11.1.2, the `remember()` sources rule).
+    pub fn note_remembered(&self, agent_id: &str, id: &str) {
+        let mut remembered = self
+            .remembered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ids = remembered.entry(agent_id.to_string()).or_default();
+        // Bounded like the agent's active entries: past the cap the oldest is dropped,
+        // and keeps the `_manual` source it was written with.
+        if ids.len() >= self.max_active_per_agent.max(1) {
+            ids.remove(0);
+        }
+        ids.push(id.to_string());
+    }
+
+    /// The ids [`Self::note_remembered`] noted for `agent_id` since the last call, oldest
+    /// first; the list is emptied.
+    pub fn take_remembered(&self, agent_id: &str) -> Vec<String> {
+        self.remembered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id)
+            .unwrap_or_default()
+    }
+
+    /// Trace the entries `ids` of `agent_id` to a turn (PRD §11.1.2): each that is still
+    /// active and still carries only the `_manual` source `remember()` wrote
+    /// ([`MemorySource::is_manual`]) gets `task_origin` and `[source]`. Returns how many
+    /// changed; one rewrite persists them, and a failed persist rolls them back.
+    pub fn set_turn_provenance(
+        &self,
+        agent_id: &str,
+        ids: &[String],
+        task_origin: Option<String>,
+        source: MemorySource,
+    ) -> Result<usize, PostProcessorError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pre = Self::snapshot(&guard, agent_id);
+        let mut changed = 0;
+        if let Some(bucket) = guard.get_mut(agent_id) {
+            for entry in bucket.iter_mut() {
+                let manual_only = entry.sources.len() == 1 && entry.sources[0].is_manual();
+                if !entry.is_active
+                    || entry.agent_id != agent_id
+                    || entry.task_origin.is_some()
+                    || !manual_only
+                    || !ids.iter().any(|id| *id == entry.id)
+                {
+                    continue;
+                }
+                let before = (entry.task_origin.clone(), entry.sources.clone());
+                entry.task_origin = task_origin.clone();
+                entry.sources = vec![source.clone()];
+                if Self::check_entry_size(entry).is_err() {
+                    (entry.task_origin, entry.sources) = before;
+                    continue;
+                }
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return Ok(0);
+        }
+        self.persist_or_restore(&mut guard, agent_id, pre)
+            .map_err(|e| {
+                PostProcessorError::Invalid(format!(
+                    "persist failed, rolled back set_turn_provenance: {e}"
+                ))
+            })?;
+        Ok(changed)
+    }
+
     /// L6 Step 3/5b consolidated-preference append (AC-32). Validates
     /// `entry_type == UserPreference` and sources empty-or-task-turn-only,
     /// inserts, and journals a `ConsolidatedPrefInsert` so `rollback_l6` can
@@ -1228,7 +1365,7 @@ impl MemoryStore {
         let only_task_turn = entry
             .sources
             .iter()
-            .all(|s| matches!(s, crate::knowledge::MemorySource::TaskTurn { .. }));
+            .all(|s| matches!(s, MemorySource::TaskTurn { .. }));
         if !only_task_turn {
             return Err(PostProcessorError::Invalid(
                 "consolidated_preference sources must be empty or task-turn only".into(),
@@ -1543,6 +1680,53 @@ mod tests {
         assert!(!direct.is_active);
         assert_eq!(direct.status, MemoryStatus::Forgotten);
         assert!(direct.superseded_by.is_none());
+    }
+
+    #[test]
+    fn active_entries_filter_before_the_limit() {
+        let store = MemoryStore::new();
+        for (id, created_at) in [
+            ("p1", "2026-03-01T00:00:00Z"),
+            ("f1", "2026-01-01T00:00:00Z"),
+            ("p2", "2026-01-01T00:00:00Z"),
+            ("f2", "2026-02-01T00:00:00Z"),
+            ("p3", "2026-02-01T00:00:00Z"),
+            ("f3", "2026-04-01T00:00:00Z"),
+        ] {
+            let mut entry = fact(id, "agent", id, created_at);
+            if id.starts_with('p') {
+                entry.entry_type = MemoryType::UserPreference;
+            }
+            store.insert("agent", entry).expect("insert");
+        }
+        store.forget("agent", "f2").expect("forget");
+        let is_fact = |e: &MemoryEntry| e.entry_type == MemoryType::Fact;
+        let ids = |entries: Vec<MemoryEntry>| -> Vec<String> {
+            entries.into_iter().map(|e| e.id).collect()
+        };
+        // In the order inserted, the forgotten one left out, the preferences taking no place.
+        assert_eq!(ids(store.active_entries("agent", 2, is_fact)), ["f1", "f3"]);
+        assert_eq!(ids(store.active_entries("agent", 1, is_fact)), ["f1"]);
+        assert!(store.active_entries("other", 5, is_fact).is_empty());
+        // The newest first; of two created at once, the one inserted later first.
+        let is_preference = |e: &MemoryEntry| e.entry_type == MemoryType::UserPreference;
+        assert_eq!(
+            ids(store.newest_active_entries("agent", 5, is_preference)),
+            ["p1", "p3", "p2"]
+        );
+        store
+            .insert(
+                "agent",
+                MemoryEntry {
+                    entry_type: MemoryType::UserPreference,
+                    ..fact("p4", "agent", "p4", "2026-02-01T00:00:00Z")
+                },
+            )
+            .expect("insert");
+        assert_eq!(
+            ids(store.newest_active_entries("agent", 3, is_preference)),
+            ["p1", "p4", "p3"]
+        );
     }
 
     #[test]
@@ -2445,5 +2629,71 @@ mod tests {
         assert!(!store.is_zero_access_30d("kid", "k1", seen));
         drop(store);
         check(&MemoryStore::open(dir.path(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+    }
+
+    #[test]
+    fn note_remembered_is_bounded_and_taken_once() {
+        let store = MemoryStore::with_limit(2);
+        for id in ["m-1", "m-2", "m-3"] {
+            store.note_remembered("a", id);
+        }
+        store.note_remembered("b", "m-b");
+        assert_eq!(
+            store.take_remembered("a"),
+            vec!["m-2".to_string(), "m-3".to_string()],
+            "past the cap the oldest goes"
+        );
+        assert!(store.take_remembered("a").is_empty(), "taken once");
+        assert_eq!(store.take_remembered("b"), vec!["m-b".to_string()]);
+    }
+
+    #[test]
+    fn set_turn_provenance_changes_only_active_entries_with_the_manual_source() {
+        let store = MemoryStore::new();
+        let manual = |id: &str| {
+            let mut e = fact(id, "a", &format!("content of {id}"), "2026-01-01T00:00:00Z");
+            e.sources = vec![MemorySource::manual()];
+            e
+        };
+        store.insert("a", manual("m1")).unwrap();
+        store.insert("a", manual("m2")).unwrap();
+        let mut traced = manual("m3");
+        traced.sources = vec![MemorySource::TaskTurn {
+            task_id: "t0".into(),
+            turn: 4,
+        }];
+        store.insert("a", traced).unwrap();
+        store
+            .insert("a", fact("m4", "a", "no sources", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        store.forget("a", "m2").unwrap();
+        let ids: Vec<String> = ["m1", "m2", "m3", "m4", "absent"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let source = MemorySource::TaskTurn {
+            task_id: "t1".into(),
+            turn: 7,
+        };
+        let changed = store
+            .set_turn_provenance("a", &ids, Some("t1".into()), source.clone())
+            .unwrap();
+        assert_eq!(changed, 1, "only m1: active, and only the manual source");
+        let m1 = store.get("a", "m1").unwrap();
+        assert_eq!(m1.task_origin.as_deref(), Some("t1"));
+        assert_eq!(m1.sources, vec![source]);
+        assert_eq!(
+            store.get("a", "m2").unwrap().sources,
+            vec![MemorySource::manual()]
+        );
+        assert_eq!(store.get("a", "m3").unwrap().task_origin, None);
+        assert!(store.get("a", "m4").unwrap().sources.is_empty());
+        assert_eq!(
+            store
+                .set_turn_provenance("b", &ids, None, MemorySource::manual())
+                .unwrap(),
+            0,
+            "another agent's bucket holds none of them"
+        );
     }
 }

@@ -50,13 +50,13 @@ use advance_runtime_compose::test_support::LlmSecurityOverride;
 use advance_shared_types::security_validator::{HttpRequest, HttpResponse, RedirectCheck};
 use cap_http::{DefaultSsrfGuard, ExecutorError, HttpExecutor, ReqwestHttpExecutor};
 use cap_memory::{RusqliteSqliteIndex, SqliteIndex, TurnIndexRow};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[path = "support/context_home.rs"]
 mod context_home;
 use context_home::{
-    contents, give_child_the_default_driver, is_extraction, is_routing_judgement, memory_home,
-    recalled_context, recalled_turns, serve, text_of, Agent, Client,
+    contents, give_child_the_default_driver, is_extraction, is_reconcile, is_routing_judgement,
+    memory_home, recalled_context, recalled_turns, serve, text_of, Agent, Client,
 };
 
 /// The longest a turn of a real model, with the turn-end pipeline after it, may take.
@@ -343,6 +343,7 @@ impl Trace {
             .filter(|exchange| {
                 exchange.is_chat()
                     && !is_extraction(&exchange.request)
+                    && !is_reconcile(&exchange.request)
                     && !is_routing_judgement(&exchange.request)
                     && contents(&exchange.request).contains(&self.said)
             })
@@ -353,6 +354,14 @@ impl Trace {
         self.exchanges
             .iter()
             .filter(|exchange| exchange.is_chat() && is_extraction(&exchange.request))
+            .collect()
+    }
+
+    /// The turn end's relation judgements (PRD §11.5.1).
+    fn reconciles(&self) -> Vec<&Exchange> {
+        self.exchanges
+            .iter()
+            .filter(|exchange| exchange.is_chat() && is_reconcile(&exchange.request))
             .collect()
     }
 
@@ -406,6 +415,11 @@ impl Trace {
                 )
             } else if is_extraction(&exchange.request) {
                 format!("extraction -> {:?}", brief(&exchange.answer(), 160))
+            } else if is_reconcile(&exchange.request) {
+                format!(
+                    "a relation judgement -> {:?}",
+                    brief(&exchange.answer(), 160)
+                )
             } else if is_routing_judgement(&exchange.request) {
                 format!(
                     "a routing judgement -> {:?}",
@@ -515,10 +529,61 @@ fn brief(text: &str, limit: usize) -> String {
     }
 }
 
-/// The similarity a recalled turn's digest line shows: `- {id} ({similarity}) — {digest}`.
-fn similarity(line: &str) -> Option<f32> {
-    let (_, rest) = line.strip_prefix("- ")?.split_once(" (")?;
-    rest.split_once(')')?.0.parse().ok()
+/// The task and the turn a `# Related Turns` item names: `- {task}#turn-{n} ({score}) —
+/// {digest}` for a turn listed as its digest, `## Turn {n} of {task} · {time}` for one loaded
+/// whole.
+fn recalled_turn_key(item: &str) -> Option<(String, u32)> {
+    if let Some(rest) = item.strip_prefix("## Turn ") {
+        let (turn, rest) = rest.split_once(" of ")?;
+        let (task, _) = rest.split_once(" · ")?;
+        return Some((task.to_string(), turn.parse().ok()?));
+    }
+    let (task, rest) = item.strip_prefix("- ")?.split_once("#turn-")?;
+    let turn: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some((task.to_string(), turn.parse().ok()?))
+}
+
+/// The facts an extraction answer lists (`cross_task` items, or items with no class), as
+/// written; none when the answer is no JSON object.
+fn extracted_facts(answer: &str) -> Vec<String> {
+    let json = answer
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```");
+    let Ok(answer) = serde_json::from_str::<Value>(json.trim()) else {
+        return Vec::new();
+    };
+    answer
+        .get("knowledge")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            matches!(
+                item.get("class").and_then(Value::as_str),
+                None | Some("cross_task")
+            )
+        })
+        .filter_map(|item| item.get("content").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The cosine of a vector the service answered with and one the index holds.
+fn cosine(asked: &[f64], stored: &[f32]) -> f64 {
+    let dot: f64 = asked
+        .iter()
+        .zip(stored)
+        .map(|(a, s)| a * f64::from(*s))
+        .sum();
+    let asked_norm = asked.iter().map(|a| a * a).sum::<f64>().sqrt();
+    let stored_norm = stored
+        .iter()
+        .map(|s| f64::from(*s) * f64::from(*s))
+        .sum::<f64>()
+        .sqrt();
+    dot / (asked_norm * stored_norm)
 }
 
 /// Whether `text` names one of `words`, whatever the case.
@@ -951,34 +1016,64 @@ async fn a_turn_indexed_before_its_agent_could_embed_is_recalled_once_it_can() {
 
         let question = root_turn(tap, &client, live, WORKSHOP_QUESTION).await;
         client.context_with_turns(Agent::Root, 3).await;
-        let recalled = question.recalled();
-        let caught_up = recalled
+        // `# Related Turns` lists a turn as its digest or, when its retention score lets it
+        // (PRD §11.3.5), whole; either way the item names the turn.
+        let recalled: Vec<(String, u32)> = question
+            .recalled()
             .iter()
-            .find(|turn| mentions(turn, &["juniper", "workshop"]))
-            .and_then(|turn| similarity(turn));
-        // `# Related Turns` goes by retention score (PRD §11.3.5): the turn caught up is
-        // the most similar of the turns recalled, wherever it stands.
-        assert!(
-            caught_up.is_some_and(|best| recalled
-                .iter()
-                .filter_map(|turn| similarity(turn))
-                .all(|other| other <= best)),
-            "the turn indexed without a vector is the closest to the question: {recalled:#?}"
-        );
+            .map(|item| {
+                recalled_turn_key(item).unwrap_or_else(|| panic!("a recalled turn: {item:?}"))
+            })
+            .collect();
+        let asked = question
+            .embeddings()
+            .into_iter()
+            .find(|exchange| text_of(&exchange.request, "input").contains(WORKSHOP_QUESTION))
+            .map(|exchange| exchange.vector())
+            .expect("the question was embedded for recall");
         assert!(
             mentions(&question.answer(), &["juniper"]),
             "the model answers from the turn that was caught up: {:?}",
             question.answer()
         );
         let root = client.listed_id(Agent::Root).await.expect("the root");
-        *noted.lock().unwrap() = Some((root, dimensions));
+        *noted.lock().unwrap() = Some((root, dimensions, recalled, asked));
     })
     .await;
 
-    let (root, dimensions) = seen.lock().unwrap().clone().expect("the start ran");
+    let (root, dimensions, recalled, asked) = seen.lock().unwrap().clone().expect("the start ran");
     let rows = indexed_turns(&home, &root);
     assert_eq!(rows.len(), 3, "one row for each turn");
     assert_rows_embedded(&rows, live, dimensions);
+    // The turn caught up is recalled, and it is the closest to the question of the turns
+    // recalled, by the vectors the index holds, however each turn was listed.
+    let closeness: Vec<(f64, &TurnIndexRow)> = recalled
+        .iter()
+        .map(|(task, turn)| {
+            let row = rows
+                .iter()
+                .find(|row| &row.task_id == task && row.turn == *turn)
+                .unwrap_or_else(|| panic!("a row for the recalled {task}#turn-{turn}"));
+            (cosine(&asked, &row.embedding), row)
+        })
+        .collect();
+    for (alike, row) in &closeness {
+        println!(
+            "    recalled {}#turn-{} {alike:.3} alike: {:?}",
+            row.task_id,
+            row.turn,
+            brief(&row.digest, 90)
+        );
+    }
+    let caught_up = closeness
+        .iter()
+        .find(|(_, row)| mentions(&row.digest, &["juniper", "workshop"]))
+        .unwrap_or_else(|| panic!("the turn indexed without a vector is recalled: {recalled:?}"))
+        .0;
+    assert!(
+        closeness.iter().all(|(other, _)| *other <= caught_up),
+        "the turn indexed without a vector is the closest to the question of the turns recalled"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1754,4 +1849,386 @@ async fn a_real_tool_turn_is_fitted_to_the_window_its_entry_declares() {
             "the turn log keeps every result whole: {file}"
         );
     }
+}
+
+const STATUS_REQUEST: &str =
+    "Please write a short status update for the garden project as a Markdown list.";
+const STATUS_CORRECTION: &str = "No, that is not what I asked for: I wanted YAML, not Markdown. \
+     From now on, always write my status updates as YAML. Also keep in mind that the garden \
+     project's budget is 4,200 euros.";
+
+/// A correction turn as a real model extracts it (PRD §11.1.2, §11.2.1, §11.4 step 6): the
+/// turn's index entry says the user corrected the agent and that the turn mattered, the
+/// preference it stated is a user-preference entry, and what the turn added to the agent's
+/// knowledge is traced to it (its task and its turn). The extraction's answer fits its
+/// token budget: had it been cut short, the turn would have the fallback's mechanical digest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_correction_turn_is_judged_and_what_it_adds_is_traced_to_it() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    let seen = Arc::new(Mutex::new(None));
+    let noted = seen.clone();
+    serve(&home, tap.security(), WAIT, |client| async move {
+        root_turn(tap, &client, live, STATUS_REQUEST).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        let correction = root_turn(tap, &client, live, STATUS_CORRECTION).await;
+        let context = client.context_with_turns(Agent::Root, 2).await;
+        assert_eq!(
+            correction.extractions().len(),
+            1,
+            "the turn-end extraction was asked for once"
+        );
+        for exchange in correction.extractions() {
+            eprintln!(
+                "LIVE correction extraction ({} answer chars): {}",
+                exchange.answer().len(),
+                brief(&exchange.answer(), 1200)
+            );
+        }
+        let task = context
+            .pointer("/latest/task_id")
+            .and_then(Value::as_str)
+            .expect("the correction turn's task")
+            .to_string();
+        let root = client.listed_id(Agent::Root).await.expect("the root");
+        *noted.lock().unwrap() = Some((root, task));
+    })
+    .await;
+    let (root, task) = seen.lock().unwrap().clone().expect("the turn ran");
+
+    // The correction turn is the last entry of its task's index.
+    let dir = home.home().join(".agent/tasks/active").join(&task);
+    let index: Value = serde_yml::from_str(
+        &std::fs::read_to_string(dir.join("turn-index.yaml")).expect("the turn index"),
+    )
+    .expect("the turn index parses");
+    let entry = index["turns"]
+        .as_array()
+        .and_then(|turns| turns.last())
+        .cloned()
+        .expect("the correction turn's entry");
+    eprintln!(
+        "LIVE correction turn entry: {}",
+        brief(&entry.to_string(), 600)
+    );
+    let turn = entry["turn"].as_u64().expect("its turn") as u32;
+    assert_ne!(
+        entry["digest"],
+        json!(cap_memory::MECHANICAL_TURN_DIGEST),
+        "the extraction succeeded (an answer cut short gives the mechanical digest)"
+    );
+    assert_eq!(entry["has_user_correction"], json!(true), "{entry}");
+    assert_ne!(entry["importance"], json!("normal"), "{entry}");
+    let summary = std::fs::read_to_string(dir.join("summary.yaml")).expect("the summary");
+    eprintln!("LIVE correction summary: {}", brief(&summary, 1200));
+
+    // What the turn added is traced to it; the preference it stated is a user preference.
+    let store = cap_memory::MemoryStore::open(
+        home.home().join(".agent/memory"),
+        cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT,
+    )
+    .expect("the home's knowledge");
+    let source = cap_memory::MemorySource::TaskTurn {
+        task_id: task.clone(),
+        turn,
+    };
+    let added: Vec<cap_memory::MemoryEntry> = store
+        .list(&root)
+        .into_iter()
+        .filter(|e| e.sources.contains(&source))
+        .collect();
+    for e in &added {
+        eprintln!(
+            "LIVE correction entry: {:?} {:?} origin={:?}",
+            e.entry_type,
+            brief(&e.content, 160),
+            e.task_origin
+        );
+    }
+    assert!(
+        added
+            .iter()
+            .any(|e| e.entry_type == cap_memory::MemoryType::UserPreference
+                && mentions(&e.content, &["yaml"])),
+        "the YAML preference is a user-preference entry of the turn: {added:?}"
+    );
+    let origin = (!task.starts_with("_agent-")).then(|| task.clone());
+    for e in &added {
+        assert_eq!(e.sources, vec![source.clone()], "{e:?}");
+        assert_eq!(e.task_origin, origin, "{e:?}");
+    }
+}
+
+const MEETING_FIRST: &str = "For all future tasks: the team's weekly meeting is on Tuesdays. \
+     Just reply Noted. Do not use any tool, not even a memory tool: what I tell you is kept for \
+     you.";
+const MEETING_AGAIN: &str = "As I said before, the team's weekly meeting is on Tuesdays. Just \
+     reply Noted. Do not use any tool, not even a memory tool: what I tell you is kept for you.";
+const MEETING_MOVED: &str = "An update for all future tasks: the team's weekly meeting has \
+     moved from Tuesdays to Thursdays. Just reply Noted. Do not use any tool, not even a memory \
+     tool: what I tell you is kept for you.";
+
+/// PRD §11.4 steps 4–5 and §11.5.1 with a real model and real vectors (the chat model judges,
+/// the embedding model finds the pair): a fact the user repeats stays one active entry, and a
+/// fact that changes a stored one supersedes it. The model is asked to use no tool, so the
+/// knowledge comes from the turn ends alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_repeated_fact_stays_one_entry_and_a_changed_one_supersedes_it() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    let seen = Arc::new(Mutex::new(None));
+    let noted = seen.clone();
+    let memory = home.home().join(".agent/memory");
+    serve(&home, tap.security(), WAIT, |client| async move {
+        let root = client.listed_id(Agent::Root).await.expect("the root");
+        let mut after = Vec::new();
+        let mut judged = 0;
+        for (turn, say) in (1u64..).zip([MEETING_FIRST, MEETING_AGAIN, MEETING_MOVED]) {
+            let trace = root_turn(tap, &client, live, say).await;
+            let called: Vec<String> = trace
+                .model_requests()
+                .iter()
+                .flat_map(|exchange| exchange.tool_calls())
+                .collect();
+            assert!(
+                called.is_empty(),
+                "turn {turn}: the model was asked to use no tool and called {called:?}"
+            );
+            client.context_with_turns(Agent::Root, turn).await;
+            for exchange in trace.reconciles() {
+                judged += 1;
+                eprintln!(
+                    "LIVE relation judgement after turn {turn}: {} -> {}",
+                    brief(&contents(&exchange.request), 900),
+                    brief(&exchange.answer(), 600)
+                );
+            }
+            let store = cap_memory::MemoryStore::open(
+                memory.clone(),
+                cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT,
+            )
+            .expect("the home's knowledge");
+            after.push(store.list(&root));
+        }
+        *noted.lock().unwrap() = Some((after, judged));
+    })
+    .await;
+    let (after, judged) = seen.lock().unwrap().take().expect("the turns ran");
+    for (turn, entries) in after.iter().enumerate() {
+        for e in entries {
+            eprintln!(
+                "LIVE after turn {}: {:?} {:?} {:?} reason={:?}",
+                turn + 1,
+                e.status,
+                e.entry_type,
+                brief(&e.content, 200),
+                e.supersession_reason
+            );
+        }
+    }
+    eprintln!("LIVE relation judgements: {judged}");
+    let says = |entries: &Vec<cap_memory::MemoryEntry>, day: &str| -> usize {
+        entries
+            .iter()
+            .filter(|e| {
+                e.is_active
+                    && e.entry_type == cap_memory::MemoryType::Fact
+                    && mentions(&e.content, &["meeting"])
+                    && mentions(&e.content, &[day])
+            })
+            .count()
+    };
+    assert_eq!(
+        says(&after[0], "tuesday"),
+        1,
+        "turn 1 stored the meeting day"
+    );
+    assert_eq!(
+        says(&after[1], "tuesday"),
+        1,
+        "the repeated fact stays one active entry"
+    );
+    let still_tuesday: Vec<&cap_memory::MemoryEntry> = after[2]
+        .iter()
+        .filter(|e| {
+            e.is_active
+                && e.entry_type == cap_memory::MemoryType::Fact
+                && mentions(&e.content, &["tuesday"])
+                && !mentions(&e.content, &["thursday"])
+        })
+        .collect();
+    assert!(
+        still_tuesday.is_empty(),
+        "no active fact still says Tuesday only: {still_tuesday:#?}"
+    );
+    assert!(says(&after[2], "thursday") >= 1, "the change is stored");
+    assert!(
+        after[2].iter().any(|e| {
+            e.status == cap_memory::MemoryStatus::Superseded
+                && mentions(&e.content, &["tuesday"])
+                && !mentions(&e.content, &["thursday"])
+        }),
+        "the Tuesday fact is superseded, not deleted"
+    );
+}
+
+const ROOM_NOTE: &str = "Team meeting location: room 4B (weekly).";
+const REMEMBER_THE_ROOM: &str = "For all future tasks: our weekly team meeting is held in room \
+     4B. Please use your remember tool to save a note of it, word for word: \"Team meeting \
+     location: room 4B (weekly).\" Then just reply Noted.";
+
+/// PRD §11.5 with a real model and real vectors: a fact the model writes with `remember()`
+/// during a turn, and the turn end's extraction then finds in the same turn, is held once —
+/// the turn end compares what it extracted with what the turn remembered. The note is worded
+/// apart from the plain sentence the extraction writes, so the two are compared by their
+/// vectors (0.915 alike on Qwen3-Embedding-0.6B), not by their words. Whether the extraction
+/// restates a fact the model already saved is the model's choice: when it does not, there is
+/// nothing to compare, and the run says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_fact_remembered_in_its_turn_is_held_once() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    let seen = Arc::new(Mutex::new(None));
+    let noted = seen.clone();
+    let memory = home.home().join(".agent/memory");
+    serve(&home, tap.security(), WAIT, |client| async move {
+        let root = client.listed_id(Agent::Root).await.expect("the root");
+        let trace = root_turn(tap, &client, live, REMEMBER_THE_ROOM).await;
+        let called: Vec<String> = trace
+            .model_requests()
+            .iter()
+            .flat_map(|exchange| exchange.tool_calls())
+            .collect();
+        client.context_with_turns(Agent::Root, 1).await;
+        let restated: Vec<String> = trace
+            .extractions()
+            .iter()
+            .flat_map(|exchange| extracted_facts(&exchange.answer()))
+            .filter(|fact| mentions(fact, &["4b"]))
+            .collect();
+        let judged: Vec<(String, String)> = trace
+            .reconciles()
+            .iter()
+            .map(|exchange| (contents(&exchange.request), exchange.answer()))
+            .collect();
+        let store =
+            cap_memory::MemoryStore::open(memory.clone(), cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT)
+                .expect("the home's knowledge");
+        *noted.lock().unwrap() = Some((called, restated, judged, store.list(&root)));
+    })
+    .await;
+    let (called, restated, judged, entries) = seen.lock().unwrap().take().expect("the turn ran");
+    eprintln!("LIVE tools called: {called:?}");
+    eprintln!("LIVE facts the extraction found about the room: {restated:?}");
+    for (asked, answer) in &judged {
+        let pairs: String = asked
+            .chars()
+            .skip(asked.chars().count().saturating_sub(600))
+            .collect();
+        eprintln!(
+            "LIVE relation judgement: …{pairs} -> {}",
+            brief(answer, 600)
+        );
+    }
+    for e in &entries {
+        eprintln!(
+            "LIVE entry: {:?} {:?} {:?} reason={:?}",
+            e.status,
+            e.entry_type,
+            brief(&e.content, 200),
+            e.supersession_reason
+        );
+    }
+    assert!(
+        called.iter().any(|name| name.contains("remember")),
+        "the model wrote the note with remember(): {called:?}"
+    );
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if restated.iter().any(|fact| words(fact) != words(ROOM_NOTE)) {
+        assert!(
+            judged.iter().any(|(asked, _)| mentions(asked, &["4b"])),
+            "the turn end compared the fact its extraction found with the note remembered in \
+             the turn (no relation judgement was asked about the room)"
+        );
+    } else {
+        eprintln!(
+            "LIVE the extraction did not restate the note in other words: nothing to compare"
+        );
+    }
+    let room: Vec<&cap_memory::MemoryEntry> = entries
+        .iter()
+        .filter(|e| e.is_active && mentions(&e.content, &["4b"]))
+        .collect();
+    assert_eq!(room.len(), 1, "one active entry holds it: {room:#?}");
+}
+
+const SIGN_OFF_PREFERENCE: &str = "A preference for all future answers: always end your answer \
+     with the single word Cheers.";
+const AFTER_SIGN_OFF: &str = "Name one vegetable that grows well in a shady garden bed.";
+
+/// PRD §11.3.2 ⑧ with a real model: the preference a turn end learnt is listed in the next
+/// turn's system prompt, and the model's answer follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn the_model_follows_a_learnt_preference() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    let seen = Arc::new(Mutex::new(None));
+    let noted = seen.clone();
+    serve(&home, tap.security(), WAIT, |client| async move {
+        root_turn(tap, &client, live, SIGN_OFF_PREFERENCE).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        let after = root_turn(tap, &client, live, AFTER_SIGN_OFF).await;
+        client.context_with_turns(Agent::Root, 2).await;
+        *noted.lock().unwrap() = Some((after.prompt(), after.answer()));
+    })
+    .await;
+    let (request, answer) = seen.lock().unwrap().take().expect("the turns ran");
+    // The section's items: the lines after its header and its one line of guidance.
+    let section = request
+        .split("# User Preferences\n")
+        .nth(1)
+        .map(|rest| {
+            rest.lines()
+                .skip(1)
+                .take_while(|line| line.starts_with("- "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "⑧ is in the second turn's request: {}",
+                brief(&request, 2000)
+            )
+        });
+    eprintln!("LIVE ⑧ section: {}", brief(&section, 800));
+    eprintln!("LIVE answer: {}", brief(&answer, 600));
+    // Whether the second turn's history or recall carried the instruction as well (then the
+    // answer does not show ⑧ alone at work).
+    let outside = request.to_lowercase().matches("cheers").count()
+        - section.to_lowercase().matches("cheers").count();
+    eprintln!("LIVE the instruction outside ⑧: {outside} time(s)");
+    assert!(
+        mentions(&section, &["cheers"]),
+        "the learnt preference is listed: {section}"
+    );
+    assert!(
+        answer
+            .trim_end()
+            .trim_end_matches(['.', '!', '*', '"', '\''])
+            .to_lowercase()
+            .ends_with("cheers"),
+        "the answer follows the preference: {answer}"
+    );
 }

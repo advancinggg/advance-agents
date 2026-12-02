@@ -55,7 +55,7 @@ use advance_context_engine::ports::{
     L5SynthesisReader, L6ConsolidationReader, LightLlmFallbackPort, PortError, RuntimeInfoReader,
     RuntimeInfoView, SkillSummaryEntry, SkillSummaryReader, SubtaskView, SynthesisView, TaskHit,
     TaskIndexPort, TaskSummaryView, TurnDigestForEmbed, TurnHit, UnifiedSearchPort,
-    UnifiedSearchResult, VectorHit, VectorIndexReader,
+    UnifiedSearchResult, UserPreference, VectorHit, VectorIndexReader,
 };
 // Re-exported (not just `use`) so downstream test crates that don't depend on
 // `advance-context-engine` directly (e.g. system-acceptance) can call
@@ -2439,25 +2439,21 @@ pub fn build_context_assembler_with_providers(
 /// (folds AUDIT-r4 Codex Warning — `recall(.., 0)` unbounded amplification).
 const KNOWLEDGE_RECALL_LIMIT: u32 = 64;
 
-/// Project the agent's ACTIVE knowledge into [`KnowledgeRecord`]s. Uses
-/// `MemoryStore::recall(write_agent_id, "", KNOWLEDGE_RECALL_LIMIT)` (NOT `list`) so
-/// the inactive forgotten/superseded tail is excluded (`recall` filters
-/// `is_active`; an empty query substring-matches all active). Reads the SINGLE
+/// Project the agent's ACTIVE knowledge into [`KnowledgeRecord`]s: its first
+/// [`KNOWLEDGE_RECALL_LIMIT`] active entries other than user preferences (⑧ lists those,
+/// read at each assembly), in the order they were stored
+/// ([`MemoryStore::active_entries`]: a forgotten or superseded entry never leaks, a user
+/// preference takes no place, and only the entries read are cloned). Reads the SINGLE
 /// `write_agent_id` bucket — the id cap-memory writes under — NEVER a union across
-/// aliases (the alias/colon-id split is handled on the QUERY side by
-/// [`real_knowledge_map_reader`]'s keying, not by widening the READ; folds
-/// ADVERSARIAL-r7 W3). Topic `name` = first tag, else the entry type; `body` = the
-/// entry content.
+/// aliases: reading every alias could merge a distinct colon-id bucket into the bare
+/// agent's prompt (the alias/colon-id split is handled on the QUERY side by
+/// [`real_knowledge_map_reader`]'s keying). Topic `name` = first tag, else the entry type;
+/// `body` = the entry content.
 fn load_knowledge_records(store: &MemoryStore, write_agent_id: &str) -> Vec<KnowledgeRecord> {
-    // Read ONLY the agent's own write bucket (folds ADVERSARIAL-r7 W3: reading
-    // every alias + unioning could merge a distinct colon-id bucket into the bare
-    // agent's prompt; cap-memory writes under ONE id — the bare cap write-id — so
-    // we read exactly that one bucket, never a union). BOUNDED recall (NOT `limit
-    // 0` — folds AUDIT-r4: the Tier-1b renderer keeps ≤ MAX_TOPICS(10)/500 tokens,
-    // so `KNOWLEDGE_RECALL_LIMIT` headroom bounds the per-build projection clone).
-    // `recall` (NOT `list`) filters `is_active`, so forgotten/superseded never leak.
     store
-        .recall(write_agent_id, "", KNOWLEDGE_RECALL_LIMIT)
+        .active_entries(write_agent_id, KNOWLEDGE_RECALL_LIMIT as usize, |entry| {
+            entry.entry_type != MemoryType::UserPreference
+        })
         .into_iter()
         .map(|entry| {
             let name = entry
@@ -2473,6 +2469,48 @@ fn load_knowledge_records(store: &MemoryStore, write_agent_id: &str) -> Vec<Know
         .collect()
 }
 
+/// The newest active user preferences ⑧ reads at an assembly: room for the most it lists
+/// ([`advance_context_engine::USER_PREFERENCES_MAX_LINES`]) after preferences in the same
+/// words and blank ones are left out, without cloning every entry of the agent at each
+/// assembly.
+const USER_PREFERENCES_READ: usize = 4 * advance_context_engine::USER_PREFERENCES_MAX_LINES;
+
+/// ⑨'s build-time snapshot of the agent's knowledge ([`ProjectingKnowledgeMap`]), and ⑧'s
+/// user preferences read from its store at each assembly (PRD §11.3.2) — its active
+/// `user-preference` entries, under any of `aliases` (the bare write id and the colon
+/// routing id: a child's assembler asks with its own). The store is read under the write id
+/// only, never a union across aliases.
+struct AgentKnowledgeReader {
+    snapshot: ProjectingKnowledgeMap,
+    store: Arc<MemoryStore>,
+    write_agent_id: String,
+    aliases: Vec<String>,
+}
+
+#[async_trait]
+impl KnowledgeMapReader for AgentKnowledgeReader {
+    async fn read_knowledge_map(&self, agent_id: &str) -> Option<KnowledgeMap> {
+        self.snapshot.read_knowledge_map(agent_id).await
+    }
+
+    async fn user_preferences(&self, agent_id: &str) -> Vec<UserPreference> {
+        if !self.aliases.iter().any(|alias| alias == agent_id) {
+            return Vec::new();
+        }
+        self.store
+            .newest_active_entries(&self.write_agent_id, USER_PREFERENCES_READ, |entry| {
+                entry.entry_type == MemoryType::UserPreference
+            })
+            .into_iter()
+            .map(|entry| UserPreference {
+                contested: entry.status == cap_memory::MemoryStatus::Contested,
+                content: entry.content,
+                created_at: entry.created_at,
+            })
+            .collect()
+    }
+}
+
 fn memory_type_label(t: &MemoryType) -> &'static str {
     match t {
         MemoryType::Fact => "fact",
@@ -2486,9 +2524,10 @@ fn memory_type_label(t: &MemoryType) -> &'static str {
 /// queries (folds the prod colon/bare key-split). Records are read from
 /// `write_agent_id` ONLY (folds ADVERSARIAL-r7 W3 — no cross-bucket union), then
 /// projected under every query alias. Empty records → the reader yields `None`
-/// (≡ stub). The projection is a build-time snapshot (MODULE-010 §3.6 B1 row).
+/// (≡ stub). The projection is a build-time snapshot (MODULE-010 §3.6); the user
+/// preferences (⑧) are read from the store at each assembly ([`AgentKnowledgeReader`]).
 fn real_knowledge_map_reader(
-    store: &MemoryStore,
+    store: &Arc<MemoryStore>,
     write_agent_id: &str,
     query_aliases: &[String],
 ) -> Arc<dyn KnowledgeMapReader> {
@@ -2497,7 +2536,12 @@ fn real_knowledge_map_reader(
     for alias in query_aliases {
         map.insert(alias.clone(), records.clone());
     }
-    Arc::new(ProjectingKnowledgeMap::new(map))
+    Arc::new(AgentKnowledgeReader {
+        snapshot: ProjectingKnowledgeMap::new(map),
+        store: Arc::clone(store),
+        write_agent_id: write_agent_id.to_string(),
+        aliases: query_aliases.to_vec(),
+    })
 }
 
 /// Real `UnifiedSearchPort` over the agent corpus, alias-keyed. **Fed an EMPTY
@@ -3882,7 +3926,7 @@ mod tests {
     /// otherwise silently empty Tier 1b).
     #[tokio::test]
     async fn knowledge_loader_alias_keying() {
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
         let bare = "root";
         let colon = "agent:root";
         store
@@ -3901,6 +3945,59 @@ mod tests {
             km.topics.iter().any(|t| t.body == "wired knowledge body"),
             "the bare-written record projects under the colon-id query"
         );
+    }
+
+    /// ⑧ (PRD §11.3.2): the reader lists the user preferences from the store at each
+    /// assembly — one learnt after it was built included — under either alias and no other
+    /// id, active ones only, a contested one marked; ⑨'s snapshot leaves them out.
+    #[tokio::test]
+    async fn user_preferences_are_read_at_each_assembly() {
+        let store = Arc::new(MemoryStore::new());
+        let bare = "root";
+        let colon = "agent:root";
+        let preference = |id: &str, content: &str| MemoryEntry {
+            entry_type: MemoryType::UserPreference,
+            ..fact(id, bare, content)
+        };
+        store
+            .insert(bare, preference("p1", "Comparisons as tables."))
+            .unwrap();
+        store
+            .insert(bare, fact("k1", bare, "The build is green."))
+            .unwrap();
+        let reader =
+            real_knowledge_map_reader(&store, bare, &[bare.to_string(), colon.to_string()]);
+        let km = reader
+            .read_knowledge_map(colon)
+            .await
+            .expect("the fact is a topic");
+        assert_eq!(
+            km.topics
+                .iter()
+                .map(|t| t.body.as_str())
+                .collect::<Vec<_>>(),
+            vec!["The build is green."],
+            "a preference is not a ⑨ topic"
+        );
+
+        store
+            .insert(bare, preference("p2", "Short answers."))
+            .unwrap();
+        store.mark_contested(bare, "p2").unwrap();
+        store
+            .insert(bare, preference("p3", "Long answers."))
+            .unwrap();
+        store.forget(bare, "p3").unwrap();
+        let mut read = reader.user_preferences(colon).await;
+        read.sort_by(|a, b| a.content.cmp(&b.content));
+        assert_eq!(
+            read.iter()
+                .map(|p| (p.content.as_str(), p.contested))
+                .collect::<Vec<_>>(),
+            vec![("Comparisons as tables.", false), ("Short answers.", true)]
+        );
+        assert_eq!(reader.user_preferences(bare).await.len(), 2);
+        assert!(reader.user_preferences("agent:other").await.is_empty());
     }
 
     /// The unified-search adapter is a real impl fed an EMPTY corpus this slice →

@@ -53,8 +53,9 @@ pub const VECTORS_PER_TURN_END: usize = 8;
 
 /// How long one pass of catch-up may take. The agent's next turn waits for the
 /// pass, so a service that answers slowly — or not at all, or only after the
-/// gateway's retries — costs a turn end this much at most: no request starts
-/// after it, and one still unanswered then is cut off.
+/// gateway's retries — costs the pass this much at most: no request starts
+/// after it, and one still unanswered then is cut off. The post-processor's
+/// Step 4 bounds its own requests by the same time.
 pub const CATCH_UP_TIME: Duration = Duration::from_secs(15);
 
 /// Texts remembered as set aside, and as put off, per agent — each list on its
@@ -222,6 +223,12 @@ impl EmbeddingUpkeep {
     /// Catch-up for `agent_id` rests from `now` (see the module doc for when).
     pub fn rest(&self, agent_id: &str, now: SystemTime) {
         self.with(agent_id, |agent| agent.resting_since = Some(now));
+    }
+
+    /// Whether catch-up for `agent_id` rests at `now`. Unlike [`Self::may_catch_up`], it
+    /// notices no model change.
+    pub fn is_resting(&self, agent_id: &str, now: SystemTime) -> bool {
+        self.with(agent_id, |agent| agent.resting(now))
     }
 
     /// `row` of `agent_id` was written with a text, its vector being of
@@ -401,6 +408,31 @@ mod tests {
         upkeep.rest("b", t0());
         assert!(!upkeep.may_catch_up("b", "embed-a", after(1)));
         assert!(upkeep.may_catch_up("b", "embed-a", after(REST)));
+    }
+
+    #[test]
+    fn is_resting_says_what_may_catch_up_would_and_notices_no_model() {
+        let upkeep = EmbeddingUpkeep::new();
+        assert!(!upkeep.is_resting("a", t0()), "nothing seen yet");
+        assert!(upkeep.may_catch_up("a", "embed-a", t0()));
+        upkeep.rest("a", after(5));
+        assert!(upkeep.is_resting("a", after(5)));
+        assert!(upkeep.is_resting("a", after(5 + REST - 1)));
+        assert!(!upkeep.is_resting("a", after(5 + REST)));
+        // A failure after a served request does not rest; the second in a row does.
+        upkeep.request_served("a", &turn(1));
+        assert!(!upkeep.request_failed("a", turn(2), "digest 2", after(5 + REST)));
+        assert!(!upkeep.is_resting("a", after(5 + REST)));
+        assert!(upkeep.request_failed("a", turn(3), "digest 3", after(5 + REST)));
+        assert!(upkeep.is_resting("a", after(5 + REST + 1)));
+        // That rest ends one period after the second failure. Asking changes nothing
+        // `may_catch_up` goes by: the model seen stays, and a change still rests.
+        assert!(!upkeep.is_resting("a", after(5 + 2 * REST)));
+        assert!(upkeep.may_catch_up("a", "embed-a", after(5 + 2 * REST)));
+        assert!(
+            !upkeep.may_catch_up("a", "embed-b", after(5 + 2 * REST)),
+            "a change still rests"
+        );
     }
 
     /// A clock set back past the start of a rest does not stretch the rest to

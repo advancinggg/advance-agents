@@ -77,7 +77,7 @@ pub use host_fn::{
 };
 pub use knowledge::{
     Freshness, LineRange, MemoryEntry, MemoryError, MemorySource, MemoryStatus, MemoryType,
-    SupersessionReason,
+    SupersessionReason, MANUAL_SOURCE_TASK,
 };
 pub use l6::{
     compute_health_snapshot, list_contested, list_orphaned, list_partial_stale, should_synthesize,
@@ -104,7 +104,10 @@ pub use post_processor::{
     DescriptionIndexer, IndexedDescription, L6Dispatch, PostProcessor,
 };
 pub use reconcile::{
-    InMemorySimilarityIndex, MemoryAction, Reconciler, SimilarityIndex, DEFAULT_THRESHOLD,
+    cosine, merged_entry, same_text, FactRelation, InMemorySimilarityIndex, MemoryAction,
+    Reconciler, RelationJudge, RelationJudgeError, RelationQuestion, SimilarityIndex,
+    DEFAULT_THRESHOLD, FILE_DEDUPE_ROWS, FILE_DEDUPE_THRESHOLD, MAX_MERGED_SOURCES,
+    MAX_MERGED_TAGS, RECONCILE_FACTS_PER_TURN_END,
 };
 pub use rollback::{MemoryGitRestore, ROLLBACK_GIT_PATHS};
 pub use search_ingest::{memory_search_docs, MemorySearchDoc};
@@ -121,7 +124,10 @@ pub use store::{
     handed_over_from, ActiveCount, ForgetError, HandedOver, L6JournalEntry, L6JournalField,
     MemoryId, MemoryStore, DEFAULT_MAX_ACTIVE_PER_AGENT, FROM_AGENT_TAG_PREFIX, MAX_ENTRY_BYTES,
 };
-pub use summary::{Confidence, Correction, Finding, KeyDecision, Summary, SummaryMeta};
+pub use summary::{
+    Confidence, Correction, Finding, KeyDecision, Summary, SummaryMeta, MAX_FINDINGS,
+    MAX_KEY_DECISIONS, MAX_SUMMARY_ITEM_CHARS,
+};
 pub use task_storage::{
     TASK_DECOMPOSITION_FILENAME, TASK_LLM_TURNS_FILENAME, TASK_STORAGE_DIR_TEMPLATE,
     TASK_STORAGE_FILES, TASK_STORAGE_OPTIONAL_FILES, TASK_STORAGE_REQUIRED_FILES,

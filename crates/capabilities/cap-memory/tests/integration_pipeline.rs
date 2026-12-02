@@ -160,7 +160,8 @@ fn build_components(
 }
 
 /// AC-09 — `BatchExtractor::extract` failing with `LlmFailure` triggers the
-/// mechanical-digest fallback; the next run within the cooldown window
+/// mechanical-digest fallback, which adds no knowledge entry; the next run within the
+/// cooldown window
 /// short-circuits the LLM call (extractor not re-invoked); after the window
 /// elapses the LLM call is re-attempted.
 #[tokio::test]
@@ -190,11 +191,12 @@ async fn ac_09_cooldown_and_partial_degrade() {
         1,
         "first run invokes extractor once"
     );
-    // Mechanical-digest fallback wrote one entry to the store.
-    let bucket_after_first = store.list("agent:research");
-    assert_eq!(bucket_after_first.len(), 1);
-    assert!(bucket_after_first[0].content.contains("mechanical-digest"));
-    assert_eq!(bucket_after_first[0].status, MemoryStatus::Active);
+    // The fallback adds no knowledge entry: the failure shows in the log line and the
+    // turn's mechanical digest.
+    assert!(
+        store.list("agent:research").is_empty(),
+        "the fallback adds no knowledge entry"
+    );
     assert!(
         pp.trace_snapshot().len() == 9,
         "trace pushes all 9 STEP_* labels on first run"
@@ -227,21 +229,26 @@ async fn ac_09_cooldown_and_partial_degrade() {
     );
 }
 
-/// T-clock (slice m011-mem-product) — the mechanical-digest fallback now stamps
-/// `created_at` from the injected `Components.clock` via the shared
-/// `clock_now_rfc3339_z` helper, NOT the old hardcoded `"1970-01-01T00:00:00Z"`.
-/// The stamp is the second-granularity `Z`-form of the clock instant (so it
-/// stays lexicographically order-preserving for `recall_at`/`rollback`).
+/// The mechanical-digest fallback leaves the agent's knowledge as it was: an entry it held
+/// before stays as it was, and none is added.
 #[tokio::test]
-async fn mechanical_digest_fallback_uses_injected_clock() {
+async fn the_fallback_leaves_the_knowledge_as_it_was() {
     let extractor = Arc::new(StubBatchExtractor::fail_with(
         BatchExtractorError::LlmFailure("upstream".into()),
     ));
     let similarity = Arc::new(InMemorySimilarityIndex::new());
     let store = Arc::new(MemoryStore::new());
-    // A known, NON-epoch instant: UNIX_EPOCH + 1_000_000s = 1970-01-12T13:46:40Z.
-    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-    let clock = Arc::new(MutableClock::new(t0));
+    let held = fact_entry(
+        "held-1",
+        "The garden budget is 4200 euros.",
+        "2026-01-01T00:00:00Z",
+    );
+    store
+        .insert("agent:research", held.clone())
+        .expect("a held entry");
+    let clock = Arc::new(MutableClock::new(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
+    ));
     let components = build_components(
         Arc::clone(&extractor),
         Arc::clone(&similarity),
@@ -254,19 +261,8 @@ async fn mechanical_digest_fallback_uses_injected_clock() {
         .await
         .expect("partial-degrade fallback runs");
 
-    let bucket = store.list("agent:research");
-    assert_eq!(bucket.len(), 1);
-    let entry = &bucket[0];
-    assert!(entry.content.contains("mechanical-digest"));
-    // created_at is the Z-form of the injected clock, NOT the 1970 epoch stub.
-    assert_eq!(entry.created_at, "1970-01-12T13:46:40Z");
-    assert_ne!(entry.created_at, "1970-01-01T00:00:00Z");
-    // It matches the shared helper exactly (same form the remember-handler uses).
-    assert_eq!(entry.created_at, cap_memory::clock_now_rfc3339_z(&*clock));
-    // Second-granularity Z form: ends with 'Z', no '+00:00', no sub-second '.'.
-    assert!(entry.created_at.ends_with('Z'));
-    assert!(!entry.created_at.contains('+'));
-    assert!(!entry.created_at.contains('.'));
+    assert_eq!(extractor.call_count(), 1);
+    assert_eq!(store.list("agent:research"), vec![held]);
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -329,6 +325,7 @@ async fn ac_10_fact_reconciliation_four_branches() {
             descriptions: vec![],
             knowledge: vec![new],
             digest: None,
+            ..Default::default()
         };
         let pp = PostProcessor::with_components(build_components_with_extraction(
             extraction,
@@ -355,6 +352,7 @@ async fn ac_10_fact_reconciliation_four_branches() {
             descriptions: vec![],
             knowledge: vec![new],
             digest: None,
+            ..Default::default()
         };
         let pp = PostProcessor::with_components(build_components_with_extraction(
             extraction,
@@ -380,6 +378,7 @@ async fn ac_10_fact_reconciliation_four_branches() {
             descriptions: vec![],
             knowledge: vec![new],
             digest: None,
+            ..Default::default()
         };
         let pp = PostProcessor::with_components(build_components_with_extraction(
             extraction,
@@ -422,6 +421,7 @@ async fn ac_10_fact_reconciliation_four_branches() {
             descriptions: vec![],
             knowledge: vec![new],
             digest: None,
+            ..Default::default()
         };
         let pp = PostProcessor::with_components(build_components_with_extraction(
             extraction,
@@ -457,6 +457,7 @@ async fn ac_11_user_preference_append_only() {
         descriptions: vec![],
         knowledge: vec![new],
         digest: None,
+        ..Default::default()
     };
     let initial_call_count = similarity.call_count();
     let pp = PostProcessor::with_components(build_components_with_extraction(
@@ -503,6 +504,7 @@ async fn an_extracted_tag_that_reads_as_a_provenance_tag_is_dropped_and_the_turn
         descriptions: vec![],
         knowledge: vec![named, spelt, plain],
         digest: None,
+        ..Default::default()
     };
     let pp = PostProcessor::with_components(build_components_with_extraction(
         extraction,

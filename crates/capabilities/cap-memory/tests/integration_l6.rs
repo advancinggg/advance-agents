@@ -618,6 +618,7 @@ async fn l6_i_10_post_processor_step9_emit() {
         l6_handler: None,
         // SAT-D: no Step-3 description indexer in this L6-focused test.
         description_indexer: None,
+        relation_judge: None,
     };
     let pp = PostProcessor::with_components(components);
     let msg = Message {

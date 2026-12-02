@@ -85,6 +85,31 @@ pub fn append_turn_index_archive(
     file.sync_data()
 }
 
+/// Open the file at `path` for reading when it is a regular file, as the opened handle
+/// says: `Ok(None)` for anything else. On unix it is opened with `O_NOFOLLOW | O_NONBLOCK`,
+/// so that a symlink put in its place since a caller looked at it fails the open (no regular
+/// file), and a FIFO or a device neither holds the reader up nor is read. Nor is a file another
+/// process holds a lease on (Linux) waited for: its open fails (`Err`).
+pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let opened = std::fs::File::open(path);
+    let file = match opened {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(file.metadata()?.file_type().is_file().then_some(file))
+}
+
 /// The entries of the turn-index archive at `path`, oldest first, from its first
 /// [`MAX_TURN_INDEX_ARCHIVE_BYTES`]. A missing archive, a link or a non-regular file reads as
 /// none; a line that does not parse is skipped.
@@ -93,7 +118,7 @@ pub fn load_turn_index_archive(path: &std::path::Path) -> Vec<crate::turn_index:
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return Vec::new();
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(Some(file)) = open_regular_file(path) else {
         return Vec::new();
     };
     std::io::BufReader::new(file.take(MAX_TURN_INDEX_ARCHIVE_BYTES))

@@ -114,6 +114,11 @@ pub fn is_extraction(body: &Value) -> bool {
     contents(body).contains("memory-extraction assistant")
 }
 
+/// The turn end's relation judgement (`memory_reconcile::LlmRelationJudge`, PRD §11.5.1).
+pub fn is_reconcile(body: &Value) -> bool {
+    contents(body).contains("memory-reconcile assistant")
+}
+
 /// A light-model call of task routing (MODULE-010 §1.4.2): the follow-up judgement, which asks
 /// for one word, `follow-up` or `new`, or the tie-break, which asks for a task id. Each quotes
 /// the message it routes.
