@@ -76,8 +76,9 @@ pub trait MemoryGitRestore: Send + Sync {
 #[derive(Clone, Default)]
 pub struct RollbackPorts {
     /// Reads the agent's memory folder from history and commits what the rollback wrote.
-    /// `None` (or a store not kept on disk): the entries created after the time are
-    /// dropped, and the map and the syntheses stay as they are.
+    /// `None` (or a store not kept on disk): the entries created after the time are dropped
+    /// (an entry one of them superseded is active again) and the L6 cursor is reset; when one
+    /// is to be dropped, the map and the syntheses go first.
     pub git: Option<Arc<dyn MemoryGitRestore>>,
     /// Holds the agent's L6 while the rollback runs: a run going on would write over what
     /// the rollback restores.
@@ -134,8 +135,9 @@ pub(crate) fn check_views(folder: &Path, snapshot: &MemorySnapshot) -> Result<()
 }
 
 /// Remove the map of the memory folder `folder`, a file or a link (not what it names):
-/// rollback-memory could not put the views back, and the agent is shown its newest facts until
-/// L6 compiles the map again. The path removed; `Ok(None)` when there was no map.
+/// rollback-memory removes it before the knowledge goes back, and when the views could not be
+/// put back or removed; the agent is shown its newest facts until L6 compiles the map again.
+/// The path removed; `Ok(None)` when there was no map.
 pub(crate) fn remove_map(folder: &Path) -> Result<Option<PathBuf>, String> {
     let path = folder.join(KNOWLEDGE_MAP_FILENAME);
     match std::fs::symlink_metadata(&path) {

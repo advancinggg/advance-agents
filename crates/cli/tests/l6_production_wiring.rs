@@ -649,6 +649,33 @@ fn a_run_dropped_with_its_runtime_is_stopped_not_failed() {
     assert_eq!(errors[0]["error_type"], "killed", "{errors:?}");
 }
 
+/// A run whose task is dropped before it ever ran — the runtime stopped as the run was
+/// spawned — gives its place up too: not running, its lease cleared, `killed` reported, no
+/// failure noted.
+#[test]
+fn a_run_dropped_before_it_ran_gives_its_place_up() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let home = home_classifying(PanickingClassifier, None);
+    // A runtime of one thread runs a task spawned in `block_on` only while the block waits;
+    // this block does not.
+    runtime.block_on(async { home.start() });
+    assert!(home.runs.is_running("agent:r"), "registered, not yet run");
+    drop(runtime);
+    assert!(!home.runs.is_running("agent:r"));
+    assert_eq!(home.lease.current_token("agent:r", t0()), None);
+    let failures = home
+        .cursors
+        .read("agent:r")
+        .map_or(0, |cursor| cursor.consecutive_failures);
+    assert_eq!(failures, 0, "no failure is noted");
+    let errors = home.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["error_type"], "killed", "{errors:?}");
+}
+
 /// A run that panics gives its place up: not running, its lease cleared, its failure noted
 /// and reported, the slot free.
 #[tokio::test]

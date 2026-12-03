@@ -542,6 +542,137 @@ async fn without_history_the_entries_after_the_time_are_dropped() {
     assert!(s.store.take_memory_rows_reset(AGENT));
 }
 
+/// Without history, a link or a file where the folder or `syntheses/` goes refuses the
+/// rollback before anything changes, as with history: no entry is dropped, the map stays, and
+/// the cursor is not reset.
+#[tokio::test]
+async fn without_history_views_that_cannot_go_change_nothing() {
+    let s = setup(
+        &[fact("a", "alpha", BEFORE), fact("c", "gamma", AFTER)],
+        &[
+            ("_knowledge_map.yaml", "map\n"),
+            ("syntheses", "not a folder\n"),
+        ],
+        Ok(MemorySnapshot::default()),
+        false,
+    );
+    let out = rollback(&s, AT).await;
+    assert!(matches!(out, Val::Result(Err(Some(_)))), "{out:?}");
+    assert_eq!(
+        ids(&s.store.list(AGENT)),
+        vec!["a", "c"],
+        "no entry is dropped"
+    );
+    assert_eq!(
+        read(&s.folder, "_knowledge_map.yaml").as_deref(),
+        Some("map\n")
+    );
+    assert_ne!(s.cursors.read(AGENT), Some(L6Cursor::initial()));
+    assert!(s.bus.of_type("memory.rollback").is_empty());
+    assert!(!s.store.take_memory_rows_reset(AGENT));
+}
+
+/// Without history, syntheses that cannot be read stay, but the map goes all the same (no map
+/// names them): the entries after the time are dropped and the cursor is reset.
+#[cfg(unix)]
+#[tokio::test]
+async fn without_history_the_map_goes_when_the_syntheses_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup(
+        &[fact("a", "alpha", BEFORE), fact("c", "gamma", AFTER)],
+        &[("_knowledge_map.yaml", "map\n"), ("syntheses/s.md", "s\n")],
+        Ok(MemorySnapshot::default()),
+        false,
+    );
+    let syntheses = s.folder.join("syntheses");
+    std::fs::set_permissions(&syntheses, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&syntheses).is_ok() {
+        // Permissions do not hold for this user (root): nothing to see here.
+        std::fs::set_permissions(&syntheses, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let out = rollback(&s, AT).await;
+    std::fs::set_permissions(&syntheses, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(is_ok(&out), "{out:?}");
+    assert_eq!(ids(&s.store.list(AGENT)), vec!["a"]);
+    assert_eq!(read(&s.folder, "_knowledge_map.yaml"), None, "the map goes");
+    assert_eq!(
+        read(&s.folder, "syntheses/s.md").as_deref(),
+        Some("s\n"),
+        "named by no map"
+    );
+    assert_eq!(s.cursors.read(AGENT), Some(L6Cursor::initial()));
+}
+
+/// Without history, a map that cannot be removed drops no entry: the agent is not shown a map
+/// over facts it no longer holds.
+#[cfg(unix)]
+#[tokio::test]
+async fn without_history_a_map_that_cannot_go_drops_no_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup(
+        &[fact("a", "alpha", BEFORE), fact("c", "gamma", AFTER)],
+        &[("_knowledge_map.yaml", "map\n")],
+        Ok(MemorySnapshot::default()),
+        false,
+    );
+    std::fs::set_permissions(&s.folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(s.folder.join("probe"), "").is_ok() {
+        // Permissions do not hold for this user (root): nothing to see here.
+        std::fs::set_permissions(&s.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let out = rollback(&s, AT).await;
+    std::fs::set_permissions(&s.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(out, Val::Result(Err(Some(_)))), "{out:?}");
+    assert_eq!(
+        ids(&s.store.list(AGENT)),
+        vec!["a", "c"],
+        "no entry is dropped"
+    );
+    assert_eq!(
+        read(&s.folder, "_knowledge_map.yaml").as_deref(),
+        Some("map\n")
+    );
+    assert!(s.bus.of_type("memory.rollback").is_empty());
+}
+
+/// The cursor is reset before the map goes: a map that cannot be removed leaves the knowledge
+/// as it was, but L6 is due at the next turn end all the same.
+#[tokio::test]
+async fn a_map_that_cannot_go_leaves_the_knowledge_and_resets_the_cursor() {
+    let snapshot = MemorySnapshot {
+        commit: Some("c1".into()),
+        files: vec![(
+            "knowledge.jsonl".into(),
+            jsonl(&[fact("a", "alpha", BEFORE)]),
+        )],
+    };
+    // A folder where the map goes: the commit held no map to put back, and a folder is no map
+    // that can be removed.
+    let s = setup(
+        &[fact("a", "alpha", BEFORE), fact("c", "gamma", AFTER)],
+        &[("_knowledge_map.yaml/inner", "x\n")],
+        Ok(snapshot),
+        true,
+    );
+    let out = rollback(&s, AT).await;
+    assert!(matches!(out, Val::Result(Err(Some(_)))), "{out:?}");
+    assert_eq!(
+        ids(&s.store.list(AGENT)),
+        vec!["a", "c"],
+        "the knowledge stays"
+    );
+    assert_eq!(
+        s.cursors.read(AGENT),
+        Some(L6Cursor::initial()),
+        "L6 is due"
+    );
+    assert!(s.bus.of_type("memory.rollback").is_empty());
+    assert!(s.history.committed.lock().unwrap().is_empty());
+    assert!(!s.store.take_memory_rows_reset(AGENT));
+}
+
 /// A knowledge write the disk refuses leaves the knowledge as it was, without its map (the map
 /// went first) and with its cursor reset: L6 compiles the map again at the next turn end.
 /// Nothing is committed, no event is emitted, and the mark is undone.

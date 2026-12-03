@@ -445,15 +445,17 @@ impl L6Start for ReservedL6 {
             runnable.lease.release(&agent_id, &lease_token);
             return;
         };
+        // Built before the task is spawned: the run's place is given up however its task
+        // ends, even dropped before it ran (the runtime stopping as it is spawned).
+        let mut registered = Registered {
+            runs,
+            agent_id,
+            id,
+            unfinished: Some((Arc::clone(&runnable), lease_token.clone(), Arc::clone(&bus))),
+            permit: Some(permit),
+            ended: Some(ended_tx),
+        };
         rt.spawn(async move {
-            let mut registered = Registered {
-                runs,
-                agent_id,
-                id,
-                unfinished: Some((Arc::clone(&runnable), lease_token.clone(), Arc::clone(&bus))),
-                permit: Some(permit),
-                ended: Some(ended_tx),
-            };
             run_l6(
                 &runnable,
                 &bus,
@@ -468,11 +470,11 @@ impl L6Start for ReservedL6 {
     }
 }
 
-/// A run's place in [`L6Runs`], given up when the run's task ends — however it ends. A run
-/// that did not come to its end has its lease cleared: one that panicked has its failure
-/// noted, so the agent's next run waits out the cursor's back-off rather than the lease's
-/// time; one whose task was dropped without a panic (the runtime stopped under it) is
-/// reported stopped (`killed`), as a cancelled run is, and is no failure.
+/// A run's place in [`L6Runs`], given up when the run's task ends — however it ends, even
+/// dropped before it ran. A run that did not come to its end has its lease cleared: one that
+/// panicked has its failure noted, so the agent's next run waits out the cursor's back-off
+/// rather than the lease's time; one whose task was dropped without a panic (the runtime
+/// stopped under it) is reported stopped (`killed`), as a cancelled run is, and is no failure.
 struct Registered {
     runs: Arc<L6Runs>,
     agent_id: String,

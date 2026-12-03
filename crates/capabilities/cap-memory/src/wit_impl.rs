@@ -28,7 +28,8 @@ use crate::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType};
 use crate::l6::cursor::L6CursorStore;
 use crate::persistence::{parse_knowledge_jsonl, KNOWLEDGE_JSONL_FILENAME};
 use crate::rollback::{
-    check_views, map_differs, remove_l6_views, remove_map, restore_views_into, RollbackPorts,
+    check_views, map_differs, remove_l6_views, remove_map, restore_views_into, MemorySnapshot,
+    RollbackPorts,
 };
 use crate::store::{ForgetError, MemoryStore};
 use crate::wit_error::{wit_memory_error_to_val, WitMemoryError};
@@ -671,22 +672,40 @@ impl HostFunctionHandler for RollbackMemoryHandler {
             let folder = store.agent_dir(&ctx.agent_id);
             let Some((git, folder)) = ports.git.clone().zip(folder.clone()) else {
                 // No history to read, or a store not kept on disk: the entries created after
-                // the time are dropped. The map and the syntheses compiled from them go first,
-                // and the cursor is reset (L6 compiles them again at the next turn end): a
-                // stop part-way leaves no map over facts the agent no longer holds.
+                // the time are dropped. When one is to be dropped, the map and the syntheses
+                // compiled from it go first, checked as with history before anything changes;
+                // the cursor is reset before they go (L6 compiles them again at the next turn
+                // end). A stop part-way leaves no map over facts the agent no longer holds, and
+                // a map that cannot go drops no entry.
                 let drops = store
                     .list(&ctx.agent_id)
                     .iter()
                     .any(|entry| entry.created_at.as_str() > ts.as_str());
-                if let Some(folder) = folder.filter(|_| drops) {
-                    if let Err(reason) = remove_l6_views(&folder) {
-                        eprintln!(
-                            "cap-memory: rollback-memory: the map and the syntheses were not \
-                             removed ({reason})"
-                        );
+                let views = folder.filter(|_| drops);
+                if let Some(folder) = &views {
+                    if let Err(reason) = check_views(folder, &MemorySnapshot::default()) {
+                        return Ok(err_variant(&WitMemoryError::StorageError(format!(
+                            "rollback-memory: the map and the syntheses cannot be removed \
+                             ({reason}); nothing was changed"
+                        ))));
                     }
                 }
                 reset_l6_cursor(&cursor_store, &ctx.agent_id);
+                if let Some(folder) = &views {
+                    if let Err(reason) = remove_l6_views(folder) {
+                        // The map at least: the syntheses left are named by no map.
+                        if let Err(also) = remove_map(folder) {
+                            return Ok(err_variant(&WitMemoryError::StorageError(format!(
+                                "rollback-memory: the map cannot be removed ({reason}; \
+                                 {also}); no entry was dropped"
+                            ))));
+                        }
+                        eprintln!(
+                            "cap-memory: rollback-memory: the syntheses were not removed \
+                             ({reason})"
+                        );
+                    }
+                }
                 return Ok(match store.rollback(&ctx.agent_id, &ts) {
                     Ok(dropped) => {
                         bus.emit(events::memory_rollback_event(&ctx, &ts, dropped));
@@ -731,22 +750,23 @@ impl HostFunctionHandler for RollbackMemoryHandler {
             if let Err(e) = MemoryStore::check_snapshot(&ctx.agent_id, &rows) {
                 return Ok(err_variant(&e.into()));
             }
-            // 1. The map goes first, unless it is the one of that time, and the cursor is
-            //    reset: a stop from here on leaves no map over facts the agent no longer
-            //    holds, and L6 due at the next turn end, which compiles the map again.
+            // 1. The cursor is reset, then the map goes, unless it is the one of that time: a
+            //    stop from here on leaves L6 due at the next turn end, which compiles the map
+            //    again, and no map over facts the agent no longer holds. A map that cannot go
+            //    changes nothing but the cursor.
+            reset_l6_cursor(&cursor_store, &ctx.agent_id);
             let mut written: Vec<PathBuf> = Vec::new();
             if map_differs(&folder, &snapshot) {
                 match remove_map(&folder) {
                     Ok(removed) => written.extend(removed),
                     Err(reason) => {
                         return Ok(err_variant(&WitMemoryError::StorageError(format!(
-                            "rollback-memory: the map cannot be removed ({reason}); nothing \
-                             was changed"
+                            "rollback-memory: the map cannot be removed ({reason}); the \
+                             knowledge was not changed"
                         ))));
                     }
                 }
             }
-            reset_l6_cursor(&cursor_store, &ctx.agent_id);
             // 2. The knowledge: the store writes knowledge.jsonl under its own lock, and marks
             //    the agent's memory rows to be written again, on disk too. A write that fails
             //    leaves the knowledge as it was, without its map until L6 compiles it again.

@@ -2026,7 +2026,7 @@ pub(crate) fn rows_after_rollback(
                 entry.status = MemoryStatus::Superseded;
                 entry.is_active = false;
                 entry.superseded_by = now.superseded_by.clone();
-                entry.supersession_reason = now.supersession_reason.clone();
+                entry.supersession_reason = now.supersession_reason;
             }
         }
     }
