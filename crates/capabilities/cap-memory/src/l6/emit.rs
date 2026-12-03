@@ -63,11 +63,17 @@ impl std::fmt::Debug for L6CompletedPayload {
     }
 }
 
+/// `memory.l6_consolidation_due` did not go out: the post-processor clears the `Pending`
+/// lease and the next turn end tries again (PRD §11.3.3 L6 stage 1).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("memory.l6_consolidation_due was not emitted: {0}")]
+pub struct L6EmitError(pub String);
+
 pub trait L6Emitter: Send + Sync {
     /// Post-processor Step 9 hot-path trigger fan-out. `lease_id` is the live
     /// lease token (PRD §15.4 `memory.l6_consolidation_due {agent_id,
-    /// lease_id}`).
-    fn emit_consolidation_due(&self, agent_id: &str, lease_id: &str);
+    /// lease_id}`). An `Err` leaves the lease `Pending` for the caller to clear.
+    fn emit_consolidation_due(&self, agent_id: &str, lease_id: &str) -> Result<(), L6EmitError>;
     /// L6 Step 5c completion event.
     fn emit_l6_completed(&self, payload: L6CompletedPayload);
     /// L6 Step 5c skill-candidate generation event (slice wave6-laneB,
@@ -89,6 +95,8 @@ pub trait L6Emitter: Send + Sync {
 /// `lease_id` arg is accepted but not recorded here.
 #[derive(Default)]
 pub struct InMemoryEmitter {
+    /// While set, `emit_consolidation_due` fails (and records nothing).
+    fail_consolidation_due: std::sync::atomic::AtomicBool,
     consolidation_due: Mutex<Vec<String>>,
     l6_completed: Mutex<Vec<L6CompletedPayload>>,
     /// (agent_id, candidate_id, skill_name) per captured `skill.candidate_generated`.
@@ -98,10 +106,17 @@ pub struct InMemoryEmitter {
 impl InMemoryEmitter {
     pub fn new() -> Self {
         Self {
+            fail_consolidation_due: std::sync::atomic::AtomicBool::new(false),
             consolidation_due: Mutex::new(Vec::new()),
             l6_completed: Mutex::new(Vec::new()),
             skill_candidates: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Make `emit_consolidation_due` fail (`true`) or succeed again (`false`).
+    pub fn set_fail_consolidation_due(&self, fail: bool) {
+        self.fail_consolidation_due
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn consolidation_due(&self) -> Vec<String> {
@@ -129,11 +144,18 @@ impl InMemoryEmitter {
 }
 
 impl L6Emitter for InMemoryEmitter {
-    fn emit_consolidation_due(&self, agent_id: &str, _lease_id: &str) {
+    fn emit_consolidation_due(&self, agent_id: &str, _lease_id: &str) -> Result<(), L6EmitError> {
+        if self
+            .fail_consolidation_due
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(L6EmitError("the test emitter was set to fail".into()));
+        }
         self.consolidation_due
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(agent_id.to_string());
+        Ok(())
     }
 
     fn emit_l6_completed(&self, payload: L6CompletedPayload) {
@@ -183,10 +205,12 @@ impl EventBusL6Emitter {
 }
 
 impl L6Emitter for EventBusL6Emitter {
-    fn emit_consolidation_due(&self, agent_id: &str, lease_id: &str) {
+    fn emit_consolidation_due(&self, agent_id: &str, lease_id: &str) -> Result<(), L6EmitError> {
+        // The bus takes every event it is given (`EventBusEmit::emit` cannot fail).
         self.bus.emit(crate::events::l6_consolidation_due_event(
             agent_id, lease_id,
         ));
+        Ok(())
     }
 
     fn emit_l6_completed(&self, payload: L6CompletedPayload) {
@@ -250,7 +274,7 @@ mod tests {
     #[test]
     fn in_memory_captures_both_events() {
         let e = InMemoryEmitter::new();
-        e.emit_consolidation_due("agent:a", "lease-x");
+        e.emit_consolidation_due("agent:a", "lease-x").unwrap();
         e.emit_l6_completed(payload());
         assert_eq!(e.consolidation_due(), vec!["agent:a"]);
         let done = e.emitted_l6_completed();
@@ -277,7 +301,7 @@ mod tests {
     fn eventbus_l6_emitter_wire_shape() {
         let bus = Arc::new(RecBus::default());
         let em = EventBusL6Emitter::new(bus.clone());
-        em.emit_consolidation_due("agent:a", "lease-x");
+        em.emit_consolidation_due("agent:a", "lease-x").unwrap();
         em.emit_l6_completed(payload());
         let evs = bus
             .events

@@ -407,6 +407,7 @@ pub(crate) async fn compose_graph(
             gateway: gateway.clone(),
             memory_store: wiring_handles.memory_store.clone(),
             memory_index: memory_index.clone(),
+            l6: wiring_handles.l6.clone(),
             agent_tree: wiring_handles.agent_tree_snapshot.clone(),
             decomposition: wiring_handles.decomposition_store.clone(),
             pack_runtime: Some(wiring_handles.pack_runtime.clone()),
@@ -500,6 +501,7 @@ pub(crate) async fn compose_graph(
             context_store: Some(context_store),
             memory_index,
             meta_maintainer: wiring_handles.meta_maintainer.clone(),
+            l6: wiring_handles.l6.clone(),
         },
     )
     .await
@@ -1210,6 +1212,7 @@ async fn try_spawn_agent_loop(
         log,
         extras.memory_index.clone(),
         extras.meta_maintainer.clone(),
+        extras.l6.as_ref(),
     );
     driver = driver.with_post_processor(post_processor);
     // Backbone Step 2: when llm is wired, install the REAL ContextAssemblerImpl
@@ -1592,6 +1595,9 @@ pub(crate) struct LoopSpawnExtras {
     pub memory_index: Option<Arc<dyn cap_memory::SqliteIndex + Send + Sync>>,
     /// Hoisted `.meta.yaml` maintainer shared with the VLM indexer (OSS-6).
     pub meta_maintainer: Option<Arc<cap_fs::MetaMaintainer>>,
+    /// The home's L6 runs and cursors, shared with the children and rollback-memory.
+    /// `None` → the root's L6 runs alone, with its cursor kept in memory.
+    pub l6: Option<crate::l6_wiring::L6Home>,
 }
 
 /// The root loop's context assembler, behind the turn gate when one is configured.
@@ -1783,6 +1789,7 @@ pub async fn spawn_test_agent_loop(
             gateway: gateway.clone(),
             memory_store: handles.memory_store.clone(),
             memory_index: memory_index.clone(),
+            l6: handles.l6.clone(),
             agent_tree: handles.agent_tree_snapshot.clone(),
             decomposition: handles.decomposition_store.clone(),
             pack_runtime: Some(handles.pack_runtime.clone()),
@@ -1842,6 +1849,7 @@ pub async fn spawn_test_agent_loop(
         LoopSpawnExtras {
             context_store: Some(context_store),
             memory_index,
+            l6: handles.l6.clone(),
             ..LoopSpawnExtras::default()
         },
     )
@@ -2375,6 +2383,10 @@ pub(crate) fn build_live_post_processor(
     // OSS-6: the hoisted MetaMaintainer. `Some` ⇒ VLM writeback shares L1 with
     // files/fs. `None` ⇒ the indexer keeps the adapter-local maintainer.
     meta_maintainer: Option<Arc<cap_fs::MetaMaintainer>>,
+    // The home's L6 runs and cursors (one cursor store and one run registry for the root,
+    // the children and rollback-memory). `None` ⇒ this agent's L6 runs alone, its cursor
+    // kept in memory.
+    l6_home: Option<&crate::l6_wiring::L6Home>,
 ) -> (
     Arc<dyn PostProcessorHook>,
     Option<Arc<dyn cap_memory::SqliteIndex + Send + Sync>>,
@@ -2486,6 +2498,14 @@ pub(crate) fn build_live_post_processor(
         // not fs-gated). `build_l6_stale_resolver` falls back to `EmptyAgentTree` when no fs
         // tree is present (conservative Stale). The harness keeps the empty stub via the
         // byte-identical `attach_l6` shim.
+        // The trigger, the run and rollback-memory share the home's cursor of the agent.
+        let runs = match l6_home {
+            Some(home) => {
+                components.cursor_store = Arc::clone(&home.cursors);
+                Arc::clone(&home.runs)
+            }
+            None => crate::l6_wiring::L6Runs::new(),
+        };
         components = crate::l6_wiring::attach_l6_with_stale_resolver(
             components,
             l6_classifier,
@@ -2496,6 +2516,7 @@ pub(crate) fn build_live_post_processor(
                 workspace.to_path_buf(),
                 agent_tree,
             )),
+            runs,
         );
     }
     // Context pipeline: Step 8 (`sync_turn_index` / `sync_task_index`) stores
@@ -2569,6 +2590,7 @@ mod satb_gate_tests {
             &log,
             None,
             None,
+            None,
         );
         assert!(index.is_none(), "trace-only path shares no index");
         pp.run("root", &fixture_msg(), &fixture_result())
@@ -2590,6 +2612,7 @@ mod satb_gate_tests {
             None,
             None,
             &log,
+            None,
             None,
             None,
         );

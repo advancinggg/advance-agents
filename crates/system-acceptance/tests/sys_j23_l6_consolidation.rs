@@ -4,10 +4,13 @@
 //!
 //! These drive the REAL wired system end-to-end: a generate-calling guest
 //! (`guest-rust-hello-llm`) runs a production turn; the components-backed
-//! PostProcessor evaluates the L6 trigger at Step-9 and — with the axis on —
-//! dispatches the production `attach_l6` construction (GitQueueL6Committer over the
-//! harness's REAL `DefaultGitCommitQueue` + L6Runnable + L6DispatchAdapter sharing
-//! the live store/lease/l6_emitter/clock). Witness-floor: assertions bind to
+//! PostProcessor evaluates the L6 trigger at Step-9 and — with the axis on — starts the
+//! production `attach_l6` construction (GitQueueL6Committer over the harness's REAL
+//! `DefaultGitCommitQueue` + L6Runnable + an `L6Spawner` over the home's `L6Runs`, sharing
+//! the live store/lease/l6_emitter/clock/cursor) in a task of its own; the harness turn
+//! drivers wait for the run to end. The L6 axes start the agent's cursor at the epoch, so
+//! the first turn end finds L6 due (an agent with no cursor only starts the clock).
+//! Witness-floor: assertions bind to
 //! PRODUCT output — `memory.l6_completed` on the SUT event sink, a real on-disk
 //! `CommitType::L6` (`[l6]`) commit via `turn_commits()`, `component.error` on the
 //! failure path.
@@ -18,12 +21,12 @@
 //!
 //! SYS-AC-068 (Stage-C MAINLINE harvest pass-3) — the named >=20-EntryCount leg's
 //! `consolidation_due` — is NOW witnessed below (`sys_ac_068_entrycount_leg_emits_consolidation_due`)
-//! via the `.with_l6_entrycount_isolation()` axis: a frozen `MutableClock` + a seeded
-//! `l6_trigger_state{ last_l6_at: now-60s, completed_tasks_delta: 0 }` silence the
-//! HoursSinceLast + CompletedTasks legs, so the only way Step-9 emits `consolidation_due` is
-//! >=20 NewEntries-since-last. The leg is e2e-attributable on `.with_live_memory()` ALONE —
-//! Step-9 emits the due-event in the lease-Acquired branch independent of any L6 handler
-//! (post_processor.rs:1331), so no synthesis machinery is needed. Closes the pass-2 deferral.
+//! via the `.with_l6_entrycount_isolation()` axis: a frozen `MutableClock` + a cursor seeded a
+//! minute old (`last_l6_at: now-60s`) silence the time leg (and no task completion is counted),
+//! so the only way Step-9 emits `consolidation_due` is >=20 rows created since the last run. The
+//! leg is e2e-attributable on `.with_live_memory()` ALONE — Step-9 emits the due-event in the
+//! lease-Acquired branch independent of any L6 handler, so no synthesis machinery is needed.
+//! Closes the pass-2 deferral.
 //!
 //! Wave-7 Lane A — the L6 keystone is injected: the production
 //! `advance_cli::l6_classifier::LlmL6Classifier` is wired into `attach_l6` via the harness
@@ -31,18 +34,20 @@
 //! loopback gateway (NOT the registered guest/extractor FIFO, so 070/215 stay byte-identical).
 //! - SYS-AC-216 is NOW witnessed (`sys_ac_216_l6_llm_call_failure_cleanup`): a non-retryable
 //!   gateway failure → `classify()` `LlmFailure` → `component.error` + lease cleared + NO
-//!   commit/completed (the NAMED "LLM call fails" trigger, distinct from the
-//!   `mid_run_commit_failure_cleanup` committer-failure regression gate retained below).
-//! - SYS-AC-069 is NOW witnessed (Wave-10 Lane A — `sys_ac_069_real_probe_writes_synthesis_and_commits`):
-//!   the Wave-9 real `ResolverStalenessProbe` landed (`attach_l6_with_stale_resolver`), so the harness
-//!   opts into it via the default-off `.with_real_l6_probe()` axis + a real-blob FileRef seeded with
-//!   `.with_seeded_workspace_file()`. The Step-1 probe judges the file-ref Valid → not orphaned → the
-//!   synthesis 5-gate passes → a real `syntheses/*.md` is written + committed in the `[l6]`
-//!   `CommitType::L6` commit, with `delta.syntheses_generated >= 1`. The DISCRIMINATOR (same axis,
-//!   mismatched on-disk blob → Stale → orphaned → 0 synthesis) proves the probe's blob verdict is the
-//!   cause. The keystone DIAL + the `[l6]` commit on the DEFAULT empty-stub path remain pinned by
-//!   `l6_recording_classifier_dials_gateway_and_commits` (which still does NOT itself claim 069 —
-//!   that's the dedicated real-probe test's job).
+//!   commit/completed, and the agent's cursor waits before the retry (the NAMED "LLM call fails"
+//!   trigger, distinct from the `mid_run_commit_failure_cleanup` committer-failure gate below,
+//!   where the lease and the batch are kept for the retry).
+//! - SYS-AC-069 (`sys_ac_069_real_probe_keeps_the_topic_clean_and_commits_the_map`):
+//!   the real `ResolverStalenessProbe` (`attach_l6_with_stale_resolver`, opted into via the
+//!   default-off `.with_real_l6_probe()` axis + a real-blob FileRef seeded with
+//!   `.with_seeded_workspace_file()`) judges the file-ref Valid → not orphaned → the topic of the
+//!   cluster is listed in the committed `_knowledge_map.yaml` with no issue. The DISCRIMINATOR
+//!   (same axis, mismatched on-disk blob → Stale → orphaned) lists it `orphaned`. The synthesis
+//!   clause (a `syntheses/*.md` written + committed) is NOT witnessed: production wires no
+//!   synthesis generator (the stub that wrote placeholder files is not wired), so the map's
+//!   topics carry no `path` until a real generator lands. The keystone DIAL + the `[l6]` commit
+//!   on the DEFAULT empty-stub path remain pinned by
+//!   `l6_recording_classifier_dials_gateway_and_commits`.
 
 use cap_memory::{
     MemoryEntry, MemorySource, MemoryStatus, MemoryStore, MemoryType, DEFAULT_MAX_ACTIVE_PER_AGENT,
@@ -301,16 +306,17 @@ async fn sys_ac_070_l6_completed_delta_snapshot() {
     );
 }
 
-/// SYS-AC-215 — single-flight: a second L6 trigger firing while a consolidation lease
-/// is already held does NOT start a second consolidation. Turn-1 succeeds and holds
-/// the lease to TTL (the runnable does not release on Ok; the harness delivers no
-/// `component.finished`); turn-2's extraction lands >=20 distinct Inserts so its
-/// NewEntries leg re-fires, hits `AlreadyHeld`, and starts nothing.
+/// SYS-AC-215 — single-flight: a second L6 trigger firing while a consolidation is going does
+/// NOT start a second consolidation. Turn-1's run is parked at its commit
+/// (`.with_parked_l6_commit()`): it holds the home's L6 slot and the lease while turn-2 ends.
+/// Turn-2's extraction lands >=20 distinct Inserts (and turn-1's run left its batch pending in
+/// the cursor), so L6 is due at turn-2's end — and turn-2 starts nothing: no slot, no lease,
+/// no second `memory.l6_consolidation_due`. Released, turn-1's run commits once.
 ///
 /// Anti-fake-green: "exactly one l6_completed" alone would also hold if turn-2 never
 /// triggered, so we additionally PROVE turn-2's trigger condition was met — the
 /// re-opened store carries >=20 `t2mk` entries (all from turn-2's extraction; turn-1's
-/// extraction adds none).
+/// extraction adds none) — and that turn-1's run was still going when turn-2 ended.
 #[tokio::test(flavor = "multi_thread")]
 async fn sys_ac_215_single_flight_already_held() {
     let t2 = t2_items();
@@ -326,7 +332,7 @@ async fn sys_ac_215_single_flight_already_held() {
         ]))
         .with_seeded_knowledge(cluster_entries())
         .with_live_memory()
-        .with_live_l6()
+        .with_parked_l6_commit()
         .build(HELLO_LLM_CORE)
         .await;
     sut.inject_message_with_task("tester", "task-215", b"one")
@@ -334,6 +340,10 @@ async fn sys_ac_215_single_flight_already_held() {
     sut.inject_message_with_task("tester", "task-215", b"two")
         .await;
     sut.run_turns(2).await;
+    assert!(
+        sut.l6_running(AGENT_ID),
+        "turn-1's run is still going (parked at its commit) when turn-2 has ended"
+    );
 
     // Positive observable: turn-2's NewEntries leg condition was MET (>=20 t2mk
     // Inserts, all from turn-2 — turn-1's extraction had none). Re-open the SUT's
@@ -352,19 +362,9 @@ async fn sys_ac_215_single_flight_already_held() {
          if irreducible, 215 must DEFER, not fake-green)"
     );
 
-    // Single-flight: the re-fired turn-2 trigger hit AlreadyHeld → no 2nd consolidation.
-    let completed = sut
-        .events()
-        .into_iter()
-        .filter(|e| e.event_type == "memory.l6_completed")
-        .count();
-    assert_eq!(
-        completed, 1,
-        "EXACTLY ONE memory.l6_completed across both turns (turn-2 AlreadyHeld); got {completed}"
-    );
-    // Criterion clause "nor re-emit memory.l6_consolidation_due": the due-event is
-    // emitted ONLY inside the lease-Acquired branch, so turn-1 (Acquired) emits it and
-    // turn-2 (AlreadyHeld) does NOT → exactly one across both turns.
+    // Criterion clause "nor re-emit memory.l6_consolidation_due": the due-event is emitted
+    // only once the home's slot and the lease are taken, so turn-1 emits it and turn-2 (slot
+    // taken) does NOT → exactly one across both turns.
     let due = sut
         .events()
         .into_iter()
@@ -372,7 +372,20 @@ async fn sys_ac_215_single_flight_already_held() {
         .count();
     assert_eq!(
         due, 1,
-        "EXACTLY ONE memory.l6_consolidation_due (turn-2 AlreadyHeld → no confirm/emit); got {due}"
+        "EXACTLY ONE memory.l6_consolidation_due (turn-2 found the slot taken); got {due}"
+    );
+
+    sut.release_l6_commit();
+    sut.wait_l6().await;
+    // Single-flight: the re-fired turn-2 trigger started no 2nd consolidation.
+    let completed = sut
+        .events()
+        .into_iter()
+        .filter(|e| e.event_type == "memory.l6_completed")
+        .count();
+    assert_eq!(
+        completed, 1,
+        "EXACTLY ONE memory.l6_completed across both turns (turn-2 started none); got {completed}"
     );
     let l6_commits = sut
         .turn_commits()
@@ -385,17 +398,14 @@ async fn sys_ac_215_single_flight_already_held() {
     );
 }
 
-/// Generic L6 mid-run-failure CLEANUP gate (the commit-failure variant) — a
-/// regression test, NOT a SYS-AC-216 witness. 216's criterion names "the L6 batch
-/// LLM call fails", which is unreachable while `attach_l6` wires `StubL6Classifier`
-/// (no LLM call to fail on the StubL6Classifier path); the NAMED 216 trigger is
-/// witnessed by `sys_ac_216_l6_llm_call_failure_cleanup` (`.with_failing_l6_gateway()`). This
-/// still pins the failure-mode-agnostic Err-arm contract: a mid-run failure surfaces
-/// as `component.error`, the lease is cleared, and NO syntheses commit /
-/// `memory.l6_completed` is produced (the next trigger retries). Driven by
-/// `.with_failing_l6_committer()` (FailingCommitter). Two turns: both fire
-/// HoursSinceLast(None) (the failure path never primes `last_l6_at`), so turn-2
-/// RE-fires — proving the lease was cleared after turn-1.
+/// Generic L6 mid-run-failure gate (the commit-failure variant) — a regression test, NOT a
+/// SYS-AC-216 witness (216's NAMED trigger, "the L6 batch LLM call fails", is witnessed by
+/// `sys_ac_216_l6_llm_call_failure_cleanup`). A failed commit surfaces as `component.error`,
+/// produces NO `memory.l6_completed` / `[l6]` commit, and — PRD §11.3.3 failure compensation:
+/// a 4b failure keeps the lease and retries — keeps the lease and the batch: the agent's cursor
+/// holds the pending batch and a wait before the retry. Driven by
+/// `.with_failing_l6_committer()` (FailingCommitter). Two turns: turn-2 ends inside the wait,
+/// so it starts no second run.
 #[tokio::test(flavor = "multi_thread")]
 async fn mid_run_commit_failure_cleanup() {
     let sut = SystemUnderTest::builder()
@@ -420,17 +430,36 @@ async fn mid_run_commit_failure_cleanup() {
     let errors = sut
         .events()
         .into_iter()
-        .filter(|e| e.event_type == "component.error")
+        .filter(|e| {
+            e.event_type == "component.error"
+                && e.payload.get("id").and_then(|v| v.as_str()) == Some("memory.l6")
+        })
         .count();
-    assert!(
-        errors >= 2,
-        "a mid-run commit failure emits component.error on BOTH turns (turn-2 re-fires \
-         because the failure cleared the lease + never primed last_l6_at); got {errors}. \
-         Event types = {:?}",
+    assert_eq!(
+        errors,
+        1,
+        "a mid-run commit failure emits ONE component.error (turn-2 ends inside the wait \
+         before the retry); got {errors}. Event types = {:?}",
         sut.events()
             .iter()
             .map(|e| e.event_type.clone())
             .collect::<Vec<_>>()
+    );
+    let cursor = sut
+        .cursor_store()
+        .expect("Cap::Memory keeps a cursor store")
+        .read(AGENT_ID)
+        .expect("the run wrote the agent's cursor");
+    assert!(
+        cursor.pending_batch_id.is_some(),
+        "the batch is kept for the retry: {cursor:?}"
+    );
+    assert_eq!(cursor.consecutive_failures, 1, "{cursor:?}");
+    assert!(
+        cursor
+            .next_attempt_at
+            .is_some_and(|t| t > std::time::SystemTime::now()),
+        "the retry waits: {cursor:?}"
     );
     assert!(
         !sut.events()
@@ -453,10 +482,9 @@ async fn mid_run_commit_failure_cleanup() {
 
 /// SYS-AC-068: when an L6 any-of trigger fires via the >=20-new-knowledge-entries leg, a
 /// `memory.l6_consolidation_due {agent_id, lease_id}` event is emitted. The clock seam
-/// (`.with_l6_entrycount_isolation()`: frozen `MutableClock` + seeded
-/// `l6_trigger_state{ last_l6_at: now-60s, completed_tasks_delta: 0 }`) silences the
-/// HoursSinceLast(<24h) and CompletedTasks(<3) legs, so the due-event is attributable SOLELY
-/// to the NewEntries(>=20) leg. Bound to `.with_live_memory()` ALONE (no `.with_live_l6()`):
+/// (`.with_l6_entrycount_isolation()`: frozen `MutableClock` + the agent's cursor seeded with
+/// `last_l6_at: now-60s`) silences the time leg (<24h; no task completion is counted), so the
+/// due-event is attributable SOLELY to the >=20-new-rows leg. Bound to `.with_live_memory()` ALONE (no `.with_live_l6()`):
 /// Step-9 emits `consolidation_due` in the lease-Acquired branch independent of any L6
 /// handler (post_processor.rs:1331), so the witness is the literal criterion (the EVENT),
 /// not the synthesis machinery (which would couple 068 to StubL6Classifier — the 069/216
@@ -688,13 +716,13 @@ async fn l6_recording_classifier_dials_gateway_and_commits() {
 
 /// SYS-AC-216 — if the L6 batch LLM call FAILS mid-run, a `component.error` is written, the
 /// lease is cleared, and NO `syntheses/*.md` commit or `memory.l6_completed` event is emitted
-/// (the next trigger retries). Driven by `.with_failing_l6_gateway()`: the real
-/// `LlmL6Classifier` dials a SEPARATE loopback gateway scripted with a non-retryable HTTP 400,
-/// so `classify()` returns `L6Error::LlmFailure` in Step-3, BEFORE the commit. This is the
-/// NAMED "LLM call fails" trigger (distinct from `mid_run_commit_failure_cleanup`, whose
-/// trigger is a failing COMMITTER). Two turns: both fire `HoursSinceLast(None)` (the
-/// classify-failure path never primes `last_l6_at`), so turn-2 RE-fires — proving the lease was
-/// cleared after turn-1.
+/// (a later trigger retries). Driven by `.with_failing_l6_gateway()`: the real `LlmL6Classifier`
+/// dials a SEPARATE loopback gateway scripted with a non-retryable HTTP 400, so `classify()`
+/// returns `L6Error::LlmFailure` in Step-3, BEFORE the commit. This is the NAMED "LLM call
+/// fails" trigger (distinct from `mid_run_commit_failure_cleanup`, whose trigger is a failing
+/// COMMITTER). Two turns: the failure leaves the agent's cursor waiting before the retry (10
+/// minutes after a first failure), so turn-2 dials nothing; the cursor records the failure and
+/// keeps no batch (the run failed before it wrote one).
 #[tokio::test(flavor = "multi_thread")]
 async fn sys_ac_216_l6_llm_call_failure_cleanup() {
     let sut = SystemUnderTest::builder()
@@ -716,19 +744,18 @@ async fn sys_ac_216_l6_llm_call_failure_cleanup() {
         .await;
     sut.run_turns(2).await;
 
-    // The NAMED trigger: the L6 LLM call was ATTEMPTED and FAILED on BOTH turns. EXACTLY one
-    // upstream dial per turn (non-retryable 400 ⇒ no retry inflation), and turn-2 re-fired
-    // because turn-1's classify-failure cleared the lease (never primed last_l6_at).
+    // The NAMED trigger: the L6 LLM call was ATTEMPTED and FAILED. EXACTLY one upstream dial
+    // (non-retryable 400 ⇒ no retry inflation; turn-2 ends inside the wait before the retry).
     assert_eq!(
         sut.l6_chat_request_count(),
-        2,
-        "exactly two L6 dials (one failed dial per re-firing turn); got {}",
+        1,
+        "exactly one L6 dial (turn-1's failed dial; turn-2 waits); got {}",
         sut.l6_chat_request_count()
     );
     // Witness attribution (adversarial r8 Info-1): bind the component.error to the L6 component
     // and the LLM-failure reason — `id == "memory.l6"` (the component id attach_l6 builds with)
     // AND `message == coarse_l6_error(LlmFailure)` — so an UNRELATED component.error can never
-    // mask a broken L6 emitter (anti-fake-green). The L6DispatchAdapter emits
+    // mask a broken L6 emitter (anti-fake-green). The L6 run's task emits
     // `emit_component_error(bus, "memory.l6", "l6", "l6 classify or synthesis failure")`.
     let l6_errors = sut
         .events()
@@ -740,16 +767,32 @@ async fn sys_ac_216_l6_llm_call_failure_cleanup() {
                     == Some("l6 classify or synthesis failure")
         })
         .count();
-    assert!(
-        l6_errors >= 2,
-        "a mid-run L6 LLM-call failure emits a component.error BOUND to the L6 component \
-         (id=memory.l6, message='l6 classify or synthesis failure') on BOTH turns (turn-2 re-fires \
-         because the failure cleared the lease + never primed last_l6_at); got {l6_errors}. \
+    assert_eq!(
+        l6_errors,
+        1,
+        "a mid-run L6 LLM-call failure emits ONE component.error BOUND to the L6 component \
+         (id=memory.l6, message='l6 classify or synthesis failure'); got {l6_errors}. \
          Event types = {:?}",
         sut.events()
             .iter()
             .map(|e| e.event_type.clone())
             .collect::<Vec<_>>()
+    );
+    let cursor = sut
+        .cursor_store()
+        .expect("Cap::Memory keeps a cursor store")
+        .read(AGENT_ID)
+        .expect("the failure is recorded in the agent's cursor");
+    assert_eq!(cursor.consecutive_failures, 1, "{cursor:?}");
+    assert!(
+        cursor
+            .next_attempt_at
+            .is_some_and(|t| t > std::time::SystemTime::now()),
+        "the retry waits: {cursor:?}"
+    );
+    assert!(
+        cursor.pending_batch_id.is_none(),
+        "the run failed before it kept a batch: {cursor:?}"
     );
     assert!(
         !sut.events()
@@ -766,23 +809,36 @@ async fn sys_ac_216_l6_llm_call_failure_cleanup() {
 }
 
 // ---------------------------------------------------------------------------
-// SYS-AC-069 (Wave-10 Lane A) — the synthesis clause, NOW reachable via the Wave-9 real
-// `ResolverStalenessProbe`. `.with_real_l6_probe()` swaps the harness `attach_l6` empty-stub shim
-// for the PRODUCTION `attach_l6_with_stale_resolver(Some(..))` (the same probe start.rs wires); a
-// real-blob FileRef seeded with `.with_seeded_workspace_file()` is judged Valid → not orphaned →
-// the synthesis 5-gate passes → a real `syntheses/*.md` is written + committed in the `[l6]`
-// `CommitType::L6` commit. Witness-floor: 100% real production fns — the probe judges a REAL git
-// blob; NO module in the SYS-J-23 chain is mocked. The discriminator (mismatched on-disk blob →
-// Stale → orphaned → 0 synthesis) isolates the probe's blob verdict as the synthesis cause.
+// SYS-AC-069 — the real `ResolverStalenessProbe`. `.with_real_l6_probe()` swaps
+// the harness `attach_l6` empty-stub shim for the PRODUCTION `attach_l6_with_stale_resolver(Some(..))`
+// (the same probe start.rs wires); a real-blob FileRef seeded with `.with_seeded_workspace_file()` is
+// judged Valid → not orphaned → its topic is listed in the committed `_knowledge_map.yaml` with no
+// issue. Witness-floor: 100% real production fns — the probe judges a REAL git blob; NO module in
+// the SYS-J-23 chain is mocked. The discriminator (mismatched on-disk blob → Stale → orphaned → the
+// topic listed `orphaned`) isolates the probe's blob verdict as the cause. Production wires no
+// synthesis generator, so no `syntheses/*.md` is written either way (069's synthesis clause waits
+// for a real generator).
 // ---------------------------------------------------------------------------
+
+/// What one real-probe L6 run left.
+struct RealProbeRun {
+    /// `memory.l6_completed` events.
+    completed: usize,
+    /// `delta.syntheses_generated` of the first.
+    syntheses_generated: u64,
+    /// The `[l6]` commit's tree holds the agent's `_knowledge_map.yaml`.
+    map_committed: bool,
+    /// The `[l6]` commit's tree holds a `syntheses/*.md`.
+    synthesis_committed: bool,
+    /// The topics of the map on disk: (slug, entries, issues).
+    topics: Vec<(String, u32, Option<String>)>,
+}
 
 /// Drive ONE real-probe recording-L6 turn over a seeded real-blob FileRef cluster. The seeded
 /// FileRef `e1` carries `blob_oid_of_bytes(seed_content)`; the on-disk workspace file at
 /// `data/e1.csv` carries `disk_content`. When they MATCH the real `ResolverStalenessProbe` judges
-/// `e1` Valid → not orphaned → the synthesis 5-gate passes; when they DIFFER `e1` is Stale →
-/// orphaned → the gate fails. Returns `(memory.l6_completed count, delta.syntheses_generated,
-/// whether an [l6] commit's tree contains a syntheses/*.md path)`.
-async fn drive_real_probe_l6(seed_content: &[u8], disk_content: &[u8]) -> (usize, u64, bool) {
+/// `e1` Valid → not orphaned; when they DIFFER `e1` is Stale → orphaned.
+async fn drive_real_probe_l6(seed_content: &[u8], disk_content: &[u8]) -> RealProbeRun {
     let blob_id = blob_oid_of_bytes(seed_content);
     let cluster = vec![
         real_fileref_fact("e1", "data/e1.csv", &blob_id),
@@ -813,71 +869,88 @@ async fn drive_real_probe_l6(seed_content: &[u8], disk_content: &[u8]) -> (usize
         .into_iter()
         .filter(|e| e.event_type == "memory.l6_completed")
         .collect();
-    let synth_gen = completed
+    let syntheses_generated = completed
         .first()
         .and_then(|e| e.payload.get("delta"))
         .and_then(|d| d.get("syntheses_generated"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    // The [l6] tree paths are workspace-root-relative (e.g. `.agent/memory/<slug>/syntheses/<topic>.md`);
-    // `slug` is pub(crate), so glob on the substring + `.md` suffix rather than an exact path.
-    let has_synth_md = sut
+    // The [l6] tree paths are workspace-root-relative (`.agent/memory/<slug>/...`).
+    let l6_paths: Vec<String> = sut
         .turn_commits()
         .into_iter()
         .filter(|c| c.message.contains("[l6]"))
-        .any(|c| {
-            c.tree_paths
-                .iter()
-                .any(|p| p.contains("syntheses/") && p.ends_with(".md"))
-        });
-    (completed.len(), synth_gen, has_synth_md)
+        .flat_map(|c| c.tree_paths)
+        .collect();
+    let map_path = sut
+        .memory_dir()
+        .join(cap_memory::agent_dir_slug(AGENT_ID))
+        .join("_knowledge_map.yaml");
+    let topics = match cap_memory::l6::parse_map(
+        &std::fs::read_to_string(&map_path).expect("L6 wrote the map"),
+    ) {
+        cap_memory::l6::MapRead::Map(doc) => doc
+            .topics
+            .into_iter()
+            .map(|t| (t.slug, t.entries, t.issues))
+            .collect(),
+        other => panic!("the map is in the PRD's layout: {other:?}"),
+    };
+    RealProbeRun {
+        completed: completed.len(),
+        syntheses_generated,
+        map_committed: l6_paths.iter().any(|p| p.ends_with("/_knowledge_map.yaml")),
+        synthesis_committed: l6_paths
+            .iter()
+            .any(|p| p.contains("syntheses/") && p.ends_with(".md")),
+        topics,
+    }
 }
 
-/// SYS-AC-069 — the FLIP. The background runnable clusters knowledge, the real `LlmL6Classifier`
-/// dials the LLM, and — with the real `ResolverStalenessProbe` judging `e1`'s seeded blob Valid —
-/// the synthesis 5-gate passes: a real `syntheses/*.md` is written and committed via the Git queue
-/// with `commit_type=l6`, and `memory.l6_completed.delta.syntheses_generated >= 1`.
+/// SYS-AC-069 — the background runnable clusters knowledge, the real `LlmL6Classifier` dials the
+/// LLM, and — with the real `ResolverStalenessProbe` judging `e1`'s seeded blob Valid — the
+/// cluster's topic is listed in the committed map with its 3 entries and no issue (no synthesis
+/// is written: production wires no synthesis generator).
 #[tokio::test(flavor = "multi_thread")]
-async fn sys_ac_069_real_probe_writes_synthesis_and_commits() {
+async fn sys_ac_069_real_probe_keeps_the_topic_clean_and_commits_the_map() {
     let content: &[u8] = b"col_a,col_b\n1,2\n";
     // seed blob == on-disk blob → e1 Valid.
-    let (completed, synth_gen, has_synth_md) = drive_real_probe_l6(content, content).await;
+    let run = drive_real_probe_l6(content, content).await;
     assert_eq!(
-        completed, 1,
+        run.completed, 1,
         "exactly one memory.l6_completed for the single L6 consolidation"
     );
-    assert!(
-        synth_gen >= 1,
-        "the real ResolverStalenessProbe judges e1 Valid (seeded blob == on-disk blob) → not \
-         orphaned → the synthesis 5-gate passes → delta.syntheses_generated >= 1; got {synth_gen}"
+    assert!(run.map_committed, "the [l6] commit carries the agent's map");
+    assert_eq!(
+        run.topics,
+        vec![("pricing".to_string(), 3, None)],
+        "e1 judged Valid (seeded blob == on-disk blob) → the topic has no issue"
     );
-    assert!(
-        has_synth_md,
-        "069: a real syntheses/*.md is written + committed in the [l6] CommitType::L6 commit"
+    assert_eq!(
+        run.syntheses_generated, 0,
+        "no synthesis generator is wired"
     );
+    assert!(!run.synthesis_committed);
 }
 
 /// SYS-AC-069 DISCRIMINATOR (anti-fake-green) — the SAME `.with_real_l6_probe()` + recording axis,
 /// but the on-disk blob DIFFERS from the seeded `blob_id`, so the real probe judges `e1` Stale →
-/// orphaned → the 5-gate's no-orphaned gate fails → ZERO synthesis. Proves the synthesis is CAUSED
-/// by the probe judging the real blob Valid (single variable: only the on-disk content differs), not
-/// by the axis being on or the seed.
+/// orphaned → the topic is listed `orphaned`. Proves the verdict is the probe's judgement of the
+/// real blob (single variable: only the on-disk content differs), not the axis or the seed.
 #[tokio::test(flavor = "multi_thread")]
-async fn sys_ac_069_discriminator_mismatched_blob_suppresses_synthesis() {
+async fn sys_ac_069_discriminator_mismatched_blob_marks_the_topic_orphaned() {
     let seed: &[u8] = b"col_a,col_b\n1,2\n";
     let on_disk_different: &[u8] = b"totally different bytes - blob mismatch\n";
-    let (completed, synth_gen, has_synth_md) = drive_real_probe_l6(seed, on_disk_different).await;
+    let run = drive_real_probe_l6(seed, on_disk_different).await;
     assert_eq!(
-        completed, 1,
-        "the consolidation still completes (memory.l6_completed) — only the synthesis is suppressed"
+        run.completed, 1,
+        "the consolidation still completes (memory.l6_completed)"
     );
+    assert!(run.map_committed, "the [l6] commit carries the agent's map");
     assert_eq!(
-        synth_gen, 0,
-        "mismatched on-disk blob → e1 Stale → orphaned → the 5-gate fails → syntheses_generated == 0; \
-         got {synth_gen} (if this is >=1 the probe is not actually gating the synthesis = fake-green)"
+        run.topics,
+        vec![("pricing".to_string(), 3, Some("orphaned".to_string()))],
+        "mismatched on-disk blob → e1 Stale → orphaned → the topic is listed orphaned"
     );
-    assert!(
-        !has_synth_md,
-        "no syntheses/*.md is committed when the file-ref is judged Stale"
-    );
+    assert!(!run.synthesis_committed);
 }

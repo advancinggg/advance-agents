@@ -41,12 +41,22 @@ fn l6_error_round_trip() {
 #[test]
 fn l6_cursor_round_trip() {
     let c = L6Cursor {
-        last_knowledge_id: Some("k1".to_string()),
-        last_completed_at: SystemTime::UNIX_EPOCH,
+        last_l6_at: SystemTime::UNIX_EPOCH,
+        last_l6_knowledge_offset: 42,
+        last_l6_completed_tasks: 3,
+        consecutive_failures: 1,
+        next_attempt_at: Some(SystemTime::UNIX_EPOCH),
+        pending_batch_id: Some("b-1".to_string()),
     };
     let json = serde_json::to_string(&c).unwrap();
     let back: L6Cursor = serde_json::from_str(&json).unwrap();
     assert_eq!(back, c);
+    // The retry fields default when absent.
+    let three = r#"{"last_l6_at":{"secs_since_epoch":0,"nanos_since_epoch":0},"last_l6_knowledge_offset":0,"last_l6_completed_tasks":0}"#;
+    assert_eq!(
+        serde_json::from_str::<L6Cursor>(three).unwrap(),
+        L6Cursor::initial()
+    );
 }
 
 #[test]

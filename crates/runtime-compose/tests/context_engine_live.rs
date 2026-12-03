@@ -45,7 +45,9 @@
 //!   schema, and a later turn in the compact mode, whose prompt carries the epoch for those
 //!   turns, answers from what only the epoch holds;
 //! - a short follow-up ("Tell me more.") stays in the task of the turn before it, after notes
-//!   of other subjects that asked for the same reply word: no turn's digest keeps it.
+//!   of other subjects that asked for the same reply word: no turn's digest keeps it;
+//! - a due turn end's L6 run, off the turn, has a real model classify the agent's notes within
+//!   the schema; the run writes the map and commits it, and the next turn's ⑨ lists the topic.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -352,6 +354,7 @@ impl Trace {
                     && !is_reconcile(&exchange.request)
                     && !is_epoch(&exchange.request)
                     && !is_routing_judgement(&exchange.request)
+                    && !is_l6_classification(&exchange.request)
                     && contents(&exchange.request).contains(&self.said)
             })
             .collect()
@@ -2573,4 +2576,204 @@ async fn a_short_follow_up_stays_in_the_task_of_the_turn_before_it() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// L6: a real model classifies the knowledge a run compiles
+// ---------------------------------------------------------------------------
+
+const READY: &str = "Reply only with the word Ready.";
+const KILN_ASK: &str =
+    "Name one thing to check before firing a pottery kiln. Answer in one sentence.";
+const KILN_AGAIN: &str = "What do you know about the pottery kiln? Answer in one sentence.";
+/// Two notes close enough for L6 to put in one cluster (a word apart), under one tag.
+const KILN_NOTES: [&str; 2] = [
+    "The pottery kiln reaches 1240 degrees at its peak",
+    "The pottery kiln reaches 1240 degrees at its peak firing",
+];
+const KILN_TAG: &str = "pottery-kiln";
+
+/// The consolidation request of an L6 run (`l6_classifier::LlmL6Classifier`).
+fn is_l6_classification(body: &Value) -> bool {
+    contents(body).contains("L6 memory-consolidation classifier")
+}
+
+/// The `[l6]` commits of the home's history (none before its first commit).
+fn l6_commits(home: &FixtureHome) -> Vec<String> {
+    let repo = git2::Repository::open(home.home()).expect("the home is a repository");
+    let mut walk = repo.revwalk().expect("a revwalk");
+    if walk.push_head().is_err() {
+        return Vec::new();
+    }
+    walk.filter_map(|oid| repo.find_commit(oid.ok()?).ok())
+        .filter_map(|commit| commit.message().map(str::to_string))
+        .filter(|message| message.starts_with("[l6] "))
+        .collect()
+}
+
+/// The `component.error` events of the home's L6 runs.
+fn l6_errors(home: &FixtureHome) -> Vec<Value> {
+    let dir = home.home().join(".runtime/events/jsonl");
+    let Ok(files) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    files
+        .filter_map(|file| std::fs::read_to_string(file.ok()?.path()).ok())
+        .flat_map(|text| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|event| {
+            event["event_type"] == json!("component.error")
+                && event["payload"]["id"] == json!("memory.l6")
+        })
+        .collect()
+}
+
+/// PRD §11.3.3 L6 with a real model. The first turn end starts the root's L6 clock; with two
+/// close notes in its knowledge and the clock a day old, the next turn end starts a run off
+/// the turn, and the real model classifies the run's cluster within the schema. The run
+/// writes the map and commits it as `[l6]`, and the next turn's ⑨ lists the topic. The notes
+/// are put in the store between two runs of the home (nothing else holds it then), so the
+/// cluster does not hang on what an extraction makes of a turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_real_model_classifies_the_knowledge_an_l6_run_compiles() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    let memory = home.home().join(".agent/memory");
+
+    let named = Arc::new(Mutex::new(String::new()));
+    let naming = named.clone();
+    serve(&home, tap.security(), WAIT, |client| async move {
+        let root = client.listed_id(Agent::Root).await.expect("the root");
+        root_turn(tap, &client, live, READY).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        *naming.lock().unwrap() = root;
+    })
+    .await;
+    let root = named.lock().unwrap().clone();
+    let folder = memory.join(cap_memory::agent_dir_slug(&root));
+    let cursor_file = folder.join("_knowledge_cursor.yaml");
+    assert!(
+        cursor_file.is_file(),
+        "the first turn end starts the root's L6 clock"
+    );
+    assert!(l6_commits(&home).is_empty(), "no run at the first turn end");
+
+    let a_day_ago = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    {
+        let store =
+            cap_memory::MemoryStore::open(memory.clone(), cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT)
+                .expect("the home's knowledge");
+        for (n, note) in KILN_NOTES.iter().enumerate() {
+            store
+                .insert(
+                    &root,
+                    cap_memory::MemoryEntry {
+                        id: format!("kiln-{n}"),
+                        agent_id: root.clone(),
+                        entry_type: cap_memory::MemoryType::Fact,
+                        content: (*note).to_string(),
+                        tags: vec![KILN_TAG.to_string()],
+                        created_at: a_day_ago.clone(),
+                        task_origin: None,
+                        is_active: true,
+                        superseded_by: None,
+                        status: cap_memory::MemoryStatus::Active,
+                        supersession_reason: None,
+                        cluster_id: None,
+                        sources: vec![],
+                    },
+                )
+                .expect("a note is stored");
+        }
+    }
+    let aged: String = std::fs::read_to_string(&cursor_file)
+        .expect("the cursor")
+        .lines()
+        .map(|line| {
+            if line.starts_with("last_l6_at:") {
+                "last_l6_at: \"1970-01-01T00:00:00Z\"\n".to_string()
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&cursor_file, aged).expect("the cursor is aged");
+
+    let from = tap.len();
+    let seen = Arc::new(Mutex::new(None));
+    let noted = seen.clone();
+    let home_ref = &home;
+    serve(&home, tap.security(), WAIT, |client| async move {
+        root_turn(tap, &client, live, KILN_ASK).await;
+        client.context_with_turns(Agent::Root, 2).await;
+        let ended = Instant::now();
+        // The run goes on after the turn: wait for its commit, or for its error.
+        let deadline = ended + Duration::from_secs(240);
+        while l6_commits(home_ref).is_empty() && l6_errors(home_ref).is_empty() {
+            assert!(Instant::now() < deadline, "the L6 run ends within 240 s");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        eprintln!("LIVE the run ended {:?} after the turn", ended.elapsed());
+        let after = root_turn(tap, &client, live, KILN_AGAIN).await;
+        client.context_with_turns(Agent::Root, 3).await;
+        *noted.lock().unwrap() = Some((after.prompt(), after.answer()));
+    })
+    .await;
+    let (prompt, answer) = seen.lock().unwrap().take().expect("the turns ran");
+
+    let asks: Vec<Exchange> = tap
+        .since(from)
+        .into_iter()
+        .filter(|exchange| exchange.is_chat() && is_l6_classification(&exchange.request))
+        .collect();
+    for ask in &asks {
+        eprintln!(
+            "LIVE L6 classification: status {:?}, {:?}: {} -> {}",
+            ask.status,
+            ask.took,
+            brief(&contents(&ask.request), 1500),
+            brief(&ask.answer(), 800)
+        );
+    }
+    let errors = l6_errors(&home);
+    assert!(errors.is_empty(), "the run failed: {errors:#?}");
+    assert_eq!(asks.len(), 1, "one classification");
+    assert_eq!(asks[0].status, Some(200));
+
+    let map_text = std::fs::read_to_string(folder.join("_knowledge_map.yaml")).expect("the map");
+    eprintln!("LIVE map: {}", brief(&map_text, 1500));
+    let map: Value = serde_yml::from_str(&map_text).expect("the map is YAML");
+    assert!(map["generated_at"].is_string(), "{map:#?}");
+    let topic = map["topics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|topic| topic["slug"] == json!(KILN_TAG))
+        .unwrap_or_else(|| panic!("the notes' topic: {map:#?}"));
+    assert_eq!(topic["entries"], json!(2), "{topic:#?}");
+    eprintln!(
+        "LIVE the model's verdict on the cluster: issues {}",
+        topic["issues"]
+    );
+    let commits = l6_commits(&home);
+    assert_eq!(commits.len(), 1, "{commits:?}");
+
+    let section = prompt
+        .split("# Knowledge Map\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("⑨ is in the next turn's request: {}", brief(&prompt, 2000)));
+    eprintln!("LIVE ⑨: {}", brief(section, 800));
+    eprintln!("LIVE answer: {}", brief(&answer, 600));
+    assert!(
+        section.contains(&format!("- {KILN_TAG} (2 entries")),
+        "the topic is listed: {section}"
+    );
 }

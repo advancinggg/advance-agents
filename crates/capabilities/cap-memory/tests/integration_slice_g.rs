@@ -97,8 +97,7 @@ fn t18_a_path_set_declaration() {
 /// `rollback-memory(timestamp)` resets the L6 cursor to literal initial state
 /// per §1.4 wording. Flushes a non-initial watermark, dispatches the WIT host
 /// fn through `Components::register_agent_memory`, asserts the cursor reads
-/// back as `Some(L6Cursor { last_knowledge_id: None, last_completed_at:
-/// UNIX_EPOCH })`.
+/// back as `Some(L6Cursor::initial())` (epoch / 0 / 0, no failure, no batch pending).
 #[tokio::test]
 async fn t18_b_cursor_reset_on_rollback() {
     let registry = Arc::new(InMemoryHostRegistry::new());
@@ -107,21 +106,25 @@ async fn t18_b_cursor_reset_on_rollback() {
 
     // Seed a non-initial cursor watermark for agent:r.
     let original_watermark = L6Cursor {
-        last_knowledge_id: Some("k-100".into()),
-        last_completed_at: SystemTime::now(),
+        last_l6_at: SystemTime::now(),
+        last_l6_knowledge_offset: 100,
+        consecutive_failures: 2,
+        pending_batch_id: Some("b-1".into()),
+        ..L6Cursor::initial()
     };
     components
         .cursor_store
-        .flush("agent:r", original_watermark.clone());
+        .flush("agent:r", original_watermark.clone())
+        .unwrap();
     let pre = components
         .cursor_store
         .read("agent:r")
         .expect("watermark present pre-rollback");
-    assert_eq!(pre.last_knowledge_id.as_deref(), Some("k-100"));
+    assert_eq!(pre, original_watermark);
     assert_ne!(
-        pre.last_completed_at,
-        SystemTime::UNIX_EPOCH,
-        "pre-rollback watermark must be non-initial",
+        pre,
+        L6Cursor::initial(),
+        "pre-rollback watermark must be non-initial"
     );
 
     components.register_agent_memory(registry.as_ref());
@@ -155,13 +158,9 @@ async fn t18_b_cursor_reset_on_rollback() {
         .read("agent:r")
         .expect("cursor materialized post-rollback (Some, not None)");
     assert_eq!(
-        post.last_knowledge_id, None,
-        "last_knowledge_id reset to None (initial state)",
-    );
-    assert_eq!(
-        post.last_completed_at,
-        SystemTime::UNIX_EPOCH,
-        "last_completed_at reset to UNIX_EPOCH (initial state)",
+        post,
+        L6Cursor::initial(),
+        "the cursor is reset to its initial state (epoch / 0 / 0)",
     );
 }
 
@@ -178,19 +177,25 @@ async fn t18_c_per_agent_isolation() {
     let components = build_components(Arc::clone(&store));
 
     let watermark_r = L6Cursor {
-        last_knowledge_id: Some("k-agent-r".into()),
-        last_completed_at: SystemTime::now(),
+        last_l6_at: SystemTime::now(),
+        last_l6_knowledge_offset: 7,
+        ..L6Cursor::initial()
     };
     components
         .cursor_store
-        .flush("agent:r", watermark_r.clone());
-    components.cursor_store.flush(
-        "agent:a",
-        L6Cursor {
-            last_knowledge_id: Some("k-agent-a".into()),
-            last_completed_at: SystemTime::now(),
-        },
-    );
+        .flush("agent:r", watermark_r.clone())
+        .unwrap();
+    components
+        .cursor_store
+        .flush(
+            "agent:a",
+            L6Cursor {
+                last_l6_at: SystemTime::now(),
+                last_l6_knowledge_offset: 9,
+                ..L6Cursor::initial()
+            },
+        )
+        .unwrap();
 
     components.register_agent_memory(registry.as_ref());
     let specs = registry.lookup(CAPABILITY);
@@ -213,19 +218,14 @@ async fn t18_c_per_agent_isolation() {
         .cursor_store
         .read("agent:a")
         .expect("agent:a cursor materialized post-rollback");
-    assert_eq!(cur_a.last_knowledge_id, None);
-    assert_eq!(cur_a.last_completed_at, SystemTime::UNIX_EPOCH);
+    assert_eq!(cur_a, L6Cursor::initial());
 
     // agent:r cursor watermark preserved (unaffected by agent:a rollback).
     let cur_r = components
         .cursor_store
         .read("agent:r")
         .expect("agent:r cursor preserved across agent:a rollback");
-    assert_eq!(cur_r.last_knowledge_id.as_deref(), Some("k-agent-r"));
-    assert_eq!(
-        cur_r.last_completed_at, watermark_r.last_completed_at,
-        "agent:r last_completed_at unchanged",
-    );
+    assert_eq!(cur_r, watermark_r, "agent:r's cursor is unchanged");
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -284,6 +284,5 @@ async fn t18_d_store_drop_preserved() {
         .cursor_store
         .read("agent:r")
         .expect("cursor materialized");
-    assert_eq!(cur.last_knowledge_id, None);
-    assert_eq!(cur.last_completed_at, SystemTime::UNIX_EPOCH);
+    assert_eq!(cur, L6Cursor::initial());
 }

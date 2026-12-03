@@ -3,17 +3,16 @@
 //! in-memory backing. See the /dev plan §3 test design (L6-I-01..10 +
 //! L6-I-01b + L6-I-08b) and MODULE-011 §3.3 T12..T16 + T32..T36.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use advance_shared_types::memory::{L6Context, L6Error, L6Handler};
+use advance_shared_types::memory::{L6Context, L6Cursor, L6Error, L6Handler};
 use cap_memory::clock::MutableClock;
 use cap_memory::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType};
 use cap_memory::l6::{
     ComponentFinished, FailingCommitter, FixedBatchIdSource, InMemoryCommitter, InMemoryEmitter,
-    InMemoryLeaseStore, InMemoryStalenessProbe, KnowledgeMap, L6ClusterBuilder, L6CursorStore,
-    L6Runnable, LeaseDecision, LeaseState, LeaseStore, StubL6Classifier, StubSynthesisGenerator,
+    InMemoryLeaseStore, InMemoryStalenessProbe, L6ClusterBuilder, L6CursorStore, L6Runnable,
+    LeaseDecision, LeaseState, LeaseStore, MapRead, StubL6Classifier, StubSynthesisGenerator,
     L6_CANONICAL_STEPS,
 };
 use cap_memory::store::MemoryStore;
@@ -54,9 +53,8 @@ fn fact(id: &str, content: &str, file_ref: bool) -> MemoryEntry {
     }
 }
 
-/// Build an `L6Runnable` with all stub seams + a fixed batch id. Returns the
-/// runnable, the shared store, lease, committer, emitter, knowledge_map.
-#[allow(clippy::type_complexity)]
+/// Build an `L6Runnable` with all stub seams (the stub synthesis generator set) + a fixed
+/// batch id. Returns the runnable, the shared lease, committer and emitter.
 fn build_runnable(
     store: Arc<MemoryStore>,
     classifier: StubL6Classifier,
@@ -66,12 +64,10 @@ fn build_runnable(
     Arc<InMemoryLeaseStore>,
     Arc<InMemoryCommitter>,
     Arc<InMemoryEmitter>,
-    Arc<Mutex<KnowledgeMap>>,
 ) {
     let lease = Arc::new(InMemoryLeaseStore::new());
     let committer = Arc::new(InMemoryCommitter::new());
     let emitter = Arc::new(InMemoryEmitter::new());
-    let km = Arc::new(Mutex::new(KnowledgeMap::new()));
     let runnable = L6Runnable::new(
         "memory.l6",
         Arc::new(MutableClock::new(t0())),
@@ -81,14 +77,12 @@ fn build_runnable(
         Arc::new(staleness),
         Arc::new(L6ClusterBuilder::new()),
         Arc::new(classifier),
-        Arc::new(StubSynthesisGenerator),
-        Arc::clone(&km),
-        Arc::new(Mutex::new(HashMap::new())),
         Arc::clone(&committer) as Arc<InMemoryCommitter> as Arc<_>,
         Arc::clone(&emitter) as Arc<InMemoryEmitter> as Arc<_>,
         Arc::new(cap_memory::l6::L6CursorStore::new()),
-    );
-    (runnable, lease, committer, emitter, km)
+    )
+    .with_synthesis(Arc::new(StubSynthesisGenerator));
+    (runnable, lease, committer, emitter)
 }
 
 /// Acquire+confirm a lease for the agent and return the token.
@@ -97,7 +91,7 @@ fn lease_token(lease: &InMemoryLeaseStore) -> String {
         LeaseDecision::Acquired { token } => token,
         other => panic!("expected Acquired, got {other:?}"),
     };
-    assert!(lease.confirm_acquire("agent:r", &tok));
+    assert!(lease.confirm_acquire("agent:r", &tok, t0()));
     tok
 }
 
@@ -125,7 +119,7 @@ async fn l6_i_01_six_step_lifecycle_trace() {
             )
             .unwrap();
     }
-    let (runnable, lease, _c, _e, _km) = build_runnable(
+    let (runnable, lease, _c, _e) = build_runnable(
         Arc::clone(&store),
         StubL6Classifier::new(),
         InMemoryStalenessProbe::new(),
@@ -164,7 +158,7 @@ async fn l6_i_01b_l6outcome_return_contract() {
     // e1's file-ref must resolve so it is NOT stale→orphaned (else synthesis
     // gate (e) correctly fails).
     let probe = InMemoryStalenessProbe::new().with_present("agent:r", "data/e1.csv", "blob-e1");
-    let (runnable, lease, _c, emitter, _km) = build_runnable(Arc::clone(&store), classifier, probe);
+    let (runnable, lease, _c, emitter) = build_runnable(Arc::clone(&store), classifier, probe);
     let tok = lease_token(&lease);
     let outcome = runnable.handle(ctx(&tok)).await.expect("handle ok");
     assert_eq!(
@@ -172,7 +166,10 @@ async fn l6_i_01b_l6outcome_return_contract() {
         "one consolidated_preference appended"
     );
     assert_eq!(outcome.syntheses_written, 1, "one synthesis (gates pass)");
-    assert!(outcome.knowledge_map_updated);
+    assert!(
+        !outcome.knowledge_map_updated,
+        "a rootless run writes no _knowledge_map.yaml"
+    );
     assert_eq!(outcome.cluster_deltas, 1, "one multi-entry cluster");
     let payload = &emitter.emitted_l6_completed()[0];
     assert_eq!(
@@ -182,17 +179,20 @@ async fn l6_i_01b_l6outcome_return_contract() {
 
     // Negative: empty store ⇒ all-zero/false outcome.
     let empty = Arc::new(MemoryStore::new());
-    let (r2, l2, _c2, _e2, _km2) = build_runnable(
+    let (empty_run, empty_lease, _empty_cursors, _empty_events) = build_runnable(
         Arc::clone(&empty),
         StubL6Classifier::new(),
         InMemoryStalenessProbe::new(),
     );
-    let tok2 = lease_token(&l2);
-    let o2 = r2.handle(ctx(&tok2)).await.expect("handle ok");
-    assert_eq!(o2.entries_written, 0);
-    assert_eq!(o2.syntheses_written, 0);
-    assert!(!o2.knowledge_map_updated);
-    assert_eq!(o2.cluster_deltas, 0);
+    let empty_token = lease_token(&empty_lease);
+    let none = empty_run
+        .handle(ctx(&empty_token))
+        .await
+        .expect("handle ok");
+    assert_eq!(none.entries_written, 0);
+    assert_eq!(none.syntheses_written, 0);
+    assert!(!none.knowledge_map_updated);
+    assert_eq!(none.cluster_deltas, 0);
 }
 
 /// L6-I-02 / AC-15 — persistence sub-step order 5a → 5b → 5c.
@@ -202,7 +202,7 @@ async fn l6_i_02_persistence_phase_order() {
     store
         .insert("agent:r", fact("e1", "a b c d e", true))
         .unwrap();
-    let (runnable, lease, committer, emitter, _km) = build_runnable(
+    let (runnable, lease, committer, emitter) = build_runnable(
         Arc::clone(&store),
         StubL6Classifier::new(),
         InMemoryStalenessProbe::new(),
@@ -231,7 +231,7 @@ async fn l6_i_03_cluster_id_writeback_and_rollback() {
             )
             .unwrap();
     }
-    let (runnable, lease, _c, _e, _km) = build_runnable(
+    let (runnable, lease, _c, _e) = build_runnable(
         Arc::clone(&store),
         StubL6Classifier::new(),
         InMemoryStalenessProbe::new(),
@@ -265,7 +265,7 @@ async fn l6_i_04_consolidated_preference_batch_tag() {
     let store = Arc::new(MemoryStore::new());
     store.insert("agent:r", fact("e1", "x", false)).unwrap();
     let classifier = StubL6Classifier::new().with_consolidated_preference("prefer-concise");
-    let (runnable, lease, _c, _e, _km) = build_runnable(
+    let (runnable, lease, _c, _e) = build_runnable(
         Arc::clone(&store),
         classifier,
         InMemoryStalenessProbe::new(),
@@ -305,16 +305,15 @@ async fn l6_i_05_synthesis_gating_contested_skips() {
     }
     // Mark the cluster contested via the classifier ⇒ gate (b) fails.
     let classifier = StubL6Classifier::new().with_contested("cl-pricing-b0c1d2e3");
-    let (runnable, lease, _c, _e, km) = build_runnable(
+    let (runnable, lease, _c, _e) = build_runnable(
         Arc::clone(&store),
         classifier,
         InMemoryStalenessProbe::new(),
     );
     let tok = lease_token(&lease);
-    runnable.handle(ctx(&tok)).await.expect("handle ok");
+    let outcome = runnable.handle(ctx(&tok)).await.expect("handle ok");
     assert_eq!(
-        km.lock().unwrap().topics.len(),
-        0,
+        outcome.syntheses_written, 0,
         "contested cluster must NOT synthesize"
     );
 
@@ -329,15 +328,14 @@ async fn l6_i_05_synthesis_gating_contested_skips() {
             .unwrap();
     }
     let probe2 = InMemoryStalenessProbe::new().with_present("agent:r", "data/e1.csv", "blob-e1");
-    let (r2, l2, _c2, _e2, km2) =
+    let (clean_run, clean_lease, _clean_cursors, _clean_events) =
         build_runnable(Arc::clone(&store2), StubL6Classifier::new(), probe2);
-    let tok2 = lease_token(&l2);
-    r2.handle(ctx(&tok2)).await.expect("handle ok");
-    assert_eq!(
-        km2.lock().unwrap().topics.len(),
-        1,
-        "consistent ⇒ synthesize"
-    );
+    let clean_token = lease_token(&clean_lease);
+    let clean = clean_run
+        .handle(ctx(&clean_token))
+        .await
+        .expect("handle ok");
+    assert_eq!(clean.syntheses_written, 1, "consistent ⇒ synthesize");
 }
 
 // ───────────────────────────── AC-35 ─────────────────────────────
@@ -357,7 +355,7 @@ async fn l6_i_06_payload_delta_and_snapshot() {
         .with_present("agent:r", "data/e1.csv", "blob-e1")
         .with_present("agent:r", "data/e2.csv", "blob-e2")
         .with_present("agent:r", "data/e3.csv", "blob-e3");
-    let (runnable, lease, _c, emitter, _km) =
+    let (runnable, lease, _c, emitter) =
         build_runnable(Arc::clone(&store), StubL6Classifier::new(), probe);
     let tok = lease_token(&lease);
     runnable.handle(ctx(&tok)).await.expect("handle ok");
@@ -427,7 +425,7 @@ async fn l6_i_07_admin_helpers_and_latency() {
 async fn l6_i_08_two_phase_and_step6_clear() {
     let store = Arc::new(MemoryStore::new());
     store.insert("agent:r", fact("e1", "x", false)).unwrap();
-    let (runnable, lease, _c, _e, _km) = build_runnable(
+    let (runnable, lease, _c, _e) = build_runnable(
         Arc::clone(&store),
         StubL6Classifier::new(),
         InMemoryStalenessProbe::new(),
@@ -463,7 +461,7 @@ async fn l6_i_08_two_phase_and_step6_clear() {
 async fn l6_i_08b_step6_misclear_defense() {
     let store = Arc::new(MemoryStore::new());
     store.insert("agent:r", fact("e1", "x", false)).unwrap();
-    let (runnable, lease, _c, _e, _km) = build_runnable(
+    let (runnable, lease, _c, _e) = build_runnable(
         Arc::clone(&store),
         StubL6Classifier::new(),
         InMemoryStalenessProbe::new(),
@@ -509,7 +507,7 @@ async fn l6_i_09_lease_loss_atomic_abort() {
             .unwrap();
     }
     let classifier = StubL6Classifier::new().with_consolidated_preference("prefer-concise");
-    let (runnable, lease, committer, emitter, km) = build_runnable(
+    let (runnable, lease, committer, emitter) = build_runnable(
         Arc::clone(&store),
         classifier,
         InMemoryStalenessProbe::new(),
@@ -520,7 +518,7 @@ async fn l6_i_09_lease_loss_atomic_abort() {
     assert!(lease.release("agent:r", &tok));
     let _other = lease.begin_acquire("agent:r", t0(), Duration::from_secs(600));
 
-    let cursor_before = runnable.cursor_store.read("agent:r");
+    assert_eq!(runnable.cursor_store.read("agent:r"), None);
     let err = runnable
         .handle(ctx(&tok))
         .await
@@ -540,26 +538,31 @@ async fn l6_i_09_lease_loss_atomic_abort() {
             .all(|e| e.entry_type != MemoryType::UserPreference),
         "no consolidated_preference appended"
     );
+    // 5a never ran (the gate is before it): the cursor's marks are where they were. The
+    // failure is noted, so the next run waits rather than pay for a classification each
+    // time a lease ends.
+    let cursor = runnable
+        .cursor_store
+        .read("agent:r")
+        .expect("the failure is noted");
+    assert_eq!(cursor.last_l6_at, SystemTime::UNIX_EPOCH);
+    assert_eq!(cursor.last_l6_knowledge_offset, 0);
+    assert_eq!(cursor.pending_batch_id, None);
+    assert_eq!(cursor.consecutive_failures, 1);
     assert_eq!(
-        km.lock().unwrap().topics.len(),
-        0,
-        "no knowledge_map mutation"
-    );
-    assert_eq!(
-        runnable.cursor_store.read("agent:r"),
-        cursor_before,
-        "cursor UNCHANGED (5a never ran — proves the before-5a gate)"
+        cursor.next_attempt_at,
+        Some(t0() + Duration::from_secs(600))
     );
 }
 
 // ───────────────────────────── AC-12 (Step 9 via PostProcessor) ─────────────
 
-/// L6-I-10 — Slice B+C compatibility: 9-step trace intact + Step 9 emit.
+/// L6-I-10 — the 9-step trace stays intact, and Step 9 emits for a due cursor.
 #[tokio::test]
 async fn l6_i_10_post_processor_step9_emit() {
     use advance_shared_types::mailbox::{ActionResult, Message, MessageKind};
     use advance_shared_types::memory::PostProcessorHook;
-    use cap_memory::l6::{InMemoryEmitter, L6TriggerEvaluator, L6TriggerState};
+    use cap_memory::l6::{InMemoryEmitter, L6TriggerEvaluator};
     use cap_memory::post_processor::{Components, PostProcessor};
     use cap_memory::{
         FailureCooldown, InMemorySimilarityIndex, Reconciler, StubBatchExtractor, DEFAULT_THRESHOLD,
@@ -567,14 +570,9 @@ async fn l6_i_10_post_processor_step9_emit() {
 
     let store = Arc::new(MemoryStore::new());
     let emitter = Arc::new(InMemoryEmitter::new());
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    // Seed the trigger so Step 9 fires (3 completed tasks ≥ threshold).
-    {
-        let mut st = trigger_state.lock().unwrap();
-        st.record_task_completed();
-        st.record_task_completed();
-        st.record_task_completed();
-    }
+    // A cursor that never ran (epoch): the 24 h condition holds, so Step 9 fires.
+    let cursors = Arc::new(L6CursorStore::new());
+    cursors.reset_to_epoch("agent:r").unwrap();
     let components = Components {
         extractor: Arc::new(StubBatchExtractor::with_extraction(Default::default())),
         reconciler: Reconciler::from_concrete(
@@ -587,36 +585,21 @@ async fn l6_i_10_post_processor_step9_emit() {
         trigger: Arc::new(L6TriggerEvaluator::new()),
         lease: Arc::new(InMemoryLeaseStore::new()),
         l6_emitter: Arc::clone(&emitter) as Arc<InMemoryEmitter> as Arc<_>,
-        l6_trigger_state: Arc::clone(&trigger_state),
         // Slice D: this test exercises Step-9 emit via the InMemoryEmitter
         // l6_emitter above (Seam B test double); the WIT-handler bus (Seam A)
         // is unused here, so a NoopEventBus keeps the slice-C contract intact.
         event_bus: Arc::new(cap_memory::NoopEventBus),
-        // Slice F (m011-slice-f): in-memory SQLite-index + Embedder seam
-        // defaults — this test does not exercise the slice-F sync_* methods,
-        // so the InMemorySqliteIndex stub + StubEmbedder are passive placeholders
-        // that keep `Components`'s public-field contract intact.
         sqlite_index: Arc::new(cap_memory::InMemorySqliteIndex::default()),
         embedder: Arc::new(cap_memory::StubEmbedder),
         embedding_upkeep: Arc::default(),
         read_failures: Arc::default(),
-        // Slice G (m011-slice-g): L6 cursor store seam default — this test
-        // does not dispatch WIT rollback-memory, so this field is a passive
-        // placeholder keeping the public-field contract intact. The
-        // pre-existing runnable's own cursor_store at l6/runnable.rs:79
-        // (constructed independently via `L6Runnable::new`'s 14th arg) is
-        // what Step-5a's flush exercises.
-        cursor_store: Arc::new(cap_memory::L6CursorStore::new()),
-        // Slice satB-postproc: write-path seam fields — this test is trace-only
-        // for Steps 7/8 (no fs_root) and uses the run() agent id (no override).
+        cursor_store: Arc::clone(&cursors),
         tasks_root: None,
         workspace_root: None,
         transcript_source: None,
         write_agent_id: None,
-        // Slice satC-l6: no in-process L6 dispatch (this test asserts Step-9
-        // emit only, via the InMemoryEmitter above).
+        // No L6 run is started (this test asserts the Step 9 emit only).
         l6_handler: None,
-        // SAT-D: no Step-3 description indexer in this L6-focused test.
         description_indexer: None,
         relation_judge: None,
         epoch_generator: None,
@@ -649,13 +632,7 @@ async fn l6_i_10_post_processor_step9_emit() {
     );
 }
 
-/// T-lease-cleanup (slice m011-mem-product) — a mid-run Step-5 failure
-/// (GitCommitFailed, driven by the PUBLIC `FailingCommitter`) releases the
-/// live lease (token-checked) instead of leaving it Active until TTL. The
-/// crate-side of SYS-AC-216. `build_runnable` hardcodes `InMemoryCommitter`
-/// (always Ok), so the runnable is constructed inline with `FailingCommitter`.
-#[tokio::test]
-async fn l6_mid_run_failure_releases_lease() {
+fn seeded_store() -> Arc<MemoryStore> {
     let store = Arc::new(MemoryStore::new());
     for id in ["e1", "e2", "e3"] {
         store
@@ -665,70 +642,283 @@ async fn l6_mid_run_failure_releases_lease() {
             )
             .unwrap();
     }
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let runnable = L6Runnable::new(
+    store
+}
+
+fn runnable_with(
+    store: &Arc<MemoryStore>,
+    lease: &Arc<InMemoryLeaseStore>,
+    cursors: &Arc<L6CursorStore>,
+    batch: &str,
+    committer: Arc<dyn cap_memory::L6Committer + Send + Sync>,
+) -> L6Runnable {
+    runnable_classifying(
+        store,
+        lease,
+        cursors,
+        batch,
+        committer,
+        StubL6Classifier::new(),
+    )
+}
+
+fn runnable_classifying(
+    store: &Arc<MemoryStore>,
+    lease: &Arc<InMemoryLeaseStore>,
+    cursors: &Arc<L6CursorStore>,
+    batch: &str,
+    committer: Arc<dyn cap_memory::L6Committer + Send + Sync>,
+    classifier: StubL6Classifier,
+) -> L6Runnable {
+    L6Runnable::new(
         "memory.l6",
         Arc::new(MutableClock::new(t0())),
-        Arc::new(FixedBatchIdSource("b0c1d2e3".into())),
-        Arc::clone(&store),
-        Arc::clone(&lease) as Arc<dyn LeaseStore + Send + Sync>,
+        Arc::new(FixedBatchIdSource(batch.into())),
+        Arc::clone(store),
+        Arc::clone(lease) as Arc<dyn LeaseStore + Send + Sync>,
         Arc::new(InMemoryStalenessProbe::new()),
         Arc::new(L6ClusterBuilder::new()),
-        Arc::new(StubL6Classifier::new()),
-        Arc::new(StubSynthesisGenerator),
-        Arc::new(Mutex::new(KnowledgeMap::new())),
-        Arc::new(Mutex::new(HashMap::new())),
-        // The injected failure: commit() always returns Err → GitCommitFailed.
-        Arc::new(FailingCommitter::new()),
+        Arc::new(classifier),
+        committer,
         Arc::new(InMemoryEmitter::new()),
-        Arc::new(L6CursorStore::new()),
-    );
+        Arc::clone(cursors),
+    )
+}
 
+fn preferences(store: &MemoryStore) -> Vec<String> {
+    let mut contents: Vec<String> = store
+        .list("agent:r")
+        .into_iter()
+        .filter(|e| e.entry_type == MemoryType::UserPreference)
+        .map(|e| e.content)
+        .collect();
+    contents.sort();
+    contents
+}
+
+/// PRD §11.3.3 4b (AC-32): each consolidated preference a run is given is written, once —
+/// two that begin alike are two, one given twice is one —, and the retry of the batch, whose
+/// preferences the knowledge holds already, writes none again.
+#[tokio::test]
+async fn l6_a_each_preference_is_written_once_and_a_retry_writes_none() {
+    let store = seeded_store();
+    let lease = Arc::new(InMemoryLeaseStore::new());
+    let cursors = Arc::new(L6CursorStore::new());
+    let classifier = StubL6Classifier::new()
+        .with_consolidated_preference("Answers are short, with the figure first")
+        .with_consolidated_preference("Answers are short, with the source named")
+        .with_consolidated_preference("Answers are short, with the figure first");
+    let runnable = runnable_classifying(
+        &store,
+        &lease,
+        &cursors,
+        "b0c1d2e3",
+        Arc::new(FailingCommitter::new()),
+        classifier.clone(),
+    );
     let tok = lease_token(&lease);
-    // Pre-condition: the lease IS live at t0 (so a later None proves RELEASE,
-    // not expiry — `current_token` filters by liveness `now < deadline`).
-    assert_eq!(
-        lease.current_token("agent:r", t0()).as_deref(),
-        Some(tok.as_str()),
-        "lease must be live before the failed run"
-    );
+    runnable
+        .handle(ctx(&tok))
+        .await
+        .expect_err("the commit fails");
+    let written = vec![
+        "Answers are short, with the figure first".to_string(),
+        "Answers are short, with the source named".to_string(),
+    ];
+    assert_eq!(preferences(&store), written);
 
+    // The retry classifies again and is answered otherwise: the batch is in the knowledge
+    // already, so none of its preferences is written (PRD §11.5: the batch is skipped).
+    let lease2 = Arc::new(InMemoryLeaseStore::new());
+    let retry = runnable_classifying(
+        &store,
+        &lease2,
+        &cursors,
+        "ffffffff",
+        Arc::new(InMemoryCommitter::new()),
+        StubL6Classifier::new()
+            .with_consolidated_preference("Answers are long, with every step shown"),
+    );
+    let tok2 = lease_token(&lease2);
+    let mut c = ctx(&tok2);
+    c.cursor = cursors.read("agent:r");
+    let outcome = retry.handle(c).await.expect("the retry commits");
+    assert_eq!(
+        outcome.entries_written, 0,
+        "the batch is in the knowledge already"
+    );
+    assert_eq!(preferences(&store), written);
+
+    // A new batch writes its own.
+    let fresh = seeded_store();
+    let lease3 = Arc::new(InMemoryLeaseStore::new());
+    let run = runnable_classifying(
+        &fresh,
+        &lease3,
+        &Arc::new(L6CursorStore::new()),
+        "b0c1d2e3",
+        Arc::new(InMemoryCommitter::new()),
+        classifier,
+    );
+    let tok3 = lease_token(&lease3);
+    let outcome = run.handle(ctx(&tok3)).await.expect("the run commits");
+    assert_eq!(outcome.entries_written, 2);
+    assert_eq!(preferences(&fresh), written);
+}
+
+/// PRD §11.3.3 failure compensation (4a): a cursor that cannot be written stops the run
+/// before the knowledge changes, and the failure is noted in the cursor in memory, so the
+/// next run waits.
+#[tokio::test]
+async fn l6_a_failed_flush_is_a_failure_the_next_run_waits_after() {
+    let td = tempfile::tempdir().unwrap();
+    let cursors = Arc::new(L6CursorStore::with_root(td.path().to_path_buf()));
+    // A folder where the cursor's file goes.
+    std::fs::create_dir_all(cursors.cursor_file_path("agent:r").unwrap()).unwrap();
+    let store = seeded_store();
+    let lease = Arc::new(InMemoryLeaseStore::new());
+    let committer = Arc::new(InMemoryCommitter::new());
+    let runnable = runnable_with(
+        &store,
+        &lease,
+        &cursors,
+        "b0c1d2e3",
+        Arc::clone(&committer) as Arc<InMemoryCommitter> as Arc<_>,
+    );
+    let tok = lease_token(&lease);
+    let err = runnable
+        .handle(ctx(&tok))
+        .await
+        .expect_err("the flush fails");
+    assert!(matches!(err, L6Error::StorageError(_)), "{err:?}");
+    assert!(committer.commits().is_empty());
+    assert!(store.list("agent:r").iter().all(|e| e.cluster_id.is_none()));
+    let cursor = cursors
+        .read("agent:r")
+        .expect("the failure is noted in memory");
+    assert_eq!(cursor.consecutive_failures, 1);
+    assert_eq!(
+        cursor.next_attempt_at,
+        Some(t0() + Duration::from_secs(600))
+    );
+    assert_eq!(cursor.pending_batch_id, None);
+}
+
+/// PRD §11.3.3 failure compensation (4b): a failed commit keeps the lease (it times out 10 min
+/// after it went Active), and the cursor keeps the run's batch id pending with a wait; the
+/// retry after the wait reuses the batch id, and its success clears the failure.
+#[tokio::test]
+async fn l6_a_failed_commit_keeps_the_lease_and_the_batch() {
+    let store = seeded_store();
+    let lease = Arc::new(InMemoryLeaseStore::new());
+    let cursors = Arc::new(L6CursorStore::new());
+    let runnable = runnable_with(
+        &store,
+        &lease,
+        &cursors,
+        "b0c1d2e3",
+        Arc::new(FailingCommitter::new()),
+    );
+    let tok = lease_token(&lease);
     let err = runnable.handle(ctx(&tok)).await.expect_err("commit fails");
     assert!(
         matches!(err, L6Error::GitCommitFailed(_)),
         "mid-run commit failure surfaces as GitCommitFailed, got {err:?}"
     );
+    assert_eq!(
+        lease.current_token("agent:r", t0()).as_deref(),
+        Some(tok.as_str()),
+        "a failed commit keeps the lease"
+    );
+    assert_eq!(
+        lease.current_token("agent:r", t0() + Duration::from_secs(600)),
+        None,
+        "the kept lease times out 10 min after it went Active"
+    );
+    let cursor = cursors.read("agent:r").expect("the cursor was written");
+    assert_eq!(cursor.pending_batch_id.as_deref(), Some("b0c1d2e3"));
+    assert_eq!(cursor.consecutive_failures, 1);
+    assert_eq!(
+        cursor.next_attempt_at,
+        Some(t0() + Duration::from_secs(600)),
+        "the first retry waits 10 min"
+    );
 
-    // The live lease was RELEASED (checked at the SAME `now` it was live at —
-    // so this is release, not TTL expiry).
+    // The retry, after the lease timed out: a new run with a working committer. It reuses
+    // the pending batch id, not the one its source would give.
+    let lease2 = Arc::new(InMemoryLeaseStore::new());
+    let committer = Arc::new(InMemoryCommitter::new());
+    let retry = runnable_with(
+        &store,
+        &lease2,
+        &cursors,
+        "ffffffff",
+        Arc::clone(&committer) as Arc<InMemoryCommitter> as Arc<_>,
+    );
+    let tok2 = lease_token(&lease2);
+    let mut c = ctx(&tok2);
+    c.cursor = cursors.read("agent:r");
+    retry.handle(c).await.expect("the retry commits");
+    assert_eq!(committer.commits()[0].batch_id, "b0c1d2e3");
+    assert!(
+        store
+            .list("agent:r")
+            .iter()
+            .filter_map(|e| e.cluster_id.as_deref())
+            .all(|id| id.ends_with("-b0c1d2e3")),
+        "the retry writes under the same batch"
+    );
+    let cursor = cursors.read("agent:r").unwrap();
+    assert_eq!(cursor.pending_batch_id, None);
+    assert_eq!(cursor.consecutive_failures, 0);
+    assert_eq!(cursor.next_attempt_at, None);
+    assert_eq!(cursor.last_l6_at, t0());
+    assert_eq!(cursor.last_l6_knowledge_offset, 3);
+}
+
+/// PRD §11.3.3 failure compensation (3): a failed classification writes nothing, clears the
+/// lease and leaves the cursor waiting with no batch pending.
+#[tokio::test]
+async fn l6_a_failed_classification_clears_the_lease() {
+    use cap_memory::l6::{L6ClassificationInput, L6ClassificationOutput, L6Classifier};
+    struct Failing;
+    #[async_trait::async_trait]
+    impl L6Classifier for Failing {
+        async fn classify(
+            &self,
+            _input: &L6ClassificationInput,
+        ) -> Result<L6ClassificationOutput, L6Error> {
+            Err(L6Error::LlmFailure("injected".into()))
+        }
+    }
+    let store = seeded_store();
+    let lease = Arc::new(InMemoryLeaseStore::new());
+    let cursors = Arc::new(L6CursorStore::new());
+    let committer = Arc::new(InMemoryCommitter::new());
+    let mut runnable = runnable_with(
+        &store,
+        &lease,
+        &cursors,
+        "b0c1d2e3",
+        Arc::clone(&committer) as Arc<InMemoryCommitter> as Arc<_>,
+    );
+    runnable.classifier = Arc::new(Failing);
+    let tok = lease_token(&lease);
+    runnable
+        .handle(ctx(&tok))
+        .await
+        .expect_err("classify fails");
     assert_eq!(
         lease.current_token("agent:r", t0()),
         None,
-        "mid-run failure must release the live lease (not leave it to TTL)"
+        "the lease is cleared"
     );
-    // And the slot is genuinely free: a fresh acquire succeeds.
-    assert!(
-        matches!(
-            lease.begin_acquire("agent:r", t0(), Duration::from_secs(600)),
-            LeaseDecision::Acquired { .. }
-        ),
-        "released lease is immediately re-acquirable"
-    );
-
-    // Companion (mis-clearing defense preserved): a stale-token release on the
-    // freshly-held lease is a no-op.
-    let live = lease
-        .current_token("agent:r", t0())
-        .expect("re-acquired lease");
-    assert!(
-        !lease.release("agent:r", "stale-token"),
-        "stale release no-op"
-    );
-    assert_eq!(
-        lease.current_token("agent:r", t0()).as_deref(),
-        Some(live.as_str()),
-        "stale release must not clear the live lease"
-    );
+    assert!(committer.commits().is_empty());
+    let cursor = cursors.read("agent:r").expect("the failure is noted");
+    assert_eq!(cursor.pending_batch_id, None);
+    assert_eq!(cursor.consecutive_failures, 1);
+    assert!(store.list("agent:r").iter().all(|e| e.cluster_id.is_none()));
+    let _ = L6Cursor::initial();
 }
 
 /// Mimic `^cl-[a-z0-9][a-z0-9-]*-[0-9a-f]{1,16}$` without a regex dep.
@@ -775,7 +965,7 @@ async fn dsp_07_rooted_runnable_serializes_map_and_syntheses_to_disk() {
     // Mark e1's file-ref blob present so it is NOT stale→orphaned → the
     // synthesis 5-gate passes (mirrors l6_i_05's positive control).
     let probe = InMemoryStalenessProbe::new().with_present("agent:r", "data/e1.csv", "blob-e1");
-    let (runnable, lease, committer, _e, _km) =
+    let (runnable, lease, committer, _e) =
         build_runnable(Arc::clone(&store), StubL6Classifier::new(), probe);
     let runnable = runnable.with_fs_root(tmp.path().to_path_buf());
     let tok = lease_token(&lease);
@@ -785,6 +975,7 @@ async fn dsp_07_rooted_runnable_serializes_map_and_syntheses_to_disk() {
         "the seeded cluster must generate at least one synthesis (got {})",
         outcome.syntheses_written
     );
+    assert!(outcome.knowledge_map_updated, "a rooted run writes the map");
 
     // The runnable wrote real files under a single per-agent slug dir.
     let agent_dir = std::fs::read_dir(tmp.path())
@@ -793,10 +984,22 @@ async fn dsp_07_rooted_runnable_serializes_map_and_syntheses_to_disk() {
         .map(|e| e.path())
         .find(|p| p.is_dir())
         .expect("a per-agent slug dir must exist under fs_root");
-    assert!(
-        agent_dir.join("_knowledge_map.yaml").is_file(),
-        "_knowledge_map.yaml must be serialized to disk under the slug dir"
-    );
+    let text = std::fs::read_to_string(agent_dir.join("_knowledge_map.yaml"))
+        .expect("_knowledge_map.yaml must be serialized to disk under the slug dir");
+    // The PRD layout (§11.3.3 4b): one topic for the cluster, with its synthesis.
+    let MapRead::Map(map) = cap_memory::l6::parse_map(&text) else {
+        panic!("a map in the PRD layout: {text}")
+    };
+    assert!(map.generated_at.is_some());
+    assert_eq!(map.topics.len(), 1, "{text}");
+    let topic = &map.topics[0];
+    assert_eq!(topic.slug, "pricing");
+    assert_eq!(topic.entries, 3);
+    assert_eq!(topic.summary, "rust is memory safe and fast");
+    assert_eq!(topic.issues, None);
+    assert_eq!(topic.path.as_deref(), Some("syntheses/pricing.md"));
+    assert!(agent_dir.join("syntheses/pricing.md").is_file());
+    assert!(map.task_syntheses.is_empty());
     let md_count = std::fs::read_dir(agent_dir.join("syntheses"))
         .expect("syntheses/ dir must exist")
         .filter_map(Result::ok)

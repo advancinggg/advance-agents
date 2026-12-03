@@ -20,7 +20,7 @@ use std::time::SystemTime;
 
 use advance_runtime::host_registry::HostRegistry;
 use advance_shared_types::mailbox::{ActionResult, Message};
-use advance_shared_types::memory::{PostProcessorError, PostProcessorHook};
+use advance_shared_types::memory::{L6Cursor, PostProcessorError, PostProcessorHook};
 use advance_shared_types::token_estimate::tokens_from_bytes_u32;
 use advance_shared_types::traits::EventBusEmit;
 use advance_shared_types::turn_log::{TurnTranscriptSource, TURN_LOG_FILENAME};
@@ -43,8 +43,8 @@ use crate::extractor::{BatchExtractor, BatchExtractorError, Extraction, Extracti
 use crate::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType, SupersessionReason};
 use crate::l6::cursor::L6CursorStore;
 use crate::l6::emit::L6Emitter;
-use crate::l6::lease::{LeaseDecision, LeaseStore};
-use crate::l6::trigger::{L6TriggerEvaluator, L6TriggerState};
+use crate::l6::lease::{LeaseDecision, LeaseStore, DEFAULT_LEASE_TTL_SECS};
+use crate::l6::trigger::L6TriggerEvaluator;
 use crate::reconcile::{
     cosine, merged_entry, same_text, FactRelation, MemoryAction, Reconciler, RelationJudge,
     RelationQuestion, SimilarityIndex, FILE_DEDUPE_ROWS, FILE_DEDUPE_THRESHOLD,
@@ -86,23 +86,55 @@ pub const CANONICAL_STEPS: [&str; 9] = [
 /// defensively. Matches the cli `EXTRACTION_SCHEMA` `maxItems` (64) bound.
 pub const MAX_INDEXED_DESCRIPTIONS_PER_TURN: usize = 64;
 
-/// Slice satC-l6 (SAT-C) — in-process L6 dispatch seam. After Step-9 emits
-/// `memory.l6_consolidation_due` (lease `Acquired`), the post-processor invokes
-/// this to run the L6 consolidation runnable on the LIVE turn — a DIRECT
-/// in-process call, because the MODULE-019 EventBus exposes no public native
-/// `subscribe`/receiver API, so L6 cannot be started by subscribing to the
-/// trigger event. The concrete impl lives at the cli composition root
-/// (`L6DispatchAdapter`), which owns the `L6Runnable` + the `component.error`
-/// emit-on-failure (kept OUT of cap-memory so cap-memory keeps NO dependency on
-/// `advance-scheduler`, which owns `emit_component_error`). `Components.l6_handler
-/// == None` preserves the pre-SAT-C behaviour (Step-9 emits `consolidation_due`
-/// only, no dispatch). Returns `true` iff the consolidation completed
-/// successfully — Step-9 calls `mark_l6_ran` only on `true`, leaving a failed
-/// run to retry on the next trigger (SYS-AC-216 shape). See §3.8 note 19.
-#[async_trait]
+/// How Step 9 starts an L6 run (PRD §11.3.3 L6 stage 2: a background runnable — the
+/// turn never waits for it). The runtime's runner implements it; it lives outside
+/// cap-memory because the runner owns the tasks, the `component.*` events (from
+/// `advance-scheduler`) and the cancelling. The MODULE-019 EventBus has no `subscribe`, so
+/// the runnable is not started by the `memory.l6_consolidation_due` event: Step 9 starts it
+/// straight after the event is out. `Components.l6_handler == None` ⇒ Step 9 emits the
+/// event and starts nothing. See §3.8 note 19.
 pub trait L6Dispatch: Send + Sync {
-    async fn dispatch(&self, agent_id: &str, lease_token: &str) -> bool;
+    /// Take the slot a run of `agent_id`'s L6 needs (the runtime runs one at a time), or
+    /// `None` when it is taken: Step 9 then leaves L6 to a later turn end.
+    fn try_reserve(&self, agent_id: &str) -> Option<Box<dyn L6Start>>;
 }
+
+/// A slot [`L6Dispatch::try_reserve`] took. Dropping it unused frees the slot.
+pub trait L6Start: Send {
+    /// Start the run, which holds the lease `lease_token`, in the background.
+    fn start(self: Box<Self>, lease_token: String);
+}
+
+/// Holds an agent's L6: rollback-memory holds it while it restores the memory files, so no
+/// run writes over what it restores. The runtime's runner implements it.
+#[async_trait]
+pub trait L6RunControl: Send + Sync {
+    /// Hold `agent_id`'s L6: its run, if one is going, is cancelled and has ended when this
+    /// returns, and no run of it starts until the hold returned is dropped.
+    async fn hold(&self, agent_id: &str) -> L6Hold;
+}
+
+/// A hold on an agent's L6 ([`L6RunControl::hold`]): no run of it starts until it is
+/// dropped.
+pub struct L6Hold(#[allow(dead_code)] Box<dyn std::any::Any + Send + Sync>);
+
+impl L6Hold {
+    /// The hold `release` keeps: dropping `release` lets the agent's runs start again.
+    pub fn new(release: impl std::any::Any + Send + Sync) -> Self {
+        Self(Box::new(release))
+    }
+}
+
+impl std::fmt::Debug for L6Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("L6Hold")
+    }
+}
+
+/// The tasks an agent has completed, for L6 condition 3 (PRD §11.3.3: ≥ 3 since the last
+/// run). Nothing marks a task complete yet (PRD §15: the agent marks it; no host function
+/// does), so the count is 0 and condition 3 never fires.
+const COMPLETED_TASKS_UNCOUNTED: u64 = 0;
 
 /// One indexed file description produced by [`DescriptionIndexer`]: the
 /// NORMALIZED workspace-relative path the impl actually resolved (so the
@@ -160,7 +192,6 @@ pub struct Components {
     pub trigger: Arc<L6TriggerEvaluator>,
     pub lease: Arc<dyn LeaseStore + Send + Sync>,
     pub l6_emitter: Arc<dyn L6Emitter + Send + Sync>,
-    pub l6_trigger_state: Arc<Mutex<L6TriggerState>>,
     // ── Slice D: MODULE-019 EventBus (CONTRACT-180, consumed) for the
     // agent-memory WIT handlers' `memory.*` emission (Seam A). Spelled
     // `+ Send + Sync` to match the in-file `dyn Trait` convention. ──
@@ -237,7 +268,7 @@ impl std::fmt::Debug for Components {
         // round-16/17 defensive-Debug pattern (the `L6CompletedPayload`
         // manual Debug redaction at l6/emit.rs) — extended by slice-F
         // adversarial round 2 to cover the pre-existing struct fields
-        // (`store`, `cooldown`, `trigger`, `l6_trigger_state`) whose
+        // (`store`, `cooldown`, `trigger`) whose
         // derived/default Debug would have surfaced internal state.
         // Defense-in-depth scoping note (adversarial round 4 correction):
         // `MemoryStore`'s own manual `Debug` (store.rs:615) currently emits
@@ -255,7 +286,6 @@ impl std::fmt::Debug for Components {
             .field("trigger", &"<L6TriggerEvaluator>")
             .field("lease", &"<LeaseStore>")
             .field("l6_emitter", &"<L6Emitter>")
-            .field("l6_trigger_state", &"<L6TriggerState>")
             .field("event_bus", &"<EventBusEmit>")
             .field("sqlite_index", &"<SqliteIndex>")
             .field("embedder", &"<Embedder>")
@@ -311,14 +341,14 @@ impl Components {
 
     /// Slice C — construct a `Components` with the 4 L6 fields filled by
     /// throwaway in-memory defaults (`L6TriggerEvaluator::new()`,
-    /// `InMemoryLeaseStore`, `InMemoryEmitter`, empty `L6TriggerState`). Lets
+    /// `InMemoryLeaseStore`, `InMemoryEmitter`, an in-memory cursor store). Lets
     /// Slice B call sites (which used `Components { extractor, reconciler,
     /// store, cooldown, clock }` struct-literal init) construct without the
     /// new fields and with NO observable behavioral change for the Slice B
-    /// suite. Note: with the default `L6TriggerState` (`last_l6_at == None`)
-    /// Step 9's trigger DOES fire (the `HoursSinceLast` condition treats
-    /// "never run" as ∞ elapsed), so `begin_acquire`/`confirm_acquire`/
-    /// `emit_consolidation_due` execute — but the three default sinks are
+    /// suite. Note: the cursor store starts empty, so an agent's first Step 9
+    /// starts its cursor and does not fire; once a cursor is due (a test seeds
+    /// one with `cursor_store.flush` / `reset_to_epoch`), `begin_acquire` /
+    /// `emit_consolidation_due` / `confirm_acquire` execute — but the three default sinks are
     /// (1) `lease = `[`InMemoryLeaseStore`] (an in-process lease state
     /// machine — `confirm_acquire` succeeds against the just-`begin_acquire`-d
     /// token, no real persistence); (2) `l6_emitter = `[`InMemoryEmitter`]
@@ -390,7 +420,6 @@ impl Components {
             trigger: Arc::new(L6TriggerEvaluator::new()),
             lease: Arc::new(crate::l6::lease::InMemoryLeaseStore::new()),
             l6_emitter: Arc::new(crate::l6::emit::InMemoryEmitter::new()),
-            l6_trigger_state: Arc::new(Mutex::new(L6TriggerState::default())),
             // Slice D: no-op default keeps Slice B/C pipeline contracts
             // intact (those tests assert nothing on handler emits, and L6
             // capture goes through the `InMemoryEmitter` above, NOT this bus).
@@ -494,7 +523,6 @@ impl Components {
             l6_emitter: Arc::new(crate::l6::emit::EventBusL6Emitter::new(Arc::clone(
                 &event_bus,
             ))),
-            l6_trigger_state: Arc::new(Mutex::new(L6TriggerState::default())),
             event_bus,
             // Slice F: SQLite-index + Embedder seam defaults (in-memory).
             // Signature UNCHANGED — body-only default-injection preserves
@@ -1447,22 +1475,35 @@ impl Components {
     /// [`Self::sync_memory_index`], writing the row of an entry new to the index with the
     /// vector Step 4 asked for while the entry still holds the text it was asked for
     /// (`fresh`: the entry's id → that text, the vector, its model).
+    ///
+    /// After rollback-memory ([`crate::store::MemoryStore::take_memory_rows_reset`]) every row is written
+    /// again from the entries the store holds, its access counts zeroed (PRD §11.6 step 4),
+    /// keeping the vector of a text that did not change; the mark goes once every row is
+    /// written so ([`crate::store::MemoryStore::memory_rows_written`]), and is put back when
+    /// one could not be cleared first, for the next sync.
     fn sync_memory_index_with(&self, agent_id: &str, fresh: &FreshVectors) {
+        let rebuild = self.store.take_memory_rows_reset(agent_id);
         let Ok(listed) = self.sqlite_index.try_list_memory_rows(agent_id) else {
+            if rebuild {
+                self.store.reset_memory_rows(agent_id);
+            }
             return;
         };
         let mut rows: HashMap<String, MemoryIndexRow> = listed
             .into_iter()
             .map(|row| (row.memory_id.clone(), row))
             .collect();
+        let mut rebuilt = true;
         for entry in self.store.list(agent_id) {
             let status = entry.status.as_str();
             let prev = rows.remove(&entry.id);
-            let unchanged = prev.as_ref().is_some_and(|row| {
-                row.epistemic_status == status
-                    && row.content == entry.content
-                    && row.created_at == entry.created_at
-            });
+            let listed_row = prev.is_some();
+            let unchanged = !rebuild
+                && prev.as_ref().is_some_and(|row| {
+                    row.epistemic_status == status
+                        && row.content == entry.content
+                        && row.created_at == entry.created_at
+                });
             let (embedding, embedding_model, access_count, last_accessed) = match prev {
                 Some(row) if row.content == entry.content => (
                     row.embedding,
@@ -1491,6 +1532,21 @@ impl Components {
             if unchanged {
                 continue;
             }
+            let (access_count, last_accessed) = if rebuild {
+                // A write keeps the larger access count: the row goes first. One that does
+                // not go keeps its count, and the rows are written again at the next sync.
+                if listed_row
+                    && self
+                        .sqlite_index
+                        .delete_memory(agent_id, &entry.id)
+                        .is_err()
+                {
+                    rebuilt = false;
+                }
+                (0, None)
+            } else {
+                (access_count, last_accessed)
+            };
             self.sqlite_index.upsert_memory(MemoryIndexRow {
                 agent_id: agent_id.to_owned(),
                 memory_id: entry.id,
@@ -1507,6 +1563,13 @@ impl Components {
         for gone in rows.into_keys() {
             // Best effort, as every write of this sync: a row left behind goes at the next.
             let _ = self.sqlite_index.delete_memory(agent_id, &gone);
+        }
+        if rebuild {
+            if rebuilt {
+                self.store.memory_rows_written(agent_id);
+            } else {
+                self.store.reset_memory_rows(agent_id);
+            }
         }
     }
 
@@ -2733,18 +2796,7 @@ impl PostProcessor {
         };
         let (actions, fresh) = components.reconcile_candidates(write_id, items).await;
         for action in actions {
-            let counts_new = matches!(
-                action,
-                MemoryAction::Insert(_) | MemoryAction::Supersede { .. }
-            );
             components.store.apply_action(write_id, action)?;
-            if counts_new {
-                components
-                    .l6_trigger_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_new_entry();
-            }
         }
         Ok(fresh)
     }
@@ -3207,53 +3259,62 @@ impl PostProcessor {
         Ok(())
     }
 
-    /// Step 9 — L6 hot-path evaluation (AC-12). Pushes the canonical label
-    /// BEFORE any early-return (Slice B 9-step contract). Trigger-fires →
-    /// observable two-phase `begin_acquire` then `confirm_acquire` → emit
-    /// `memory.l6_consolidation_due`. `AlreadyHeld` (another L6 in flight) →
-    /// skip silently.
-    async fn step_9_evaluate_l6(&self, agent_id: &str) -> Result<(), PostProcessorError> {
+    /// Step 9 — L6 hot-path evaluation (AC-12; PRD §11.3.3 L6 stage 1). Reads the agent's
+    /// cursor; when L6 is due, takes the runtime's L6 slot, sets the lease `Pending`, emits
+    /// `memory.l6_consolidation_due`, makes the lease `Active` and starts the run in the
+    /// background. Nothing here waits: a run, or a slot or lease another run holds, never
+    /// holds the turn. An emit that fails clears the `Pending` lease (the next turn end
+    /// tries again). An agent with no cursor (L6 never ran for it) gets one that starts now,
+    /// so its first run comes after 24 h or 20 new rows. Pushes the canonical label BEFORE
+    /// any early return.
+    fn step_9_evaluate_l6(&self, agent_id: &str) {
         self.push(STEP_9);
         let Some(c) = &self.components else {
-            return Ok(());
+            return;
         };
         let now = c.clock.now();
-        let input = c
-            .l6_trigger_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .to_input(now);
-        if !c.trigger.should_trigger(&input).fired {
-            return Ok(());
-        }
-        let ttl = Duration::from_secs(600);
-        if let LeaseDecision::Acquired { token } = c.lease.begin_acquire(agent_id, now, ttl) {
-            c.lease.confirm_acquire(agent_id, &token);
-            // Slice D: pass the live lease token as PRD §15.4 `lease_id`.
-            // The lease two-phase ORDERING (begin→confirm→emit) is
-            // pre-existing slice-C / AC-13-`passed` behaviour and is
-            // intentionally NOT changed here (MODULE-011 §3.8 note 8).
-            c.l6_emitter.emit_consolidation_due(agent_id, &token);
-            // SAT-C: dispatch into the L6 consolidation runnable on the LIVE
-            // turn — a DIRECT in-process call (the EventBus exposes no native
-            // subscribe). On success, mark the trigger as run so the next turn
-            // does NOT re-consolidate (the default `last_l6_at==None`
-            // HoursSinceLast leg would otherwise fire every turn); the lease is
-            // held to its TTL (the Ok path does not release it), giving
-            // single-flight (215 shape). On failure the adapter has already
-            // emitted `component.error` and the runnable's Err-arm released the
-            // lease, so `mark_l6_ran` is SKIPPED and the next trigger retries
-            // (216 shape). See §3.8 note 19.
-            if let Some(handler) = &c.l6_handler {
-                if handler.dispatch(agent_id, &token).await {
-                    c.l6_trigger_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .mark_l6_ran(now);
-                }
+        let Some(cursor) = c.cursor_store.read(agent_id) else {
+            let start = L6Cursor {
+                last_l6_at: now,
+                last_l6_knowledge_offset: c.store.row_count(agent_id) as u64,
+                ..L6Cursor::initial()
+            };
+            if let Err(e) = c.cursor_store.start(agent_id, start) {
+                eprintln!("cap-memory: the L6 cursor of {agent_id} was not written: {e}");
             }
+            return;
+        };
+        let due = c
+            .trigger
+            .evaluate(now, &cursor, COMPLETED_TASKS_UNCOUNTED, || {
+                c.store.rows_created_after(agent_id, cursor.last_l6_at)
+            });
+        if !due.fired {
+            return;
         }
-        Ok(())
+        let slot = match &c.l6_handler {
+            Some(dispatch) => match dispatch.try_reserve(agent_id) {
+                Some(slot) => Some(slot),
+                // Another run holds the slot: a later turn end tries again.
+                None => return,
+            },
+            None => None,
+        };
+        let ttl = Duration::from_secs(DEFAULT_LEASE_TTL_SECS);
+        let LeaseDecision::Acquired { token } = c.lease.begin_acquire(agent_id, now, ttl) else {
+            return;
+        };
+        if let Err(e) = c.l6_emitter.emit_consolidation_due(agent_id, &token) {
+            c.lease.release(agent_id, &token);
+            eprintln!("cap-memory: L6 of {agent_id} not started: {e}");
+            return;
+        }
+        if !c.lease.confirm_acquire(agent_id, &token, now) {
+            return;
+        }
+        if let Some(slot) = slot {
+            slot.start(token);
+        }
     }
 
     fn reset_observers(&self) {
@@ -3391,7 +3452,7 @@ impl PostProcessorHook for PostProcessor {
         // runnable's lease-loss gate (which sees `write_id`) stays consistent.
         // (When `write_agent_id` is unset, `write_id == agent_id`, so the
         // pre-SAT-C single-id behaviour + every existing test is preserved.)
-        self.step_9_evaluate_l6(write_id).await?;
+        self.step_9_evaluate_l6(write_id);
         index_synced
     }
 

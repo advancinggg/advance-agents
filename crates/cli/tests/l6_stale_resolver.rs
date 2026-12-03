@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use advance_cli::l6_wiring::{
-    attach_l6_with_stale_resolver, build_l6_stale_resolver, GitBlobFileResolver,
+    attach_l6_with_stale_resolver, build_l6_stale_resolver, GitBlobFileResolver, L6Runs,
 };
 use advance_git::{blob_oid_of_file, bootstrap_repo_at, DefaultGitCommitQueue, GitCommitQueue};
 use advance_shared_types::agent_tree::{
@@ -280,11 +280,12 @@ async fn e1_status_after_l6(with_real_resolver: bool) -> MemoryStatus {
         LeaseDecision::Acquired { token } => token,
         other => panic!("expected Acquired, got {other:?}"),
     };
-    assert!(components.lease.confirm_acquire("agent:r", &tok));
+    assert!(components.lease.confirm_acquire("agent:r", &tok, t0()));
 
     let git_queue: Arc<dyn GitCommitQueue> =
         Arc::new(DefaultGitCommitQueue::spawn(workdir.clone()).unwrap());
     let mem_root = workdir.join(".agent").join("memory");
+    let runs = L6Runs::new();
 
     let stale_resolver: Option<Arc<dyn FileBlobResolver>> = if with_real_resolver {
         let tree = Arc::new(TestTree::new("agent:r", workdir.clone()));
@@ -304,14 +305,19 @@ async fn e1_status_after_l6(with_real_resolver: bool) -> MemoryStatus {
         workdir.clone(),
         mem_root,
         stale_resolver,
+        Arc::clone(&runs),
     );
 
-    // Drive the in-process L6 dispatch (the production Step-9 path).
+    // Start the run as Step 9 does (in a task of its own) and wait until it ended.
     let handler = components
         .l6_handler
         .as_ref()
         .expect("attach set l6_handler");
-    let _ran = handler.dispatch("agent:r", &tok).await;
+    handler
+        .try_reserve("agent:r")
+        .expect("the home's slot is free")
+        .start(tok.clone());
+    runs.wait("agent:r").await;
 
     store.get("agent:r", "e1").expect("e1 still present").status
 }

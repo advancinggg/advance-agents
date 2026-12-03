@@ -1,31 +1,30 @@
-//! MODULE-011 slice satC-l6 (SAT-C) — in-process L6 dispatch + Step-5
-//! `record_new_entry` integration tests. Drives `PostProcessor::run` through
-//! Step-9 with a recording `L6Dispatch` double (modeled on
-//! `integration_l6.rs::l6_i_10_post_processor_step9_emit`). Deterministic stubs,
-//! in-memory backing. These gate via `cargo test` (the satellite flips no AC).
+//! Post-processor Step 9 (PRD §11.3.3 L6 stage 1) through `PostProcessor::run` with a
+//! recording `L6Dispatch` double: the trigger reads the agent's cursor, a due run takes the
+//! runtime's slot, sets the lease, emits `memory.l6_consolidation_due` and is started —
+//! never awaited. Deterministic stubs, in-memory backing.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use advance_shared_types::mailbox::{ActionResult, Message, MessageKind};
-use advance_shared_types::memory::PostProcessorHook;
-use async_trait::async_trait;
+use advance_shared_types::memory::{L6Cursor, PostProcessorHook};
 
 use cap_memory::clock::MutableClock;
 use cap_memory::knowledge::{MemoryEntry, MemoryStatus, MemoryType};
 use cap_memory::l6::{
-    InMemoryEmitter, InMemoryLeaseStore, L6Emitter, L6TriggerEvaluator, L6TriggerState,
-    LeaseDecision, LeaseStore,
+    InMemoryEmitter, InMemoryLeaseStore, L6Emitter, L6TriggerEvaluator, LeaseDecision, LeaseState,
+    LeaseStore,
 };
 use cap_memory::store::MemoryStore;
 use cap_memory::{
     Components, Extraction, FailureCooldown, InMemorySimilarityIndex, InMemorySqliteIndex,
-    L6CursorStore, L6Dispatch, NoopEventBus, PostProcessor, Reconciler, StubBatchExtractor,
-    StubEmbedder, DEFAULT_THRESHOLD,
+    L6CursorStore, L6Dispatch, L6Start, NoopEventBus, PostProcessor, Reconciler,
+    StubBatchExtractor, StubEmbedder, DEFAULT_THRESHOLD,
 };
 
+/// 2026-11-14T22:13:20Z.
 fn t0() -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_694_400)
 }
 
 fn fixture_msg() -> Message {
@@ -48,14 +47,14 @@ fn fixture_result() -> ActionResult {
     }
 }
 
-fn kentry(id: &str, content: &str) -> MemoryEntry {
+fn row(agent: &str, id: &str, created_at: &str, tags: &[&str]) -> MemoryEntry {
     MemoryEntry {
         id: id.into(),
-        agent_id: "agent:r".into(),
+        agent_id: agent.into(),
         entry_type: MemoryType::Fact,
-        content: content.into(),
-        tags: vec![],
-        created_at: "2026-01-01T00:00:00Z".into(),
+        content: format!("fact {id}"),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        created_at: created_at.into(),
         task_origin: None,
         is_active: true,
         superseded_by: None,
@@ -66,288 +65,268 @@ fn kentry(id: &str, content: &str) -> MemoryEntry {
     }
 }
 
-/// A recording `L6Dispatch` double: logs each `(agent_id, lease_token)` and
-/// returns a configurable success bool (drives the mark_l6_ran / retry paths).
-/// On failure it mirrors the REAL runnable's Err-arm by releasing the lease
-/// (token-checked) — so the next trigger's `begin_acquire` succeeds and retries.
+/// A recording `L6Dispatch` double: the slot is free unless `busy`; a started run records
+/// `(agent_id, lease_token)` and runs nothing.
+#[derive(Default)]
 struct RecordingDispatch {
-    calls: Arc<Mutex<Vec<(String, String)>>>,
-    return_ok: bool,
-    lease: Option<Arc<InMemoryLeaseStore>>,
+    busy: Mutex<bool>,
+    started: Arc<Mutex<Vec<(String, String)>>>,
 }
 
-#[async_trait]
+struct RecordingStart {
+    agent_id: String,
+    started: Arc<Mutex<Vec<(String, String)>>>,
+}
+
 impl L6Dispatch for RecordingDispatch {
-    async fn dispatch(&self, agent_id: &str, lease_token: &str) -> bool {
-        self.calls
+    fn try_reserve(&self, agent_id: &str) -> Option<Box<dyn L6Start>> {
+        if *self.busy.lock().unwrap() {
+            return None;
+        }
+        Some(Box::new(RecordingStart {
+            agent_id: agent_id.to_string(),
+            started: Arc::clone(&self.started),
+        }))
+    }
+}
+
+impl L6Start for RecordingStart {
+    fn start(self: Box<Self>, lease_token: String) {
+        self.started
             .lock()
             .unwrap()
-            .push((agent_id.to_string(), lease_token.to_string()));
-        if !self.return_ok {
-            if let Some(l) = &self.lease {
-                l.release(agent_id, lease_token);
-            }
-        }
-        self.return_ok
+            .push((self.agent_id, lease_token));
     }
 }
 
-/// Build a `Components` with the given shared L6 handles + extraction; no L6
-/// handler attached (each test attaches one via `with_l6_handler` if needed).
-fn make_components(
+struct Fixture {
     store: Arc<MemoryStore>,
-    trigger_state: Arc<Mutex<L6TriggerState>>,
     lease: Arc<InMemoryLeaseStore>,
     emitter: Arc<InMemoryEmitter>,
-    extraction: Extraction,
-) -> Components {
-    let lease_dyn: Arc<dyn LeaseStore + Send + Sync> = lease;
-    let emitter_dyn: Arc<dyn L6Emitter + Send + Sync> = emitter;
-    Components {
-        extractor: Arc::new(StubBatchExtractor::with_extraction(extraction)),
-        reconciler: Reconciler::from_concrete(
-            Arc::new(InMemorySimilarityIndex::new()),
-            DEFAULT_THRESHOLD,
-        ),
-        store,
-        cooldown: Arc::new(FailureCooldown::new(600)),
-        clock: Arc::new(MutableClock::new(t0())),
-        trigger: Arc::new(L6TriggerEvaluator::new()),
-        lease: lease_dyn,
-        l6_emitter: emitter_dyn,
-        l6_trigger_state: trigger_state,
-        event_bus: Arc::new(NoopEventBus),
-        sqlite_index: Arc::new(InMemorySqliteIndex::default()),
-        embedder: Arc::new(StubEmbedder),
-        embedding_upkeep: Arc::default(),
-        read_failures: Arc::default(),
-        cursor_store: Arc::new(L6CursorStore::new()),
-        tasks_root: None,
-        workspace_root: None,
-        transcript_source: None,
-        write_agent_id: None,
-        l6_handler: None,
-        description_indexer: None,
-        relation_judge: None,
-        epoch_generator: None,
+    cursors: Arc<L6CursorStore>,
+    clock: Arc<MutableClock>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            store: Arc::new(MemoryStore::new()),
+            lease: Arc::new(InMemoryLeaseStore::new()),
+            emitter: Arc::new(InMemoryEmitter::new()),
+            cursors: Arc::new(L6CursorStore::new()),
+            clock: Arc::new(MutableClock::new(t0())),
+        }
+    }
+
+    fn components(&self, extraction: Extraction) -> Components {
+        let lease_dyn: Arc<dyn LeaseStore + Send + Sync> = self.lease.clone();
+        let emitter_dyn: Arc<dyn L6Emitter + Send + Sync> = self.emitter.clone();
+        Components {
+            extractor: Arc::new(StubBatchExtractor::with_extraction(extraction)),
+            reconciler: Reconciler::from_concrete(
+                Arc::new(InMemorySimilarityIndex::new()),
+                DEFAULT_THRESHOLD,
+            ),
+            store: Arc::clone(&self.store),
+            cooldown: Arc::new(FailureCooldown::new(600)),
+            clock: self.clock.clone(),
+            trigger: Arc::new(L6TriggerEvaluator::new()),
+            lease: lease_dyn,
+            l6_emitter: emitter_dyn,
+            event_bus: Arc::new(NoopEventBus),
+            sqlite_index: Arc::new(InMemorySqliteIndex::default()),
+            embedder: Arc::new(StubEmbedder),
+            embedding_upkeep: Arc::default(),
+            read_failures: Arc::default(),
+            cursor_store: Arc::clone(&self.cursors),
+            tasks_root: None,
+            workspace_root: None,
+            transcript_source: None,
+            write_agent_id: None,
+            l6_handler: None,
+            description_indexer: None,
+            relation_judge: None,
+            epoch_generator: None,
+        }
+    }
+
+    /// A cursor whose last run was `ago` before t0.
+    fn ran(&self, agent: &str, ago: Duration) {
+        self.cursors
+            .flush(
+                agent,
+                L6Cursor {
+                    last_l6_at: t0() - ago,
+                    ..L6Cursor::initial()
+                },
+            )
+            .unwrap();
     }
 }
 
-/// DSP-01 — a firing trigger dispatches once into the attached handler with the
-/// agent id + a non-empty live lease token.
-#[tokio::test]
-async fn dsp_01_step9_dispatches_into_handler_on_trigger() {
-    let store = Arc::new(MemoryStore::new());
-    // Default trigger state (last_l6_at == None) → HoursSinceLast fires.
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let emitter = Arc::new(InMemoryEmitter::new());
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let components = make_components(
-        Arc::clone(&store),
-        Arc::clone(&trigger_state),
-        Arc::clone(&lease),
-        Arc::clone(&emitter),
-        Extraction::default(),
-    )
-    .with_l6_handler(Arc::new(RecordingDispatch {
-        calls: Arc::clone(&calls),
-        return_ok: true,
-        lease: None,
-    }));
-    let pp = PostProcessor::with_components(components);
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
+async fn turn(pp: &PostProcessor, agent: &str) {
+    pp.run(agent, &fixture_msg(), &fixture_result())
         .await
         .expect("run ok");
-    let c = calls.lock().unwrap();
-    assert_eq!(
-        c.len(),
-        1,
-        "Step-9 dispatches exactly once on a firing trigger"
-    );
-    assert_eq!(c[0].0, "agent:r");
-    assert!(!c[0].1.is_empty(), "dispatch receives the live lease token");
 }
 
-/// DSP-02 — a second trigger while a lease is already held does NOT start a
-/// second consolidation nor re-emit consolidation_due (single-flight; 215 shape).
+/// DSP-01 — a due cursor: Step 9 takes the slot, emits `consolidation_due`, makes the lease
+/// Active and starts the run with the live lease token.
 #[tokio::test]
-async fn dsp_02_already_held_lease_skips_dispatch_and_emit() {
-    let store = Arc::new(MemoryStore::new());
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    // Pre-acquire + confirm a live lease so Step-9 begin_acquire → AlreadyHeld.
-    let pre = match lease.begin_acquire("agent:r", t0(), Duration::from_secs(600)) {
-        LeaseDecision::Acquired { token } => token,
-        other => panic!("expected Acquired, got {other:?}"),
+async fn dsp_01_a_due_cursor_starts_a_run() {
+    let f = Fixture::new();
+    f.cursors.reset_to_epoch("agent:r").unwrap();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_l6_handler(dispatch.clone()),
+    );
+    turn(&pp, "agent:r").await;
+    let started = dispatch.started.lock().unwrap().clone();
+    assert_eq!(started.len(), 1, "one run started");
+    assert_eq!(started[0].0, "agent:r");
+    assert_eq!(
+        f.lease.current_token("agent:r", t0()).as_deref(),
+        Some(started[0].1.as_str()),
+        "the run holds the live lease"
+    );
+    assert_eq!(f.lease.state("agent:r", t0()), Some(LeaseState::Active));
+    assert_eq!(f.emitter.consolidation_due(), vec!["agent:r".to_string()]);
+}
+
+/// DSP-02 — a lease already held: no second run, no second `consolidation_due`.
+#[tokio::test]
+async fn dsp_02_a_held_lease_starts_nothing() {
+    let f = Fixture::new();
+    f.cursors.reset_to_epoch("agent:r").unwrap();
+    let LeaseDecision::Acquired { token } =
+        f.lease
+            .begin_acquire("agent:r", t0(), Duration::from_secs(600))
+    else {
+        panic!("expected Acquired")
     };
-    assert!(lease.confirm_acquire("agent:r", &pre));
-    let emitter = Arc::new(InMemoryEmitter::new());
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let components = make_components(
-        Arc::clone(&store),
-        Arc::clone(&trigger_state),
-        Arc::clone(&lease),
-        Arc::clone(&emitter),
-        Extraction::default(),
-    )
-    .with_l6_handler(Arc::new(RecordingDispatch {
-        calls: Arc::clone(&calls),
-        return_ok: true,
-        lease: None,
-    }));
-    let pp = PostProcessor::with_components(components);
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run ok");
-    assert!(
-        calls.lock().unwrap().is_empty(),
-        "AlreadyHeld lease → no dispatch (single-flight)"
+    assert!(f.lease.confirm_acquire("agent:r", &token, t0()));
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_l6_handler(dispatch.clone()),
     );
-    assert!(
-        emitter.consolidation_due().is_empty(),
-        "AlreadyHeld → no re-emit of memory.l6_consolidation_due"
-    );
+    turn(&pp, "agent:r").await;
+    assert!(dispatch.started.lock().unwrap().is_empty());
+    assert!(f.emitter.consolidation_due().is_empty());
 }
 
-/// DSP-03 — a SUCCESSFUL dispatch marks the trigger as run (last_l6_at set), so
-/// the next turn does NOT re-consolidate (no run-every-turn regression).
+/// DSP-03 — an agent with no cursor gets one that starts now: no run at its first turn end,
+/// nor at the next one (neither 24 h nor 20 rows have passed).
 #[tokio::test]
-async fn dsp_03_success_marks_l6_ran_no_reconsolidate_next_turn() {
-    let store = Arc::new(MemoryStore::new());
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let emitter = Arc::new(InMemoryEmitter::new());
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let components = make_components(
-        Arc::clone(&store),
-        Arc::clone(&trigger_state),
-        Arc::clone(&lease),
-        Arc::clone(&emitter),
-        Extraction::default(),
-    )
-    .with_l6_handler(Arc::new(RecordingDispatch {
-        calls: Arc::clone(&calls),
-        return_ok: true,
-        lease: None,
-    }));
-    let pp = PostProcessor::with_components(components);
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run 1");
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run 2");
-    assert_eq!(
-        calls.lock().unwrap().len(),
-        1,
-        "success → mark_l6_ran → the 2nd turn does NOT re-consolidate"
+async fn dsp_03_no_cursor_starts_the_clock_without_a_run() {
+    let f = Fixture::new();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_l6_handler(dispatch.clone()),
     );
+    turn(&pp, "agent:r").await;
+    let cursor = f.cursors.read("agent:r").expect("a cursor was started");
+    assert_eq!(cursor.last_l6_at, t0());
+    assert_eq!(cursor.pending_batch_id, None);
+    turn(&pp, "agent:r").await;
+    assert!(dispatch.started.lock().unwrap().is_empty());
+    assert!(f.emitter.consolidation_due().is_empty());
+    // 24 h later the time condition holds.
+    f.clock.advance(Duration::from_secs(24 * 3600));
+    turn(&pp, "agent:r").await;
+    assert_eq!(dispatch.started.lock().unwrap().len(), 1);
+}
+
+/// DSP-04 — the slot is taken (another agent's run): no lease, no event, no run; a later
+/// turn end, with the slot free, starts it.
+#[tokio::test]
+async fn dsp_04_a_taken_slot_leaves_l6_to_a_later_turn_end() {
+    let f = Fixture::new();
+    f.cursors.reset_to_epoch("agent:r").unwrap();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    *dispatch.busy.lock().unwrap() = true;
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_l6_handler(dispatch.clone()),
+    );
+    turn(&pp, "agent:r").await;
+    assert!(dispatch.started.lock().unwrap().is_empty());
+    assert!(f.emitter.consolidation_due().is_empty());
+    assert_eq!(f.lease.state("agent:r", t0()), None, "no lease left behind");
+    *dispatch.busy.lock().unwrap() = false;
+    turn(&pp, "agent:r").await;
+    assert_eq!(dispatch.started.lock().unwrap().len(), 1);
+}
+
+/// DSP-05 — condition 2: 20 knowledge rows created since the last run make L6 due; rows
+/// handed over, file descriptions and the rows of the run itself do not count.
+#[tokio::test]
+async fn dsp_05_twenty_new_rows_make_l6_due() {
+    let f = Fixture::new();
+    f.ran("agent:r", Duration::from_secs(3600));
+    // Before the last run: never counted.
+    f.store
+        .insert(
+            "agent:r",
+            row("agent:r", "old", "2025-01-01T00:00:00Z", &[]),
+        )
+        .unwrap();
+    for i in 0..19 {
+        f.store
+            .insert(
+                "agent:r",
+                row("agent:r", &format!("n{i}"), "2026-11-14T22:30:00Z", &[]),
+            )
+            .unwrap();
+    }
+    f.store
+        .insert(
+            "agent:r",
+            row(
+                "agent:r",
+                "fd",
+                "2026-11-14T22:31:00Z",
+                &["file-description"],
+            ),
+        )
+        .unwrap();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_l6_handler(dispatch.clone()),
+    );
+    turn(&pp, "agent:r").await;
     assert!(
-        trigger_state.lock().unwrap().last_l6_at.is_some(),
-        "a successful dispatch sets last_l6_at"
+        dispatch.started.lock().unwrap().is_empty(),
+        "19 rows and a file description: not due"
     );
+    assert_eq!(
+        f.store
+            .rows_created_after("agent:r", t0() - Duration::from_secs(3600)),
+        19
+    );
+    f.store
+        .insert(
+            "agent:r",
+            row("agent:r", "n19", "2026-11-14T22:32:00Z", &[]),
+        )
+        .unwrap();
+    turn(&pp, "agent:r").await;
+    assert_eq!(dispatch.started.lock().unwrap().len(), 1, "20 rows: due");
 }
 
-/// DSP-04 — a FAILED dispatch does NOT mark the trigger as run, so the next
-/// trigger retries (216 shape: the next trigger re-attempts).
+/// DSP-06 — with no L6 handler, Step 9 still emits `consolidation_due` for a due cursor and
+/// holds the lease (no panic, the 9-step trace preserved).
 #[tokio::test]
-async fn dsp_04_failure_leaves_trigger_unmarked_next_turn_retries() {
-    let store = Arc::new(MemoryStore::new());
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let emitter = Arc::new(InMemoryEmitter::new());
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let components = make_components(
-        Arc::clone(&store),
-        Arc::clone(&trigger_state),
-        Arc::clone(&lease),
-        Arc::clone(&emitter),
-        Extraction::default(),
-    )
-    .with_l6_handler(Arc::new(RecordingDispatch {
-        calls: Arc::clone(&calls),
-        return_ok: false,
-        lease: Some(Arc::clone(&lease)),
-    }));
-    let pp = PostProcessor::with_components(components);
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run 1");
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run 2");
-    assert_eq!(
-        calls.lock().unwrap().len(),
-        2,
-        "a failed dispatch leaves the trigger unmarked → the next turn retries"
-    );
-    assert!(
-        trigger_state.lock().unwrap().last_l6_at.is_none(),
-        "a failed dispatch must NOT mark_l6_ran"
-    );
-}
-
-/// DSP-05 — Step-5 `record_new_entry` increments the L6 ">=20 new entries"
-/// watermark once per inserted knowledge entry (068). No L6 handler → no
-/// mark_l6_ran reset, so the counter survives the run.
-#[tokio::test]
-async fn dsp_05_step5_record_new_entry_increments_per_insert() {
-    let store = Arc::new(MemoryStore::new());
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let emitter = Arc::new(InMemoryEmitter::new());
-    let extraction = Extraction {
-        knowledge: vec![
-            kentry("k1", "alpha fact one"),
-            kentry("k2", "beta fact two"),
-        ],
-        ..Default::default()
-    };
-    // No handler → Step-9 never dispatches/marks, so the counter is not reset.
-    let components = make_components(
-        Arc::clone(&store),
-        Arc::clone(&trigger_state),
-        Arc::clone(&lease),
-        Arc::clone(&emitter),
-        extraction,
-    );
-    let pp = PostProcessor::with_components(components);
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run ok");
-    assert_eq!(
-        trigger_state.lock().unwrap().new_entries_since_last,
-        2,
-        "record_new_entry increments once per inserted knowledge entry"
-    );
-}
-
-/// DSP-06 — with NO L6 handler, Step-9 still emits memory.l6_consolidation_due
-/// (no panic, 9-step trace preserved) — the pre-SAT-C / degraded-path
-/// non-regression.
-#[tokio::test]
-async fn dsp_06_no_handler_emits_consolidation_due_no_panic() {
-    let store = Arc::new(MemoryStore::new());
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let emitter = Arc::new(InMemoryEmitter::new());
-    let components = make_components(
-        Arc::clone(&store),
-        Arc::clone(&trigger_state),
-        Arc::clone(&lease),
-        Arc::clone(&emitter),
-        Extraction::default(),
-    );
-    let pp = PostProcessor::with_components(components);
-    pp.run("agent:r", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run ok (no panic with no L6 handler)");
-    assert_eq!(
-        emitter.consolidation_due(),
-        vec!["agent:r".to_string()],
-        "Step-9 still emits consolidation_due when no L6 handler is attached"
-    );
+async fn dsp_06_no_handler_emits_consolidation_due() {
+    let f = Fixture::new();
+    f.cursors.reset_to_epoch("agent:r").unwrap();
+    let pp = PostProcessor::with_components(f.components(Extraction::default()));
+    turn(&pp, "agent:r").await;
+    assert_eq!(f.emitter.consolidation_due(), vec!["agent:r".to_string()]);
+    assert_eq!(f.lease.state("agent:r", t0()), Some(LeaseState::Active));
     assert_eq!(
         pp.trace_snapshot().len(),
         9,
@@ -355,46 +334,81 @@ async fn dsp_06_no_handler_emits_consolidation_due_no_panic() {
     );
 }
 
-/// DSP-08 (audit r1 C1 regression) — Step-9 dispatches under the BARE write id
-/// (set via `with_write_agent_id`), NOT the run() messaging id. Without this,
-/// the live L6 runnable would consolidate the colon-id bucket while Steps 5/7/8
-/// wrote the memory under the bare cap id — emitting l6_completed while
-/// consolidating the wrong/empty bucket.
+/// DSP-07 — the event does not go out: the Pending lease is cleared and nothing starts; the
+/// next turn end tries again.
 #[tokio::test]
-async fn dsp_08_dispatch_uses_bare_write_id_not_messaging_id() {
-    let store = Arc::new(MemoryStore::new());
-    let trigger_state = Arc::new(Mutex::new(L6TriggerState::default()));
-    let lease = Arc::new(InMemoryLeaseStore::new());
-    let emitter = Arc::new(InMemoryEmitter::new());
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let components = make_components(
-        Arc::clone(&store),
-        Arc::clone(&trigger_state),
-        Arc::clone(&lease),
-        Arc::clone(&emitter),
-        Extraction::default(),
-    )
-    .with_write_agent_id("root")
-    .with_l6_handler(Arc::new(RecordingDispatch {
-        calls: Arc::clone(&calls),
-        return_ok: true,
-        lease: None,
-    }));
-    let pp = PostProcessor::with_components(components);
-    // run() receives the COLON messaging id; the dispatch must use the bare id.
-    pp.run("agent:root", &fixture_msg(), &fixture_result())
-        .await
-        .expect("run ok");
-    let c = calls.lock().unwrap();
-    assert_eq!(c.len(), 1, "Step-9 dispatches once");
-    assert_eq!(
-        c[0].0, "root",
-        "dispatch must use the BARE write id (the memory bucket), not the run() messaging id"
+async fn dsp_07_a_failed_emit_clears_the_pending_lease() {
+    let f = Fixture::new();
+    f.cursors.reset_to_epoch("agent:r").unwrap();
+    f.emitter.set_fail_consolidation_due(true);
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_l6_handler(dispatch.clone()),
     );
-    // The consolidation_due event is keyed by the same bare write id.
+    turn(&pp, "agent:r").await;
+    assert!(dispatch.started.lock().unwrap().is_empty());
     assert_eq!(
-        emitter.consolidation_due(),
-        vec!["root".to_string()],
-        "consolidation_due is emitted under the bare write id"
+        f.lease.state("agent:r", t0()),
+        None,
+        "the Pending lease is cleared"
+    );
+    f.emitter.set_fail_consolidation_due(false);
+    turn(&pp, "agent:r").await;
+    assert_eq!(
+        dispatch.started.lock().unwrap().len(),
+        1,
+        "the next turn end retries"
+    );
+}
+
+/// DSP-08 — Step 9 runs under the BARE write id (`with_write_agent_id`), not the run()
+/// messaging id: the memory bucket, the cursor, the lease and the event all use it.
+#[tokio::test]
+async fn dsp_08_the_bare_write_id_is_used() {
+    let f = Fixture::new();
+    f.cursors.reset_to_epoch("root").unwrap();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_write_agent_id("root")
+            .with_l6_handler(dispatch.clone()),
+    );
+    turn(&pp, "agent:root").await;
+    let started = dispatch.started.lock().unwrap().clone();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].0, "root");
+    assert_eq!(f.emitter.consolidation_due(), vec!["root".to_string()]);
+    assert!(
+        f.cursors.read("agent:root").is_none(),
+        "no cursor under the messaging id"
+    );
+}
+
+/// DSP-09 — after a failed run the cursor waits: nothing is due before `next_attempt_at`,
+/// and a batch left pending by a failed commit is retried once the wait is over.
+#[tokio::test]
+async fn dsp_09_a_wait_holds_then_a_pending_batch_is_retried() {
+    let f = Fixture::new();
+    f.ran("agent:r", Duration::from_secs(60));
+    f.cursors
+        .record_failure("agent:r", t0(), Some("batch-1"))
+        .unwrap();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let pp = PostProcessor::with_components(
+        f.components(Extraction::default())
+            .with_l6_handler(dispatch.clone()),
+    );
+    turn(&pp, "agent:r").await;
+    assert!(
+        dispatch.started.lock().unwrap().is_empty(),
+        "the wait holds"
+    );
+    f.clock.advance(Duration::from_secs(600));
+    turn(&pp, "agent:r").await;
+    assert_eq!(
+        dispatch.started.lock().unwrap().len(),
+        1,
+        "the pending batch is retried after the wait"
     );
 }

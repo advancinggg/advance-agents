@@ -137,6 +137,8 @@ pub mod log_keys {
     /// stderr: a child is not served (terminated, or its id taken by another child, before
     /// its serve began).
     pub const PERCHILD_STALE_SERVE: &str = "perchild.stale_serve";
+    /// stderr: an L6 run did not end within the shutdown bound.
+    pub const L6_STOP_SLOW: &str = "consolidation.stop_slow";
     /// stderr: an MCP server file or secret-ref could not serve.
     pub const MCP_WARN: &str = "mcp.warn";
     /// stderr: listing tools of an MCP server failed during warm-up.
@@ -330,6 +332,7 @@ pub mod log_keys {
         PERCHILD_HANDOVER,
         PERCHILD_HANDOVER_FAILED,
         PERCHILD_STALE_SERVE,
+        L6_STOP_SLOW,
         MCP_WARN,
         MCP_LISTING_FAILED,
         MCP_STALE_FILE_REMOVED,

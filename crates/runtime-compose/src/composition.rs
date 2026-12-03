@@ -71,6 +71,9 @@ const THREAD_JOIN_BOUND: Duration = Duration::from_secs(2);
 /// How long the teardown waits for the MCP runtime's background listings after its client
 /// is shut down (they fail fast once it is; a listing stuck in an http request is abandoned).
 const MCP_JOIN_BOUND: Duration = Duration::from_secs(5);
+
+/// How long the teardown waits for the L6 runs it cancels to end.
+const L6_STOP_BOUND: Duration = Duration::from_secs(5);
 /// After this long, a ChatGPT token renewal still finishing is reported; the teardown
 /// keeps waiting for it (a renewal may already have rotated the refresh token, which
 /// must be persisted).
@@ -350,6 +353,10 @@ impl Composition {
             extension_holds: Vec::new(),
             claimed_preflight: wiring_handles.claimed_preflight.take(),
             mcp: wiring_handles.mcp.take(),
+            l6_runs: wiring_handles
+                .l6
+                .as_ref()
+                .map(|home| Arc::clone(&home.runs)),
         };
         let extension_holds = std::mem::take(&mut wiring_handles.extension_holds);
         let client_ingress = wiring_handles.client_api_server.take().map(|server| {
@@ -558,6 +565,16 @@ impl Composition {
             abort_and_join(task).await;
             self.steps.record("loops.host_pump");
         }
+        // The L6 runs the loops started stop with them (each ends `killed`, its lease
+        // cleared); a run that does not end within the bound is dropped with the runtime.
+        if let Some(runs) = self.stoppers.l6_runs.take() {
+            if !runs.cancel_all_and_wait(L6_STOP_BOUND).await {
+                log.err(
+                    log_keys::L6_STOP_SLOW,
+                    "advance: WARN an L6 run did not end within the shutdown bound",
+                );
+            }
+        }
         if let Some(manager) = self.stoppers.perchild_manager.as_ref() {
             manager.shutdown().await;
             self.steps.record("loops.perchild");
@@ -733,6 +750,7 @@ impl HoldStoppers {
             extension_holds,
             claimed_preflight,
             mcp,
+            l6_runs,
         } = self;
         event_bus.is_none()
             && cap_grant_sweeper_handle.is_none()
@@ -749,6 +767,7 @@ impl HoldStoppers {
             && extension_holds.is_empty()
             && claimed_preflight.is_none()
             && mcp.is_none()
+            && l6_runs.is_none()
     }
 
     /// Stop what a failed wiring had started (no ingress and no loop exist yet): the

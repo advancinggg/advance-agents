@@ -158,7 +158,7 @@ use cap_grant::{
     ResolverChain, SubsetAutoApproveResolver, SubsetValidator, SubsetValidatorImpl,
 };
 use cap_memory::{
-    register_agent_memory_with_git, BatchExtractor, Components, FailureCooldown,
+    register_agent_memory_with_rollback, BatchExtractor, Components, FailureCooldown,
     InMemorySimilarityIndex, L6CursorStore, MemoryGitRestore, MemoryStore, PostProcessor,
     Reconciler, RusqliteSqliteIndex, SystemClock, DEFAULT_COOLDOWN_SECS,
     DEFAULT_MAX_ACTIVE_PER_AGENT, DEFAULT_THRESHOLD,
@@ -1149,18 +1149,24 @@ pub struct SystemUnderTestBuilder {
     // consolidation dispatch onto the `.with_live_memory()` post-processor — a
     // faithful call into production `advance_cli::l6_wiring::attach_l6` (the SAME
     // construction cli `start.rs:1198-1205` uses: GitQueueL6Committer over the
-    // harness's real git queue + L6Runnable + L6DispatchAdapter sharing the live
-    // store/lease/l6_emitter/clock Arcs). Default false → no L6 handler (Step-9 emits
+    // harness's real git queue + L6Runnable + an L6Spawner over the home's L6Runs, sharing
+    // the live store/lease/l6_emitter/clock/cursor Arcs; the run goes in a task of its own,
+    // which the turn drivers wait for). Default false → no L6 handler (Step-9 emits
     // `memory.l6_consolidation_due` only, never dispatches), so EVERY existing
     // `.with_live_memory()` build stays byte-identical. Requires `.with_live_memory()`.
     with_live_l6: bool,
     // Stage-C harvest pass-2 (SYS-AC-216): opt-in fault axis — build the L6 dispatch
     // with `cap_memory::l6::FailingCommitter` (always `Err`) in place of the
     // production `GitQueueL6Committer`, so a real consolidation surfaces the
-    // mid-run-failure branch (`component.error` + lease cleared + NO `l6_completed` /
-    // `[l6]` commit). Mirrors `.with_failing_git_sync()`. Implies the L6 wiring (no
+    // mid-run-failure branch (`component.error` + the lease and the batch kept for the
+    // retry + NO `l6_completed` / `[l6]` commit). Mirrors `.with_failing_git_sync()`. Implies the L6 wiring (no
     // separate `.with_live_l6()` needed). Default false. Requires `.with_live_memory()`.
     failing_l6_committer: bool,
+    // SYS-AC-215: opt-in park of the L6 run at its commit — the real `GitQueueL6Committer`
+    // behind a gate the test opens with `release_l6_commit()`, so a run is still going (it
+    // holds the home's L6 slot and the lease) while later turns end. Implies the L6 wiring.
+    // Default false. Requires `.with_live_memory()`.
+    park_l6_commit: bool,
     // Wave-7 Lane A (SYS-AC 186/187 + the 069 keystone-dial regression gate): opt-in injection
     // of the REAL production `advance_cli::l6_classifier::LlmL6Classifier` (which dials
     // MODULE-009 CONTRACT-081 `cap_llm::LlmGatewayInternal::chat`) into the live `attach_l6`,
@@ -1176,7 +1182,7 @@ pub struct SystemUnderTestBuilder {
     // Wave-7 Lane A (SYS-AC-216): opt-in fault axis — inject `LlmL6Classifier` over a SECOND
     // `LoopbackLlm` scripted with a non-retryable HTTP 400, so the REAL `classify()` dial
     // fails (→ `L6Error::LlmFailure`) mid-run: the runnable Step-3 aborts BEFORE the commit,
-    // token-checked-releases the lease, and the `L6DispatchAdapter` emits `component.error`
+    // token-checked-releases the lease, and the run's task emits `component.error`
     // (the NAMED 216 "LLM call fails" trigger — distinct from `failing_l6_committer`, whose
     // trigger is a failing COMMITTER, explicitly disclaimed for 216). Default false. Requires
     // `.with_live_memory()` + `Cap::Memory` + a main loopback LLM; mutually exclusive with the
@@ -1197,12 +1203,12 @@ pub struct SystemUnderTestBuilder {
     // stays the documented no-op), byte-identical. Requires `.with_live_memory()`.
     with_vlm_indexer: bool,
     // Stage-C harvest pass-3 (SYS-AC-068): opt-in isolation of the L6 NewEntries(>=20)
-    // trigger leg — freeze the post-processor clock at a fixed `now` and pre-seed
-    // `l6_trigger_state{ last_l6_at: now-60s, completed_tasks_delta: 0 }`, silencing the
-    // HoursSinceLast(<24h) + CompletedTasks(<3) legs so the ONLY way Step-9 emits
-    // `memory.l6_consolidation_due` is >=20 NewEntries-since-last. Makes the named
-    // EntryCount leg e2e-attributable. Default false → SystemClock + default state
-    // (byte-identical). Requires `.with_live_memory()` (NOT `.with_live_l6()`).
+    // trigger leg — freeze the post-processor clock at a fixed `now` and seed the agent's
+    // cursor a minute old (`last_l6_at: now-60s`), silencing the time leg (<24h; no task
+    // completion is counted) so the ONLY way Step-9 emits `memory.l6_consolidation_due` is
+    // >=20 rows created since the last run. Makes the named EntryCount leg e2e-attributable.
+    // Default false → SystemClock + no cursor (byte-identical). Requires
+    // `.with_live_memory()` (NOT `.with_live_l6()`).
     l6_entrycount_isolation: bool,
     // Wave-6 Lane A (SYS-AC 078/079/081): opt-in install of the REAL production
     // `DiskSkillSummaryReader` (cli `build_context_assembler_for_agent_with_skills`,
@@ -1316,6 +1322,7 @@ impl Default for SystemUnderTestBuilder {
             with_live_memory: false,
             with_live_l6: false,
             failing_l6_committer: false,
+            park_l6_commit: false,
             with_recording_l6: false,
             with_failing_l6_gateway: false,
             seeded_knowledge: Vec::new(),
@@ -1578,9 +1585,10 @@ impl SystemUnderTestBuilder {
     /// Stage-C harvest pass-2 (SYS-AC 070/215): wire the LIVE L6 consolidation
     /// dispatch onto the `.with_live_memory()` post-processor via production
     /// `advance_cli::l6_wiring::attach_l6` (GitQueueL6Committer over the harness's
-    /// real git queue + L6Runnable + L6DispatchAdapter, sharing the live
-    /// store/lease/l6_emitter/clock). With it set, a trigger-firing turn dispatches
-    /// the runnable end-to-end → a real `[l6]` `CommitType::L6` commit on disk +
+    /// real git queue + L6Runnable + an L6Spawner over the home's L6Runs, sharing the
+    /// live store/lease/l6_emitter/clock/cursor; the agent's cursor starts at the epoch).
+    /// With it set, a trigger-firing turn starts the run in a task of its own, which the
+    /// turn drivers wait for → a real `[l6]` `CommitType::L6` commit on disk +
     /// `memory.l6_completed` (delta + KnowledgeHealthSnapshot) on the SUT event sink.
     /// Default OFF → Step-9 emits `memory.l6_consolidation_due` only (no dispatch),
     /// so every existing `.with_live_memory()` test is byte-identical. Requires
@@ -1600,6 +1608,16 @@ impl SystemUnderTestBuilder {
     /// `.with_live_memory()`.
     pub fn with_failing_l6_committer(mut self) -> Self {
         self.failing_l6_committer = true;
+        self
+    }
+
+    /// SYS-AC-215: park each L6 run at its commit (the real `GitQueueL6Committer` behind a
+    /// gate) until [`SystemUnderTest::release_l6_commit`]: a run is still going — holding the
+    /// home's L6 slot and the lease — while later turns end. The turn drivers then do not
+    /// wait for L6 runs; call [`SystemUnderTest::wait_l6`] after the release. Implies the L6
+    /// wiring. Default OFF. Requires `.with_live_memory()`.
+    pub fn with_parked_l6_commit(mut self) -> Self {
+        self.park_l6_commit = true;
         self
     }
 
@@ -1625,7 +1643,7 @@ impl SystemUnderTestBuilder {
     /// Wave-7 Lane A (SYS-AC-216): inject `LlmL6Classifier` over a SECOND `LoopbackLlm`
     /// scripted with a non-retryable HTTP 400, so the REAL `classify()` dial FAILS mid-run
     /// (`chat()` → `Err` → `L6Error::LlmFailure`). The runnable Step-3 aborts BEFORE the
-    /// commit, token-checked-releases the lease, and the `L6DispatchAdapter` emits
+    /// commit, token-checked-releases the lease, and the run's task emits
     /// `component.error` (the NAMED 216 "LLM call fails" trigger). NOT the same as
     /// `.with_failing_l6_committer()` (which fails the COMMITTER, not the gateway, and is
     /// explicitly disclaimed for 216). Implies the L6 wiring (real `GitQueueL6Committer`; the
@@ -1695,11 +1713,10 @@ impl SystemUnderTestBuilder {
 
     /// Stage-C harvest pass-3 (SYS-AC-068): isolate the L6 NewEntries(>=20)
     /// trigger leg. Swaps the post-processor clock to a frozen
-    /// `cap_memory::MutableClock(now)` and pre-seeds `l6_trigger_state` with
-    /// `last_l6_at = Some(now-60s)` + `completed_tasks_delta = 0`, so the
-    /// HoursSinceLast(<24h) and CompletedTasks(<3) legs are quiet and the ONLY
-    /// way Step-9 fires `memory.l6_consolidation_due` is >=20 NewEntries since
-    /// last (cap-memory `trigger.rs`). Makes the named EntryCount leg
+    /// `cap_memory::MutableClock(now)` and seeds the agent's cursor with
+    /// `last_l6_at = now-60s`, so the time leg (<24h) is quiet (no task completion is
+    /// counted) and the ONLY way Step-9 fires `memory.l6_consolidation_due` is >=20
+    /// rows created since the last run (cap-memory `trigger.rs`). Makes the named EntryCount leg
     /// e2e-attributable (closes the pass-2 deferral). Default OFF. Requires
     /// `.with_live_memory()` (build() panics otherwise); does NOT require
     /// `.with_live_l6()` — the due-event emits independent of the L6 handler
@@ -1974,8 +1991,13 @@ impl SystemUnderTestBuilder {
                 panic!(".with_first_party_client() constructs its own RunManager (do not grant_run_session)");
             }
         }
-        if (self.with_live_l6 || self.failing_l6_committer) && !self.with_live_memory {
-            panic!("with_live_l6()/with_failing_l6_committer() require with_live_memory() (L6 dispatch attaches to the live post-processor)");
+        if (self.with_live_l6 || self.failing_l6_committer || self.park_l6_commit)
+            && !self.with_live_memory
+        {
+            panic!("with_live_l6()/with_failing_l6_committer()/with_parked_l6_commit() require with_live_memory() (L6 dispatch attaches to the live post-processor)");
+        }
+        if self.park_l6_commit && (self.failing_l6_committer || self.with_real_l6_probe) {
+            panic!("with_parked_l6_commit() is mutually exclusive with with_failing_l6_committer()/with_real_l6_probe()");
         }
         // Wave-7 Lane A (069/216/186/187): the L6-classifier-injection axes dial a SECOND
         // LoopbackLlm through the real `attach_l6`. FAIL LOUD on every misconfig that would
@@ -2438,6 +2460,10 @@ impl SystemUnderTestBuilder {
         let cursor_store: Option<Arc<L6CursorStore>> = shared_memory_store
             .as_ref()
             .map(|_| Arc::new(L6CursorStore::with_root(memory_dir.clone())));
+        // The home's L6 runs (each in a task of its own): the turn drivers wait for them to
+        // end, unless `.with_parked_l6_commit()` parks them at their commit; rollback-memory
+        // cancels the agent's run before it restores.
+        let l6_runs = advance_cli::l6_wiring::L6Runs::new();
         if let (Some(store), Some(cursor)) = (&shared_memory_store, &cursor_store) {
             let git_restore: Option<Arc<dyn MemoryGitRestore>> =
                 advance_git::DefaultWorkspaceRollback::with_event_bus(
@@ -2446,16 +2472,22 @@ impl SystemUnderTestBuilder {
                 )
                 .ok()
                 .map(|rb| {
-                    Arc::new(GitMemoryRestore {
-                        inner: Arc::new(rb),
-                    }) as Arc<dyn MemoryGitRestore>
+                    Arc::new(GitMemoryRestore::new(
+                        Arc::new(rb),
+                        workspace_root.clone(),
+                        Some(queue.clone() as Arc<dyn GitCommitQueue>),
+                    )) as Arc<dyn MemoryGitRestore>
                 });
-            register_agent_memory_with_git(
+            register_agent_memory_with_rollback(
                 &*registry,
                 store.clone(),
                 bus_dyn.clone(),
                 cursor.clone(),
-                git_restore,
+                cap_memory::RollbackPorts {
+                    git: git_restore,
+                    l6: Some(Arc::clone(&l6_runs) as Arc<dyn cap_memory::L6RunControl>),
+                },
+                None,
             );
         }
         if self.caps.contains(&Cap::Skills) {
@@ -3642,6 +3674,9 @@ impl SystemUnderTestBuilder {
         // Constructed unconditionally (cheap; inert unless installed below). Retained on
         // the SUT so a witness reads the recorded FileContent variants via `vlm_calls()`.
         let harness_vlm = HarnessVlm::new(HARNESS_VLM_DESC);
+        let l6_park = self
+            .park_l6_commit
+            .then(|| Arc::new(tokio::sync::Semaphore::new(0)));
 
         // Stage-C harvest pass-1 write-path: when `.with_live_memory()` is set AND
         // both memory + a loopback LLM are present, install the components-backed
@@ -3673,7 +3708,10 @@ impl SystemUnderTestBuilder {
                     workspace_root.clone(),
                     // Wave-7 Lane A: widen the live-L6 gate so the real `attach_l6` runs for the
                     // recording / failing-gateway axes too (with the injected classifier below).
-                    self.with_live_l6 || self.with_recording_l6 || self.with_failing_l6_gateway,
+                    self.with_live_l6
+                        || self.with_recording_l6
+                        || self.with_failing_l6_gateway
+                        || self.park_l6_commit,
                     self.failing_l6_committer,
                     self.with_vlm_indexer,
                     vlm_dyn,
@@ -3685,6 +3723,11 @@ impl SystemUnderTestBuilder {
                     // attach_l6_with_stale_resolver(Some(real ResolverStalenessProbe)) on the
                     // non-failing branch. Default false ⇒ byte-identical empty-stub shim.
                     self.with_real_l6_probe,
+                    Arc::clone(&l6_runs),
+                    l6_park.clone(),
+                    // As production (one cursor store per home): the trigger, the runs and
+                    // rollback-memory read and write the same cursor.
+                    cursor_store.clone(),
                 );
                 // Perf-CI lane (SYS-AC-214): retain a cheap Arc clone of the SAME live
                 // PostProcessor the driver uses, so `live_post_processor()` times the real
@@ -3865,6 +3908,8 @@ impl SystemUnderTestBuilder {
             sidecar_pid,
             sidecar_addr,
             l6_llm,
+            l6_runs,
+            l6_park,
             registry,
             channel,
             mcp_client,
@@ -4185,6 +4230,12 @@ fn build_harness_live_post_processor(
     // build_l6_stale_resolver(workspace_root, Some(OneAgentTree::new(workspace_root)))))` — the real
     // MODULE-002-blob-backed `ResolverStalenessProbe`. False ⇒ the byte-identical empty-stub shim.
     with_real_l6_probe: bool,
+    // The home's L6 runs the attached spawner starts its runs over.
+    l6_runs: Arc<advance_cli::l6_wiring::L6Runs>,
+    // `.with_parked_l6_commit()`: the gate the real committer waits on before each commit.
+    l6_park: Option<Arc<tokio::sync::Semaphore>>,
+    // The cursor store rollback-memory resets (`None`: the components keep their own).
+    cursor_store: Option<Arc<L6CursorStore>>,
 ) -> Arc<dyn advance_shared_types::memory::PostProcessorHook> {
     // As production does (`build_live_post_processor`): every model call the turn-end
     // pipeline makes is made as the agent it is for, on the entry that agent chats on.
@@ -4216,6 +4267,9 @@ fn build_harness_live_post_processor(
     )
     .with_tasks_root(mem_root.join("tasks"))
     .with_write_agent_id(write_agent_id);
+    if let Some(cursor_store) = cursor_store {
+        components.cursor_store = cursor_store;
+    }
     // Durable 254: swap in the on-disk rusqlite index; degrade to the in-memory
     // default (+ log) on open error — never fail the turn pipeline (mirrors start.rs).
     match RusqliteSqliteIndex::open(mem_root.join("index.sqlite")) {
@@ -4252,7 +4306,23 @@ fn build_harness_live_post_processor(
     // `failing_l6_committer` → the SAME construction with FailingCommitter (216).
     if with_live_l6 || failing_l6_committer {
         components = if failing_l6_committer {
-            attach_harness_l6_failing(components, mem_root.to_path_buf())
+            attach_harness_l6(
+                components,
+                mem_root.to_path_buf(),
+                Arc::new(cap_memory::l6::FailingCommitter::new()),
+                l6_runs,
+            )
+        } else if let Some(gate) = l6_park {
+            let committer = ParkedCommitter {
+                gate,
+                inner: advance_cli::l6_wiring::GitQueueL6Committer::new(git_queue, workspace_root),
+            };
+            attach_harness_l6(
+                components,
+                mem_root.to_path_buf(),
+                Arc::new(committer),
+                l6_runs,
+            )
         } else {
             // slice wave6-laneB: attach_l6 takes an INJECTED classifier. Wave-7 Lane A
             // (069/216/186/187): the recording / failing-gateway axes pass the production
@@ -4281,6 +4351,7 @@ fn build_harness_live_post_processor(
                     workspace_root,
                     mem_root.to_path_buf(),
                     Some(resolver),
+                    l6_runs,
                 )
             } else {
                 advance_cli::l6_wiring::attach_l6(
@@ -4289,84 +4360,102 @@ fn build_harness_live_post_processor(
                     git_queue,
                     workspace_root,
                     mem_root.to_path_buf(),
+                    l6_runs,
                 )
             }
         };
     }
-    // Stage-C harvest pass-3 (SYS-AC-068): seed the L6 trigger state so the ONLY way
-    // Step-9 fires `memory.l6_consolidation_due` is the NewEntries(>=20) leg — the other
-    // two legs are quiet (last_l6_at recent, completed_tasks_delta 0). `last_l6_at` MUST
-    // be Some(<=now): a `None` fires HoursSinceLast unconditionally (cap-memory trigger.rs).
+    // The agent's L6 cursor. An agent with no cursor starts the clock at its first turn end
+    // (no run: the first run comes after 24 h or 20 new rows). The L6 axes witness a
+    // consolidation at the first turn end, so they start the agent at the epoch — the cursor
+    // rollback-memory leaves — which is due at once (24 h since). Stage-C harvest pass-3
+    // (SYS-AC-068): `seed_l6_quiet_clock` instead seeds a cursor a minute old under the frozen
+    // clock, so the ONLY way Step-9 fires `memory.l6_consolidation_due` is the >=20-new-rows
+    // leg (the time leg is quiet, and no task completion is counted).
     if seed_l6_quiet_clock {
-        let mut st = components
-            .l6_trigger_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *st = cap_memory::L6TriggerState {
-            new_entries_since_last: 0,
-            completed_tasks_delta: 0,
-            last_l6_at: Some(
-                seeded_now
-                    .checked_sub(std::time::Duration::from_secs(60))
-                    .unwrap_or(seeded_now),
-            ),
+        let cursor = advance_shared_types::memory::L6Cursor {
+            last_l6_at: seeded_now
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or(seeded_now),
+            last_l6_knowledge_offset: store.row_count(write_agent_id) as u64,
+            ..advance_shared_types::memory::L6Cursor::initial()
         };
+        components
+            .cursor_store
+            .flush(write_agent_id, cursor)
+            .expect("seed the L6 cursor");
+    } else if with_live_l6 || failing_l6_committer {
+        components
+            .cursor_store
+            .reset_to_epoch(write_agent_id)
+            .expect("seed the L6 cursor");
     }
     Arc::new(PostProcessor::with_components(components))
 }
 
-/// Stage-C harvest pass-2 (SYS-AC-216): attach the L6 dispatch with a
-/// `cap_memory::l6::FailingCommitter` swapped in for the production
-/// `GitQueueL6Committer`. A faithful in-harness MIRROR of
-/// `advance_cli::l6_wiring::attach_l6`'s body (the committer is hard-coded there with
-/// no injection seam, l6_wiring.rs:277-278, so the fault axis must replicate the
-/// construction — it breaks loudly if `attach_l6`'s wiring drifts). Shares the live
-/// `store`/`lease`/`l6_emitter`/`clock` Arcs (HARD REQUIREMENT — a fresh lease would
-/// make Step-9's confirm and the runnable's lease gate diverge) and roots the cursor
-/// store at `mem_root`. The runnable's commit-failure Err-arm releases the lease and
-/// the `L6DispatchAdapter` emits `component.error` (216 shape).
-fn attach_harness_l6_failing(
-    mut components: Components,
+/// Attach the L6 runs with `committer` in place of the production `GitQueueL6Committer`
+/// (Stage-C harvest pass-2, SYS-AC-216: `FailingCommitter`; SYS-AC-215: the real committer
+/// parked behind a gate). A faithful in-harness MIRROR of `advance_cli::l6_wiring::attach_l6`'s
+/// body (the committer is hard-coded there with no injection seam, so the fault axes must
+/// replicate the construction — it breaks loudly if `attach_l6`'s wiring drifts). Shares the
+/// live `store`/`lease`/`l6_emitter`/`clock`/`cursor_store` Arcs (HARD REQUIREMENT — a fresh
+/// lease would make Step-9's confirm and the runnable's lease gate diverge), writes the map
+/// beside the store's knowledge, and starts the runs through an `L6Spawner` over `runs`.
+fn attach_harness_l6(
+    components: Components,
     mem_root: std::path::PathBuf,
+    committer: Arc<dyn cap_memory::L6Committer + Send + Sync>,
+    runs: Arc<advance_cli::l6_wiring::L6Runs>,
 ) -> Components {
-    let store = Arc::clone(&components.store);
-    let lease = Arc::clone(&components.lease);
-    let emitter = Arc::clone(&components.l6_emitter);
-    let clock = Arc::clone(&components.clock);
-
-    let cursor = Arc::new(L6CursorStore::with_root(mem_root.clone()));
-    components.cursor_store = Arc::clone(&cursor);
-
-    let committer: Arc<dyn cap_memory::L6Committer + Send + Sync> =
-        Arc::new(cap_memory::l6::FailingCommitter::new());
-
     let runnable = cap_memory::l6::L6Runnable::new(
         "memory.l6",
-        Arc::clone(&clock),
+        Arc::clone(&components.clock),
         Arc::new(cap_memory::l6::UuidBatchIdSource),
-        store,
-        lease,
+        Arc::clone(&components.store),
+        Arc::clone(&components.lease),
         Arc::new(cap_memory::l6::InMemoryStalenessProbe::new()),
         Arc::new(cap_memory::l6::L6ClusterBuilder::new()),
         Arc::new(cap_memory::l6::StubL6Classifier::new()),
-        Arc::new(cap_memory::l6::StubSynthesisGenerator),
-        Arc::new(std::sync::Mutex::new(cap_memory::l6::KnowledgeMap::new())),
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         committer,
-        emitter,
-        cursor,
+        Arc::clone(&components.l6_emitter),
+        Arc::clone(&components.cursor_store),
     )
-    .with_fs_root(mem_root);
-
-    let handler: Arc<dyn advance_shared_types::memory::L6Handler + Send + Sync> =
-        Arc::new(runnable);
+    .with_fs_root(
+        components
+            .store
+            .memory_root()
+            .unwrap_or_else(|| mem_root.clone()),
+    )
+    .with_skill_candidate_store(Arc::new(cap_memory::SkillCandidateStore::in_dir(&mem_root)));
     // `Components.event_bus` is `Arc<dyn EventBusEmit + Send + Sync>`; coerce to the
-    // plain `Arc<dyn EventBusEmit>` the adapter consumes (drop the redundant auto-trait
-    // annotation at a plain let-binding, mirroring attach_l6).
+    // plain `Arc<dyn EventBusEmit>` the spawner consumes, at a plain let-binding.
     let bus_ss = Arc::clone(&components.event_bus);
     let bus: Arc<dyn EventBusEmit> = bus_ss;
-    let adapter = advance_cli::l6_wiring::L6DispatchAdapter::new(handler, bus, clock);
-    components.with_l6_handler(Arc::new(adapter))
+    let spawner = advance_cli::l6_wiring::L6Spawner::new(runs, Arc::new(runnable), bus);
+    components.with_l6_handler(Arc::new(spawner))
+}
+
+/// `.with_parked_l6_commit()`: the real committer, waiting for the gate before it commits.
+struct ParkedCommitter {
+    gate: Arc<tokio::sync::Semaphore>,
+    inner: advance_cli::l6_wiring::GitQueueL6Committer,
+}
+
+#[async_trait::async_trait]
+impl cap_memory::L6Committer for ParkedCommitter {
+    async fn commit(
+        &self,
+        agent_id: &str,
+        batch_id: &str,
+        files: &[cap_memory::l6::CommitFile],
+    ) -> Result<String, cap_memory::L6CommitError> {
+        let _open = self
+            .gate
+            .acquire()
+            .await
+            .map_err(|_| cap_memory::L6CommitError::Failed("the gate closed".into()))?;
+        self.inner.commit(agent_id, batch_id, files).await
+    }
 }
 
 // Harvest-wave (SYS-AC-011): a populated AgentTreeSnapshot of Sub delegates
@@ -4521,6 +4610,10 @@ pub struct SystemUnderTest {
     // for `.with_recording_l6()` / `.with_failing_l6_gateway()`). Its own `Drop` aborts the
     // mock task on SUT drop, exactly like `llm`. Read its recorder via `l6_chat_request_count()`.
     l6_llm: Option<llm_loopback::LoopbackLlm>,
+    // The home's L6 runs: the turn drivers wait for them to end (`settle_l6`).
+    l6_runs: Arc<advance_cli::l6_wiring::L6Runs>,
+    // `.with_parked_l6_commit()`: the gate the parked runs wait on (`release_l6_commit`).
+    l6_park: Option<Arc<tokio::sync::Semaphore>>,
     // HF fast-follow handles (None unless the corresponding builder axis is set).
     registry: Arc<dyn HostRegistry>,
     channel: Option<ChannelCapture>,
@@ -5028,6 +5121,32 @@ impl SystemUnderTest {
         let instance =
             WasmInstance::new(ComponentId::new("agent-harness-inst".to_string()).expect("id"));
         self.driver.run_agent(&self.agent_id, cfg, instance).await;
+        self.settle_l6().await;
+    }
+
+    /// Wait until the L6 runs the turns started have ended (they run in tasks of their own);
+    /// not while `.with_parked_l6_commit()` parks them — see [`Self::wait_l6`].
+    async fn settle_l6(&self) {
+        if self.l6_park.is_none() {
+            self.l6_runs.wait_all().await;
+        }
+    }
+
+    /// Wait until every L6 run going now has ended.
+    pub async fn wait_l6(&self) {
+        self.l6_runs.wait_all().await;
+    }
+
+    /// Whether an L6 run is going for `agent_id`.
+    pub fn l6_running(&self, agent_id: &str) -> bool {
+        self.l6_runs.is_running(agent_id)
+    }
+
+    /// `.with_parked_l6_commit()`: let the parked L6 runs commit (and every later one).
+    pub fn release_l6_commit(&self) {
+        if let Some(gate) = &self.l6_park {
+            gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+        }
     }
 
     /// Backbone Step 4 — drive `n` consecutive agent turns on ONE persistent run
@@ -5052,6 +5171,7 @@ impl SystemUnderTest {
         self.driver
             .serve_n_turns(&self.agent_id, cfg, instance, n)
             .await;
+        self.settle_l6().await;
     }
 
     /// GAP-3 (SYS-J-57): inject one inbound user message to a SPECIFIC tree
@@ -5099,6 +5219,7 @@ impl SystemUnderTest {
             ComponentId::new(format!("agent-harness-inst-{}", node.replace(':', "-"))).expect("id"),
         );
         driver.run_agent(node, cfg, instance).await;
+        self.settle_l6().await;
     }
 
     /// GAP-3 (SYS-J-57): drive `n` consecutive turns for a SPECIFIC tree `node`
@@ -5122,6 +5243,7 @@ impl SystemUnderTest {
                 .expect("id"),
         );
         driver.serve_n_turns(node, cfg, instance, n).await;
+        self.settle_l6().await;
     }
 
     /// GAP-3 (T57-5/6): the canonical `HarnessAgentTree` snapshot provider wired

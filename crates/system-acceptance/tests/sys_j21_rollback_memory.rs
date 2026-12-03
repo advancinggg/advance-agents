@@ -1,29 +1,23 @@
 //! SYS-J-21 rollback-memory witnesses (SYS-AC-062, 063, 064).
 //!
-//! Real chain, no module mocked: the REAL `RollbackMemoryHandler` (registered
-//! via `register_agent_memory_with_git`) drives
-//!   1. the REAL `MemoryStore` in-process rollback (drops post-timestamp
-//!      entries AND persists the post-rollback `knowledge.jsonl` itself — the
-//!      adjudicated split-brain-avoiding division: the store owns its own
-//!      file, so no git checkout can diverge from the live cache),
-//!   2. the REAL MODULE-003 git half — `GitMemoryRestore` (the production cli
-//!      composition-root adapter) over `DefaultWorkspaceRollback::
-//!      rollback_memory_files_at`: a TIME-sorted revwalk resolves the latest
-//!      commit at-or-before the timestamp and PathScoped-restores
-//!      `_knowledge_map.yaml` + `syntheses/*.md` from THAT commit's tree
-//!      (`git.rollback` emission included),
-//!   3. the REAL `L6CursorStore` reset — with the rollback-memory slice's
-//!      on-disk `_knowledge_cursor.yaml` half (`with_root`): the file is
-//!      MATERIALIZED at the literal initial state (epoch/0/0), never checked
-//!      out from history (it is not in `ROLLBACK_GIT_PATHS`).
+//! Real chain, no module mocked: the REAL `RollbackMemoryHandler` (registered with the
+//! harness's rollback ports) does, in order (PRD §11.6):
+//!   1. stops the agent's L6 run (the harness's `L6Runs`; none is going here),
+//!   2. reads history through the REAL MODULE-003 read — `GitMemoryRestore` (the
+//!      production composition-root adapter) over `DefaultWorkspaceRollback::
+//!      memory_files_at`: the agent's memory folder as the latest commit at or before the
+//!      time held it (a TIME-sorted revwalk),
+//!   3. hands that `knowledge.jsonl` to the REAL `MemoryStore` (which writes the file
+//!      itself, under its lock), then puts the views — `_knowledge_map.yaml` and
+//!      `syntheses/*.md` — back as that commit held them,
+//!   4. commits what it wrote as a turn of the agent, through the harness's commit queue
+//!      (`git.commit`: rollback-memory is not one of the `git.rollback` sources, PRD §15.3),
+//!   5. resets the REAL `L6CursorStore`: `_knowledge_cursor.yaml` is written at its initial
+//!      state, never checked out from history.
 //!
-//! Drive surface: `call_host_fn` (the host-fn stand-in posture — the
-//! properties witnessed here are all BELOW the handler boundary; the guest→
-//! host call mechanics are witnessed elsewhere, e.g. sys_j20 via a real
-//! guest turn). Git history is hand-seeded (direct git2 commits, the sys_j50
-//! crib) because no production component commits memory files yet (the
-//! L6Committer is a stub — MODULE-011 §3.6); the RESTORE side is the real
-//! product under test.
+//! Drive surface: `call_host_fn` (the properties witnessed here are all below the handler
+//! boundary). Git history is hand-seeded (direct git2 commits, the sys_j50 crib) so the
+//! commit at or before the time is known; the restore side is the real product under test.
 //!
 //! Two-clock note (MODULE-011 §3.8): knowledge `created_at` stamps and git
 //! commit times are different clocks at second granularity — the witness
@@ -147,18 +141,40 @@ fn now_rfc3339_z() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-// SYS-AC-062 + 063 + 064 — one coherent scenario: build memory state v1
-// (knowledge + map + synthesis, committed), advance to state v2, then
-// rollback-memory(T1):
-//   062: memory.rollback{entries_deactivated} emitted; knowledge.jsonl,
-//        _knowledge_map.yaml and syntheses/* are all back at their v1 state
-//        (knowledge.jsonl via the store's own in-process persist — asserted
-//        byte-identical to the captured v1 file; map + synthesis via the
-//        REAL git PathScoped restore from the resolved at-or-before commit,
-//        git.rollback emitted).
-//   063: _knowledge_cursor.yaml lands at the literal initial state
-//        (epoch/0/0) after holding a non-initial watermark — materialized by
-//        reset, NOT checked out (the cursor is never in the restored set).
+/// The agent's memory folder, relative to the workspace (`<memory_dir>/<slug>`).
+fn memory_folder_rel(sut: &SystemUnderTest) -> String {
+    knowledge_file(sut)
+        .parent()
+        .expect("the knowledge file is in the agent's folder")
+        .strip_prefix(sut.workspace_root())
+        .expect("the memory folder is under the workspace")
+        .to_string_lossy()
+        .to_string()
+}
+
+async fn rollback_memory(sut: &SystemUnderTest, ts: &str) {
+    let res = sut
+        .call_host_fn_n(
+            CAPABILITY,
+            NAMESPACE,
+            "rollback-memory",
+            vec![Val::String(ts.to_string())],
+            1,
+        )
+        .await
+        .expect("rollback-memory host fn dispatches");
+    expect_ok(&res, "rollback-memory");
+}
+
+// SYS-AC-062 + 063 + 064 — one coherent scenario: build memory state v1 (knowledge + map +
+// synthesis, committed), advance to state v2, then roll back to a time between them:
+//   062: memory.rollback{entries_deactivated} emitted; knowledge.jsonl, _knowledge_map.yaml
+//        and syntheses/* are all back at their v1 state (knowledge.jsonl written by the
+//        store — byte-identical to the captured v1 file; the map and the synthesis as the
+//        at-or-before commit held them; the synthesis that commit did not hold removed), and
+//        what the rollback wrote is committed as a turn of the agent (git.commit).
+//   063: _knowledge_cursor.yaml lands at its initial state after holding a later one —
+//        written by the reset, NOT checked out (the cursor is never restored).
 //   064: recall returns the v1 set only (the post-T1 entry is absent).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sys_ac_062_063_064_rollback_memory_full_chain() {
@@ -168,26 +184,20 @@ async fn sys_ac_062_063_064_rollback_memory_full_chain() {
         .await;
     let ws = sut.workspace_root().to_path_buf();
 
-    // resolve_agent_root contract: the workspace's own `.agent/config.yaml`
-    // names the root agent by its BARE body (PRD §6.2 flat block mapping;
-    // the GitMemoryRestore seam strips the canonical `agent:` prefix).
-    let config = format!("agent_id: {}\n", AGENT_ID.strip_prefix("agent:").unwrap());
-
     // ── state v1 ──────────────────────────────────────────────────────────
     remember(&sut, "alpha entry (v1)").await;
     let knowledge_path = knowledge_file(&sut);
-    let knowledge_rel = knowledge_path
-        .strip_prefix(&ws)
-        .expect("knowledge.jsonl under workspace")
-        .to_string_lossy()
-        .to_string();
+    let folder = memory_folder_rel(&sut);
+    let knowledge_rel = format!("{folder}/knowledge.jsonl");
+    let map_rel = format!("{folder}/_knowledge_map.yaml");
+    let s1_rel = format!("{folder}/syntheses/s1.md");
+    let s2_rel = format!("{folder}/syntheses/s2.md");
     let knowledge_v1 = std::fs::read_to_string(&knowledge_path).expect("v1 knowledge");
     seed_commit(
         &ws,
         &[
-            (".agent/config.yaml", config.as_str()),
-            (".agent/memory/_knowledge_map.yaml", "clusters: v1\n"),
-            (".agent/memory/syntheses/s1.md", "# synthesis v1\n"),
+            (map_rel.as_str(), "clusters: v1\n"),
+            (s1_rel.as_str(), "# synthesis v1\n"),
             (knowledge_rel.as_str(), knowledge_v1.as_str()),
         ],
         "memory state v1",
@@ -204,8 +214,9 @@ async fn sys_ac_062_063_064_rollback_memory_full_chain() {
     seed_commit(
         &ws,
         &[
-            (".agent/memory/_knowledge_map.yaml", "clusters: v2\n"),
-            (".agent/memory/syntheses/s1.md", "# synthesis v2\n"),
+            (map_rel.as_str(), "clusters: v2\n"),
+            (s1_rel.as_str(), "# synthesis v2\n"),
+            (s2_rel.as_str(), "# synthesis only in v2\n"),
         ],
         "memory state v2",
     );
@@ -217,38 +228,31 @@ async fn sys_ac_062_063_064_rollback_memory_full_chain() {
         "both entries recallable pre-rollback: {pre:?}"
     );
 
-    // 063 precondition: a NON-initial cursor watermark, visible in the file.
+    // 063 precondition: a cursor past its initial state, visible in the file.
     let cursor = sut
         .cursor_store()
         .expect("Cap::Memory wires the cursor store");
-    cursor.flush(
-        AGENT_ID,
-        L6Cursor {
-            last_knowledge_id: Some("k-99".into()),
-            last_completed_at: std::time::SystemTime::now(),
-        },
-    );
+    cursor
+        .flush(
+            AGENT_ID,
+            L6Cursor {
+                last_l6_at: std::time::SystemTime::now(),
+                last_l6_knowledge_offset: 99,
+                ..L6Cursor::initial()
+            },
+        )
+        .expect("the cursor is written");
     let cursor_file = cursor
         .cursor_file_path(AGENT_ID)
         .expect("with_root store exposes the file path");
     let watermark = std::fs::read_to_string(&cursor_file).expect("cursor file written");
     assert!(
-        watermark.contains("last_knowledge_id: k-99"),
-        "non-initial watermark on disk pre-rollback; got {watermark:?}"
+        watermark.contains("last_l6_knowledge_offset: 99"),
+        "a cursor past its initial state on disk pre-rollback; got {watermark:?}"
     );
 
     // ── rollback-memory(T1) through the registered handler ───────────────
-    let res = sut
-        .call_host_fn_n(
-            CAPABILITY,
-            NAMESPACE,
-            "rollback-memory",
-            vec![Val::String(t1.clone())],
-            1,
-        )
-        .await
-        .expect("rollback-memory host fn dispatches");
-    expect_ok(&res, "rollback-memory");
+    rollback_memory(&sut, &t1).await;
 
     // ── 064: recall returns the earlier set only ──────────────────────────
     let post = recall_contents(&sut, "entry").await;
@@ -258,22 +262,25 @@ async fn sys_ac_062_063_064_rollback_memory_full_chain() {
         "post-T1 entries are absent from recall"
     );
 
-    // ── 062: all three Git-tracked files are back at the v1 state ────────
+    // ── 062: the knowledge and its views are back at the v1 state ────────
     let knowledge_after = std::fs::read_to_string(&knowledge_path).expect("knowledge after");
     assert_eq!(
         knowledge_after, knowledge_v1,
-        "knowledge.jsonl is byte-identical to the captured v1 state \
-         (the store's in-process rollback persisted it)"
+        "knowledge.jsonl is byte-identical to the captured v1 state"
     );
     assert_eq!(
-        std::fs::read_to_string(ws.join(".agent/memory/_knowledge_map.yaml")).unwrap(),
+        std::fs::read_to_string(ws.join(&map_rel)).unwrap(),
         "clusters: v1\n",
-        "_knowledge_map.yaml restored from the at-or-before commit"
+        "_knowledge_map.yaml as the at-or-before commit held it"
     );
     assert_eq!(
-        std::fs::read_to_string(ws.join(".agent/memory/syntheses/s1.md")).unwrap(),
+        std::fs::read_to_string(ws.join(&s1_rel)).unwrap(),
         "# synthesis v1\n",
-        "syntheses/*.md restored from the at-or-before commit"
+        "syntheses/*.md as the at-or-before commit held them"
+    );
+    assert!(
+        !ws.join(&s2_rel).exists(),
+        "a synthesis the at-or-before commit did not hold is removed"
     );
     let rb = sut.assert_event("memory.rollback", |e| {
         e.payload
@@ -285,68 +292,73 @@ async fn sys_ac_062_063_064_rollback_memory_full_chain() {
         rb.agent_id, AGENT_ID,
         "memory.rollback attributed to the caller"
     );
-    sut.assert_event("git.rollback", |_| true);
+    let committed = sut.assert_event("git.commit", |e| {
+        e.payload.get("initiator").and_then(|v| v.as_str()) == Some(AGENT_ID)
+    });
+    let paths: Vec<String> = committed.payload["affected_paths"]
+        .as_array()
+        .expect("git.commit lists its paths")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    for name in [
+        "knowledge.jsonl",
+        "_knowledge_map.yaml",
+        "syntheses/s1.md",
+        "syntheses/s2.md",
+    ] {
+        assert!(
+            paths.iter().any(|p| p.ends_with(name)),
+            "the rollback's commit carries {name}: {paths:?}"
+        );
+    }
 
-    // ── 063: cursor file at the literal initial state, not a checkout ────
+    // ── 063: the cursor file at its initial state, not a checkout ────────
     let cursor_after = std::fs::read_to_string(&cursor_file).expect("cursor file present");
-    assert_eq!(
-        cursor_after, "last_knowledge_id: null\nlast_completed_at_epoch_secs: 0\n",
-        "_knowledge_cursor.yaml materialized at epoch/0/0"
-    );
-    let in_mem = cursor.read(AGENT_ID).expect("materialized initial state");
-    assert_eq!(in_mem.last_knowledge_id, None);
-    assert_eq!(in_mem.last_completed_at, std::time::SystemTime::UNIX_EPOCH);
+    for line in [
+        "last_l6_at: \"1970-01-01T00:00:00Z\"",
+        "last_l6_knowledge_offset: 0",
+        "last_l6_completed_tasks: 0",
+        "pending_batch_id: null",
+    ] {
+        assert!(
+            cursor_after.contains(line),
+            "_knowledge_cursor.yaml written at its initial state ({line}); got {cursor_after:?}"
+        );
+    }
+    assert_eq!(cursor.read(AGENT_ID), Some(L6Cursor::initial()));
 }
 
-// Direction control — a rollback timestamp BEFORE any commit is a no-op on
-// the git half (Ok, nothing restored) while the store half still applies:
-// proves the at-or-before resolver does not grab a LATER commit.
+// Direction control — a rollback to a time before any commit of the agent's memory takes
+// nothing from a LATER commit: the folder held nothing then, so the map written and
+// committed after the time is removed (not restored from the later commit), and the entry
+// written after the time is dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rollback_before_history_restores_nothing() {
+async fn rollback_before_history_takes_nothing_from_a_later_commit() {
     let sut = SystemUnderTest::builder()
         .caps(&[Cap::Fs, Cap::Memory])
         .build(J01_SKELETON)
         .await;
     let ws = sut.workspace_root().to_path_buf();
-    let config = format!("agent_id: {}\n", AGENT_ID.strip_prefix("agent:").unwrap());
 
-    // T0 predates every commit in the repo.
+    // T0 predates every write of the agent's memory.
     let t0 = now_rfc3339_z();
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
     remember(&sut, "gamma entry").await;
+    let map_rel = format!("{}/_knowledge_map.yaml", memory_folder_rel(&sut));
     seed_commit(
         &ws,
-        &[
-            (".agent/config.yaml", config.as_str()),
-            (".agent/memory/_knowledge_map.yaml", "clusters: post-t0\n"),
-        ],
+        &[(map_rel.as_str(), "clusters: post-t0\n")],
         "post-t0 state",
     );
 
-    let res = sut
-        .call_host_fn_n(
-            CAPABILITY,
-            NAMESPACE,
-            "rollback-memory",
-            vec![Val::String(t0.clone())],
-            1,
-        )
-        .await
-        .expect("rollback-memory dispatches");
-    expect_ok(&res, "rollback-memory (pre-history timestamp)");
+    rollback_memory(&sut, &t0).await;
 
-    // Git half: no commit at/before T0 → nothing checked out — the post-T0
-    // file content stays (NOT clobbered by some later commit's state).
-    assert_eq!(
-        std::fs::read_to_string(ws.join(".agent/memory/_knowledge_map.yaml")).unwrap(),
-        "clusters: post-t0\n",
-        "no at-or-before commit → the git half is a no-op"
-    );
-    // Store half still applied: the post-T0 entry is dropped.
-    let post = recall_contents(&sut, "gamma").await;
     assert!(
-        post.is_empty(),
-        "post-T0 entry dropped by the store half: {post:?}"
+        !ws.join(&map_rel).exists(),
+        "the folder held no map at T0: the later commit's map is not restored"
     );
+    let post = recall_contents(&sut, "gamma").await;
+    assert!(post.is_empty(), "post-T0 entry dropped: {post:?}");
 }

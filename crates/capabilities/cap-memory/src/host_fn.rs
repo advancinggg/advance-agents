@@ -14,7 +14,7 @@ use advance_runtime::host_registry::{HostFunctionSpec, HostRegistry};
 use advance_shared_types::traits::{EventBusEmit, RememberContentPolicy};
 
 use crate::l6::cursor::L6CursorStore;
-use crate::rollback::MemoryGitRestore;
+use crate::rollback::{MemoryGitRestore, RollbackPorts};
 use crate::store::MemoryStore;
 use crate::wit_impl::{
     ForgetHandler, RecallAtHandler, RecallHandler, RememberHandler, RollbackMemoryHandler,
@@ -72,6 +72,30 @@ pub fn register_agent_memory_with_git_and_policy(
     git_restore: Option<Arc<dyn MemoryGitRestore>>,
     policy: Option<Arc<dyn RememberContentPolicy>>,
 ) {
+    register_agent_memory_with_rollback(
+        registry,
+        store,
+        event_bus,
+        cursor_store,
+        RollbackPorts {
+            git: git_restore,
+            l6: None,
+        },
+        policy,
+    )
+}
+
+/// The registration the composition root makes: [`register_agent_memory_with_git_and_policy`]
+/// with everything rollback-memory works with (PRD §11.6) — history, and the agent's L6 run,
+/// which it stops before it restores.
+pub fn register_agent_memory_with_rollback(
+    registry: &dyn HostRegistry,
+    store: Arc<MemoryStore>,
+    event_bus: Arc<dyn EventBusEmit + Send + Sync>,
+    cursor_store: Arc<L6CursorStore>,
+    rollback: RollbackPorts,
+    policy: Option<Arc<dyn RememberContentPolicy>>,
+) {
     let cap = CAPABILITY.to_string();
     let ns = NAMESPACE.to_string();
 
@@ -112,11 +136,11 @@ pub fn register_agent_memory_with_git_and_policy(
         namespace: ns,
         name: "rollback-memory".into(),
         idempotent: false,
-        handler: Arc::new(RollbackMemoryHandler::new_with_git_restore(
+        handler: Arc::new(RollbackMemoryHandler::with_ports(
             store,
             event_bus,
             cursor_store,
-            git_restore,
+            rollback,
         )),
     });
 }

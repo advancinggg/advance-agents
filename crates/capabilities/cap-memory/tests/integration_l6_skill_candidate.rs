@@ -5,9 +5,8 @@
 //! fallible-async seam and asserts the lease is cleared + no candidate / no
 //! `l6_completed`.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use advance_shared_types::memory::{L6Context, L6Error, L6Handler};
@@ -15,9 +14,8 @@ use async_trait::async_trait;
 use cap_memory::clock::MutableClock;
 use cap_memory::l6::{
     FixedBatchIdSource, InMemoryCommitter, InMemoryEmitter, InMemoryLeaseStore,
-    InMemoryStalenessProbe, KnowledgeMap, L6ClassificationInput, L6ClassificationOutput,
-    L6Classifier, L6ClusterBuilder, L6CursorStore, L6Runnable, LeaseDecision, LeaseStore,
-    StubL6Classifier, StubSynthesisGenerator,
+    InMemoryStalenessProbe, L6ClassificationInput, L6ClassificationOutput, L6Classifier,
+    L6ClusterBuilder, L6CursorStore, L6Runnable, LeaseDecision, LeaseStore, StubL6Classifier,
 };
 use cap_memory::store::MemoryStore;
 use cap_memory::{compute_candidate_id, SkillCandidateStore};
@@ -64,9 +62,6 @@ fn build_producer_runnable(
         Arc::new(InMemoryStalenessProbe::new()),
         Arc::new(L6ClusterBuilder::new()),
         classifier,
-        Arc::new(StubSynthesisGenerator),
-        Arc::new(Mutex::new(KnowledgeMap::new())),
-        Arc::new(Mutex::new(HashMap::new())),
         Arc::clone(&committer) as Arc<InMemoryCommitter> as Arc<_>,
         Arc::clone(&emitter) as Arc<InMemoryEmitter> as Arc<_>,
         Arc::new(L6CursorStore::new()),
@@ -80,7 +75,7 @@ fn lease_token(lease: &InMemoryLeaseStore) -> String {
         LeaseDecision::Acquired { token } => token,
         other => panic!("expected Acquired, got {other:?}"),
     };
-    assert!(lease.confirm_acquire("agent:r", &tok));
+    assert!(lease.confirm_acquire("agent:r", &tok, t0()));
     tok
 }
 
@@ -222,9 +217,6 @@ async fn l2_no_store_no_candidate_side_effects() {
         Arc::new(InMemoryStalenessProbe::new()),
         Arc::new(L6ClusterBuilder::new()),
         Arc::new(StubL6Classifier::new().with_skill_health("x", "unhealthy")),
-        Arc::new(StubSynthesisGenerator),
-        Arc::new(Mutex::new(KnowledgeMap::new())),
-        Arc::new(Mutex::new(HashMap::new())),
         Arc::new(InMemoryCommitter::new()) as Arc<_>,
         Arc::clone(&emitter) as Arc<InMemoryEmitter> as Arc<_>,
         Arc::new(L6CursorStore::new()),

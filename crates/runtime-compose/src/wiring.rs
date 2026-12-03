@@ -119,7 +119,7 @@ use advance_shared_types::web_search::WebRunMode;
 use cap_lifecycle::templates::TemplateResolver;
 use cap_llm::{register_agent_llm_with_turn_cost, LlmGateway, LlmGatewayVlm, VlmExtractor};
 use cap_memory::{
-    register_agent_memory_with_git_and_policy, L6CursorStore, MemoryGitRestore, MemoryStore,
+    register_agent_memory_with_rollback, L6CursorStore, MemoryGitRestore, MemoryStore,
     PersistError, DEFAULT_MAX_ACTIVE_PER_AGENT,
 };
 use cap_secrets::{
@@ -864,6 +864,9 @@ pub struct WiringHandles {
     /// `Some` iff `.agent/config.yaml` declares `memory` (mirrors `memory_store`'s
     /// capability gate, so a no-memory-cap agent never gets the history readers).
     pub memory_root: Option<PathBuf>,
+    /// The L6 runs of the home and the agents' cursors (`Some` iff `memory` is declared):
+    /// one cursor store and one run registry for the root, each child and rollback-memory.
+    pub l6: Option<crate::l6_wiring::L6Home>,
     /// skills-J26 reader satellite (2026-06-20): the cap-skills provider root
     /// (`<ws>/.agent`) — the SAME value passed to the registered
     /// `SingleAgentSkillStoreProvider`, single-sourced so the context-assembler's
@@ -979,103 +982,160 @@ pub fn run_config_from(cfg: &RunBudgetConfig) -> RunConfig {
 ///    ComponentRuntime with the real `Arc<dyn GrantCheck>`.
 /// 7. Register cap-tools into `host.host_registry()` (post-build — the
 ///    `ToolEngineHandle` only exists after step 6).
-/// rollback-memory slice (2026-06-12): the production [`MemoryGitRestore`]
-/// adapter — dispatches cap-memory's dependency-inverted git-restore seam
-/// into MODULE-003 CONTRACT-021
-/// ([`advance_git::DefaultWorkspaceRollback::rollback_memory_files_at`]).
-/// Lives at the composition root so cap-memory keeps zero `advance-git`
-/// compile-time edges (the same inversion posture as the scheduler's
-/// `WasmRunnableHook`). Public: the system-acceptance harness wires the SAME
-/// adapter over its own workspace repo. It does not report the git-side failure
-/// detail; the composition wires a twin that reports it to the composition log.
+/// The production [`MemoryGitRestore`] adapter (rollback-memory, PRD §11.6): reads an agent's
+/// memory folder as the latest commit at or before a time held it, over MODULE-003's
+/// read-only [`advance_git::DefaultWorkspaceRollback::memory_files_at`] (only the files
+/// rollback-memory restores, [`cap_memory::is_rollback_path`]), and commits the
+/// files the rollback wrote or removed through the workspace's commit queue, as a turn of
+/// the agent. Lives at the composition root so cap-memory keeps zero `advance-git`
+/// compile-time edges. Public: the system-acceptance harness wires the SAME adapter over its
+/// own workspace repo. Git-side failures reach the caller as a closed set of reason codes;
+/// their detail goes to the log only (it carries host paths).
 pub struct GitMemoryRestore {
-    pub inner: Arc<advance_git::DefaultWorkspaceRollback>,
+    inner: Arc<advance_git::DefaultWorkspaceRollback>,
+    /// The workspace the store keeps the agents' memory folders in.
+    workspace: PathBuf,
+    /// The queue the restored files are committed through; `None`: they are not committed.
+    queue: Option<Arc<dyn GitCommitQueue>>,
+    log: LogHandle,
 }
 
+impl GitMemoryRestore {
+    /// The adapter over `inner`, the repository of `workspace` (where the store keeps the
+    /// agents' memory folders), committing through `queue`.
+    pub fn new(
+        inner: Arc<advance_git::DefaultWorkspaceRollback>,
+        workspace: PathBuf,
+        queue: Option<Arc<dyn GitCommitQueue>>,
+    ) -> Self {
+        Self {
+            inner,
+            workspace,
+            queue,
+            log: LogHandle::null(),
+        }
+    }
+
+    /// The same, reporting each git-side failure's detail to `log`.
+    pub fn with_log(mut self, log: LogHandle) -> Self {
+        self.log = log;
+        self
+    }
+}
+
+/// How long the commit of the restored files may wait for the queue.
+const ROLLBACK_MEMORY_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The reason code a git-side failure reaches the guest as (no host path, no detail).
+fn rollback_memory_reason(e: &advance_git::RollbackError) -> &'static str {
+    use advance_git::RollbackError as RE;
+    match e {
+        RE::NotFound { .. } => "git-restore:not-found",
+        RE::PermissionDenied { .. } => "git-restore:permission-denied",
+        RE::Libgit2 { .. } => "git-restore:libgit2",
+        RE::Io(_) => "git-restore:io",
+        RE::Checkpoint(_) => "git-restore:invalid-agent-id",
+        RE::InvalidTarget { .. } => "git-restore:invalid-target",
+    }
+}
+
+#[async_trait::async_trait]
 impl MemoryGitRestore for GitMemoryRestore {
-    fn restore_at(
+    async fn snapshot_at(
         &self,
-        agent_id: String,
-        timestamp_rfc3339: String,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'static>,
-    > {
-        restore_memory_files_at(
-            Arc::clone(&self.inner),
-            agent_id,
-            timestamp_rfc3339,
-            LogHandle::null(),
-        )
-    }
-}
-
-/// [`GitMemoryRestore`] reporting each git-side failure's detail to `log`.
-struct LoggedGitMemoryRestore {
-    inner: Arc<advance_git::DefaultWorkspaceRollback>,
-    log: LogHandle,
-}
-
-impl MemoryGitRestore for LoggedGitMemoryRestore {
-    fn restore_at(
-        &self,
-        agent_id: String,
-        timestamp_rfc3339: String,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'static>,
-    > {
-        restore_memory_files_at(
-            Arc::clone(&self.inner),
-            agent_id,
-            timestamp_rfc3339,
-            self.log.clone(),
-        )
-    }
-}
-
-fn restore_memory_files_at(
-    inner: Arc<advance_git::DefaultWorkspaceRollback>,
-    agent_id: String,
-    timestamp_rfc3339: String,
-    log: LogHandle,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'static>,
-> {
-    Box::pin(async move {
-        // `agent:`-prefix duality at the seam boundary (the
-        // CapGrantSubsetAdapter precedent): the WIT HostCallContext
-        // carries the canonical `agent:<body>` id, but MODULE-003's
-        // rollback surface validates agent_id against Git ref-name
-        // grammar (colon-free, bare-id convention — `.agent/config.yaml`
-        // names the bare body, root falls back to the `root` sentinel).
-        let bare = agent_id.strip_prefix("agent:").unwrap_or(&agent_id);
-        inner
-            .rollback_memory_files_at(bare, &timestamp_rfc3339)
-            .await
-            .map(|paths| paths.into_iter().map(|p| p.display().to_string()).collect())
-            // Adversarial-round F5 fix (2026-06-13): map every git-side
-            // failure to a CLOSED set of invariant reason codes — no
-            // Debug stringification (RollbackError's Debug carries host
-            // absolute paths + unbounded internal detail, which must not
-            // cross into the guest-visible WIT storage-error; the
-            // ERROR_MESSAGE_ECHO_MAX / sanitize_audit_field discipline).
-            // Full detail is logged host-side only.
-            .map_err(|e| {
-                log.err(
-                    log_keys::ROLLBACK_MEMORY_GIT_FAILED,
-                    format!("advance: rollback-memory git half failed for {bare}: {e:?}"),
-                );
-                use advance_git::RollbackError as RE;
-                match e {
-                    RE::NotFound { .. } => "git-restore:not-found",
-                    RE::PermissionDenied { .. } => "git-restore:permission-denied",
-                    RE::Libgit2 { .. } => "git-restore:libgit2",
-                    RE::Io(_) => "git-restore:io",
-                    RE::Checkpoint(_) => "git-restore:invalid-agent-id",
-                    RE::InvalidTarget { .. } => "git-restore:invalid-target",
-                }
-                .to_string()
+        folder: &Path,
+        timestamp_rfc3339: &str,
+    ) -> Result<cap_memory::MemorySnapshot, String> {
+        let rel = folder
+            .strip_prefix(&self.workspace)
+            .ok()
+            .and_then(|rel| {
+                rel.components()
+                    .map(|part| match part {
+                        std::path::Component::Normal(name) => name.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<&str>>>()
             })
-    })
+            .map(|parts| parts.join("/"));
+        let Some(rel) = rel else {
+            self.log.err(
+                log_keys::ROLLBACK_MEMORY_GIT_FAILED,
+                "advance: rollback-memory: the memory folder is outside the workspace",
+            );
+            return Err("git-restore:permission-denied".to_string());
+        };
+        match self
+            .inner
+            .memory_files_at(&rel, timestamp_rfc3339, cap_memory::is_rollback_path)
+            .await
+        {
+            Ok(None) => Ok(cap_memory::MemorySnapshot::default()),
+            Ok(Some(at)) => Ok(cap_memory::MemorySnapshot {
+                commit: Some(at.commit),
+                files: at
+                    .files
+                    .into_iter()
+                    .filter_map(|(path, bytes)| {
+                        let parts = path
+                            .components()
+                            .map(|part| match part {
+                                std::path::Component::Normal(name) => name.to_str(),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<&str>>>()?;
+                        Some((parts.join("/"), bytes))
+                    })
+                    .collect(),
+            }),
+            Err(e) => {
+                self.log.err(
+                    log_keys::ROLLBACK_MEMORY_GIT_FAILED,
+                    format!("advance: rollback-memory could not read {rel} from history: {e:?}"),
+                );
+                Err(rollback_memory_reason(&e).to_string())
+            }
+        }
+    }
+
+    async fn commit_restored(
+        &self,
+        agent_id: &str,
+        timestamp_rfc3339: &str,
+        paths: &[PathBuf],
+    ) -> Result<(), String> {
+        let Some(queue) = &self.queue else {
+            return Ok(());
+        };
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let bare = agent_id.strip_prefix("agent:").unwrap_or(agent_id);
+        let canonical = format!("agent:{bare}");
+        // The queue prepends `[turn] [agent:<id>] `: a turn of the agent, as its other writes.
+        let req = advance_git::CommitRequest::new(
+            canonical.clone(),
+            format!("rollback-memory to {timestamp_rfc3339}"),
+            paths.to_vec(),
+            advance_git::CommitType::Turn,
+            canonical,
+        );
+        let failure =
+            match tokio::time::timeout(ROLLBACK_MEMORY_COMMIT_TIMEOUT, queue.submit(req)).await {
+                Ok(Ok(Ok(_oid))) => return Ok(()),
+                Ok(Ok(Err(e))) => format!("{e:?}"),
+                Ok(Err(_canceled)) => "the commit worker closed".to_string(),
+                Err(_elapsed) => format!(
+                    "the commit timed out after {}s",
+                    ROLLBACK_MEMORY_COMMIT_TIMEOUT.as_secs()
+                ),
+            };
+        self.log.err(
+            log_keys::ROLLBACK_MEMORY_GIT_FAILED,
+            format!("advance: rollback-memory could not commit the restored memory of {bare}: {failure}"),
+        );
+        Err("git-restore:commit".to_string())
+    }
 }
 
 /// Wave-17 Lane 3 (MODULE-005-AC-25): materialize the config-declared child-agent
@@ -1445,6 +1505,8 @@ pub(crate) struct HoldStoppers {
     pub claimed_preflight: Option<crate::inference::ClaimedPreflightStopper>,
     /// The MCP client, shut down with the loops so stdio process groups do not outlive them.
     pub mcp: Option<Arc<crate::mcp_wiring::McpRuntime>>,
+    /// The home's L6 runs, cancelled with the loops that start them.
+    pub l6_runs: Option<Arc<crate::l6_wiring::L6Runs>>,
 }
 
 /// An error inside wiring: either an existing CLI wiring failure or a
@@ -1993,6 +2055,9 @@ pub(crate) async fn wire_capabilities_inner(
     } else {
         None
     };
+    // The L6 runs of the home and the agents' cursors, beside the knowledge the store keeps.
+    let l6_home: Option<crate::l6_wiring::L6Home> =
+        memory_root.clone().map(crate::l6_wiring::L6Home::new);
 
     // CONTRACT-217 production submission opens the exact durable registry
     // before EventBus startup. The shared mutable source is seeded from that
@@ -3005,13 +3070,11 @@ pub(crate) async fn wire_capabilities_inner(
     // `WiringHandles.memory_store` for the context-assembler to share (one store,
     // one hydration, one handle — no second `open()`).
     if let Some(store) = &memory_store {
-        // rollback-memory slice (2026-06-12): the production AC-18 wiring —
-        // (a) the cursor store persists `_knowledge_cursor.yaml` beside each
-        // agent's knowledge.jsonl (`with_root`, the SYS-AC-063 file half);
-        // (b) the git half restores `_knowledge_map.yaml` + `syntheses/*.md`
-        // from history via `GitMemoryRestore` over the real MODULE-003
-        // `DefaultWorkspaceRollback` (knowledge.jsonl stays the store's
-        // in-process job — the split-brain-avoiding division; see
+        // rollback-memory (PRD §11.6): (a) the cursor store persists `_knowledge_cursor.yaml`
+        // beside each agent's knowledge.jsonl (the home's, shared with the L6 runs); (b) the git
+        // half reads the agent's memory folder as history held it, through `GitMemoryRestore`
+        // over the real MODULE-003 `DefaultWorkspaceRollback`, and commits what the rollback
+        // wrote (the store writes knowledge.jsonl itself, under its lock; see
         // `cap_memory::MemoryGitRestore`).
         let git_restore: Option<Arc<dyn MemoryGitRestore>> =
             match advance_git::DefaultWorkspaceRollback::with_event_bus(
@@ -3029,10 +3092,16 @@ pub(crate) async fn wire_capabilities_inner(
                 // half IS the correct semantics (the
                 // `DefaultGitCommitQueue::spawn` open-probe precedent above).
                 Ok(rb) => match rb.verify_repo() {
-                    Ok(()) => Some(Arc::new(LoggedGitMemoryRestore {
-                        inner: Arc::new(rb),
-                        log: log.clone(),
-                    })),
+                    Ok(()) => Some(Arc::new(
+                        GitMemoryRestore::new(
+                            Arc::new(rb),
+                            workspace.to_path_buf(),
+                            git_queue_owner
+                                .clone()
+                                .map(|queue| queue as Arc<dyn GitCommitQueue>),
+                        )
+                        .with_log(log.clone()),
+                    )),
                     Err(e) => {
                         log.err(
                             log_keys::ROLLBACK_MEMORY_NOT_REPO,
@@ -3060,12 +3129,21 @@ pub(crate) async fn wire_capabilities_inner(
         // scan-budget exhaustion); the other 4 memory handlers are unaffected.
         let producer_boundary_policy: Arc<dyn advance_shared_types::traits::RememberContentPolicy> =
             Arc::new(WorkspaceFileResidentPolicy::rooted(workspace.to_path_buf()));
-        register_agent_memory_with_git_and_policy(
+        register_agent_memory_with_rollback(
             &*registry,
             store.clone(),
             event_bus_dyn.clone(),
-            Arc::new(L6CursorStore::with_root(workspace.join(".agent/memory"))),
-            git_restore,
+            match l6_home.as_ref() {
+                Some(home) => Arc::clone(&home.cursors),
+                None => Arc::new(L6CursorStore::with_root(workspace.join(".agent/memory"))),
+            },
+            cap_memory::RollbackPorts {
+                git: git_restore,
+                // rollback-memory stops the agent's L6 run before it restores.
+                l6: l6_home
+                    .as_ref()
+                    .map(|home| Arc::clone(&home.runs) as Arc<dyn cap_memory::L6RunControl>),
+            },
             Some(producer_boundary_policy),
         );
         crate::callables::register_memory_callables(&*builder.callable_registry(), &*registry);
@@ -4279,6 +4357,7 @@ pub(crate) async fn wire_capabilities_inner(
             chatgpt_sign_in,
             decomposition_store,
             memory_root,
+            l6: l6_home,
             skills_root,
             skill_turn_runtime: skill_turn_runtime_handle,
             repetition_guard: repetition_guard_handle,

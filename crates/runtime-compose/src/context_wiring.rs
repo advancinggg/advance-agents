@@ -50,12 +50,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use advance_context_engine::ports::{
-    AgentIdentityReader, AssemblyReportSink, DecompositionReader, EpochSummary, GlobalMemoryRecord,
-    KnowledgeMap, KnowledgeMapReader, L2DigestReader, L3EpochReader, L4TaskSummaryReader,
-    L5SynthesisReader, L6ConsolidationReader, LightLlmFallbackPort, PortError, RuntimeInfoReader,
-    RuntimeInfoView, SkillSummaryEntry, SkillSummaryReader, SubtaskView, SynthesisView, TaskHit,
-    TaskIndexPort, TaskSummaryView, TurnDigestForEmbed, TurnHit, UnifiedSearchPort,
-    UnifiedSearchResult, UserPreference, VectorHit, VectorIndexReader,
+    AgentIdentityReader, AssemblyReportSink, DecompositionReader, EpochSummary, Freshness,
+    GlobalMemoryRecord, KnowledgeFact, KnowledgeMap, KnowledgeMapReader, KnowledgeTopic,
+    L2DigestReader, L3EpochReader, L4TaskSummaryReader, L5SynthesisReader, L6ConsolidationReader,
+    LightLlmFallbackPort, PortError, RuntimeInfoReader, RuntimeInfoView, SkillSummaryEntry,
+    SkillSummaryReader, SubtaskView, SynthesisView, TaskHit, TaskIndexPort, TaskSummaryView,
+    TaskSynthesis, TopicIssue, TurnDigestForEmbed, TurnHit, UnifiedSearchPort, UnifiedSearchResult,
+    UserPreference, VectorHit, VectorIndexReader,
 };
 // Re-exported (not just `use`) so downstream test crates that don't depend on
 // `advance-context-engine` directly (e.g. system-acceptance) can call
@@ -69,8 +70,7 @@ pub use advance_context_engine::ports::PortError as CePortError;
 // cap-memory data. context-engine stays read-only (these are reused, not edited).
 use advance_context_engine::{
     build_agent_search_corpus, AgentSearchCorpus, ContextAssemblerImpl, CorpusDoc, CorpusDocKind,
-    HostFnEntry, HostFnInventoryReader, KnowledgeRecord, NativeToolsPort, ProjectingKnowledgeMap,
-    RankingUnifiedSearch,
+    HostFnEntry, HostFnInventoryReader, NativeToolsPort, RankingUnifiedSearch,
 };
 // Wave-20 Lane `search`: the MODULE-004 dense+sparse read path + its cross-crate
 // adapter. Only the non-hit types are imported (TaskHit/ContentHit/etc. collide
@@ -1602,23 +1602,20 @@ impl DiskL5SynthesisReader {
             .join(cap_memory::agent_dir_slug(&self.write_agent_id))
     }
 
-    fn load_map(&self) -> Option<cap_memory::KnowledgeMap> {
-        let dir = self.agent_dir();
-        let path = dir.join("_knowledge_map.yaml");
-        let raw = read_capped_under(&dir, &path, MAX_HISTORY_FILE_BYTES)?;
-        serde_yml::from_str::<cap_memory::KnowledgeMap>(&raw).ok()
+    /// The agent's map, in the PRD's layout; `None` without one (no file, a map of earlier
+    /// builds, or a file that is not a map).
+    fn load_map(&self) -> Option<cap_memory::KnowledgeMapDoc> {
+        match current_map_file(&self.agent_dir(), |_| None).1 {
+            MapFile::Map(doc) => Some(Arc::unwrap_or_clone(doc)),
+            MapFile::Absent | MapFile::OtherShape | MapFile::Unusable(_) => None,
+        }
     }
 
-    fn read_body(&self, relative: &str) -> Option<String> {
-        if relative.is_empty()
-            || relative.contains("..")
-            || relative.chars().any(|c| c.is_ascii_control() || c == '\0')
-        {
-            return None;
-        }
+    /// A synthesis file the map names (`syntheses/<name>.md`, in the agent's folder).
+    fn read_body(&self, relative: Option<&str>) -> Option<String> {
+        let relative = relative.filter(|path| is_synthesis_path(path))?;
         let dir = self.agent_dir();
-        let path = dir.join(relative);
-        read_capped_under(&dir, &path, MAX_HISTORY_FILE_BYTES)
+        read_capped_under(&dir, &dir.join(relative), MAX_HISTORY_FILE_BYTES)
     }
 }
 
@@ -1639,7 +1636,7 @@ impl L5SynthesisReader for DiskL5SynthesisReader {
             if !task_id.is_empty() && synth.task_id == task_id {
                 continue;
             }
-            let Some(body) = self.read_body(&synth.synthesis_path) else {
+            let Some(body) = self.read_body(synth.path.as_deref()) else {
                 continue;
             };
             if body.trim().is_empty() {
@@ -1657,14 +1654,23 @@ impl L5SynthesisReader for DiskL5SynthesisReader {
             if out.len() >= MAX_L5_READ {
                 break;
             }
-            let Some(body) = self.read_body(&topic.synthesis_path) else {
+            // A topic with an issue has no synthesis to read (PRD rule H4.3).
+            if topic
+                .issues
+                .as_deref()
+                .and_then(TopicIssue::parse)
+                .is_some()
+            {
+                continue;
+            }
+            let Some(body) = self.read_body(topic.path.as_deref()) else {
                 continue;
             };
             if body.trim().is_empty() {
                 continue;
             }
             out.push(SynthesisView {
-                task_id: topic.topic_slug.clone(),
+                task_id: topic.slug.clone(),
                 body,
             });
         }
@@ -2447,41 +2453,180 @@ pub fn build_context_assembler_with_providers(
 // B1 backbone — real cap-memory-backed data ports + the agent-level entry.
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Upper bound on active entries pulled into the boot-time knowledge snapshot per
-/// alias. The Tier-1b renderer caps the rendered section at `MAX_TOPICS` (10
-/// topics) / 500 tokens (`context-engine::knowledge_map`), so this is set well
-/// above that for token-truncation headroom while bounding the per-boot clone
-/// (folds AUDIT-r4 Codex Warning — `recall(.., 0)` unbounded amplification).
-const KNOWLEDGE_RECALL_LIMIT: u32 = 64;
+/// The most bytes of an agent's `_knowledge_map.yaml` that ⑨ and L5 read. L6 writes at most
+/// 10 topics and 5 task syntheses (PRD §11.3.3), a few KiB; a larger file is not read.
+const KNOWLEDGE_MAP_MAX_BYTES: u64 = 64 * 1024;
 
-/// Project the agent's ACTIVE knowledge into [`KnowledgeRecord`]s: its first
-/// [`KNOWLEDGE_RECALL_LIMIT`] active entries other than user preferences (⑧ lists those,
-/// read at each assembly), in the order they were stored
-/// ([`MemoryStore::active_entries`]: a forgotten or superseded entry never leaks, a user
-/// preference takes no place, and only the entries read are cloned). Reads the SINGLE
-/// `write_agent_id` bucket — the id cap-memory writes under — NEVER a union across
-/// aliases: reading every alias could merge a distinct colon-id bucket into the bare
-/// agent's prompt (the alias/colon-id split is handled on the QUERY side by
-/// [`real_knowledge_map_reader`]'s keying). Topic `name` = first tag, else the entry type;
-/// `body` = the entry content.
-fn load_knowledge_records(store: &MemoryStore, write_agent_id: &str) -> Vec<KnowledgeRecord> {
-    store
-        .active_entries(write_agent_id, KNOWLEDGE_RECALL_LIMIT as usize, |entry| {
-            entry.entry_type != MemoryType::UserPreference
+/// What the `component.error` of a map file ⑨ cannot use names.
+const KNOWLEDGE_MAP_COMPONENT_ID: &str = "memory.knowledge_map";
+const KNOWLEDGE_MAP_COMPONENT_TYPE: &str = "knowledge-map";
+
+/// Whether `path`, as a knowledge map names it, is a synthesis file of the map's folder:
+/// `syntheses/<name>.md`, the name of ASCII letters, digits, `-` and `_` (what L6 writes).
+fn is_synthesis_path(path: &str) -> bool {
+    path.strip_prefix("syntheses/")
+        .and_then(|name| name.strip_suffix(".md"))
+        .is_some_and(|stem| {
+            !stem.is_empty()
+                && stem.len() <= 128
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         })
-        .into_iter()
-        .map(|entry| {
-            let name = entry
-                .tags
-                .first()
-                .cloned()
-                .unwrap_or_else(|| memory_type_label(&entry.entry_type).to_string());
-            KnowledgeRecord::Topic {
-                name,
-                body: entry.content,
-            }
-        })
-        .collect()
+}
+
+/// One version of a map file. L6 renames a new file in and rollback-memory writes one, so a
+/// new version has another inode, length or modification time (the inode tells a rewrite
+/// of the same length within one tick of a coarse clock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapFileVersion {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    ino: u64,
+    dev: u64,
+}
+
+impl MapFileVersion {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (ino, dev) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), meta.dev())
+        };
+        #[cfg(not(unix))]
+        let (ino, dev) = (0, 0);
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino,
+            dev,
+        }
+    }
+}
+
+/// What an agent's map file holds at an assembly.
+#[derive(Clone, Debug)]
+enum MapFile {
+    /// No file: L6 has not compiled the agent's notes yet.
+    Absent,
+    /// A map of earlier builds (no `generated_at`); L6 writes the new shape at its next run.
+    OtherShape,
+    /// A map in the PRD's layout.
+    Map(Arc<cap_memory::KnowledgeMapDoc>),
+    /// A file ⑨ does not use; the reason names why, never the path or the file's text.
+    Unusable(&'static str),
+}
+
+/// Open `path` for reading without following a link at its last component and without
+/// waiting on a FIFO.
+fn open_map_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::other("a link"));
+        }
+    }
+    options.open(path)
+}
+
+/// Why a file could not be opened, for a file that exists.
+fn open_error_reason(error: &std::io::Error, path: &Path) -> &'static str {
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if is_link {
+        "a link"
+    } else {
+        let _ = error;
+        "unreadable"
+    }
+}
+
+/// Read the opened map file (`meta` is the opened file's).
+fn read_map_file(file: std::fs::File, meta: &std::fs::Metadata) -> MapFile {
+    use std::io::Read;
+    if !meta.is_file() {
+        return MapFile::Unusable("not a file");
+    }
+    if meta.len() > KNOWLEDGE_MAP_MAX_BYTES {
+        return MapFile::Unusable("too large");
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(KNOWLEDGE_MAP_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return MapFile::Unusable("unreadable");
+    }
+    if bytes.len() as u64 > KNOWLEDGE_MAP_MAX_BYTES {
+        return MapFile::Unusable("too large");
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return MapFile::Unusable("not a knowledge map");
+    };
+    match cap_memory::l6::parse_map(&text) {
+        cap_memory::l6::MapRead::Map(doc) => MapFile::Map(Arc::new(doc)),
+        cap_memory::l6::MapRead::OtherShape => MapFile::OtherShape,
+        cap_memory::l6::MapRead::Malformed => MapFile::Unusable("not a knowledge map"),
+    }
+}
+
+/// The map file of the memory folder `dir` as it is now, with the version read (`None`
+/// when there is no file to read). `cached` answers for a version read before.
+fn current_map_file(
+    dir: &Path,
+    cached: impl FnOnce(MapFileVersion) -> Option<MapFile>,
+) -> (Option<MapFileVersion>, MapFile) {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return (Some(MapFileVersion::of(&meta)), MapFile::Unusable("a link"))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return (
+                Some(MapFileVersion::of(&meta)),
+                MapFile::Unusable("not a folder"),
+            )
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, MapFile::Absent),
+        Err(_) => return (None, MapFile::Unusable("unreadable")),
+    }
+    let path = dir.join(cap_memory::l6::KNOWLEDGE_MAP_FILENAME);
+    let file = match open_map_file(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, MapFile::Absent),
+        Err(e) => {
+            let version = std::fs::symlink_metadata(&path)
+                .ok()
+                .map(|meta| MapFileVersion::of(&meta));
+            return (version, MapFile::Unusable(open_error_reason(&e, &path)));
+        }
+    };
+    let Ok(meta) = file.metadata() else {
+        return (None, MapFile::Unusable("unreadable"));
+    };
+    // The version of the file opened, not of an earlier look at the path: L6 may rename a
+    // new map in at any moment.
+    let version = MapFileVersion::of(&meta);
+    if let Some(known) = cached(version) {
+        return (Some(version), known);
+    }
+    (Some(version), read_map_file(file, &meta))
+}
+
+/// What ⑨'s reader remembers between assemblies.
+#[derive(Default)]
+struct MapCache {
+    /// The version of the map file read last, and what it held.
+    last: Option<(MapFileVersion, MapFile)>,
+    /// The unusable version reported last (`Some(None)`: one whose version is unknown).
+    reported: Option<Option<MapFileVersion>>,
 }
 
 /// The newest active user preferences ⑧ reads at an assembly: room for the most it lists
@@ -2490,22 +2635,195 @@ fn load_knowledge_records(store: &MemoryStore, write_agent_id: &str) -> Vec<Know
 /// assembly.
 const USER_PREFERENCES_READ: usize = 4 * advance_context_engine::USER_PREFERENCES_MAX_LINES;
 
-/// ⑨'s build-time snapshot of the agent's knowledge ([`ProjectingKnowledgeMap`]), and ⑧'s
-/// user preferences read from its store at each assembly (PRD §11.3.2) — its active
-/// `user-preference` entries, under any of `aliases` (the bare write id and the colon
-/// routing id: a child's assembler asks with its own). The store is read under the write id
-/// only, never a union across aliases.
+/// ⑨'s and ⑧'s reader (PRD §11.3.2), read at each assembly, under any of `aliases` (the
+/// bare write id and the colon routing id: a child's assembler asks with its own) and no
+/// other id. The store is read under the write id only, never a union across aliases.
+///
+/// ⑨ is the agent's `_knowledge_map.yaml`, beside its `knowledge.jsonl` (the folder
+/// [`MemoryStore::agent_dir`] names), read again only when the file's version changed. While
+/// the map shows nothing (no file yet, a map of earlier builds, one that names no topic and
+/// no task synthesis to show, or a file ⑨ cannot use), ⑨ lists the agent's newest learnt
+/// facts instead. A file ⑨ cannot use (a link, not a regular file, over
+/// [`KNOWLEDGE_MAP_MAX_BYTES`], not a map) is reported once per version, as a
+/// `component.error` that names the agent and the reason, never the file's text.
+///
+/// ⑧ is the agent's active `user-preference` entries.
 struct AgentKnowledgeReader {
-    snapshot: ProjectingKnowledgeMap,
     store: Arc<MemoryStore>,
     write_agent_id: String,
     aliases: Vec<String>,
+    /// The agent's memory folder; `None` for a store kept in memory (no map).
+    map_dir: Option<PathBuf>,
+    /// The memory folder as the agent's `fs_read` opens it (relative to its workspace): the
+    /// prefix of the synthesis paths ⑨ shows. `None` when the folder is outside the agent's
+    /// workspace (a child's notes are kept in its home's folder): then no path is shown, and
+    /// the agent recalls a topic by its slug.
+    dir_for_agent: Option<String>,
+    event_bus: Option<Arc<dyn EventBusEmit>>,
+    cache: std::sync::Mutex<MapCache>,
+}
+
+impl AgentKnowledgeReader {
+    fn new(
+        store: &Arc<MemoryStore>,
+        write_agent_id: &str,
+        aliases: &[String],
+        workspace_root: Option<&Path>,
+        event_bus: Option<Arc<dyn EventBusEmit>>,
+    ) -> Self {
+        let map_dir = store.agent_dir(write_agent_id);
+        let dir_for_agent = map_dir
+            .as_deref()
+            .zip(workspace_root)
+            .and_then(|(dir, root)| dir.strip_prefix(root).ok())
+            .and_then(|rel| {
+                rel.components()
+                    .map(|part| match part {
+                        std::path::Component::Normal(name) => name.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<&str>>>()
+            })
+            .filter(|parts| !parts.is_empty())
+            .map(|parts| parts.join("/"));
+        Self {
+            store: Arc::clone(store),
+            write_agent_id: write_agent_id.to_string(),
+            aliases: aliases.to_vec(),
+            map_dir,
+            dir_for_agent,
+            event_bus,
+            cache: std::sync::Mutex::new(MapCache::default()),
+        }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, MapCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The agent's map file as it is now.
+    fn map_file(&self) -> MapFile {
+        let Some(dir) = self.map_dir.as_deref() else {
+            return MapFile::Absent;
+        };
+        let (version, file) = current_map_file(dir, |version| {
+            self.cache()
+                .last
+                .as_ref()
+                .filter(|(known, _)| *known == version)
+                .map(|(_, file)| file.clone())
+        });
+        let report = {
+            let mut cache = self.cache();
+            if let Some(version) = version {
+                cache.last = Some((version, file.clone()));
+            }
+            match &file {
+                MapFile::Unusable(reason) if cache.reported != Some(version) => {
+                    cache.reported = Some(version);
+                    Some(*reason)
+                }
+                MapFile::Unusable(_) => None,
+                _ => {
+                    cache.reported = None;
+                    None
+                }
+            }
+        };
+        if let (Some(reason), Some(bus)) = (report, self.event_bus.as_ref()) {
+            advance_scheduler::emit_component_error_typed(
+                Some(bus),
+                KNOWLEDGE_MAP_COMPONENT_ID,
+                KNOWLEDGE_MAP_COMPONENT_TYPE,
+                "invalid-file",
+                &format!(
+                    "the knowledge map of {} was not used: {reason}",
+                    self.write_agent_id
+                ),
+            );
+        }
+        file
+    }
+
+    /// The path the agent opens for a synthesis file the map names, `None` when the map names
+    /// none, names a path of another shape, or the folder is outside the agent's workspace.
+    fn path_for_agent(&self, path: Option<&str>) -> Option<String> {
+        let path = path.filter(|path| is_synthesis_path(path))?;
+        let dir = self.dir_for_agent.as_deref()?;
+        Some(format!("{dir}/{path}"))
+    }
+
+    fn knowledge_map_of(&self, doc: &cap_memory::KnowledgeMapDoc) -> KnowledgeMap {
+        KnowledgeMap {
+            topics: doc
+                .topics
+                .iter()
+                .map(|topic| KnowledgeTopic {
+                    slug: topic.slug.clone(),
+                    summary: topic.summary.clone(),
+                    path: self.path_for_agent(topic.path.as_deref()),
+                    entries: topic.entries,
+                    freshness: topic.freshness.as_deref().and_then(Freshness::parse),
+                    issues: topic.issues.as_deref().and_then(TopicIssue::parse),
+                })
+                .collect(),
+            task_syntheses: doc
+                .task_syntheses
+                .iter()
+                .map(|synthesis| TaskSynthesis {
+                    task_id: synthesis.task_id.clone(),
+                    summary: synthesis.summary.clone(),
+                    path: self.path_for_agent(synthesis.path.as_deref()),
+                    freshness: synthesis.freshness.as_deref().and_then(Freshness::parse),
+                    derived_topics: synthesis.derived_topics.clone(),
+                })
+                .collect(),
+            recent_facts: Vec::new(),
+        }
+    }
+
+    /// The agent's newest learnt facts, the newest first: active `fact` entries, not a file
+    /// description nor a row the post-processor wrote when no LLM answered.
+    fn recent_facts(&self) -> Vec<KnowledgeFact> {
+        self.store
+            .newest_active_entries(
+                &self.write_agent_id,
+                advance_context_engine::MAX_RECENT_FACTS,
+                |entry| {
+                    entry.entry_type == MemoryType::Fact
+                        && !cap_memory::store::is_not_learned_knowledge(entry)
+                        && !entry.content.trim().is_empty()
+                },
+            )
+            .into_iter()
+            .map(|entry| KnowledgeFact {
+                contested: entry.status == cap_memory::MemoryStatus::Contested,
+                orphaned: entry.status == cap_memory::MemoryStatus::Orphaned,
+                content: entry.content,
+            })
+            .collect()
+    }
 }
 
 #[async_trait]
 impl KnowledgeMapReader for AgentKnowledgeReader {
     async fn read_knowledge_map(&self, agent_id: &str) -> Option<KnowledgeMap> {
-        self.snapshot.read_knowledge_map(agent_id).await
+        if !self.aliases.iter().any(|alias| alias == agent_id) {
+            return None;
+        }
+        let mut km = match self.map_file() {
+            MapFile::Map(doc) => self.knowledge_map_of(&doc),
+            MapFile::Absent | MapFile::OtherShape | MapFile::Unusable(_) => KnowledgeMap::default(),
+        };
+        if !km.has_visible_entries() {
+            km.recent_facts = self.recent_facts();
+        }
+        if km.topics.is_empty() && km.task_syntheses.is_empty() && km.recent_facts.is_empty() {
+            return None;
+        }
+        Some(km)
     }
 
     async fn user_preferences(&self, agent_id: &str) -> Vec<UserPreference> {
@@ -2526,37 +2844,25 @@ impl KnowledgeMapReader for AgentKnowledgeReader {
     }
 }
 
-fn memory_type_label(t: &MemoryType) -> &'static str {
-    match t {
-        MemoryType::Fact => "fact",
-        MemoryType::UserPreference => "user-preference",
-    }
-}
-
-/// Build a real [`KnowledgeMapReader`] over the agent's OWN write-bucket records,
-/// keyed under the explicit `query_aliases` set ({bare cap write-id, colon
-/// assembler routing-id}) so the assembler hits the same records whichever id it
-/// queries (folds the prod colon/bare key-split). Records are read from
-/// `write_agent_id` ONLY (folds ADVERSARIAL-r7 W3 — no cross-bucket union), then
-/// projected under every query alias. Empty records → the reader yields `None`
-/// (≡ stub). The projection is a build-time snapshot (MODULE-010 §3.6); the user
-/// preferences (⑧) are read from the store at each assembly ([`AgentKnowledgeReader`]).
+/// Build ⑨'s and ⑧'s reader over the agent's OWN write bucket and memory folder, answering
+/// under the explicit `query_aliases` set ({bare cap write-id, colon assembler routing-id})
+/// so the assembler finds the agent's knowledge whichever id it asks with (folds the prod
+/// colon/bare key-split). `workspace_root` is the agent's workspace (the synthesis paths ⑨
+/// shows are relative to it); `event_bus` hears of a map file ⑨ cannot use.
 fn real_knowledge_map_reader(
     store: &Arc<MemoryStore>,
     write_agent_id: &str,
     query_aliases: &[String],
+    workspace_root: Option<&Path>,
+    event_bus: Option<Arc<dyn EventBusEmit>>,
 ) -> Arc<dyn KnowledgeMapReader> {
-    let records = load_knowledge_records(store, write_agent_id);
-    let mut map: HashMap<String, Vec<KnowledgeRecord>> = HashMap::new();
-    for alias in query_aliases {
-        map.insert(alias.clone(), records.clone());
-    }
-    Arc::new(AgentKnowledgeReader {
-        snapshot: ProjectingKnowledgeMap::new(map),
-        store: Arc::clone(store),
-        write_agent_id: write_agent_id.to_string(),
-        aliases: query_aliases.to_vec(),
-    })
+    Arc::new(AgentKnowledgeReader::new(
+        store,
+        write_agent_id,
+        query_aliases,
+        workspace_root,
+        event_bus,
+    ))
 }
 
 /// Real `UnifiedSearchPort` over the agent corpus, alias-keyed. **Fed an EMPTY
@@ -2860,6 +3166,9 @@ pub fn build_context_assembler_for_agent_production(
         ),
         None => (Arc::new(StubEmbedding), None, None),
     };
+    // The folder the store keeps the agents' notes in: L6 writes an agent's map and syntheses
+    // beside its knowledge there (a child's included, which the home's store keeps).
+    let store_memory_root = memory.as_ref().and_then(|store| store.memory_root());
     let assembler = match memory {
         Some(store) => {
             // Real L2/L3/L4 history readers ONLY when a tasks_root is supplied
@@ -2936,13 +3245,20 @@ pub fn build_context_assembler_for_agent_production(
                         Arc::new(StubTaskIndex) as Arc<dyn TaskIndexPort>,
                     ),
                 };
+            let knowledge = real_knowledge_map_reader(
+                &store,
+                write_agent_id,
+                query_aliases,
+                workspace_root,
+                Some(Arc::clone(&event_bus)),
+            );
             let built = build_impl_with_all_ports(
                 event_bus,
                 callable_inventory,
                 host_fn_inventory,
                 agent_tree,
                 embedding,
-                real_knowledge_map_reader(&store, write_agent_id, query_aliases),
+                knowledge,
                 unified_search,
                 task_index,
                 // L1 stays inert: the recall port already carries the embedding-
@@ -3013,7 +3329,7 @@ pub fn build_context_assembler_for_agent_production(
     };
     let assembler = match memory_root {
         Some(root) => assembler.with_l5_synthesis(Arc::new(DiskL5SynthesisReader::new(
-            root.to_path_buf(),
+            store_memory_root.unwrap_or_else(|| root.to_path_buf()),
             write_agent_id,
         ))),
         None => assembler,
@@ -3878,93 +4194,329 @@ mod tests {
         }
     }
 
-    /// `load_knowledge_records` projects ACTIVE entries (via `recall`, not
-    /// `list`) and EXCLUDES a forgotten one — no forgotten content leaks into
-    /// the knowledge map.
-    #[test]
-    fn knowledge_loader_projects_active_recall() {
-        let store = MemoryStore::new();
-        let agent = "agent:a";
-        store
-            .insert(agent, fact("k1", agent, "Rust is memory-safe"))
-            .unwrap();
-        store
-            .insert(agent, fact("k2", agent, "the build is green"))
-            .unwrap();
-        store
-            .insert(agent, fact("k3", agent, "this fact will be forgotten"))
-            .unwrap();
-        store.forget(agent, "k3").unwrap();
-
-        let records = load_knowledge_records(&store, agent);
-        let bodies: Vec<&str> = records
-            .iter()
-            .map(|r| match r {
-                KnowledgeRecord::Topic { body, .. } => body.as_str(),
-                KnowledgeRecord::Synthesis { body, .. } => body.as_str(),
-            })
-            .collect();
-        assert_eq!(
-            records.len(),
-            2,
-            "only the 2 active entries project; got {bodies:?}"
-        );
-        assert!(bodies.contains(&"Rust is memory-safe"));
-        assert!(bodies.contains(&"the build is green"));
-        assert!(
-            !bodies.iter().any(|b| b.contains("forgotten")),
-            "the forgotten entry must NOT leak (recall is is_active-filtered, list is not)"
-        );
-
-        // Empty store → no records → the reader yields None (≡ StubKnowledgeMap).
-        let empty = MemoryStore::new();
-        assert!(load_knowledge_records(&empty, "agent:none").is_empty());
-
-        // Reading is scoped to the ONE write bucket — an entry under a DIFFERENT
-        // id is NOT unioned in (folds ADVERSARIAL-r7 W3).
-        let other = MemoryStore::new();
-        other
-            .insert(
-                "agent:other",
-                fact("x1", "agent:other", "secret from another bucket"),
-            )
-            .unwrap();
-        assert!(
-            load_knowledge_records(&other, agent).is_empty(),
-            "reading write_agent_id={agent} must NOT pull records from a different bucket"
-        );
+    fn fact_at(id: &str, agent: &str, content: &str, at: &str) -> MemoryEntry {
+        MemoryEntry {
+            created_at: at.into(),
+            ..fact(id, agent, content)
+        }
     }
 
-    /// The reader is keyed under the explicit alias set {bare write-id, colon
-    /// routing-id}, so an entry WRITTEN under the bare id is found when the
-    /// assembler QUERIES under the colon id (the prod key-split that would
-    /// otherwise silently empty Tier 1b).
+    /// A bus that keeps what is emitted.
+    #[derive(Default)]
+    struct KeptEvents(std::sync::Mutex<Vec<advance_shared_types::event::Event>>);
+
+    impl EventBusEmit for KeptEvents {
+        fn emit(&self, event: advance_shared_types::event::Event) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    impl KeptEvents {
+        fn errors(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == "component.error")
+                .map(|e| {
+                    e.payload["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        }
+    }
+
+    /// The home's store, kept in `<ws>/.agent/memory`.
+    fn home_store(ws: &Path) -> Arc<MemoryStore> {
+        Arc::new(MemoryStore::open(ws.join(".agent/memory"), 1_000).unwrap())
+    }
+
+    fn aliases() -> Vec<String> {
+        vec!["root".to_string(), "agent:root".to_string()]
+    }
+
+    /// The memory folder of `root` in the home's store kept in `<ws>/.agent/memory`.
+    fn root_folder(ws: &Path) -> std::path::PathBuf {
+        ws.join(".agent/memory")
+            .join(cap_memory::agent_dir_slug("root"))
+    }
+
+    /// Put `text` in as the map of `root` the way L6 does: a new file renamed in.
+    fn put_map(ws: &Path, text: &str) {
+        let dir = root_folder(ws);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("_knowledge_map.yaml.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, dir.join("_knowledge_map.yaml")).unwrap();
+    }
+
+    fn map_text(slug: &str, summary: &str) -> String {
+        format!(
+            "generated_at: \"2026-11-14T22:13:20Z\"\n\
+             topics:\n\
+             - slug: {slug}\n  path: syntheses/{slug}.md\n  summary: {summary}\n  entries: 3\n  freshness: fresh\n  issues: null\n\
+             - slug: vendors\n  path: syntheses/vendors.md\n  summary: Two vendors disagree.\n  entries: 2\n  freshness: aging\n  issues: contested\n\
+             task_syntheses: []\n"
+        )
+    }
+
+    fn slugs(km: &KnowledgeMap) -> Vec<&str> {
+        km.topics.iter().map(|t| t.slug.as_str()).collect()
+    }
+
+    fn facts(km: &KnowledgeMap) -> Vec<&str> {
+        km.recent_facts.iter().map(|f| f.content.as_str()).collect()
+    }
+
+    /// ⑨ reads the agent's map at each assembly: one L6 writes after the reader was built is
+    /// seen at the next, a rewrite of the same length too (another file renamed in), and the
+    /// synthesis paths are shown as the agent opens them, relative to its workspace. Before
+    /// any map, ⑨ lists the newest facts.
     #[tokio::test]
-    async fn knowledge_loader_alias_keying() {
-        let store = Arc::new(MemoryStore::new());
-        let bare = "root";
-        let colon = "agent:root";
+    async fn the_map_is_read_again_when_l6_writes_a_new_one() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = home_store(ws.path());
         store
-            .insert(bare, fact("k1", bare, "wired knowledge body"))
+            .insert("root", fact("k1", "root", "The build is green."))
+            .unwrap();
+        let bus = Arc::new(KeptEvents::default());
+        let reader = AgentKnowledgeReader::new(
+            &store,
+            "root",
+            &aliases(),
+            Some(ws.path()),
+            Some(bus.clone() as Arc<dyn EventBusEmit>),
+        );
+
+        let km = reader.read_knowledge_map("agent:root").await.unwrap();
+        assert!(km.topics.is_empty());
+        assert_eq!(facts(&km), vec!["The build is green."], "no map yet");
+
+        put_map(ws.path(), &map_text("pricing", "Prices rose."));
+        let km = reader.read_knowledge_map("agent:root").await.unwrap();
+        assert_eq!(slugs(&km), vec!["pricing", "vendors"]);
+        assert!(km.recent_facts.is_empty(), "the map shows something");
+        let shown = format!(
+            ".agent/memory/{}/syntheses/pricing.md",
+            cap_memory::agent_dir_slug("root")
+        );
+        assert_eq!(km.topics[0].path.as_deref(), Some(shown.as_str()));
+        assert_eq!(km.topics[0].freshness, Some(Freshness::Fresh));
+        assert_eq!(km.topics[0].issues, None);
+        assert_eq!(km.topics[1].freshness, Some(Freshness::Aging));
+        assert_eq!(km.topics[1].issues, Some(TopicIssue::Contested));
+
+        put_map(ws.path(), &map_text("pricing", "Prices fell."));
+        let km = reader.read_knowledge_map("root").await.unwrap();
+        assert_eq!(
+            km.topics[0].summary, "Prices fell.",
+            "same length, new file"
+        );
+
+        put_map(ws.path(), &map_text("costs", "Costs held steady."));
+        let km = reader.read_knowledge_map("root").await.unwrap();
+        assert_eq!(slugs(&km), vec!["costs", "vendors"]);
+        assert!(bus.errors().is_empty());
+    }
+
+    /// A map file ⑨ cannot use leaves the newest facts in its place and is reported once per
+    /// version, naming the agent and the reason, never the file's text. A map of earlier
+    /// builds is not reported.
+    #[tokio::test]
+    async fn a_file_the_reader_cannot_use_is_reported_once_per_version() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = home_store(ws.path());
+        store
+            .insert("root", fact("k1", "root", "The build is green."))
+            .unwrap();
+        let bus = Arc::new(KeptEvents::default());
+        let reader = AgentKnowledgeReader::new(
+            &store,
+            "root",
+            &aliases(),
+            Some(ws.path()),
+            Some(bus.clone() as Arc<dyn EventBusEmit>),
+        );
+
+        put_map(ws.path(), "topics: [ {{ not yaml secret-words");
+        for _ in 0..2 {
+            let km = reader.read_knowledge_map("root").await.unwrap();
+            assert_eq!(facts(&km), vec!["The build is green."]);
+        }
+        let errors = bus.errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("root") && errors[0].contains("not a knowledge map"));
+        assert!(!errors[0].contains("secret-words"), "{errors:?}");
+
+        put_map(ws.path(), "generated_at: [1, 2");
+        reader.read_knowledge_map("root").await.unwrap();
+        assert_eq!(bus.errors().len(), 2, "another version");
+
+        put_map(ws.path(), &"x".repeat(64 * 1024 + 1));
+        let km = reader.read_knowledge_map("root").await.unwrap();
+        assert_eq!(facts(&km), vec!["The build is green."]);
+        assert!(bus.errors()[2].contains("too large"));
+
+        put_map(
+            ws.path(),
+            "topics:\n- topic_slug: pricing\n  synthesis_path: syntheses/pricing.md\n",
+        );
+        let km = reader.read_knowledge_map("root").await.unwrap();
+        assert_eq!(
+            facts(&km),
+            vec!["The build is green."],
+            "earlier builds' map"
+        );
+        assert_eq!(bus.errors().len(), 3, "not reported");
+
+        // A link in place of the file, then in place of the agent's folder.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("map.yaml");
+        std::fs::write(&real, map_text("pricing", "Prices rose.")).unwrap();
+        let file = root_folder(ws.path()).join("_knowledge_map.yaml");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        let km = reader.read_knowledge_map("root").await.unwrap();
+        assert!(km.topics.is_empty());
+        assert!(bus.errors()[3].contains("a link"));
+
+        let ws2 = tempfile::tempdir().unwrap();
+        let store2 = home_store(ws2.path());
+        store2
+            .insert("root", fact("k1", "root", "The build is green."))
+            .unwrap();
+        let folder = root_folder(ws2.path());
+        let moved = elsewhere.path().join("root");
+        std::fs::rename(&folder, &moved).unwrap();
+        std::fs::copy(&real, moved.join("_knowledge_map.yaml")).unwrap();
+        std::os::unix::fs::symlink(&moved, &folder).unwrap();
+        let bus2 = Arc::new(KeptEvents::default());
+        let reader2 = AgentKnowledgeReader::new(
+            &store2,
+            "root",
+            &aliases(),
+            Some(ws2.path()),
+            Some(bus2.clone() as Arc<dyn EventBusEmit>),
+        );
+        let km = reader2.read_knowledge_map("root").await.unwrap();
+        assert!(km.topics.is_empty());
+        assert_eq!(bus2.errors().len(), 1);
+    }
+
+    /// A synthesis path is shown only in the shape L6 writes, and only when the agent's
+    /// memory folder is in its workspace (a child's notes are kept in its home's folder).
+    #[tokio::test]
+    async fn a_synthesis_path_is_shown_as_the_agent_opens_it() {
+        assert!(is_synthesis_path("syntheses/pricing-q3_v2.md"));
+        for bad in [
+            "../syntheses/x.md",
+            "syntheses/../x.md",
+            "syntheses/a b.md",
+            "syntheses/.md",
+            "syntheses/x.txt",
+            "/abs/syntheses/x.md",
+            "syntheses/sub/x.md",
+            "notes/x.md",
+        ] {
+            assert!(!is_synthesis_path(bad), "{bad}");
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let store = home_store(ws.path());
+        put_map(ws.path(), &map_text("pricing", "Prices rose."));
+        let child_ws = tempfile::tempdir().unwrap();
+        for (root, shown) in [
+            (Some(ws.path()), true),
+            (Some(child_ws.path()), false),
+            (None, false),
+        ] {
+            let reader = AgentKnowledgeReader::new(&store, "root", &aliases(), root, None);
+            let km = reader.read_knowledge_map("root").await.unwrap();
+            assert_eq!(km.topics[0].path.is_some(), shown, "{root:?}");
+            assert_eq!(km.topics[0].slug, "pricing");
+        }
+    }
+
+    /// Before any map, ⑨ lists the agent's newest learnt facts, the newest first, at most
+    /// ten: no user preference (⑧ lists those), file description, row written when no LLM
+    /// answered, or forgotten fact; a contested or orphaned one marked. Read under the write
+    /// id only, never another bucket; any id but the aliases has none.
+    #[tokio::test]
+    async fn the_fallback_lists_the_newest_learnt_facts() {
+        let store = Arc::new(MemoryStore::new());
+        let at = |n: u32| format!("2026-11-{n:02}T00:00:00Z");
+        for n in 1..=12 {
+            store
+                .insert(
+                    "root",
+                    fact_at(&format!("k{n}"), "root", &format!("fact {n}"), &at(n)),
+                )
+                .unwrap();
+        }
+        store.mark_contested("root", "k12").unwrap();
+        store.mark_orphaned("root", "k11").unwrap();
+        let newer = |id: &str, content: &str| fact_at(id, "root", content, &at(20));
+        store
+            .insert(
+                "root",
+                MemoryEntry {
+                    entry_type: MemoryType::UserPreference,
+                    ..newer("p1", "Short answers.")
+                },
+            )
+            .unwrap();
+        store
+            .insert(
+                "root",
+                MemoryEntry {
+                    tags: vec!["file-description".into()],
+                    ..newer("d1", "A file about prices.")
+                },
+            )
+            .unwrap();
+        store
+            .insert(
+                "root",
+                MemoryEntry {
+                    tags: vec!["mechanical-digest".into(), "fallback".into()],
+                    ..newer("m1", "A turn happened.")
+                },
+            )
+            .unwrap();
+        store.insert("root", newer("f1", "Forgotten.")).unwrap();
+        store.forget("root", "f1").unwrap();
+        store
+            .insert(
+                "agent:other",
+                fact_at("o1", "agent:other", "Not mine.", &at(21)),
+            )
             .unwrap();
 
-        // write_agent_id = bare (the bucket cap-memory wrote under); query under both.
-        let reader =
-            real_knowledge_map_reader(&store, bare, &[bare.to_string(), colon.to_string()]);
-        // Query under the COLON id (what `assemble()` passes in production).
-        let km = reader
-            .read_knowledge_map(colon)
-            .await
-            .expect("entry written under the bare id is reachable under the colon alias");
-        assert!(
-            km.topics.iter().any(|t| t.body == "wired knowledge body"),
-            "the bare-written record projects under the colon-id query"
+        let reader = real_knowledge_map_reader(&store, "root", &aliases(), None, None);
+        let km = reader.read_knowledge_map("agent:root").await.unwrap();
+        assert!(km.topics.is_empty() && km.task_syntheses.is_empty());
+        assert_eq!(
+            facts(&km),
+            (3..=12)
+                .rev()
+                .map(|n| format!("fact {n}"))
+                .collect::<Vec<_>>()
         );
+        assert!(km.recent_facts[0].contested && !km.recent_facts[0].orphaned);
+        assert!(km.recent_facts[1].orphaned && !km.recent_facts[1].contested);
+        assert!(!km.recent_facts[2].contested && !km.recent_facts[2].orphaned);
+
+        assert!(reader.read_knowledge_map("agent:other").await.is_none());
+        let empty = Arc::new(MemoryStore::new());
+        let reader = real_knowledge_map_reader(&empty, "root", &aliases(), None, None);
+        assert!(reader.read_knowledge_map("root").await.is_none());
     }
 
     /// ⑧ (PRD §11.3.2): the reader lists the user preferences from the store at each
     /// assembly — one learnt after it was built included — under either alias and no other
-    /// id, active ones only, a contested one marked; ⑨'s snapshot leaves them out.
+    /// id, active ones only, a contested one marked; ⑨'s facts leave them out.
     #[tokio::test]
     async fn user_preferences_are_read_at_each_assembly() {
         let store = Arc::new(MemoryStore::new());
@@ -3980,19 +4532,15 @@ mod tests {
         store
             .insert(bare, fact("k1", bare, "The build is green."))
             .unwrap();
-        let reader =
-            real_knowledge_map_reader(&store, bare, &[bare.to_string(), colon.to_string()]);
+        let reader = real_knowledge_map_reader(&store, bare, &aliases(), None, None);
         let km = reader
             .read_knowledge_map(colon)
             .await
-            .expect("the fact is a topic");
+            .expect("the fact is listed");
         assert_eq!(
-            km.topics
-                .iter()
-                .map(|t| t.body.as_str())
-                .collect::<Vec<_>>(),
+            facts(&km),
             vec!["The build is green."],
-            "a preference is not a ⑨ topic"
+            "a preference is not a ⑨ fact"
         );
 
         store
@@ -4379,23 +4927,43 @@ mod tests {
         let dir = root.join(cap_memory::agent_dir_slug("root"));
         std::fs::create_dir_all(dir.join("syntheses")).unwrap();
         let yaml = "\
+generated_at: \"2026-11-14T22:13:20Z\"
 topics:
-  - topic_slug: pricing
-    synthesis_path: syntheses/pricing.md
-    cluster_id: cl-pricing-b0c1d2e3
-    tokens: 20
+  - slug: pricing
+    path: syntheses/pricing.md
+    summary: Prices rose.
+    entries: 3
+    freshness: fresh
+    issues: null
+  - slug: vendors
+    path: syntheses/vendors.md
+    summary: Two vendors disagree.
+    entries: 2
+    freshness: fresh
+    issues: contested
 task_syntheses:
   - task_id: task-a
-    synthesis_path: syntheses/task-a.md
-    tokens: 10
+    path: syntheses/task-a.md
+    summary: A.
+    freshness: fresh
+    derived_topics: []
   - task_id: task-b
-    synthesis_path: syntheses/task-b.md
-    tokens: 10
+    path: syntheses/task-b.md
+    summary: B.
+    freshness: fresh
+    derived_topics: []
+  - task_id: task-c
+    path: ../task-c.md
+    summary: C.
+    freshness: fresh
+    derived_topics: []
 ";
         std::fs::write(dir.join("_knowledge_map.yaml"), yaml).unwrap();
         std::fs::write(dir.join("syntheses/task-a.md"), "brief of A").unwrap();
         std::fs::write(dir.join("syntheses/task-b.md"), "brief of B").unwrap();
         std::fs::write(dir.join("syntheses/pricing.md"), "pricing topic").unwrap();
+        std::fs::write(dir.join("syntheses/vendors.md"), "vendors topic").unwrap();
+        std::fs::write(dir.join("task-c.md"), "brief of C").unwrap();
 
         let reader = DiskL5SynthesisReader::new(root, "root");
         let related = reader.read_syntheses("root", "task-a").await.unwrap();
@@ -4410,9 +4978,10 @@ task_syntheses:
             "current task must not appear as a related brief"
         );
         let all = reader.read_syntheses("root", "").await.unwrap();
-        assert!(
-            all.len() >= 2,
-            "empty task_id returns every synthesis: {all:?}"
+        assert_eq!(
+            all.iter().map(|s| s.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["task-a", "task-b", "pricing"],
+            "every synthesis, but not a contested topic's nor a path outside syntheses/"
         );
     }
 

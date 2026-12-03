@@ -110,17 +110,59 @@ pub fn emit_component_finished(
     duration_ms: u64,
     status: &RunStatus,
 ) {
+    emit_component_finished_inner(
+        emitter,
+        component_id,
+        component_type,
+        duration_ms,
+        status,
+        None,
+    );
+}
+
+/// `component.finished` of a run that held a lease: the payload also carries `lease_id`
+/// (PRD §11.3.3 L6 Step 5 — the lease id comes back with `component.finished`). Pass a
+/// digest of the lease token, never the token itself.
+pub fn emit_component_finished_with_lease(
+    emitter: Option<&Arc<dyn EventBusEmit>>,
+    component_id: &str,
+    component_type: &str,
+    duration_ms: u64,
+    status: &RunStatus,
+    lease_id: &str,
+) {
+    emit_component_finished_inner(
+        emitter,
+        component_id,
+        component_type,
+        duration_ms,
+        status,
+        Some(lease_id),
+    );
+}
+
+fn emit_component_finished_inner(
+    emitter: Option<&Arc<dyn EventBusEmit>>,
+    component_id: &str,
+    component_type: &str,
+    duration_ms: u64,
+    status: &RunStatus,
+    lease_id: Option<&str>,
+) {
     if let Some(bus) = emitter {
         let status_str = match status {
             RunStatus::Completed => "completed",
             RunStatus::Failed(_) => "failed",
         };
-        let payload = json!({
+        let mut payload = json!({
             "id": component_id,
             "component_type": component_type,
             "duration_ms": duration_ms,
             "status": status_str,
         });
+        if let Some(lease_id) = lease_id {
+            payload["lease_id"] = json!(lease_id);
+        }
         let event = Event::observability(
             COMPONENT_FINISHED_EVENT_TYPE,
             component_id,
@@ -141,11 +183,31 @@ pub fn emit_component_error(
     component_type: &str,
     message: &str,
 ) {
+    emit_component_error_typed(
+        emitter,
+        component_id,
+        component_type,
+        "hook-failure",
+        message,
+    );
+}
+
+/// `component.error` with the given `error_type` — `"killed"` for a run the runtime
+/// stopped (PRD §11.3.3 L6 failure compensation: kill → `component.error`
+/// `error_type: "killed"`), `"hook-failure"` for a run that failed
+/// ([`emit_component_error`]).
+pub fn emit_component_error_typed(
+    emitter: Option<&Arc<dyn EventBusEmit>>,
+    component_id: &str,
+    component_type: &str,
+    error_type: &str,
+    message: &str,
+) {
     if let Some(bus) = emitter {
         let payload = json!({
             "id": component_id,
             "component_type": component_type,
-            "error_type": "hook-failure",
+            "error_type": error_type,
             "message": truncate_message(message, ERROR_MESSAGE_ECHO_MAX),
         });
         let event = Event::observability(COMPONENT_ERROR_EVENT_TYPE, component_id, payload, None);

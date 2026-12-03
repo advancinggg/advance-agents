@@ -345,17 +345,20 @@ async fn obs_08_step9_emits_l6_consolidation_due_via_real_eventbus() {
 
     let store = Arc::new(MemoryStore::new());
     let bus = Arc::new(RecordingBus::default());
-    // `Components::wired` sets l6_emitter = EventBusL6Emitter(bus). Default
-    // L6TriggerState (last_l6_at == None) ⇒ Step 9's HoursSinceLast fires, so
-    // begin_acquire → confirm_acquire → emit_consolidation_due executes.
+    // `Components::wired` sets l6_emitter = EventBusL6Emitter(bus). A cursor that never
+    // ran (epoch) ⇒ Step 9's HoursSinceLast fires two days later, so
+    // begin_acquire → emit_consolidation_due → confirm_acquire executes.
     let components = Components::wired(
         Arc::new(StubBatchExtractor::with_extraction(Default::default())),
         Reconciler::from_concrete(Arc::new(InMemorySimilarityIndex::new()), DEFAULT_THRESHOLD),
         Arc::clone(&store),
         Arc::new(FailureCooldown::new(600)),
-        Arc::new(MutableClock::new(std::time::SystemTime::UNIX_EPOCH)),
+        Arc::new(MutableClock::new(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2 * 86_400),
+        )),
         bus.clone(),
     );
+    components.cursor_store.reset_to_epoch("agent:r").unwrap();
     let pp = PostProcessor::with_components(components);
     let msg = Message {
         id: "msg-obs8".into(),

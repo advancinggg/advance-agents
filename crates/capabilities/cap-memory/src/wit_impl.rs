@@ -12,6 +12,7 @@
 //! - Errors always lower as `Val::Result(Err(Some(Box::new(memory_error))))`.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -25,7 +26,10 @@ use crate::events;
 
 use crate::knowledge::{MemoryEntry, MemorySource, MemoryStatus, MemoryType};
 use crate::l6::cursor::L6CursorStore;
-use crate::rollback::MemoryGitRestore;
+use crate::persistence::{parse_knowledge_jsonl, KNOWLEDGE_JSONL_FILENAME};
+use crate::rollback::{
+    check_views, map_differs, remove_l6_views, remove_map, restore_views_into, RollbackPorts,
+};
 use crate::store::{ForgetError, MemoryStore};
 use crate::wit_error::{wit_memory_error_to_val, WitMemoryError};
 
@@ -567,50 +571,49 @@ impl HostFunctionHandler for RecallAtHandler {
     }
 }
 
+/// `rollback-memory(timestamp)` (PRD §11.6): the agent's knowledge and the views L6 compiles
+/// from it go back to the time together, its L6 cursor is reset, and `memory.rollback`
+/// reports how many entries are no longer active. See [`crate::rollback`].
 pub struct RollbackMemoryHandler {
     store: Arc<MemoryStore>,
     event_bus: Arc<dyn EventBusEmit + Send + Sync>,
-    /// AC-18 cap-memory-half (slice G, m011-slice-g): on the rollback-memory
-    /// WIT success arm, reset the L6 cursor to literal initial state per
-    /// AC-18 §1.4 wording. See [`L6CursorStore::reset_to_epoch`].
+    /// The L6 cursors: the agent's is reset to its initial state (PRD §11.6 step 3), so the
+    /// next turn end runs L6 on the restored knowledge.
     cursor_store: Arc<L6CursorStore>,
-    /// rollback-memory slice (2026-06-12): the AC-18 git half — the
-    /// dependency-inverted [`MemoryGitRestore`] seam restoring
-    /// `_knowledge_map.yaml` + `syntheses/*.md` from history (knowledge.jsonl
-    /// is the store's in-process job; see the trait rustdoc for the
-    /// split-brain-avoiding division). `None` (the legacy `new()`) skips the
-    /// git half — pre-slice behavior, byte-identical.
-    git_restore: Option<Arc<dyn MemoryGitRestore>>,
+    /// History and the agent's L6 run.
+    ports: RollbackPorts,
 }
 
 impl RollbackMemoryHandler {
+    /// Without history: the entries created after the time are dropped.
     pub fn new(
         store: Arc<MemoryStore>,
         event_bus: Arc<dyn EventBusEmit + Send + Sync>,
         cursor_store: Arc<L6CursorStore>,
     ) -> Self {
-        Self {
-            store,
-            event_bus,
-            cursor_store,
-            git_restore: None,
-        }
+        Self::with_ports(store, event_bus, cursor_store, RollbackPorts::default())
     }
 
-    /// rollback-memory slice: additive constructor wiring the git-restore
-    /// seam (the composition root injects the MODULE-003-backed adapter).
-    pub fn new_with_git_restore(
+    /// With the history and the L6 run control the composition root injects.
+    pub fn with_ports(
         store: Arc<MemoryStore>,
         event_bus: Arc<dyn EventBusEmit + Send + Sync>,
         cursor_store: Arc<L6CursorStore>,
-        git_restore: Option<Arc<dyn MemoryGitRestore>>,
+        ports: RollbackPorts,
     ) -> Self {
         Self {
             store,
             event_bus,
             cursor_store,
-            git_restore,
+            ports,
         }
+    }
+}
+
+/// Reset the agent's L6 cursor; a failure is logged (the rollback itself stands).
+fn reset_l6_cursor(cursor_store: &L6CursorStore, agent_id: &str) {
+    if let Err(e) = cursor_store.reset_to_epoch(agent_id) {
+        eprintln!("cap-memory: the L6 cursor was not reset: {e}");
     }
 }
 
@@ -624,7 +627,7 @@ impl HostFunctionHandler for RollbackMemoryHandler {
         let store = Arc::clone(&self.store);
         let bus = Arc::clone(&self.event_bus);
         let cursor_store = Arc::clone(&self.cursor_store);
-        let git_restore = self.git_restore.clone();
+        let ports = self.ports.clone();
         Box::pin(async move {
             if results_len != 1 {
                 return Err(HostCallError::HandlerError(format!(
@@ -639,23 +642,14 @@ impl HostFunctionHandler for RollbackMemoryHandler {
                     )));
                 }
             };
-            // Round-13 adversarial-fix #1: previously the rollback host fn
-            // accepted any guest-supplied string (including "9999..." or "~"
-            // which lex-sorts above all ISO-8601 dates) and used it directly
-            // for the lex-compare in MemoryStore::rollback, wiping the entire
-            // bucket. Now reject malformed timestamps at the boundary.
+            // Round-13 adversarial-fix #1: a guest string such as "9999…" or "~" would
+            // sort above every date and wipe the bucket; reject malformed timestamps here.
             if let Err(e) = validate_timestamp_shape(&ts) {
                 return Ok(err_variant(&e));
             }
-            // Adversarial-round F3 fix (2026-06-13): the prefix-only shape
-            // gate is NOT enough for rollback — the store half lex-compares
-            // (which its rustdoc requires to be Z-form) while the git half
-            // strictly parses RFC3339; an offset-form ("...+09:00") or
-            // suffix-garbage timestamp would split the two halves onto
-            // DIFFERENT instants, or mutate-then-error deterministically.
-            // Require full canonical Z-form RFC3339 BEFORE any mutation so
-            // both halves act on the same instant (rollback-only tightening;
-            // the read-only recall-at keeps the historic shape gate).
+            // Adversarial-round F3 fix (2026-06-13): the knowledge and the history must act
+            // on the same instant, so only the canonical Z form of RFC3339 is taken, before
+            // anything changes (the read-only recall-at keeps the shape gate alone).
             {
                 use advance_shared_types::chrono::DateTime;
                 let parses = DateTime::parse_from_rfc3339(&ts).is_ok();
@@ -668,55 +662,134 @@ impl HostFunctionHandler for RollbackMemoryHandler {
                     ))));
                 }
             }
-            match store.rollback(&ctx.agent_id, &ts) {
-                Ok(entries_deactivated) => {
-                    // rollback-memory slice ordering (the adjudicated
-                    // split-brain-avoiding sequence):
-                    //   1. store mutation FIRST (in-process drop + the store's
-                    //      own knowledge.jsonl persist — cache and file stay
-                    //      consistent by construction; landed above);
-                    //   2. git half SECOND — restore the no-runtime-cache
-                    //      files (_knowledge_map.yaml + syntheses/*.md) as of
-                    //      the timestamp via the injected seam. A git failure
-                    //      surfaces as storage-error: the in-process half has
-                    //      ALREADY landed (documented non-atomicity — the call
-                    //      is retryable: a re-run re-drops nothing and retries
-                    //      the restore);
-                    //   3. cursor reset (epoch/0/0, NEVER from history);
-                    //   4. observability emit LAST — records the completed
-                    //      effect.
-                    if let Some(git) = git_restore {
-                        if let Err(e) = git.restore_at(ctx.agent_id.clone(), ts.clone()).await {
-                            // Adversarial-round F11 fix (2026-06-13): the
-                            // store half's destructive drop ALREADY landed —
-                            // the audit event must record it even on the
-                            // git-half failure path (a retry re-drops
-                            // nothing and would emit entries_deactivated=0,
-                            // permanently losing the count from the event
-                            // stream). Emit BEFORE returning the error; the
-                            // error return still signals the partial state
-                            // to the guest (retryable, see seam rustdoc).
-                            bus.emit(events::memory_rollback_event(
-                                &ctx,
-                                &ts,
-                                entries_deactivated,
-                            ));
-                            return Ok(err_variant(&WitMemoryError::StorageError(format!(
-                                "rollback-memory: git restore failed after the in-process \
-                                 half landed (retryable): {e}"
-                            ))));
-                        }
+            // The agent's L6 writes the files the rollback restores: it is held until the
+            // rollback returns — its run going on has ended, and none starts meanwhile.
+            let _l6_held = match &ports.l6 {
+                Some(l6) => Some(l6.hold(&ctx.agent_id).await),
+                None => None,
+            };
+            let folder = store.agent_dir(&ctx.agent_id);
+            let Some((git, folder)) = ports.git.clone().zip(folder.clone()) else {
+                // No history to read, or a store not kept on disk: the entries created after
+                // the time are dropped. The map and the syntheses compiled from them go first,
+                // and the cursor is reset (L6 compiles them again at the next turn end): a
+                // stop part-way leaves no map over facts the agent no longer holds.
+                let drops = store
+                    .list(&ctx.agent_id)
+                    .iter()
+                    .any(|entry| entry.created_at.as_str() > ts.as_str());
+                if let Some(folder) = folder.filter(|_| drops) {
+                    if let Err(reason) = remove_l6_views(&folder) {
+                        eprintln!(
+                            "cap-memory: rollback-memory: the map and the syntheses were not \
+                             removed ({reason})"
+                        );
                     }
-                    cursor_store.reset_to_epoch(&ctx.agent_id);
-                    bus.emit(events::memory_rollback_event(
-                        &ctx,
-                        &ts,
-                        entries_deactivated,
-                    ));
-                    Ok(ok_unit())
                 }
-                Err(e) => Ok(err_variant(&e.into())),
+                reset_l6_cursor(&cursor_store, &ctx.agent_id);
+                return Ok(match store.rollback(&ctx.agent_id, &ts) {
+                    Ok(dropped) => {
+                        bus.emit(events::memory_rollback_event(&ctx, &ts, dropped));
+                        ok_unit()
+                    }
+                    Err(e) => err_variant(&e.into()),
+                });
+            };
+            let snapshot = match git.snapshot_at(&folder, &ts).await {
+                Ok(snapshot) => snapshot,
+                Err(reason) => {
+                    return Ok(err_variant(&WitMemoryError::StorageError(format!(
+                        "rollback-memory: the memory of that time could not be read \
+                         ({reason}); nothing was changed"
+                    ))));
+                }
+            };
+            let rows = match snapshot
+                .files
+                .iter()
+                .find(|(path, _)| path == KNOWLEDGE_JSONL_FILENAME)
+            {
+                None => Vec::new(),
+                Some((_, bytes)) => match parse_knowledge_jsonl(bytes) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        return Ok(err_variant(&WitMemoryError::StorageError(format!(
+                            "rollback-memory: the knowledge of that time cannot be read \
+                             ({e}); nothing was changed"
+                        ))));
+                    }
+                },
+            };
+            // The views and the entries are checked before anything changes: the knowledge
+            // does not go back under views that cannot.
+            if let Err(reason) = check_views(&folder, &snapshot) {
+                return Ok(err_variant(&WitMemoryError::StorageError(format!(
+                    "rollback-memory: the map and the syntheses of that time cannot be put \
+                     back ({reason}); nothing was changed"
+                ))));
             }
+            if let Err(e) = MemoryStore::check_snapshot(&ctx.agent_id, &rows) {
+                return Ok(err_variant(&e.into()));
+            }
+            // 1. The map goes first, unless it is the one of that time, and the cursor is
+            //    reset: a stop from here on leaves no map over facts the agent no longer
+            //    holds, and L6 due at the next turn end, which compiles the map again.
+            let mut written: Vec<PathBuf> = Vec::new();
+            if map_differs(&folder, &snapshot) {
+                match remove_map(&folder) {
+                    Ok(removed) => written.extend(removed),
+                    Err(reason) => {
+                        return Ok(err_variant(&WitMemoryError::StorageError(format!(
+                            "rollback-memory: the map cannot be removed ({reason}); nothing \
+                             was changed"
+                        ))));
+                    }
+                }
+            }
+            reset_l6_cursor(&cursor_store, &ctx.agent_id);
+            // 2. The knowledge: the store writes knowledge.jsonl under its own lock, and marks
+            //    the agent's memory rows to be written again, on disk too. A write that fails
+            //    leaves the knowledge as it was, without its map until L6 compiles it again.
+            let rolled = match store.rollback_to_snapshot(&ctx.agent_id, rows, &ts) {
+                Ok(rolled) => rolled,
+                Err(e) => return Ok(err_variant(&e.into())),
+            };
+            if rolled.rewritten {
+                written.push(folder.join(KNOWLEDGE_JSONL_FILENAME));
+            }
+            // 3. The views. When one cannot be put back, the map goes: the agent is shown its
+            //    newest facts, not a newer map, until L6 compiles the map again.
+            let views_failed = match restore_views_into(&folder, &snapshot, &mut written) {
+                Ok(()) => None,
+                Err(reason) => Some(match remove_map(&folder) {
+                    Ok(removed) => {
+                        written.extend(removed);
+                        format!("{reason}; the map is removed")
+                    }
+                    Err(also) => format!("{reason}; and the map was not removed: {also}"),
+                }),
+            };
+            written.sort();
+            written.dedup();
+            bus.emit(events::memory_rollback_event(&ctx, &ts, rolled.deactivated));
+            // 4. The commit, last. What the rollback wrote is on disk whether or not it is
+            //    committed; a commit that fails is logged, and the next commit of these files
+            //    carries them.
+            if !written.is_empty() {
+                if let Err(reason) = git.commit_restored(&ctx.agent_id, &ts, &written).await {
+                    eprintln!(
+                        "cap-memory: rollback-memory: the restored memory was not committed ({reason})"
+                    );
+                }
+            }
+            Ok(match views_failed {
+                None => ok_unit(),
+                Some(reason) => err_variant(&WitMemoryError::StorageError(format!(
+                    "rollback-memory: the knowledge is back at that time, but its map and \
+                     syntheses could not be restored ({reason}); L6 compiles them again at \
+                     the next turn end, and calling rollback-memory again retries"
+                ))),
+            })
         })
     }
 }

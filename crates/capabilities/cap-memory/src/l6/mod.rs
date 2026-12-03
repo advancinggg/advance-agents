@@ -35,13 +35,17 @@ pub use commit::{
     CommitFile, ContentKind, FailingCommitter, InMemoryCommitter, L6CommitError, L6Committer,
     RecordedCommit,
 };
-pub use cursor::L6CursorStore;
-pub use emit::{EventBusL6Emitter, InMemoryEmitter, L6CompletedPayload, L6Delta, L6Emitter};
+pub use cursor::{L6CursorError, L6CursorStore};
+pub use emit::{
+    EventBusL6Emitter, InMemoryEmitter, L6CompletedPayload, L6Delta, L6EmitError, L6Emitter,
+};
 pub use health_snapshot::{
     compute_health_snapshot, list_contested, list_orphaned, list_partial_stale,
 };
 pub use knowledge_map::{
-    KnowledgeMap, KnowledgeMapError, KnowledgeMapTaskSynthesis, KnowledgeMapTopic, TOKEN_BUDGET,
+    build_map, parse_map, render_map, topic_slug_of, KnowledgeMapDoc, MapCluster, MapFreshness,
+    MapRead, MapTaskSynthesis, MapTopic, KNOWLEDGE_MAP_FILENAME, MAP_SUMMARY_MAX_CHARS,
+    MAX_MAP_TASK_SYNTHESES, MAX_MAP_TOPICS,
 };
 pub use lease::{
     InMemoryLeaseStore, LeaseDecision, LeaseState, LeaseStore, DEFAULT_LEASE_TTL_SECS,
@@ -59,7 +63,4 @@ pub use synthesis::{
     should_synthesize, StubSynthesisGenerator, Synthesis, SynthesisGate, SynthesisGateResult,
     SynthesisGenerator, SynthesisInput, MAX_SYNTHESES,
 };
-pub use trigger::{
-    L6TriggerEvaluator, L6TriggerInput, L6TriggerState, L6TriggerThresholds, TriggerCond,
-    TriggerOutcome,
-};
+pub use trigger::{L6TriggerEvaluator, L6TriggerThresholds, TriggerCond, TriggerOutcome};

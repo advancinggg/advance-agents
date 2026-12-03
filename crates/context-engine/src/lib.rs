@@ -109,15 +109,16 @@ pub use inventory::{
     AlwaysNativeTools, HostFnEntry, HostFnInventoryReader, NativeToolsPort, NeverNativeTools,
 };
 pub use knowledge_map::{
-    build_knowledge_map_section, KNOWLEDGE_MAP_MAX_TOKENS, MAX_TASK_SYNTHESES, MAX_TOPICS,
+    build_knowledge_map_section, KNOWLEDGE_FACT_MAX_CHARS, KNOWLEDGE_MAP_MAX_TOKENS,
+    KNOWLEDGE_SUMMARY_MAX_CHARS, MAX_RECENT_FACTS, MAX_TASK_SYNTHESES, MAX_TOPICS,
 };
 pub use l0_bridge::{compress_turn_buffer, l0_entries_from_messages};
 pub use l0_compress::{l0_compress, L0Action, L0Entry, L0Kind};
 pub use ports::{
-    AgentIdentityReader, ContentHit, DecompositionReader, EmbeddingPort, KnowledgeMap,
-    KnowledgeMapReader, KnowledgeTopic, LightLlmFallbackPort, MemoryHit, PortError,
+    AgentIdentityReader, ContentHit, DecompositionReader, EmbeddingPort, Freshness, KnowledgeFact,
+    KnowledgeMap, KnowledgeMapReader, KnowledgeTopic, LightLlmFallbackPort, MemoryHit, PortError,
     SkillSummaryEntry, SkillSummaryReader, SubtaskView, TaskHit, TaskIndexPort, TaskSynthesis,
-    TurnHit, UnifiedSearchPort, UnifiedSearchResult, UserPreference,
+    TopicIssue, TurnHit, UnifiedSearchPort, UnifiedSearchResult, UserPreference,
 };
 pub use recall_section::{MAX_RELATED_TASK_BRIEFS, RELATED_TASK_MIN_THRESHOLD};
 // Runtime-info sections + the per-turn assembly report (Client API inspector).

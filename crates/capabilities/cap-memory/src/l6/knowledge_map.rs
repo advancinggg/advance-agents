@@ -1,154 +1,478 @@
-//! `_knowledge_map.yaml` in-memory model + 500-token budget (AC-16).
-//! MODULE-011 §1.3.4 / §1.2. Slice C holds this in-memory (on-disk yaml
-//! deferred — `waived_scope`); serde round-trips for AC-16 shape verification.
+//! `_knowledge_map.yaml` as the PRD lays it out (§11.3.3 L6 4b, §11.3.2 Tier 1b ⑨): the
+//! compiled view of an agent's knowledge that L6 writes at each run and ⑨ reads at each
+//! assembly. It is Git-tracked, so rollback-memory restores it with `knowledge.jsonl` and
+//! `syntheses/`.
+//!
+//! The file is read leniently: a field the file leaves out takes its default, unknown
+//! fields are ignored, and `freshness` / `issues` stay the words the file names (the
+//! reader maps them, keeping a word this build does not know). A file with no
+//! `generated_at` is the map of earlier builds (topics of another shape): [`parse_map`]
+//! reports it as [`MapRead::OtherShape`].
+
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
-/// Tier-1b injection budget (§1.2 "500-token budget").
-pub const TOKEN_BUDGET: u32 = 500;
+use crate::clock::{parse_rfc3339, rfc3339_z};
+use crate::knowledge::{MemoryEntry, MemoryStatus};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KnowledgeMapTopic {
-    pub topic_slug: String,
-    pub synthesis_path: String,
-    pub cluster_id: String,
-    pub tokens: u32,
+/// The file, in each agent's memory folder.
+pub const KNOWLEDGE_MAP_FILENAME: &str = "_knowledge_map.yaml";
+
+/// The topics and task syntheses the file lists at most (PRD §11.3.3).
+pub const MAX_MAP_TOPICS: usize = 10;
+pub const MAX_MAP_TASK_SYNTHESES: usize = 5;
+
+/// A topic's summary is at most this many characters (the renderer shortens further).
+pub const MAP_SUMMARY_MAX_CHARS: usize = 200;
+
+/// How recently the entries behind a topic were created or used (PRD §11.1.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MapFreshness {
+    Fresh,
+    Aging,
+    Stale,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KnowledgeMapTaskSynthesis {
-    pub task_id: String,
-    pub synthesis_path: String,
-    pub tokens: u32,
+impl MapFreshness {
+    /// The word the file uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Aging => "aging",
+            Self::Stale => "stale",
+        }
+    }
+
+    /// The freshness of an entry last created or used at `last`, at `now`: under 7 days
+    /// fresh, under 30 aging, else stale. A time ahead of `now` is fresh.
+    pub fn at(now: SystemTime, last: SystemTime) -> Self {
+        let age = now.duration_since(last).unwrap_or(Duration::ZERO);
+        if age < Duration::from_secs(7 * 86_400) {
+            Self::Fresh
+        } else if age < Duration::from_secs(30 * 86_400) {
+            Self::Aging
+        } else {
+            Self::Stale
+        }
+    }
 }
 
+/// One topic: a cluster of the agent's active entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KnowledgeMap {
-    #[serde(default)]
-    pub topics: Vec<KnowledgeMapTopic>,
-    #[serde(default)]
-    pub task_syntheses: Vec<KnowledgeMapTaskSynthesis>,
+#[serde(default)]
+pub struct MapTopic {
+    pub slug: String,
+    /// The topic's synthesis file; `None` when it has none, and always `None` for a topic
+    /// with an issue (PRD H4.3).
+    pub path: Option<String>,
+    pub summary: String,
+    /// The active entries the topic holds.
+    pub entries: u32,
+    pub freshness: Option<String>,
+    /// `contested`, `orphaned` or `None`.
+    pub issues: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum KnowledgeMapError {
-    #[error("knowledge_map token budget exceeded: {current} + {add} > {budget}")]
-    BudgetExceeded { current: u32, add: u32, budget: u32 },
+/// One finished task's synthesis.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapTaskSynthesis {
+    pub task_id: String,
+    pub path: Option<String>,
+    pub summary: String,
+    pub freshness: Option<String>,
+    pub derived_topics: Vec<String>,
 }
 
-impl KnowledgeMap {
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// The file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeMapDoc {
+    pub generated_at: Option<String>,
+    pub topics: Vec<MapTopic>,
+    pub task_syntheses: Vec<MapTaskSynthesis>,
+}
 
-    pub fn total_tokens(&self) -> u32 {
-        let t: u32 = self
-            .topics
+/// What a map file's text holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MapRead {
+    /// A map in the PRD's layout.
+    Map(KnowledgeMapDoc),
+    /// The map of earlier builds (no `generated_at`).
+    OtherShape,
+    /// Not a map.
+    Malformed,
+}
+
+/// Read a map file's text.
+pub fn parse_map(text: &str) -> MapRead {
+    match serde_yml::from_str::<KnowledgeMapDoc>(text) {
+        Ok(doc) if doc.generated_at.is_some() => MapRead::Map(doc),
+        Ok(_) => MapRead::OtherShape,
+        Err(_) => MapRead::Malformed,
+    }
+}
+
+/// The file's text for `doc`.
+pub fn render_map(doc: &KnowledgeMapDoc) -> Result<String, String> {
+    serde_yml::to_string(doc).map_err(|e| e.to_string())
+}
+
+/// One cluster L6 classified at a run, as [`build_map`] takes it.
+#[derive(Clone, Debug, Default)]
+pub struct MapCluster {
+    /// `cl-{topic_slug}-{batch suffix}`.
+    pub cluster_id: String,
+    /// Its entries as the store holds them after the run's marks.
+    pub entries: Vec<MemoryEntry>,
+    /// The run classified it contested.
+    pub contested: bool,
+    /// The synthesis file the run wrote for it (relative to the agent's memory folder).
+    pub synthesis_path: Option<String>,
+}
+
+/// The map of a run at `now` over the clusters it classified. `last_access` tells when an
+/// entry was last used (`None`: not since the process started). Each cluster with an active
+/// entry is a topic:
+/// - `issues`: `contested` when the run classified it so or an entry is contested, else
+///   `orphaned` when an entry is, else none;
+/// - `entries`: its active entries; `freshness`: of the latest of their created and used
+///   times (PRD §11.1.2), none when no time is known;
+/// - `summary`: the newest entry's text on one line, cut to [`MAP_SUMMARY_MAX_CHARS`];
+/// - `path`: the cluster's synthesis, only for a topic with no issue (PRD H4.3);
+/// - `slug`: from the cluster id, made unique with `-2`, `-3`, … in cluster order.
+///
+/// Topics with an issue come first, then by entries (most first), then by slug; at most
+/// [`MAX_MAP_TOPICS`]. Nothing marks a task finished yet, so the map lists no task synthesis.
+pub fn build_map(
+    now: SystemTime,
+    clusters: Vec<MapCluster>,
+    last_access: impl Fn(&MemoryEntry) -> Option<SystemTime>,
+) -> KnowledgeMapDoc {
+    let mut used: HashSet<String> = HashSet::new();
+    let mut topics: Vec<MapTopic> = Vec::new();
+    for cluster in clusters {
+        let active: Vec<&MemoryEntry> = cluster.entries.iter().filter(|e| e.is_active).collect();
+        let Some(newest) = active
             .iter()
-            .map(|x| x.tokens)
-            .fold(0u32, |a, b| a.saturating_add(b));
-        let s: u32 = self
-            .task_syntheses
+            .max_by_key(|e| (parse_rfc3339(&e.created_at), e.id.clone()))
+        else {
+            continue;
+        };
+        let issues =
+            if cluster.contested || active.iter().any(|e| e.status == MemoryStatus::Contested) {
+                Some("contested")
+            } else if active.iter().any(|e| e.status == MemoryStatus::Orphaned) {
+                Some("orphaned")
+            } else {
+                None
+            };
+        let latest = active
             .iter()
-            .map(|x| x.tokens)
-            .fold(0u32, |a, b| a.saturating_add(b));
-        t.saturating_add(s)
+            .filter_map(|e| parse_rfc3339(&e.created_at).max(last_access(e)))
+            .max();
+        topics.push(MapTopic {
+            slug: unique_slug(topic_slug_of(&cluster.cluster_id), &mut used),
+            path: cluster.synthesis_path.filter(|_| issues.is_none()),
+            summary: one_line(&newest.content, MAP_SUMMARY_MAX_CHARS),
+            entries: u32::try_from(active.len()).unwrap_or(u32::MAX),
+            freshness: latest.map(|t| MapFreshness::at(now, t).as_str().to_string()),
+            issues: issues.map(str::to_string),
+        });
     }
-
-    pub fn token_budget_exceeded(&self) -> bool {
-        self.total_tokens() > TOKEN_BUDGET
+    topics.sort_by(|a, b| {
+        b.issues
+            .is_some()
+            .cmp(&a.issues.is_some())
+            .then(b.entries.cmp(&a.entries))
+            .then_with(|| a.slug.cmp(&b.slug))
+    });
+    topics.truncate(MAX_MAP_TOPICS);
+    KnowledgeMapDoc {
+        generated_at: Some(rfc3339_z(now)),
+        topics,
+        task_syntheses: Vec::new(),
     }
+}
 
-    /// Add a topic, rejecting if it would push the cumulative budget over
-    /// `TOKEN_BUDGET`.
-    pub fn add_topic(&mut self, topic: KnowledgeMapTopic) -> Result<(), KnowledgeMapError> {
-        let current = self.total_tokens();
-        if current.saturating_add(topic.tokens) > TOKEN_BUDGET {
-            return Err(KnowledgeMapError::BudgetExceeded {
-                current,
-                add: topic.tokens,
-                budget: TOKEN_BUDGET,
-            });
+/// The topic slug a cluster id `cl-{slug}-{suffix}` carries (`topic` when it carries none).
+pub fn topic_slug_of(cluster_id: &str) -> String {
+    cluster_id
+        .strip_prefix("cl-")
+        .and_then(|rest| rest.rfind('-').map(|i| rest[..i].to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "topic".to_string())
+}
+
+fn unique_slug(base: String, used: &mut HashSet<String>) -> String {
+    let mut slug = base.clone();
+    let mut n = 2u32;
+    while !used.insert(slug.clone()) {
+        slug = format!("{base}-{n}");
+        n = n.saturating_add(1);
+    }
+    slug
+}
+
+/// `text` on one line (each run of whitespace or control characters one space), cut to
+/// `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_control() {
+            gap = !out.is_empty();
+            continue;
         }
-        self.topics.push(topic);
-        Ok(())
-    }
-
-    pub fn add_task_synthesis(
-        &mut self,
-        t: KnowledgeMapTaskSynthesis,
-    ) -> Result<(), KnowledgeMapError> {
-        let current = self.total_tokens();
-        if current.saturating_add(t.tokens) > TOKEN_BUDGET {
-            return Err(KnowledgeMapError::BudgetExceeded {
-                current,
-                add: t.tokens,
-                budget: TOKEN_BUDGET,
-            });
+        if gap {
+            out.push(' ');
+            gap = false;
         }
-        self.task_syntheses.push(t);
-        Ok(())
+        out.push(c);
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.topics.is_empty() && self.task_syntheses.is_empty()
-    }
+    out.chars().take(max).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::knowledge::MemoryType;
 
-    fn topic(slug: &str, tokens: u32) -> KnowledgeMapTopic {
-        KnowledgeMapTopic {
-            topic_slug: slug.into(),
-            synthesis_path: format!("syntheses/{slug}.md"),
-            cluster_id: format!("cl-{slug}-b0c1d2e3"),
-            tokens,
+    const DAY: u64 = 86_400;
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn entry(id: &str, created_at: &str, content: &str, status: MemoryStatus) -> MemoryEntry {
+        MemoryEntry {
+            id: id.into(),
+            agent_id: "a".into(),
+            entry_type: MemoryType::Fact,
+            content: content.into(),
+            tags: vec![],
+            created_at: created_at.into(),
+            task_origin: None,
+            is_active: true,
+            superseded_by: None,
+            status,
+            supersession_reason: None,
+            cluster_id: None,
+            sources: vec![],
         }
     }
 
+    fn cluster(id: &str, entries: Vec<MemoryEntry>) -> MapCluster {
+        MapCluster {
+            cluster_id: id.into(),
+            entries,
+            contested: false,
+            synthesis_path: None,
+        }
+    }
+
+    // 2026-11-14T22:13:20Z.
+    const NOW: u64 = 1_794_694_400;
+
     #[test]
-    fn yaml_roundtrip_preserves_shape() {
-        let mut km = KnowledgeMap::new();
-        km.add_topic(topic("pricing", 100)).unwrap();
-        km.add_task_synthesis(KnowledgeMapTaskSynthesis {
-            task_id: "task-1".into(),
-            synthesis_path: "syntheses/task-1.md".into(),
-            tokens: 50,
-        })
-        .unwrap();
-        let yaml = serde_yml::to_string(&km).expect("serialize");
-        assert!(yaml.contains("topics:"));
-        assert!(yaml.contains("task_syntheses:"));
-        let back: KnowledgeMap = serde_yml::from_str(&yaml).expect("deserialize");
-        assert_eq!(km, back);
+    fn freshness_bands() {
+        let now = at(NOW);
+        assert_eq!(
+            MapFreshness::at(now, at(NOW - 6 * DAY)),
+            MapFreshness::Fresh
+        );
+        assert_eq!(
+            MapFreshness::at(now, at(NOW - 7 * DAY)),
+            MapFreshness::Aging
+        );
+        assert_eq!(
+            MapFreshness::at(now, at(NOW - 29 * DAY)),
+            MapFreshness::Aging
+        );
+        assert_eq!(
+            MapFreshness::at(now, at(NOW - 30 * DAY)),
+            MapFreshness::Stale
+        );
+        assert_eq!(MapFreshness::at(now, at(NOW + DAY)), MapFreshness::Fresh);
     }
 
     #[test]
-    fn total_tokens_and_budget_gate() {
-        let mut km = KnowledgeMap::new();
-        km.add_topic(topic("a", 300)).unwrap();
-        assert_eq!(km.total_tokens(), 300);
-        assert!(!km.token_budget_exceeded());
-        km.add_topic(topic("b", 200)).unwrap(); // 500 exactly — OK
-        assert_eq!(km.total_tokens(), 500);
-        assert!(!km.token_budget_exceeded(), "500 == budget, not > budget");
-        let err = km.add_topic(topic("c", 1)).unwrap_err();
-        assert!(matches!(err, KnowledgeMapError::BudgetExceeded { .. }));
-        // The rejected topic must NOT have been pushed.
-        assert_eq!(km.topics.len(), 2);
-        assert_eq!(km.total_tokens(), 500);
+    fn a_topic_per_cluster_with_its_summary_freshness_and_issue() {
+        use MemoryStatus::Active;
+        let doc = build_map(
+            at(NOW),
+            vec![
+                cluster(
+                    "cl-pricing-b0c1d2e3",
+                    vec![
+                        entry("e1", "2026-10-01T00:00:00Z", "old\nline", Active),
+                        entry("e2", "2026-11-10T00:00:00Z", "the  newest\tfact", Active),
+                    ],
+                ),
+                cluster(
+                    "cl-travel-b0c1d2e3",
+                    vec![
+                        entry("e3", "2026-09-01T00:00:00Z", "x", Active),
+                        entry("e4", "2026-09-02T00:00:00Z", "y", MemoryStatus::Orphaned),
+                    ],
+                ),
+            ],
+            |_| None,
+        );
+        assert_eq!(doc.generated_at.as_deref(), Some("2026-11-14T22:13:20Z"));
+        assert_eq!(doc.topics.len(), 2);
+        // The topic with an issue comes first.
+        assert_eq!(doc.topics[0].slug, "travel");
+        assert_eq!(doc.topics[0].issues.as_deref(), Some("orphaned"));
+        assert_eq!(doc.topics[0].freshness.as_deref(), Some("stale"));
+        assert_eq!(doc.topics[1].slug, "pricing");
+        assert_eq!(doc.topics[1].summary, "the newest fact");
+        assert_eq!(doc.topics[1].entries, 2);
+        assert_eq!(doc.topics[1].freshness.as_deref(), Some("fresh"));
+        assert_eq!(doc.topics[1].issues, None);
+        assert!(doc.task_syntheses.is_empty());
     }
 
     #[test]
-    fn deny_unknown_fields_rejects_extra_key() {
-        let bad = r#"{"topics":[],"task_syntheses":[],"smuggled":1}"#;
-        let r: Result<KnowledgeMap, _> = serde_json::from_str(bad);
-        assert!(r.is_err());
+    fn a_use_refreshes_and_an_issue_drops_the_path() {
+        let mut c = cluster(
+            "cl-pricing-b0c1d2e3",
+            vec![
+                entry("e1", "2026-01-01T00:00:00Z", "a", MemoryStatus::Active),
+                entry("e2", "2026-01-02T00:00:00Z", "b", MemoryStatus::Active),
+            ],
+        );
+        c.synthesis_path = Some("syntheses/pricing.md".into());
+        let doc = build_map(at(NOW), vec![c.clone()], |e| {
+            (e.id == "e1").then(|| at(NOW - DAY))
+        });
+        assert_eq!(doc.topics[0].freshness.as_deref(), Some("fresh"));
+        assert_eq!(doc.topics[0].path.as_deref(), Some("syntheses/pricing.md"));
+        c.contested = true;
+        let doc = build_map(at(NOW), vec![c], |_| None);
+        assert_eq!(doc.topics[0].issues.as_deref(), Some("contested"));
+        assert_eq!(
+            doc.topics[0].path, None,
+            "a topic with an issue has no path"
+        );
+    }
+
+    #[test]
+    fn inactive_entries_do_not_count_and_slugs_stay_unique() {
+        let mut gone = entry(
+            "e9",
+            "2026-11-01T00:00:00Z",
+            "gone",
+            MemoryStatus::Superseded,
+        );
+        gone.is_active = false;
+        let doc = build_map(
+            at(NOW),
+            vec![
+                cluster("cl-pricing-aaaaaaaa", vec![gone.clone()]),
+                cluster(
+                    "cl-pricing-bbbbbbbb",
+                    vec![
+                        entry("e1", "2026-11-01T00:00:00Z", "a", MemoryStatus::Active),
+                        gone.clone(),
+                    ],
+                ),
+                cluster(
+                    "cl-pricing-cccccccc",
+                    vec![entry(
+                        "e2",
+                        "2026-11-01T00:00:00Z",
+                        "b",
+                        MemoryStatus::Active,
+                    )],
+                ),
+                cluster(
+                    "nonsense",
+                    vec![entry("e3", "not a time", "c", MemoryStatus::Active)],
+                ),
+            ],
+            |_| None,
+        );
+        let slugs: Vec<&str> = doc.topics.iter().map(|t| t.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["pricing", "pricing-2", "topic"]);
+        assert!(doc.topics.iter().all(|t| t.entries == 1));
+        assert_eq!(doc.topics[2].freshness, None, "no known time, no freshness");
+    }
+
+    #[test]
+    fn at_most_ten_topics_most_entries_first() {
+        let clusters: Vec<MapCluster> = (0..12u32)
+            .map(|i| {
+                let entries = (0..=i)
+                    .map(|j| {
+                        entry(
+                            &format!("e{i}-{j}"),
+                            "2026-11-01T00:00:00Z",
+                            "x",
+                            MemoryStatus::Active,
+                        )
+                    })
+                    .collect();
+                cluster(&format!("cl-t{i:02}-aaaaaaaa"), entries)
+            })
+            .collect();
+        let doc = build_map(at(NOW), clusters, |_| None);
+        assert_eq!(doc.topics.len(), MAX_MAP_TOPICS);
+        assert_eq!(doc.topics[0].slug, "t11");
+        assert_eq!(doc.topics[9].slug, "t02");
+    }
+
+    #[test]
+    fn the_summary_is_cut_on_a_character_boundary() {
+        let long = "界".repeat(300);
+        let doc = build_map(
+            at(NOW),
+            vec![cluster(
+                "cl-x-aaaaaaaa",
+                vec![entry(
+                    "e1",
+                    "2026-11-01T00:00:00Z",
+                    &long,
+                    MemoryStatus::Active,
+                )],
+            )],
+            |_| None,
+        );
+        assert_eq!(doc.topics[0].summary.chars().count(), MAP_SUMMARY_MAX_CHARS);
+    }
+
+    #[test]
+    fn parse_tells_the_shapes_apart_and_round_trips() {
+        let doc = build_map(
+            at(NOW),
+            vec![cluster(
+                "cl-pricing-aaaaaaaa",
+                vec![entry(
+                    "e1",
+                    "2026-11-01T00:00:00Z",
+                    "a: b",
+                    MemoryStatus::Active,
+                )],
+            )],
+            |_| None,
+        );
+        let text = render_map(&doc).unwrap();
+        assert_eq!(parse_map(&text), MapRead::Map(doc));
+        let old = "topics:\n- topic_slug: pricing\n  synthesis_path: syntheses/pricing.md\n  cluster_id: cl-pricing-aaaaaaaa\n  tokens: 50\ntask_syntheses: []\n";
+        assert_eq!(parse_map(old), MapRead::OtherShape);
+        assert_eq!(parse_map("topics: 7\n"), MapRead::Malformed);
+        assert_eq!(
+            parse_map("generated_at: 2026-11-14T22:13:20Z\ntopics:\n- entries: -1\n"),
+            MapRead::Malformed
+        );
+        // Words this build does not know stay as the file names them.
+        let odd = "generated_at: 2026-11-14T22:13:20Z\ntopics:\n- slug: s\n  freshness: ripe\n  issues: disputed\n  extra: 1\n";
+        let MapRead::Map(m) = parse_map(odd) else {
+            panic!("a map")
+        };
+        assert_eq!(m.topics[0].freshness.as_deref(), Some("ripe"));
+        assert_eq!(m.topics[0].issues.as_deref(), Some("disputed"));
     }
 }

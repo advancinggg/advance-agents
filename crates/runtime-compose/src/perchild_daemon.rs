@@ -464,6 +464,10 @@ struct RecordStores {
     context_store: Arc<crate::context_inspect::ContextSnapshotStore>,
     /// The home's knowledge entries; `None` when the home keeps none.
     knowledge: Option<Arc<cap_memory::MemoryStore>>,
+    /// The home's L6 runs and cursors: a terminated agent's runs are held, and its run going
+    /// on has ended before the last hand-over of its knowledge; its map, syntheses and cursor
+    /// go. `None` when the home runs none.
+    l6: Option<crate::l6_wiring::L6Home>,
 }
 
 /// What [`RecordStores`] hold under one agent's ids, held so it can be forgotten when
@@ -481,6 +485,11 @@ struct AgentRecords {
     tree: AgentTreeStore,
     stores: RecordStores,
     log: LogHandle,
+    /// The hold on the agent's L6 runs, taken when the agent is terminated and let go with
+    /// the last of these records: no run of it starts while its knowledge is handed over.
+    /// Kept for its drop.
+    #[allow(dead_code)]
+    l6_hold: Option<Arc<crate::l6_wiring::L6RunsHold>>,
 }
 
 impl AgentRecords {
@@ -508,9 +517,10 @@ impl AgentRecords {
 
     /// Forget what the agent's loop wrote under its bare id — its index rows and the entry
     /// its guest was served by — and hand the knowledge entries it wrote over to its heir,
-    /// with their memory rows.
+    /// with their memory rows; its L6 state goes ([`Self::forget_l6`]).
     fn forget_written(&self) {
         let handed_over = self.hand_over_knowledge();
+        self.forget_l6();
         self.stores.chats.forget_agent(&self.bare_id);
         let Some(index) = self.stores.memory_index.as_ref() else {
             return;
@@ -542,6 +552,40 @@ impl AgentRecords {
 }
 
 impl AgentRecords {
+    /// Wait until the agent's L6 run, if one is going, has ended.
+    async fn l6_ended(&self) {
+        if let Some(l6) = self.stores.l6.as_ref() {
+            l6.runs.wait(&self.bare_id).await;
+        }
+    }
+
+    /// The agent's L6 state goes with its knowledge: its map and syntheses (compiled from
+    /// entries its heir holds now) and its cursor, on disk and in memory — an agent that takes
+    /// its id later starts its own. Best effort: what is not removed is logged.
+    fn forget_l6(&self) {
+        let Some(l6) = self.stores.l6.as_ref() else {
+            return;
+        };
+        if let Some(folder) = self
+            .stores
+            .knowledge
+            .as_ref()
+            .and_then(|knowledge| knowledge.agent_dir(&self.bare_id))
+        {
+            if let Err(reason) = cap_memory::remove_l6_views(&folder) {
+                self.log.err(
+                    log_keys::PERCHILD_FORGET_FAILED,
+                    format!(
+                        "perchild: the knowledge map of terminated child {} is not removed: \
+                         {reason}",
+                        self.bare_id
+                    ),
+                );
+            }
+        }
+        l6.cursors.forget(&self.bare_id);
+    }
+
     /// Hand the agent's knowledge entries over to its heir ([`hand_over_along`]): the
     /// knowledge of a terminated agent is kept, as history, and taken over by the nearest of
     /// its ancestors alive — not marked terminated — when the hand-over runs (owner decision
@@ -549,8 +593,9 @@ impl AgentRecords {
     /// heir holds since ([`log_keys::PERCHILD_HANDOVER`]). Best effort, as the archive of a
     /// Sub's memory is: a hand-over that fails is logged, the entries it could not move stay
     /// under the agent's id — or, when it failed half-way, under the heir's too —, and the
-    /// terminate goes on. The second pass, once the agent's aborted loops have ended, hands
-    /// over again what is under its id; an agent that had no loop has no second pass. The
+    /// terminate goes on. The second pass, once the agent's aborted loops and its L6 run
+    /// stopped by the terminate have ended, hands over again what is under its id; an agent
+    /// that had neither has no second pass. The
     /// teardown of an agent the tree no longer knew hands nothing over, and logs nothing: the
     /// terminate that removed it read its ancestors while the tree still held it, and its
     /// teardown and second pass hand over what is the agent's; what is under the id besides
@@ -856,6 +901,7 @@ impl PerChildLoopManager {
             memory_index: deps.memory_index.clone(),
             context_store: deps.context_store.clone(),
             knowledge: deps.memory_store.clone(),
+            l6: deps.l6.clone(),
         });
         *bound = Some(deps);
     }
@@ -1099,6 +1145,12 @@ impl PerChildLoopManager {
         }
         // Read while the tree still holds the child: the cascade removes it after this.
         let ancestors = self.ancestors_of(bare_id);
+        // The child's L6 runs are held from now: its run going on is cancelled, and none
+        // starts while its knowledge is handed over. The hold tells whether one was going,
+        // under the lock a run registers by: what it writes until it ends is handed over by
+        // the pass reserved below, which waits for its end.
+        let l6_hold = self.hold_l6(bare_id);
+        let l6_stopped = l6_hold.as_ref().is_some_and(|hold| hold.stopped_a_run());
         let (colons, aborted, pass) = {
             let mut registry = lock(&self.loops);
             for (served, cancelled) in registry.serving.values_mut() {
@@ -1140,12 +1192,23 @@ impl PerChildLoopManager {
                 colons.push(resolved);
             }
             // Pending from here on: a child that takes one of these ids once it is free waits
-            // for it ([`Self::spawn_serve_loop`]).
-            let pass = (!aborted.is_empty()).then(|| self.reserve_pass(bare_id, &colons));
+            // for it ([`Self::spawn_serve_loop`]). Reserved when the child had loops, or an L6
+            // run going when its runs were held.
+            let pass =
+                (!aborted.is_empty() || l6_stopped).then(|| self.reserve_pass(bare_id, &colons));
             colons.retain(|colon| self.tear_down_under(bare_id, colon));
             (colons, aborted, pass)
         };
-        self.forget_child(bare_id, &colons, aborted, pass, ancestors);
+        self.forget_child(bare_id, &colons, aborted, pass, ancestors, l6_hold);
+    }
+
+    /// Hold the L6 runs of `bare_id`, when the home runs L6
+    /// ([`crate::l6_wiring::L6Runs::hold_now`]).
+    fn hold_l6(&self, bare_id: &str) -> Option<Arc<crate::l6_wiring::L6RunsHold>> {
+        lock(&self.record_stores)
+            .as_ref()
+            .and_then(|stores| stores.l6.as_ref())
+            .map(|l6| Arc::new(l6.runs.hold_now(bare_id)))
     }
 
     /// The ancestors of `bare_id`, nearest first, up to the root: those its knowledge
@@ -1258,10 +1321,12 @@ impl PerChildLoopManager {
     /// knowledge entries over to the first of its `ancestors` still alive
     /// ([`Self::ancestors_of`], [`AgentRecords::hand_over_knowledge`]).
     ///
-    /// Forgotten here and — when the child had serve loops, `aborted` — once more when
-    /// those loops have ended, by the pass the terminate reserved for it before it tore
+    /// Forgotten here and — when the child had serve loops, `aborted`, or an L6 run going
+    /// when its runs were held (`l6_hold`, taken before anything was torn down) — once more
+    /// when those have ended, by the pass the terminate reserved for it before it tore
     /// anything down (`pass`, [`Self::reserve_pass`]): an aborted loop stops at its next
-    /// await, and until then may finish the step it is in and write a row. A child served
+    /// await, and until then may finish the step it is in and write a row; a cancelled L6
+    /// run, at its next await too, and until then may write rows, its map and its cursor. A child served
     /// later under any of these ids does not start before that second pass
     /// ([`Self::spawn_serve_loop`]), so it neither reads what the earlier loop wrote late
     /// nor loses a row of its own to the pass; and a second pass starts only after every
@@ -1280,6 +1345,7 @@ impl PerChildLoopManager {
         aborted: Vec<tokio::task::JoinHandle<()>>,
         pass: Option<ReservedPass>,
         ancestors: Vec<String>,
+        l6_hold: Option<Arc<crate::l6_wiring::L6RunsHold>>,
     ) {
         let records = {
             let bound = lock(&self.record_stores);
@@ -1292,6 +1358,7 @@ impl PerChildLoopManager {
                         tree: self.tree.clone(),
                         stores,
                         log: self.log.clone(),
+                        l6_hold,
                     };
                     // No loop here to wait for, because a shutdown under way took the
                     // registry: it awaits the child's loop and then runs the second pass.
@@ -1324,6 +1391,8 @@ impl PerChildLoopManager {
             records.forget();
         }
         let Some(ReservedPass { earlier, done }) = pass else {
+            // No loop and no L6 run to wait for: the hold keeps every run of the agent from
+            // starting, so the first pass forgot all there is.
             return;
         };
         self.handle.spawn(async move {
@@ -1334,6 +1403,9 @@ impl PerChildLoopManager {
                 let _ = aborted.await;
             }
             if let Some(records) = records {
+                // The agent's L6 run, cancelled, ends at its next await: what it wrote until
+                // then is handed over with the rest.
+                records.l6_ended().await;
                 records.forget_late();
                 // Let go of the stores before telling anyone the pass has run: a shutdown
                 // that waited for it releases them next.
@@ -2421,6 +2493,7 @@ mod tests {
             memory_index: Some(index.clone()),
             context_store: reports.clone(),
             knowledge: Some(knowledge.clone()),
+            l6: None,
         });
         Managed {
             _ws: ws,
@@ -2874,6 +2947,90 @@ mod tests {
         assert_eq!(knowledge_ids(&home, "root"), ["k1", "late"]);
     }
 
+    /// [`managed`] whose knowledge is kept on disk in the root's memory folder and whose L6
+    /// runs are those of the [`crate::l6_wiring::L6Home`] returned: what a terminate does with
+    /// a child's L6 run, its map and its cursor.
+    fn managed_with_l6() -> (Managed, crate::l6_wiring::L6Home) {
+        let mut home = managed();
+        let root = home._ws.path().join("root").join(".agent").join("memory");
+        let knowledge = Arc::new(cap_memory::MemoryStore::open(&root, 1_000).expect("store"));
+        let l6 = crate::l6_wiring::L6Home::new(root);
+        home.knowledge = knowledge.clone();
+        if let Some(stores) = lock(&home.manager.record_stores).as_mut() {
+            stores.knowledge = Some(knowledge);
+            stores.l6 = Some(l6.clone());
+        }
+        (home, l6)
+    }
+
+    /// What an L6 run of `agent` leaves in its memory folder besides its rows: the map, and
+    /// its cursor. The folder.
+    fn l6_files_of(
+        home: &Managed,
+        l6: &crate::l6_wiring::L6Home,
+        agent: &str,
+    ) -> std::path::PathBuf {
+        let folder = home.knowledge.agent_dir(agent).expect("kept on disk");
+        std::fs::write(folder.join("_knowledge_map.yaml"), "topics: []\n").expect("the map");
+        l6.cursors
+            .flush(agent, advance_shared_types::memory::L6Cursor::initial())
+            .expect("the cursor");
+        folder
+    }
+
+    /// A child terminated while its L6 run is going, with no serve loop to wait for: the
+    /// terminate stops the run and reserves a pass that waits for its end, so what the run
+    /// writes meanwhile goes to the heir too, and its map and cursor go — a child served later
+    /// under its id waits for that pass. Once the pass has run, the id's runs may start again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_terminate_waits_for_the_childs_l6_run_and_hands_over_what_it_wrote() {
+        let (home, l6) = managed_with_l6();
+        home.knowledge
+            .insert("kid", knowledge_of("kid", "k1", "what the child learned"))
+            .expect("insert");
+        let run = l6.runs.run_for_test("kid");
+        mark_terminated(&home, "kid");
+
+        home.manager.abort_child("kid");
+        assert!(run.cancel.is_cancelled(), "the run is stopped");
+        assert_eq!(knowledge_ids(&home, "root"), ["k1"], "the first pass");
+        let pass = pending_pass(&home.manager, "agent:kid");
+        // What the run writes before it ends.
+        home.knowledge
+            .insert("kid", knowledge_of("kid", "late", "written by the run"))
+            .expect("insert");
+        let folder = l6_files_of(&home, &l6, "kid");
+        drop(run);
+        within(closed(pass)).await;
+        assert!(knowledge_ids(&home, "kid").is_empty(), "nothing is left");
+        assert_eq!(knowledge_ids(&home, "root"), ["k1", "late"]);
+        assert!(!folder.join("_knowledge_map.yaml").exists(), "its map goes");
+        assert_eq!(l6.cursors.read("kid"), None, "its cursor goes");
+        drop(l6.runs.run_for_test("kid"));
+    }
+
+    /// A child terminated with no L6 run going and no loop leaves nothing to wait for: no pass
+    /// is reserved, its map and cursor go at once, and the id's runs may start again.
+    #[tokio::test]
+    async fn a_terminate_with_no_l6_run_going_forgets_its_l6_files_at_once() {
+        let (home, l6) = managed_with_l6();
+        home.knowledge
+            .insert("kid", knowledge_of("kid", "k1", "what the child learned"))
+            .expect("insert");
+        let folder = l6_files_of(&home, &l6, "kid");
+        mark_terminated(&home, "kid");
+
+        home.manager.abort_child("kid");
+        let reserved = lock(&home.manager.sweeps)
+            .iter()
+            .any(|pass| pass.colon_ids.iter().any(|held| held == "agent:kid"));
+        assert!(!reserved, "no pass to wait for");
+        assert_eq!(knowledge_ids(&home, "root"), ["k1"]);
+        assert!(!folder.join("_knowledge_map.yaml").exists(), "its map goes");
+        assert_eq!(l6.cursors.read("kid"), None, "its cursor goes");
+        drop(l6.runs.run_for_test("kid"));
+    }
+
     /// Add the grandchild `gc` below `kid` to the tree of `home`.
     fn add_grandchild(home: &Managed) {
         let workspace = home._ws.path().join("root").join("kid").join("gc");
@@ -3104,8 +3261,10 @@ mod tests {
                 memory_index: None,
                 context_store: home.reports.clone(),
                 knowledge: Some(home.knowledge.clone()),
+                l6: None,
             },
             log: LogHandle::new(streams.clone()),
+            l6_hold: None,
         };
         let moved = cap_memory::HandedOver {
             ids: vec!["k1".to_string()],
@@ -3854,6 +4013,7 @@ mod tests {
             memory_index: Some(home.index.clone()),
             context_store: home.reports.clone(),
             knowledge: Some(home.knowledge.clone()),
+            l6: None,
         });
         add_child(&home, "newcomer");
         let (looping, finish, written) = loop_in_a_step(&home.index, "kid");
@@ -4055,6 +4215,7 @@ mod tests {
             memory_index: Some(home.index.clone()),
             context_store: home.reports.clone(),
             knowledge: Some(home.knowledge.clone()),
+            l6: None,
         });
         home.index.upsert_turn(turn_of("kid", 1));
         let (looping, finish, written) = loop_in_a_step(&home.index, "kid");
@@ -4185,6 +4346,7 @@ mod tests {
             memory_index: Some(home.index.clone()),
             context_store: home.reports.clone(),
             knowledge: Some(home.knowledge.clone()),
+            l6: None,
         });
         home.index.upsert_turn(turn_of("kid", 1));
         let manager = Arc::new(home.manager);
