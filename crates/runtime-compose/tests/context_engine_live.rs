@@ -472,10 +472,15 @@ impl Trace {
     /// The follow-up judgement is the exception: routing waits for it only so long
     /// (`FOLLOW_UP_JUDGEMENT_SECS`), which a reasoning model can pass on a message that may
     /// or may not follow up, and then starts a new task (MODULE-010 §1.4.2) — an outcome
-    /// each test's routing checks see.
+    /// each test's routing checks see. So is an L6 run's request: the run goes on after the
+    /// turn end that started it, so its request may still be on its way when the turn ends;
+    /// the L6 test looks at its answer once the run has ended.
     fn assert_answered(&self) {
         for exchange in &self.exchanges {
-            if exchange.dropped && is_follow_up_judgement(&exchange.request) {
+            if exchange.dropped
+                && (is_follow_up_judgement(&exchange.request)
+                    || is_l6_classification(&exchange.request))
+            {
                 continue;
             }
             assert!(
