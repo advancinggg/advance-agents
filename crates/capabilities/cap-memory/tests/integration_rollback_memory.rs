@@ -604,26 +604,34 @@ async fn without_history_the_map_goes_when_the_syntheses_cannot_be_read() {
     assert_eq!(s.cursors.read(AGENT), Some(L6Cursor::initial()));
 }
 
-/// Without history, a map that cannot be removed drops no entry: the agent is not shown a map
-/// over facts it no longer holds.
+/// Without history, a map that cannot be removed drops no entry, though the knowledge could be
+/// written: the agent is not shown a map over facts it no longer holds. Syntheses that cannot
+/// be read stop the views' removal first; a folder where the map goes is no map that can be
+/// removed. Only the cursor changes.
 #[cfg(unix)]
 #[tokio::test]
 async fn without_history_a_map_that_cannot_go_drops_no_entry() {
     use std::os::unix::fs::PermissionsExt;
     let s = setup(
         &[fact("a", "alpha", BEFORE), fact("c", "gamma", AFTER)],
-        &[("_knowledge_map.yaml", "map\n")],
+        &[
+            ("_knowledge_map.yaml/inner", "x\n"),
+            ("syntheses/s.md", "s\n"),
+        ],
         Ok(MemorySnapshot::default()),
         false,
     );
-    std::fs::set_permissions(&s.folder, std::fs::Permissions::from_mode(0o555)).unwrap();
-    if std::fs::write(s.folder.join("probe"), "").is_ok() {
+    let knowledge = read(&s.folder, "knowledge.jsonl");
+    assert!(knowledge.is_some(), "the store keeps its knowledge on disk");
+    let syntheses = s.folder.join("syntheses");
+    std::fs::set_permissions(&syntheses, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&syntheses).is_ok() {
         // Permissions do not hold for this user (root): nothing to see here.
-        std::fs::set_permissions(&s.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&syntheses, std::fs::Permissions::from_mode(0o755)).unwrap();
         return;
     }
     let out = rollback(&s, AT).await;
-    std::fs::set_permissions(&s.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&syntheses, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(out, Val::Result(Err(Some(_)))), "{out:?}");
     assert_eq!(
         ids(&s.store.list(AGENT)),
@@ -631,10 +639,18 @@ async fn without_history_a_map_that_cannot_go_drops_no_entry() {
         "no entry is dropped"
     );
     assert_eq!(
-        read(&s.folder, "_knowledge_map.yaml").as_deref(),
-        Some("map\n")
+        read(&s.folder, "knowledge.jsonl"),
+        knowledge,
+        "the knowledge on disk is as it was"
     );
+    assert_eq!(read(&s.folder, "syntheses/s.md").as_deref(), Some("s\n"));
+    assert_eq!(
+        read(&s.folder, "_knowledge_map.yaml/inner").as_deref(),
+        Some("x\n")
+    );
+    assert_eq!(s.cursors.read(AGENT), Some(L6Cursor::initial()));
     assert!(s.bus.of_type("memory.rollback").is_empty());
+    assert!(!s.store.take_memory_rows_reset(AGENT));
 }
 
 /// The cursor is reset before the map goes: a map that cannot be removed leaves the knowledge

@@ -116,8 +116,9 @@ fn real_dir_or_absent(path: &Path, what: &str) -> Result<bool, String> {
 /// ([`restore_views_into`]), checked before rollback-memory changes anything, so the agent is
 /// not left with old facts under a newer view: the folder and its `syntheses/` folder are
 /// real folders or absent, and no view the snapshot holds has a folder where it goes. What
-/// cannot be told before (a write the disk refuses) the handler meets after the knowledge is
-/// back, by removing the map ([`remove_map`]). The errors are short: no host path.
+/// cannot be told before (a removal or a write the disk refuses) the handler meets as it
+/// goes: with history, after the knowledge is back, by removing the map ([`remove_map`]);
+/// without history, before any entry is dropped. The errors are short: no host path.
 pub(crate) fn check_views(folder: &Path, snapshot: &MemorySnapshot) -> Result<(), String> {
     if !real_dir_or_absent(folder, "the memory folder")? {
         return Ok(());

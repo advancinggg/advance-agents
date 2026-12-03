@@ -493,16 +493,7 @@ impl Drop for Registered {
         if let Some((runnable, lease_token, bus)) = self.unfinished.take() {
             runnable.lease.release(&self.agent_id, &lease_token);
             if std::thread::panicking() {
-                if let Err(e) =
-                    runnable
-                        .cursor_store
-                        .record_failure(&self.agent_id, runnable.clock.now(), None)
-                {
-                    eprintln!(
-                        "runtime: the L6 cursor of {} was not written: {e}",
-                        self.agent_id
-                    );
-                }
+                runnable.note_failure(&self.agent_id, None);
                 advance_scheduler::emit_component_error(
                     Some(&bus),
                     runnable.component_id.as_str(),
@@ -640,13 +631,7 @@ async fn run_l6(
         }
         Ended::TimedOut => {
             runnable.lease.release(agent_id, &lease_token);
-            if let Err(e) =
-                runnable
-                    .cursor_store
-                    .record_failure(agent_id, runnable.clock.now(), None)
-            {
-                eprintln!("runtime: the L6 cursor of {agent_id} was not written: {e}");
-            }
+            runnable.note_failure(agent_id, None);
             advance_scheduler::emit_component_error_typed(
                 Some(bus),
                 component_id,

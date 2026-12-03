@@ -223,8 +223,9 @@ impl L6Runnable {
     }
 
     /// Note a failed run in the agent's cursor (the wait before the next try; `pending_batch`
-    /// when the commit failed). A cursor that cannot be written keeps the note in memory.
-    fn note_failure(&self, agent_id: &str, pending_batch: Option<&str>) {
+    /// when the commit failed). A cursor that cannot be written keeps the note in memory, and
+    /// is logged. The runtime notes so a run that panicked or ran out of its time.
+    pub fn note_failure(&self, agent_id: &str, pending_batch: Option<&str>) {
         if let Err(e) = self
             .cursor_store
             .record_failure(agent_id, self.clock.now(), pending_batch)
