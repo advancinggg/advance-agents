@@ -17,9 +17,10 @@ use std::time::SystemTime;
 
 use advance_context_engine::{
     mint_task_id, AssemblyReport, AssemblyReportSink, ContextAssemblerImpl, EmbeddingPort,
-    L2DigestReader, L4TaskSummaryReader, LightLlmFallbackPort, PortError, RecentTurn,
-    RecentTurnsReader, TaskHit, TaskIndexPort, TaskSummaryView, TurnDigestForEmbed, TurnHit,
-    TurnReadFileVersions, UnifiedSearchPort, UnifiedSearchResult, TASK_TURN_CANDIDATES,
+    EpochSummary, L2DigestReader, L3EpochReader, L4TaskSummaryReader, LightLlmFallbackPort,
+    PortError, RecentTurn, RecentTurnsReader, TaskHit, TaskIndexPort, TaskSummaryView,
+    TurnDigestForEmbed, TurnHit, TurnReadFileVersions, UnifiedSearchPort, UnifiedSearchResult,
+    TASK_TURN_CANDIDATES,
 };
 use advance_shared_types::context::{AssemblyContext, AssemblyResult, ContextAssembler};
 use advance_shared_types::event::Event;
@@ -163,6 +164,29 @@ impl RecentTurnsReader for History {
 }
 
 /// The L2 reader's pick of the task's digests by retention: `(turn, digest)`.
+/// The task's epochs: `(first, last, summary)`, as the L3 reader gives them.
+struct Epochs(Vec<(u64, u64, String)>);
+#[async_trait]
+impl L3EpochReader for Epochs {
+    async fn read_epochs(
+        &self,
+        _agent_id: &str,
+        _task_id: &str,
+    ) -> Result<Vec<EpochSummary>, PortError> {
+        Ok(self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(at, (first, last, summary))| EpochSummary {
+                epoch_id: format!("epoch-{:03}", at + 1),
+                summary: summary.clone(),
+                first_turn: *first,
+                last_turn: *last,
+            })
+            .collect())
+    }
+}
+
 struct Digests(Vec<(u64, &'static str)>);
 #[async_trait]
 impl L2DigestReader for Digests {
@@ -266,6 +290,7 @@ struct Rig {
     search: Arc<Search>,
     light: Arc<dyn LightLlmFallbackPort>,
     l2: Arc<dyn L2DigestReader>,
+    l3: Arc<dyn L3EpochReader>,
     history: Arc<History>,
     summaries: Arc<Summaries>,
     events: Arc<Events>,
@@ -283,6 +308,7 @@ impl Rig {
             search: Arc::new(search),
             light: Arc::new(NullLightLlm),
             l2: Arc::new(NullL2Digest),
+            l3: Arc::new(NullL3Epoch),
             history: Arc::new(history),
             summaries: Arc::default(),
             events: Arc::default(),
@@ -301,6 +327,17 @@ impl Rig {
     /// The rig, with `light` as its light model.
     fn with_light_llm(mut self, light: Arc<dyn LightLlmFallbackPort>) -> Self {
         self.light = light;
+        self
+    }
+
+    /// The rig, with `epochs` (`(first, last, summary)`, oldest first) as the task's epochs.
+    fn with_epochs(mut self, epochs: &[(u64, u64, &str)]) -> Self {
+        self.l3 = Arc::new(Epochs(
+            epochs
+                .iter()
+                .map(|(first, last, summary)| (*first, *last, summary.to_string()))
+                .collect(),
+        ));
         self
     }
 
@@ -326,7 +363,7 @@ impl Rig {
             Arc::new(NullSkillSummary),
             Arc::new(NullVectorIndex),
             self.l2.clone(),
-            Arc::new(NullL3Epoch),
+            self.l3.clone(),
             self.summaries.clone(),
             Arc::new(NullL5Synthesis),
             Arc::new(NullL6Consolidation),
@@ -1114,6 +1151,233 @@ async fn the_compact_mode_loads_recalled_turns_as_digests_only() {
         (history.earlier_turn_digests, history.related_turn_digests),
         (1, 1)
     );
+}
+
+// ─── ⑯ L3 epochs (PRD §11.3.5) ───
+
+/// The task's three epochs: the last covers the five turns the wide window loads.
+const EPOCHS: [(u64, u64, &str); 3] = [
+    (1, 20, "Scoped the pricing study to five vendors."),
+    (21, 40, "Vendor A raised prices by 15 % for its AI module."),
+    (41, 45, "Drafted the report."),
+];
+
+#[tokio::test]
+async fn the_wide_mode_loads_the_epochs_but_one_the_window_covers() {
+    let history = tasks_turns("task-a", (41..=45).map(|n| logged(n, &format!("said {n}"))));
+    let rig = Rig::new(
+        Ok(vec![task("task-a", 0.9, None)]),
+        Search::default(),
+        history,
+    )
+    .with_epochs(&EPOCHS)
+    .with_l2_digests(&[(5, "digest five"), (30, "digest thirty")]);
+    let res = rig.assemble(ctx("pricing")).await;
+    assert_eq!(rig.reports.last().progressive_mode, "wide");
+    let epochs = section(&res, "# Epoch Summary").expect("the epochs load");
+    let (first, second) = (
+        epochs.find("- Turns 1–20: Scoped").expect("epoch 1"),
+        epochs.find("- Turns 21–40: Vendor A").expect("epoch 2"),
+    );
+    assert!(first < second, "oldest first: {epochs}");
+    assert!(
+        !epochs.contains("Turns 41–45"),
+        "the window loads those turns: {epochs}"
+    );
+    // The wide mode keeps the digests an epoch covers, and the epochs come before them.
+    let digests = section(&res, "# Recent Turn Digests").unwrap();
+    assert!(digests.contains("digest five") && digests.contains("digest thirty"));
+    assert!(position(&res, "# Epoch Summary") < position(&res, "# Recent Turn Digests"));
+    assert!(position(&res, "# Recent Turn Digests") < position(&res, "# Recent Turns"));
+    assert!(rig.reports.last().history.l3_epoch);
+}
+
+#[tokio::test]
+async fn the_compact_mode_shows_the_epochs_and_only_the_later_digests() {
+    // The L2 reader's pick: turns an epoch covers, and one it does not.
+    let history = tasks_turns("task-a", (41..=43).map(|n| logged(n, &format!("said {n}"))));
+    let rig = Rig::new(
+        Ok(vec![task("task-a", 0.9, None)]),
+        Search::default(),
+        history,
+    )
+    .with_epochs(&EPOCHS[..2])
+    .with_l2_digests(&[
+        (5, "digest five"),
+        (30, "digest thirty"),
+        (42, "digest forty-two"),
+    ]);
+    let res = rig
+        .assembler(Arc::new(FixedEmbedding), 10_000)
+        .assemble(ctx("pricing"))
+        .await
+        .unwrap();
+    assert_eq!(rig.reports.last().progressive_mode, "compact");
+    let epochs = section(&res, "# Epoch Summary").expect("the epochs load");
+    assert!(
+        epochs.contains("Turns 1–20") && epochs.contains("Turns 21–40"),
+        "{epochs}"
+    );
+    let digests = section(&res, "# Recent Turn Digests").unwrap();
+    assert!(
+        digests.contains("digest forty-two") && digests.contains("logged digest 43"),
+        "the later digests and the recent window's: {digests}"
+    );
+    assert!(
+        !digests.contains("digest five") && !digests.contains("digest thirty"),
+        "an epoch stands for the turns it covers: {digests}"
+    );
+
+    // The task's earlier turns the search recalls: one an epoch covers, one it does not.
+    let search = Search {
+        task_turns: vec![
+            hit("task-a", 10, Some(0.9), "found ten"),
+            hit("task-a", 42, Some(0.9), "found forty-two"),
+        ],
+        ..Search::default()
+    };
+    let history = tasks_turns("task-a", (41..=43).map(|n| logged(n, &format!("said {n}"))));
+    let rig =
+        Rig::new(Ok(vec![task("task-a", 0.9, None)]), search, history).with_epochs(&EPOCHS[..2]);
+    let res = rig
+        .assembler(Arc::new(FixedEmbedding), 10_000)
+        .assemble(ctx("pricing"))
+        .await
+        .unwrap();
+    assert_eq!(rig.reports.last().progressive_mode, "compact");
+    let digests = section(&res, "# Recent Turn Digests").unwrap();
+    assert!(
+        digests.contains("found forty-two") && !digests.contains("found ten"),
+        "{digests}"
+    );
+    assert_eq!(rig.reports.last().history.earlier_turn_digests, 1);
+}
+
+#[tokio::test]
+async fn the_extreme_mode_loads_the_newest_epoch_if_it_fits() {
+    // A 5,000-token window leaves 4,250 after the reply's reserve: under the compact mode's 5,000.
+    let rig = Rig::new(
+        Ok(vec![task("task-a", 0.9, None)]),
+        Search::default(),
+        History::default(),
+    )
+    .with_epochs(&EPOCHS[..2]);
+    let res = rig
+        .assembler(Arc::new(FixedEmbedding), 5_000)
+        .assemble(ctx("pricing"))
+        .await
+        .unwrap();
+    let report = rig.reports.last();
+    assert_eq!(report.progressive_mode, "extreme");
+    assert!(!report.degraded);
+    let epochs = section(&res, "# Epoch Summary").expect("the newest epoch loads");
+    assert!(
+        epochs.contains("Turns 21–40") && !epochs.contains("Turns 1–20"),
+        "{epochs}"
+    );
+    assert!(report.history.l3_epoch);
+
+    // One that does not fit the turn budget does not load, and no older one takes its place.
+    let long = "word ".repeat(4_000);
+    let rig = Rig::new(
+        Ok(vec![task("task-a", 0.9, None)]),
+        Search::default(),
+        History::default(),
+    )
+    .with_epochs(&[EPOCHS[0], (21, 40, long.as_str())]);
+    let res = rig
+        .assembler(Arc::new(FixedEmbedding), 5_000)
+        .assemble(ctx("pricing"))
+        .await
+        .unwrap();
+    let report = rig.reports.last();
+    assert_eq!(report.progressive_mode, "extreme");
+    assert!(!report.degraded);
+    assert!(section(&res, "# Epoch Summary").is_none());
+    assert!(!report.history.l3_epoch);
+}
+
+#[tokio::test]
+async fn the_medium_mode_loads_the_oldest_epochs_within_half_and_keeps_their_digests() {
+    // A 40_000-token window: the remaining budget is in the medium mode (10_000..50_000), and
+    // the epochs take at most half of what the recent window leaves of the turn budget (about
+    // 6_600 tokens): two of these five, of about 2_500 tokens each, the oldest.
+    let texts: Vec<String> = (1..=5)
+        .map(|n| format!("Epoch {n}. {}", "word ".repeat(2_000)))
+        .collect();
+    let epochs: Vec<(u64, u64, &str)> = (0u64..)
+        .zip(&texts)
+        .map(|(i, text)| (i * 20 + 1, i * 20 + 20, text.as_str()))
+        .collect();
+    let history = tasks_turns(
+        "task-a",
+        (101..=103).map(|n| logged(n, &format!("said {n}"))),
+    );
+    let rig = Rig::new(
+        Ok(vec![task("task-a", 0.9, None)]),
+        Search::default(),
+        history,
+    )
+    .with_epochs(&epochs)
+    .with_l2_digests(&[(5, "digest five"), (90, "digest ninety")]);
+    let res = rig
+        .assembler(Arc::new(FixedEmbedding), 40_000)
+        .assemble(ctx("pricing"))
+        .await
+        .unwrap();
+    let report = rig.reports.last();
+    assert_eq!(report.progressive_mode, "medium");
+    assert!(!report.degraded);
+    let loaded = section(&res, "# Epoch Summary").expect("the epochs load");
+    assert!(
+        loaded.contains("- Turns 1–20: Epoch 1.") && loaded.contains("- Turns 21–40: Epoch 2."),
+        "the farthest stretch: {}",
+        loaded.chars().take(200).collect::<String>()
+    );
+    for later in ["Turns 41–60", "Turns 61–80", "Turns 81–100"] {
+        assert!(!loaded.contains(later), "{later} is past half the budget");
+    }
+    // The medium mode keeps the digests an epoch covers.
+    let digests = section(&res, "# Recent Turn Digests").unwrap();
+    assert!(
+        digests.contains("digest five") && digests.contains("digest ninety"),
+        "{digests}"
+    );
+    assert!(report.history.l3_epoch);
+}
+
+#[tokio::test]
+async fn epochs_load_newest_first_within_the_turn_budget() {
+    // In the compact mode the turn budget is a few thousand tokens: of three long epochs, the
+    // newest load while it holds them, and render oldest first.
+    let long = |n: u32| format!("Epoch {n}. {}", "word ".repeat(1_200));
+    let (a, b, c) = (long(1), long(2), long(3));
+    let history = tasks_turns("task-a", [logged(61, "said 61")]);
+    let rig = Rig::new(
+        Ok(vec![task("task-a", 0.9, None)]),
+        Search::default(),
+        history,
+    )
+    .with_epochs(&[
+        (1, 20, a.as_str()),
+        (21, 40, b.as_str()),
+        (41, 60, c.as_str()),
+    ]);
+    let res = rig
+        .assembler(Arc::new(FixedEmbedding), 10_000)
+        .assemble(ctx("pricing"))
+        .await
+        .unwrap();
+    assert_eq!(rig.reports.last().progressive_mode, "compact");
+    let epochs = section(&res, "# Epoch Summary").expect("an epoch loads");
+    assert!(epochs.contains("Turns 41–60"), "the newest first: {epochs}");
+    assert!(
+        !epochs.contains("Turns 1–20"),
+        "the oldest did not fit: {epochs}"
+    );
+    if epochs.contains("Turns 21–40") {
+        assert!(epochs.find("Turns 21–40") < epochs.find("Turns 41–60"));
+    }
 }
 
 // ─── ⑯ other tasks' turns ───

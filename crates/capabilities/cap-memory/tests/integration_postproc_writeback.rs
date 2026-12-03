@@ -1091,6 +1091,289 @@ async fn t64_an_index_past_three_quarters_of_its_cap_moves_its_oldest_tenth_to_i
     );
 }
 
+/// PRD §11.3.3 L3: Step 7 holds a task's epochs to the newest hundred at every turn end, not
+/// only when it adds one: an index written with more is brought within the cap, the oldest
+/// going first, and its turns stay.
+#[tokio::test]
+async fn t69_an_indexs_epochs_are_held_to_their_cap_at_every_turn_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".agent/tasks/active/t1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let index = TurnIndex {
+        meta: TurnIndexMeta {
+            // No generator is wired, so no epoch is made: the hold runs all the same.
+            last_epoch_turn: 150,
+            last_epoch_at: String::new(),
+        },
+        turns: vec![seeded_entry(150)],
+        epochs: (1..=150u32)
+            .map(|n| cap_memory::Epoch {
+                id: format!("epoch-{n:03}"),
+                turns: (n, n),
+                generated_at: "2026-12-01T10:00:00+00:00".into(),
+                summary: format!("Stretch {n}."),
+                key_turns: vec![],
+                tokens: 1,
+                recurring_patterns: vec![],
+                preference_signals: vec![],
+                correction_drift: vec![],
+            })
+            .collect(),
+    };
+    std::fs::write(
+        dir.join("turn-index.yaml"),
+        serde_yml::to_string(&index).unwrap(),
+    )
+    .unwrap();
+
+    archive_components(tmp.path())
+        .run("a", &message(Some("t1")), &result())
+        .await
+        .expect("run Ok");
+
+    let ti = read_turn_index(&dir.join("turn-index.yaml"));
+    assert_eq!(ti.epochs.len(), cap_memory::epoch::MAX_EPOCHS_KEPT);
+    assert_eq!(ti.epochs[0].id, "epoch-051", "the oldest went first");
+    assert_eq!(ti.epochs.last().unwrap().id, "epoch-150");
+    assert_eq!(ti.turns.len(), 2, "the turns stay, the turn's own added");
+    assert_eq!(ti.meta.last_epoch_turn, 150);
+}
+
+/// An epoch generator that answers every request with one summary and notes the turns asked
+/// about.
+struct OneSummary(Mutex<Vec<(u32, u32)>>);
+
+#[async_trait::async_trait]
+impl cap_memory::EpochGenerator for OneSummary {
+    async fn generate(
+        &self,
+        request: &cap_memory::EpochRequest,
+    ) -> Result<cap_memory::EpochDraft, cap_memory::EpochGeneratorError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((request.first_turn(), request.last_turn()));
+        Ok(cap_memory::EpochDraft {
+            summary: "A stretch of the task.".into(),
+            ..cap_memory::EpochDraft::default()
+        })
+    }
+}
+
+/// PRD §11.3.3 L3: Step 7 moves the epoch cursor only to the last turn of an epoch it makes, so
+/// an index whose cursor lies past its newest turn, with an epoch there too, was written
+/// elsewhere. At the turn end the cursor is set back, the stray epoch dropped, and the epoch now
+/// due made.
+#[tokio::test]
+async fn t70_an_index_whose_epochs_run_past_its_turns_is_set_right_at_the_turn_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".agent/tasks/active/t1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let epoch = |id: &str, turns: (u32, u32)| cap_memory::Epoch {
+        id: id.into(),
+        turns,
+        generated_at: "2026-12-01T10:00:00+00:00".into(),
+        summary: "An earlier stretch.".into(),
+        key_turns: vec![],
+        tokens: 1,
+        recurring_patterns: vec![],
+        preference_signals: vec![],
+        correction_drift: vec![],
+    };
+    let index = TurnIndex {
+        meta: TurnIndexMeta {
+            last_epoch_turn: 10_000,
+            last_epoch_at: String::new(),
+        },
+        turns: (1..=25).map(seeded_entry).collect(),
+        epochs: vec![epoch("epoch-001", (1, 5)), epoch("epoch-002", (900, 920))],
+    };
+    std::fs::write(
+        dir.join("turn-index.yaml"),
+        serde_yml::to_string(&index).unwrap(),
+    )
+    .unwrap();
+    let generator = Arc::new(OneSummary(Mutex::new(Vec::new())));
+    let store = Arc::new(
+        MemoryStore::open(
+            &tmp.path().join(".agent/memory"),
+            DEFAULT_MAX_ACTIVE_PER_AGENT,
+        )
+        .unwrap(),
+    );
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("Read a.txt"),
+    )));
+    PostProcessor::with_components(
+        ok_components(store, extr)
+            .with_tasks_root(tmp.path().join(".agent/tasks/active"))
+            .with_write_agent_id("a")
+            .with_epoch_generator(generator.clone()),
+    )
+    .run("a", &message(Some("t1")), &result())
+    .await
+    .expect("run Ok");
+
+    assert_eq!(
+        *generator.0.lock().unwrap(),
+        vec![(6, 25)],
+        "asked about the twenty turns after the epoch that ends within the turns"
+    );
+    let ti = read_turn_index(&dir.join("turn-index.yaml"));
+    assert_eq!(ti.meta.last_epoch_turn, 25);
+    let held: Vec<(&str, (u32, u32))> = ti
+        .epochs
+        .iter()
+        .map(|epoch| (epoch.id.as_str(), epoch.turns))
+        .collect();
+    assert_eq!(
+        held,
+        vec![("epoch-001", (1, 5)), ("epoch-003", (6, 25))],
+        "the epoch past the turns is gone"
+    );
+    assert_eq!(ti.epochs[1].summary, "A stretch of the task.");
+    assert_eq!(ti.turns.len(), 26);
+}
+
+/// An epoch generator that never answers: a service that hangs.
+struct NeverAnswers;
+
+#[async_trait::async_trait]
+impl cap_memory::EpochGenerator for NeverAnswers {
+    async fn generate(
+        &self,
+        _request: &cap_memory::EpochRequest,
+    ) -> Result<cap_memory::EpochDraft, cap_memory::EpochGeneratorError> {
+        std::future::pending().await
+    }
+}
+
+/// An epoch generator that answers with one summary after a while: a slow service.
+struct AnswersAfter(Duration);
+
+#[async_trait::async_trait]
+impl cap_memory::EpochGenerator for AnswersAfter {
+    async fn generate(
+        &self,
+        _request: &cap_memory::EpochRequest,
+    ) -> Result<cap_memory::EpochDraft, cap_memory::EpochGeneratorError> {
+        tokio::time::sleep(self.0).await;
+        Ok(cap_memory::EpochDraft {
+            summary: "A stretch of the task.".into(),
+            ..cap_memory::EpochDraft::default()
+        })
+    }
+}
+
+/// A task of 19 indexed turns, whose next turn end makes its first epoch, and a post-processor
+/// that asks `generator` for it; with the task's directory and the home that holds it.
+fn a_task_due_its_first_epoch(
+    generator: Arc<dyn cap_memory::EpochGenerator>,
+) -> (tempfile::TempDir, std::path::PathBuf, PostProcessor) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".agent/tasks/active/t1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let index = TurnIndex {
+        meta: TurnIndexMeta {
+            last_epoch_turn: 0,
+            last_epoch_at: String::new(),
+        },
+        turns: (1..=19).map(seeded_entry).collect(),
+        epochs: Vec::new(),
+    };
+    std::fs::write(
+        dir.join("turn-index.yaml"),
+        serde_yml::to_string(&index).unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        MemoryStore::open(
+            &tmp.path().join(".agent/memory"),
+            DEFAULT_MAX_ACTIVE_PER_AGENT,
+        )
+        .unwrap(),
+    );
+    let extr = Arc::new(StubBatchExtractor::with_extraction(extraction(
+        "a",
+        Some("Read a.txt"),
+    )));
+    let processor = PostProcessor::with_components(
+        ok_components(store, extr)
+            .with_tasks_root(tmp.path().join(".agent/tasks/active"))
+            .with_write_agent_id("a")
+            .with_epoch_generator(generator),
+    );
+    (tmp, dir, processor)
+}
+
+/// PRD §11.3.3 L3: the epoch call has `EPOCH_CALL_TIME`. One still unanswered then gives a
+/// mechanical epoch of the turns' digests, and the cursor moves past the turns, so they are not
+/// asked about again.
+#[tokio::test(start_paused = true)]
+async fn t71_an_epoch_call_unanswered_in_its_time_gives_a_mechanical_epoch() {
+    let (_tmp, dir, processor) = a_task_due_its_first_epoch(Arc::new(NeverAnswers));
+
+    let began = tokio::time::Instant::now();
+    // (Bounded here too, so that a call with no deadline fails the test, not hangs it.)
+    tokio::time::timeout(
+        2 * cap_memory::EPOCH_CALL_TIME,
+        processor.run("a", &message(Some("t1")), &result()),
+    )
+    .await
+    .expect("the turn end ends by the epoch call's deadline")
+    .expect("run Ok");
+    assert!(
+        began.elapsed() >= cap_memory::EPOCH_CALL_TIME,
+        "the call had all of its time: {:?}",
+        began.elapsed()
+    );
+
+    let ti = read_turn_index(&dir.join("turn-index.yaml"));
+    assert_eq!(ti.epochs.len(), 1);
+    assert_eq!(ti.epochs[0].id, "epoch-001");
+    assert_eq!(ti.epochs[0].turns, (1, 20));
+    assert!(
+        ti.epochs[0]
+            .summary
+            .starts_with("Turns 1–20, by their digests — 1: digest of turn 1; 2: digest of turn 2"),
+        "{}",
+        ti.epochs[0].summary
+    );
+    assert_eq!(
+        ti.meta.last_epoch_turn, 20,
+        "the cursor moves past the turns"
+    );
+}
+
+/// The epoch call's time leaves room for a reasoning model on a hosted service, which can take
+/// half a minute over twenty turns: an answer after 50 s is kept.
+#[tokio::test(start_paused = true)]
+async fn t72_an_epoch_answer_within_the_calls_time_is_kept() {
+    let (_tmp, dir, processor) =
+        a_task_due_its_first_epoch(Arc::new(AnswersAfter(Duration::from_secs(50))));
+
+    let began = tokio::time::Instant::now();
+    processor
+        .run("a", &message(Some("t1")), &result())
+        .await
+        .expect("run Ok");
+    assert!(
+        began.elapsed() >= Duration::from_secs(50),
+        "the turn end waited for the answer: {:?}",
+        began.elapsed()
+    );
+
+    let ti = read_turn_index(&dir.join("turn-index.yaml"));
+    assert_eq!(ti.epochs.len(), 1);
+    assert_eq!(ti.epochs[0].turns, (1, 20));
+    assert_eq!(
+        ti.epochs[0].summary, "A stretch of the task.",
+        "the answer is kept, not a mechanical epoch"
+    );
+    assert_eq!(ti.meta.last_epoch_turn, 20);
+}
+
 /// When the archive cannot take the entries, the index keeps them while it still reads back
 /// whole.
 #[tokio::test]

@@ -439,12 +439,12 @@ impl L2DigestReader for NullL2Digest {
 struct NullL3Epoch;
 #[async_trait]
 impl L3EpochReader for NullL3Epoch {
-    async fn read_epoch(
+    async fn read_epochs(
         &self,
         _agent_id: &str,
         _task_id: &str,
-    ) -> Result<Option<EpochSummary>, PortError> {
-        Ok(None)
+    ) -> Result<Vec<EpochSummary>, PortError> {
+        Ok(Vec::new())
     }
 }
 

@@ -162,9 +162,12 @@ impl LlmBatchExtractor {
             ));
         }
         s.push_str(
-            "\nExtract a single-sentence `digest` of this turn. Judge the turn: `importance` is \
-             `critical` when it changes where the task is going (a decision or a correction that \
-             matters), `notable` when it brings new information or an instruction from the user, \
+            "\nExtract a single-sentence `digest` of this turn. Leave out of it how the user asked \
+             to be answered, such as a word to reply with, and a reply that only acknowledged, \
+             unless how replies are written is what the turn is about. Judge the turn: \
+             `importance` is `critical` when it changes where the task is going (a decision or a \
+             correction that matters), `notable` when it brings new information or an \
+             instruction from the user, \
              else `normal`; `has_user_correction` is true when the user corrected the assistant; \
              `has_decision` is true when the turn settled a decision, and each decision it settled \
              goes into `key_decisions` as one sentence. List the durable `knowledge` the turn \
@@ -411,6 +414,12 @@ mod tests {
         );
         assert!(
             prompt.contains("only its new state: not what it was before, nor that it changed"),
+            "{prompt}"
+        );
+        // A task's brief is its digests: one that kept the reply word the user asked for
+        // matches a short follow-up ("Tell me more.") by that word alone (PRD §11.3.1).
+        assert!(
+            prompt.contains("Leave out of it how the user asked to be answered"),
             "{prompt}"
         );
         assert!(prompt.len() < 64 * 1024, "prompt is bounded");

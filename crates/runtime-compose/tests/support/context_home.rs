@@ -114,6 +114,11 @@ pub fn is_extraction(body: &Value) -> bool {
     contents(body).contains("memory-extraction assistant")
 }
 
+/// The turn end's epoch request (`epoch_generator::LlmEpochGenerator`, PRD §11.3.3 L3).
+pub fn is_epoch(body: &Value) -> bool {
+    contents(body).contains("memory-epoch assistant")
+}
+
 /// The turn end's relation judgement (`memory_reconcile::LlmRelationJudge`, PRD §11.5.1).
 pub fn is_reconcile(body: &Value) -> bool {
     contents(body).contains("memory-reconcile assistant")

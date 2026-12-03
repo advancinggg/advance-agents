@@ -40,7 +40,12 @@
 //! - a note of the Vault, indexed and embedded at a turn end, is recalled by a later question
 //!   about it, and the model answers from it;
 //! - when a real model answers a Client API message with a tool call first, the answer of
-//!   the call after the tool result reaches the stream the message's status names.
+//!   the call after the tool result reaches the stream the message's status names;
+//! - at a task's twentieth turn a real model summarizes the turns as an epoch within its
+//!   schema, and a later turn in the compact mode, whose prompt carries the epoch for those
+//!   turns, answers from what only the epoch holds;
+//! - a short follow-up ("Tell me more.") stays in the task of the turn before it, after notes
+//!   of other subjects that asked for the same reply word: no turn's digest keeps it.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,8 +60,9 @@ use serde_json::{json, Value};
 #[path = "support/context_home.rs"]
 mod context_home;
 use context_home::{
-    contents, give_child_the_default_driver, is_extraction, is_reconcile, is_routing_judgement,
-    memory_home, recalled_context, recalled_turns, serve, text_of, Agent, Client,
+    contents, give_child_the_default_driver, is_epoch, is_extraction, is_reconcile,
+    is_routing_judgement, memory_home, recalled_context, recalled_turns, serve, text_of, Agent,
+    Client,
 };
 
 /// The longest a turn of a real model, with the turn-end pipeline after it, may take.
@@ -344,6 +350,7 @@ impl Trace {
                 exchange.is_chat()
                     && !is_extraction(&exchange.request)
                     && !is_reconcile(&exchange.request)
+                    && !is_epoch(&exchange.request)
                     && !is_routing_judgement(&exchange.request)
                     && contents(&exchange.request).contains(&self.said)
             })
@@ -362,6 +369,14 @@ impl Trace {
         self.exchanges
             .iter()
             .filter(|exchange| exchange.is_chat() && is_reconcile(&exchange.request))
+            .collect()
+    }
+
+    /// The turn end's epoch requests (PRD §11.3.3 L3).
+    fn epochs(&self) -> Vec<&Exchange> {
+        self.exchanges
+            .iter()
+            .filter(|exchange| exchange.is_chat() && is_epoch(&exchange.request))
             .collect()
     }
 
@@ -425,6 +440,8 @@ impl Trace {
                     "a routing judgement -> {:?}",
                     brief(&exchange.answer(), 160)
                 )
+            } else if is_epoch(&exchange.request) {
+                format!("an epoch -> {:?}", brief(&exchange.answer(), 160))
             } else if contents(&exchange.request).contains(&self.said) {
                 let calls = exchange.tool_calls();
                 if calls.is_empty() {
@@ -2231,4 +2248,329 @@ async fn the_model_follows_a_learnt_preference() {
             .ends_with("cheers"),
         "the answer follows the preference: {answer}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// L3: a real model's epoch, and a compact turn that answers from it
+// ---------------------------------------------------------------------------
+
+/// The fruits of the harvest log, one an entry: no name holds another, nor a common word.
+const FRUITS: [&str; 20] = [
+    "apricots",
+    "blackberries",
+    "cherries",
+    "damsons",
+    "elderberries",
+    "feijoas",
+    "gooseberries",
+    "huckleberries",
+    "jostaberries",
+    "kumquats",
+    "loganberries",
+    "mulberries",
+    "nectarines",
+    "olives",
+    "persimmons",
+    "quinces",
+    "raspberries",
+    "sloes",
+    "tayberries",
+    "whitecurrants",
+];
+
+/// Entry `n` (from 0) of the harvest log.
+/// The text a chat request carries besides its epoch section and the model's own earlier
+/// answers: every other message (the text parts of one whose content is a list), the
+/// `# Epoch Summary` section cut out of the message that holds it, up to the next heading in that
+/// message or its end.
+fn outside_the_epoch_section(body: &Value) -> String {
+    let text = |content: &Value| match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    body.get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|message| message.get("role").and_then(Value::as_str) != Some("assistant"))
+        .map(|message| {
+            let content = message.get("content").map(text).unwrap_or_default();
+            match content.split_once("# Epoch Summary\n") {
+                Some((head, rest)) => {
+                    let tail = rest.split_once("\n# ").map_or("", |(_, tail)| tail);
+                    format!("{head}\n{tail}")
+                }
+                None => content,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn harvest_entry(n: usize) -> String {
+    format!(
+        "Harvest log entry {}: we picked {} crates of {} today. Just reply Noted.",
+        n + 1,
+        n + 3,
+        FRUITS[n]
+    )
+}
+
+const HARVEST_QUESTION: &str =
+    "Which fruits has the harvest log named so far? Name every one you can.";
+
+/// The turn index of the root agent's task `task`, parsed.
+fn task_turn_index(home: &FixtureHome, task: &str) -> Value {
+    let path = home
+        .home()
+        .join(".agent/tasks/active")
+        .join(task)
+        .join("turn-index.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    serde_yml::from_str(&yaml).expect("the turn index parses")
+}
+
+/// Wait until the running config gives the root agent `window` for the model it chats on.
+async fn wait_for_root_window(client: &Client, window: u32) {
+    let deadline = Instant::now() + WAIT;
+    while client
+        .gateway()
+        .chat_model_for("root")
+        .and_then(|model| model.window)
+        .map(|(tokens, _)| tokens)
+        != Some(window)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the root agent's window is not {window}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The task the latest assembly of `context` ran in.
+fn ran_in(context: &Value) -> &str {
+    context
+        .pointer("/latest/task_id")
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_real_model_makes_an_epoch_that_a_compact_turn_answers_from() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = &memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    serve(home, tap.security(), WAIT, |client| async move {
+        let mut task = String::new();
+        let mut used = 0;
+        for n in 0..FRUITS.len() {
+            let say = harvest_entry(n);
+            let trace = root_turn(tap, &client, live, &say).await;
+            let context = client.context_with_turns(Agent::Root, n as u64 + 1).await;
+            if n == 0 {
+                task = routed_task(&context, true);
+            } else {
+                report_routing(&context, &say, &task);
+                assert_eq!(
+                    ran_in(&context),
+                    task,
+                    "routing put entry {} in another task: the real vectors' call, not an \
+                     engine defect; run the test again",
+                    n + 1
+                );
+            }
+            let epochs = trace.epochs();
+            if n + 1 < FRUITS.len() {
+                assert!(epochs.is_empty(), "no epoch before the twentieth turn");
+            } else {
+                assert_eq!(epochs.len(), 1, "one epoch request at the twentieth turn");
+                eprintln!("LIVE epoch answer: {}", brief(&epochs[0].answer(), 1500));
+            }
+            used = context
+                .pointer("/latest/used_tokens")
+                .and_then(Value::as_u64)
+                .expect("the used tokens");
+        }
+
+        // The model's epoch, within its schema: not the turns' digests.
+        let index = task_turn_index(home, &task);
+        let epochs = index["epochs"].as_array().expect("the epochs");
+        assert_eq!(epochs.len(), 1, "{index}");
+        assert_eq!(epochs[0]["turns"], json!([1, 20]));
+        let summary = epochs[0]["summary"].as_str().expect("a summary");
+        eprintln!("LIVE epoch: {summary}");
+        assert!(
+            !summary.starts_with("Turns 1–20, by their digests")
+                && !summary.starts_with("Turns 1–20: no digest"),
+            "the model's summary, not the mechanical one: {summary}"
+        );
+        assert!(
+            epochs[0]["key_turns"].as_array().is_some_and(|turns| turns
+                .iter()
+                .all(|turn| turn.as_u64().is_some_and(|turn| (1..=20).contains(&turn)))),
+            "{index}"
+        );
+
+        // The compact mode: a window that leaves about 7_500 tokens for the history.
+        let window = u32::try_from(((used + 7_500) * 100).div_ceil(85)).expect("a window");
+        let mut windows = serde_json::Map::new();
+        windows.insert(live.chat_model.clone(), json!(window));
+        client
+            .update_provider(NEAR, json!({ "model_context_windows": windows }))
+            .await;
+        wait_for_root_window(&client, window).await;
+        let question = root_turn(tap, &client, live, HARVEST_QUESTION).await;
+        let context = client.context_with_turns(Agent::Root, 21).await;
+        report_routing(&context, HARVEST_QUESTION, &task);
+        assert_eq!(
+            ran_in(&context),
+            task,
+            "the question joins the log's task: {context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/progressive_mode"),
+            Some(&json!("compact")),
+            "{context}"
+        );
+        assert_eq!(
+            context.pointer("/latest/history/l3_epoch"),
+            Some(&json!(true)),
+            "{context}"
+        );
+        let prompt = question.prompt();
+        let (_, rest) = prompt
+            .split_once("# Epoch Summary\n")
+            .unwrap_or_else(|| panic!("the epoch section: {prompt}"));
+        let section = rest.split_once("\n# ").map_or(rest, |(section, _)| section);
+        let section = section.to_lowercase();
+        // All the turn's model requests carry but the epoch section and the model's own text:
+        // the rest of the assembled context and, after a tool call, what the tool gave back.
+        let elsewhere = question
+            .model_requests()
+            .iter()
+            .map(|exchange| outside_the_epoch_section(&exchange.request))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        let only_epoch: Vec<&str> = FRUITS
+            .iter()
+            .copied()
+            .filter(|fruit| section.contains(fruit) && !elsewhere.contains(fruit))
+            .collect();
+        let answer = question.answer();
+        let answered: Vec<&str> = only_epoch
+            .iter()
+            .copied()
+            .filter(|fruit| mentions(&answer, &[fruit]))
+            .collect();
+        eprintln!(
+            "LIVE fruits only the epoch carries: {only_epoch:?}; the answer names {answered:?}"
+        );
+        eprintln!("LIVE answer: {}", brief(&answer, 600));
+        assert!(
+            !only_epoch.is_empty(),
+            "the epoch names a fruit nothing else in the prompt does: {prompt}"
+        );
+        assert!(
+            !answered.is_empty(),
+            "the model answers from the epoch: {answer}"
+        );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// A short follow-up, after notes that asked for the same reply word
+// ---------------------------------------------------------------------------
+
+const PARROT_FACT: &str = "Please keep this in mind for later: my neighbour's parrot is called Captain Pickles, and it only eats sunflower seeds from a blue bowl. Just reply Noted.";
+const TOMATO_NOTE: &str =
+    "Unrelated note: I watered the tomato plants this morning and they look healthy. Just reply Noted.";
+const PARROT_QUESTION: &str = "What is the name of the talking bird that lives next door to me?";
+const TELL_ME_MORE: &str = "Tell me more.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn a_short_follow_up_stays_in_the_task_of_the_turn_before_it() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = &memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    serve(home, tap.security(), WAIT, |client| async move {
+        root_turn(tap, &client, live, PARROT_FACT).await;
+        let task = routed_task(&client.context_with_turns(Agent::Root, 1).await, true);
+        root_turn(tap, &client, live, TOMATO_NOTE).await;
+        let context = client.context_with_turns(Agent::Root, 2).await;
+        report_routing(&context, TOMATO_NOTE, &task);
+        assert_ne!(
+            ran_in(&context),
+            task,
+            "the unrelated note opens a task of its own, which a follow-up could go to: {context}"
+        );
+        let question = root_turn(tap, &client, live, PARROT_QUESTION).await;
+        let context = client.context_with_turns(Agent::Root, 3).await;
+        report_routing(&context, PARROT_QUESTION, &task);
+        assert_eq!(
+            ran_in(&context),
+            task,
+            "the question joins the fact's task: {context}"
+        );
+        assert!(
+            mentions(&question.answer(), &["pickles"]),
+            "{}",
+            question.answer()
+        );
+        let follow_up = root_turn(tap, &client, live, TELL_ME_MORE).await;
+        let context = client.context_with_turns(Agent::Root, 4).await;
+        report_routing(&context, TELL_ME_MORE, &task);
+        eprintln!(
+            "LIVE follow-up routing: {}",
+            context
+                .pointer("/latest/routing")
+                .cloned()
+                .unwrap_or_default()
+        );
+        assert_eq!(
+            ran_in(&context),
+            task,
+            "the follow-up stays in the fact's task: {context}"
+        );
+        assert!(
+            mentions(
+                &follow_up.answer(),
+                &["pickles", "parrot", "sunflower", "bowl"]
+            ),
+            "{}",
+            follow_up.answer()
+        );
+    })
+    .await;
+    // No turn's digest keeps the reply word the user asked for.
+    let active = home.home().join(".agent/tasks/active");
+    for dir in std::fs::read_dir(&active).expect("the task directories") {
+        let dir = dir.expect("a task directory").path();
+        let task = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string());
+        let index = task_turn_index(home, task.as_deref().unwrap_or_default());
+        for turn in index["turns"].as_array().into_iter().flatten() {
+            let digest = turn["digest"].as_str().unwrap_or_default();
+            eprintln!(
+                "LIVE digest in {}: {digest}",
+                task.as_deref().unwrap_or("?")
+            );
+            assert!(
+                !digest.contains("Noted"),
+                "the digest keeps how the user asked to be answered: {digest}"
+            );
+        }
+    }
 }

@@ -190,11 +190,11 @@ async fn t6b_path_traversal_and_id_mismatch_rejected() {
     );
     assert!(
         reader
-            .read_epoch("agent:a", "task-1")
+            .read_epochs("agent:a", "task-1")
             .await
             .unwrap()
-            .is_none(),
-        "L3 is gated on the file genuinely belonging to the task (no matching turn → None)"
+            .is_empty(),
+        "L3 is gated on the file genuinely belonging to the task (no matching turn → none)"
     );
 
     // Path-traversal task_id → refused (no read outside the tasks root).

@@ -27,6 +27,7 @@ pub mod content_index;
 pub mod cooldown;
 pub mod embedder;
 pub mod embedding_upkeep;
+pub mod epoch;
 pub mod events;
 pub mod extractor;
 pub mod host_fn;
@@ -60,6 +61,9 @@ pub use cooldown::{FailureCooldown, DEFAULT_COOLDOWN_SECS};
 pub use embedder::{Embedder, EmbedderError, StubEmbedder, STUB_EMBEDDING_DIM};
 pub use embedding_upkeep::{
     EmbeddingUpkeep, Standing, VectorRow, CATCH_UP_TIME, EMBEDDING_REST, VECTORS_PER_TURN_END,
+};
+pub use epoch::{
+    EpochDraft, EpochGenerator, EpochGeneratorError, EpochRequest, EpochTurn, EPOCH_CALL_TIME,
 };
 pub use events::{
     l6_completed_event, l6_consolidation_due_event, memory_forget_event, memory_recall_at_event,

@@ -160,11 +160,17 @@ pub fn build_turn_digest(extraction: &crate::extractor::Extraction) -> String {
     }
 }
 
-/// Collapse a digest to a single bounded line: replace control chars (incl.
-/// newlines/tabs) with spaces, collapse whitespace runs, trim, and truncate at
-/// a char boundary to [`MAX_TURN_DIGEST_BYTES`] (appending `…` when cut).
+/// Collapse a digest to a single bounded line ([`single_line`] at
+/// [`MAX_TURN_DIGEST_BYTES`]).
 fn sanitize_digest(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_TURN_DIGEST_BYTES + 3));
+    single_line(raw, MAX_TURN_DIGEST_BYTES)
+}
+
+/// Collapse `raw` to a single bounded line: replace control chars (incl.
+/// newlines/tabs) with spaces, collapse whitespace runs, trim, and truncate at
+/// a char boundary to `max_bytes` (appending `…` when cut).
+pub(crate) fn single_line(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes + 3));
     let mut prev_space = false;
     for ch in raw.chars() {
         // Map to space: C0/C1 controls + DEL (is_control), BOM, AND the Unicode
@@ -186,11 +192,11 @@ fn sanitize_digest(raw: &str) -> String {
         out.push(c);
     }
     let out = out.trim().to_string();
-    if out.len() <= MAX_TURN_DIGEST_BYTES {
+    if out.len() <= max_bytes {
         return out;
     }
     // Char-boundary-safe truncation.
-    let mut end = MAX_TURN_DIGEST_BYTES;
+    let mut end = max_bytes;
     while end > 0 && !out.is_char_boundary(end) {
         end -= 1;
     }
@@ -240,8 +246,9 @@ pub struct CorrectionDrift {
     pub drift_turns: Vec<u32>,
 }
 
-/// Epoch-level L3 aggregation (every 20 turns or 2h per AC-20, but the
-/// trigger logic itself is deferred to a later slice).
+/// An L3 epoch (PRD §11.2.1 `epochs`): a narrative summary of a stretch of a task's turns,
+/// with the stretch's task-local signals for L6. Step 7 makes one when one is due
+/// ([`crate::epoch`]).
 ///
 /// **Inverted-range guard**: [`Epoch::validate`] enforces
 /// `turns.0 <= turns.1` (Adversarial Round 3 fix; closes the parity

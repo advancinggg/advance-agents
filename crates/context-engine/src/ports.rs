@@ -365,11 +365,17 @@ pub struct TurnDigestForEmbed {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnCollapsedView(pub String);
 
-/// L3 epoch summary carrier.
+/// L3 epoch carrier: an epoch's summary and the turns it covers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EpochSummary {
     pub epoch_id: String,
     pub summary: String,
+    /// The first turn the epoch covers.
+    #[serde(default)]
+    pub first_turn: u64,
+    /// The last turn the epoch covers.
+    #[serde(default)]
+    pub last_turn: u64,
 }
 
 /// L4 task-summary carrier.
@@ -421,7 +427,8 @@ pub struct MultiLevelContextDigest {
     pub l0: Vec<L0Action>,
     pub l1: Vec<VectorHit>,
     pub l2: Vec<TurnDigestForEmbed>,
-    pub l3: Option<EpochSummary>,
+    /// L3: the task's epochs, oldest first.
+    pub l3: Vec<EpochSummary>,
     pub l4: Option<TaskSummaryView>,
     pub l5: Vec<SynthesisView>,
     pub l6: Vec<GlobalMemoryRecord>,
@@ -501,15 +508,15 @@ pub trait L2DigestReader: Send + Sync {
     ) -> Result<Vec<TurnDigestForEmbed>, PortError>;
 }
 
-/// AC-06 L3 — epoch summary for a task (no `MemoryStoreReader` method; B1
-/// locally materialized surface).
+/// AC-06 L3 — a task's epochs, oldest first, each with the turns it covers (no
+/// `MemoryStoreReader` method: the reader reads the task's `turn-index.yaml`).
 #[async_trait]
 pub trait L3EpochReader: Send + Sync {
-    async fn read_epoch(
+    async fn read_epochs(
         &self,
         agent_id: &str,
         task_id: &str,
-    ) -> Result<Option<EpochSummary>, PortError>;
+    ) -> Result<Vec<EpochSummary>, PortError>;
 }
 
 /// AC-06 L4 — task summary (narrowing of CONTRACT-101
@@ -785,6 +792,7 @@ pub struct AssemblyHistoryReport {
     /// Entries L0 dropped (superseded / invalidated) or collapsed to a skeleton.
     pub l0_compressed: u32,
     pub l2_digests: u32,
+    /// ⑯ L3: at least one of the task's epochs loaded (PRD §11.3.5).
     pub l3_epoch: bool,
     pub l4_task_summary: bool,
     /// ⑭ L5: briefs of other tasks the message resembles (PRD §11.3.1, at most 3).

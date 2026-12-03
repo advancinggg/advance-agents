@@ -41,6 +41,10 @@
 //! - The next turns carry the last turns of the task whole — the prompt, each tool call, its
 //!   result, the reply — until a file a turn read changes: that turn is then carried as its
 //!   digest.
+//! - A task's twentieth turn makes an epoch of its turns: one model request, made as the
+//!   agent on its own entry, whose summary of the turns the task's index keeps — or, when the
+//!   model gives none, the turns' digests. The prompts of the task's later turns load it, and
+//!   in the compact mode it stands for the turns it covers.
 //! - The turn-end extraction judges the turn and classes what it brought: a fact and a
 //!   preference become knowledge entries traced to the turn, as does what the turn wrote
 //!   with `remember()`; a finding and a decision go to the task's summary; the turn's index
@@ -66,8 +70,8 @@ use serde_json::{json, Value};
 #[path = "support/context_home.rs"]
 mod context_home;
 use context_home::{
-    contents, give_child_the_default_driver, is_extraction, is_reconcile, recalled_context,
-    recalled_turns, recalls, text_of, Agent, Client,
+    contents, give_child_the_default_driver, is_epoch, is_extraction, is_reconcile,
+    recalled_context, recalled_turns, recalls, text_of, Agent, Client,
 };
 
 /// The entry the root agent chats with.
@@ -113,6 +117,9 @@ struct Sent {
 ///   its own unless it follows up the agent's latest turn, and recall finds the earlier turns
 ///   as other tasks' turns. Either way, whether a row is recalled depends only on whether a
 ///   vector was stored and may be compared, never on ranking.
+/// - The turn end's epoch request (its system message names the "memory-epoch assistant") is
+///   answered with the scripted epoch, or in plain text when none is scripted, and recorded
+///   apart from the other chat requests ([`Peer::epoch_asks`]).
 /// - Task routing's follow-up judgement of a message no task matched is answered `new`, or
 ///   `follow-up` for a message scripted as one ([`Peer::judging`]), and recorded apart from
 ///   the other chat requests ([`Peer::judgements`]).
@@ -157,6 +164,11 @@ struct Peer {
     relations: Vec<(&'static str, Value)>,
     /// The relation judgements asked, apart from [`Self::chats`].
     reconciles: Mutex<Vec<Sent>>,
+    /// The answer to the turn end's epoch request (PRD §11.3.3 L3); with none, the request
+    /// is answered in plain text, outside its schema.
+    epoch: Option<Value>,
+    /// The epoch requests asked, apart from [`Self::chats`].
+    epoch_asks: Mutex<Vec<Sent>>,
 }
 
 /// The vector the peer answers an embedding request with — but a query's, once it embeds
@@ -209,6 +221,8 @@ impl Peer {
             vectors: Vec::new(),
             relations: Vec::new(),
             reconciles: Mutex::new(Vec::new()),
+            epoch: None,
+            epoch_asks: Mutex::new(Vec::new()),
         })
     }
 
@@ -249,6 +263,23 @@ impl Peer {
         peer
     }
 
+    /// A peer for a task's epochs: `judged` as [`Self::judged`], and the epoch request
+    /// answered with `epoch` ([`Self::epoch`] field).
+    fn epochs(
+        turns: &[(&'static str, &'static str)],
+        judged: &[(&'static str, Value)],
+        epoch: Option<Value>,
+    ) -> Arc<Self> {
+        let mut peer = Self::judged(turns, judged, &[]);
+        Arc::get_mut(&mut peer).expect("not shared yet").epoch = epoch;
+        peer
+    }
+
+    /// The epoch requests asked so far.
+    fn epoch_asks(&self) -> Vec<Sent> {
+        self.epoch_asks.lock().unwrap().clone()
+    }
+
     /// The relation judgements asked so far.
     fn reconciles(&self) -> Vec<Sent> {
         self.reconciles.lock().unwrap().clone()
@@ -284,6 +315,8 @@ impl Peer {
             vectors: Vec::new(),
             relations: Vec::new(),
             reconciles: Mutex::new(Vec::new()),
+            epoch: None,
+            epoch_asks: Mutex::new(Vec::new()),
         })
     }
 
@@ -430,6 +463,14 @@ impl HttpExecutor for Peer {
                     200,
                     text_completion(&json!({ "relations": relations }).to_string()),
                 )
+            }
+            "v1/chat/completions" if is_epoch(&sent.body) => {
+                let answer = self
+                    .epoch
+                    .as_ref()
+                    .map_or_else(|| "No summary today.".to_string(), Value::to_string);
+                self.epoch_asks.lock().unwrap().push(sent);
+                json_response(200, text_completion(&answer))
             }
             "v1/chat/completions" if is_follow_up_judgement(&sent.body) => {
                 let asked = last_user(&sent.body);
@@ -3200,4 +3241,220 @@ async fn a_learnt_preference_is_in_the_next_turns_system_prompt() {
             "not a ⑨ topic as well: {sent}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// L3: an epoch of every twenty turns of a task
+// ---------------------------------------------------------------------------
+
+/// What the scripted epoch says of the harvest task's first twenty turns.
+const HARVEST_EPOCH: &str =
+    "The user logged twenty harvest entries; the crate count rose from 4 to 31.";
+
+/// Turn `n` of the harvest task, `(prompt, digest)`: no prompt holds another.
+fn harvest_turn(n: u32) -> (&'static str, &'static str) {
+    let prompt = format!("harvest log entry {n:02}: crates counted");
+    let digest = format!("The user logged harvest entry {n:02}.");
+    (
+        Box::leak(prompt.into_boxed_str()),
+        Box::leak(digest.into_boxed_str()),
+    )
+}
+
+/// The task's turn index, parsed.
+fn turn_index_of(dir: &Path) -> Value {
+    let yaml = std::fs::read_to_string(dir.join("turn-index.yaml")).expect("the turn index");
+    serde_yml::from_str(&yaml).expect("the turn index parses")
+}
+
+/// The text of `prompt`'s section under `heading`, up to the next top-level heading.
+fn section_text<'a>(prompt: &'a str, heading: &str) -> Option<&'a str> {
+    let (_, rest) = prompt.split_once(heading)?;
+    Some(rest.split_once("\n# ").map_or(rest, |(section, _)| section))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tasks_twentieth_turn_makes_an_epoch_that_later_prompts_load() {
+    let turns: Vec<(&'static str, &'static str)> = (1..=22).map(harvest_turn).collect();
+    let home = &memory_home(
+        &[],
+        &[(
+            MAIN,
+            entry(
+                MAIN,
+                MAIN_HOST,
+                &["model-context-windows: { main-chat: 1048576 }"],
+            ),
+        )],
+        &["provider: main"],
+    );
+    let peer = &Peer::epochs(
+        &turns,
+        &[],
+        Some(json!({
+            "summary": HARVEST_EPOCH,
+            "key_turns": [3, 17, 99],
+            "recurring_patterns": [{ "pattern": "count, then log", "occurrences": [2, 9] }]
+        })),
+    );
+    let turns = &turns;
+    serve(home, peer, |client| async move {
+        for (prompt, _) in &turns[..19] {
+            client.turn(ROOT_MAILBOX, prompt).await;
+        }
+        let dir = root_task_dir(home);
+        assert!(
+            peer.epoch_asks().is_empty(),
+            "no epoch before the twentieth turn"
+        );
+        assert!(turn_index_of(&dir)["epochs"]
+            .as_array()
+            .is_none_or(Vec::is_empty));
+
+        // The twentieth turn: one request, made as the agent on its own entry, that carries
+        // the twenty turns.
+        client.turn(ROOT_MAILBOX, turns[19].0).await;
+        let asks = peer.epoch_asks();
+        assert_eq!(asks.len(), 1, "one epoch request at the twentieth turn");
+        assert_eq!(asks[0].host, MAIN_HOST);
+        let asked = contents(&asks[0].body);
+        for (_, digest) in &turns[..20] {
+            assert!(asked.contains(digest), "{digest:?} in {asked}");
+        }
+        assert!(!asked.contains(turns[20].1), "{asked}");
+        let index = turn_index_of(&dir);
+        let epochs = index["epochs"].as_array().expect("the epochs");
+        assert_eq!(epochs.len(), 1, "{index}");
+        assert_eq!(epochs[0]["id"], json!("epoch-001"));
+        assert_eq!(epochs[0]["turns"], json!([1, 20]));
+        assert_eq!(epochs[0]["summary"], json!(HARVEST_EPOCH));
+        assert_eq!(
+            epochs[0]["key_turns"],
+            json!([3, 17]),
+            "a turn it was not asked about is dropped"
+        );
+        assert_eq!(
+            epochs[0]["recurring_patterns"][0]["occurrences"],
+            json!([2, 9])
+        );
+        assert_eq!(index["_meta"]["last_epoch_turn"], json!(20), "{index}");
+        assert!(
+            index["_meta"]["last_epoch_at"]
+                .as_str()
+                .is_some_and(|at| !at.is_empty()),
+            "{index}"
+        );
+
+        // The next turn's prompt loads it, and no epoch is due again.
+        client.turn(ROOT_MAILBOX, turns[20].0).await;
+        assert_eq!(
+            peer.epoch_asks().len(),
+            1,
+            "the twenty-first turn makes none"
+        );
+        let prompt = peer.turn_prompt(turns[20].0);
+        let epochs = section_text(&prompt, "# Epoch Summary\n").expect("the epochs load");
+        assert!(
+            epochs.contains(&format!("- Turns 1–20: {HARVEST_EPOCH}")),
+            "{prompt}"
+        );
+        let latest = latest_assembly(&client, 21).await;
+        assert_eq!(latest["progressive_mode"], json!("wide"), "{latest}");
+        assert_eq!(latest["history"]["l3_epoch"], json!(true), "{latest}");
+
+        // In the compact mode the epoch is the main history source: it stands for the turns
+        // it covers, whose digests no longer load; the later turn's does. The window is set
+        // for a remaining budget of about 7_500 tokens, in the middle of the compact mode.
+        let used = latest["used_tokens"].as_u64().expect("the used tokens");
+        let window = ((used + 7_500) * 100).div_ceil(85);
+        client
+            .update_provider(
+                MAIN,
+                json!({ "model_context_windows": { "main-chat": window } }),
+            )
+            .await;
+        wait_for_root_window(&client, Some(u32::try_from(window).expect("a window"))).await;
+        client.turn(ROOT_MAILBOX, turns[21].0).await;
+        let latest = latest_assembly(&client, 22).await;
+        assert_eq!(latest["progressive_mode"], json!("compact"), "{latest}");
+        assert_eq!(latest["history"]["l3_epoch"], json!(true), "{latest}");
+        let prompt = peer.turn_prompt(turns[21].0);
+        assert!(
+            section_text(&prompt, "# Epoch Summary\n")
+                .is_some_and(|epochs| epochs.contains(&format!("- Turns 1–20: {HARVEST_EPOCH}"))),
+            "{prompt}"
+        );
+        let digests = section_text(&prompt, "# Recent Turn Digests\n").expect("the recent digests");
+        assert!(digests.contains(turns[20].1), "the later turn's: {prompt}");
+        for (_, digest) in &turns[..20] {
+            assert!(
+                !digests.contains(digest),
+                "{digest:?} under the epoch: {prompt}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_epoch_the_model_does_not_make_is_made_of_the_turns_digests() {
+    let turns: Vec<(&'static str, &'static str)> = (1..=20).map(harvest_turn).collect();
+    let home = &memory_home(
+        &[],
+        &[(MAIN, entry(MAIN, MAIN_HOST, &[]))],
+        &["provider: main"],
+    );
+    // The extraction weighs four turns: a critical one, a notable one, a decision and a
+    // correction.
+    let judged = [
+        (turns[4].0, json!({ "importance": "critical" })),
+        (turns[11].0, json!({ "importance": "notable" })),
+        (
+            turns[7].0,
+            json!({ "has_decision": true, "key_decisions": ["Crates are counted at dusk."] }),
+        ),
+        (turns[14].0, json!({ "has_user_correction": true })),
+    ];
+    // The model answers the epoch request outside its schema.
+    let peer = &Peer::epochs(&turns, &judged, None);
+    let turns = &turns;
+    serve(home, peer, |client| async move {
+        for (prompt, _) in turns {
+            client.turn(ROOT_MAILBOX, prompt).await;
+        }
+    })
+    .await;
+
+    assert_eq!(peer.epoch_asks().len(), 1, "the model was asked once");
+    let index = turn_index_of(&root_task_dir(home));
+    assert_eq!(
+        index["turns"].as_array().map(Vec::len),
+        Some(20),
+        "the twentieth turn is indexed: {index}"
+    );
+    let epochs = index["epochs"].as_array().expect("the epochs");
+    assert_eq!(epochs.len(), 1, "{index}");
+    assert_eq!(epochs[0]["turns"], json!([1, 20]));
+    let summary = epochs[0]["summary"].as_str().expect("a summary");
+    assert!(
+        summary.starts_with(
+            "Turns 1–20, by their digests — 1: The user logged harvest entry 01.; 2: "
+        ),
+        "{summary}"
+    );
+    for (n, (_, digest)) in turns.iter().enumerate() {
+        assert!(
+            summary.contains(&format!("{}: {digest}", n + 1)),
+            "{summary}"
+        );
+    }
+    assert_eq!(
+        epochs[0]["key_turns"],
+        json!([5, 8, 12, 15]),
+        "the weightiest turns, in order: {index}"
+    );
+    assert!(epochs[0]["preference_signals"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    assert_eq!(index["_meta"]["last_epoch_turn"], json!(20), "{index}");
 }

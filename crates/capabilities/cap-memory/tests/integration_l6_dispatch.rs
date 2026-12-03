@@ -129,6 +129,7 @@ fn make_components(
         l6_handler: None,
         description_indexer: None,
         relation_judge: None,
+        epoch_generator: None,
     }
 }
 

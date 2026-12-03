@@ -1545,12 +1545,12 @@ impl L2DigestReader for StubL2Digest {
 struct StubL3Epoch;
 #[async_trait]
 impl L3EpochReader for StubL3Epoch {
-    async fn read_epoch(
+    async fn read_epochs(
         &self,
         _agent_id: &str,
         _task_id: &str,
-    ) -> Result<Option<EpochSummary>, PortError> {
-        Ok(None)
+    ) -> Result<Vec<EpochSummary>, PortError> {
+        Ok(Vec::new())
     }
 }
 
@@ -2095,16 +2095,16 @@ impl advance_context_engine::GitBlobReader for WorkspaceBlobReader {
 
 #[async_trait]
 impl L3EpochReader for CapMemoryHistoryReader {
-    async fn read_epoch(
+    async fn read_epochs(
         &self,
         _agent_id: &str,
         task_id: &str,
-    ) -> Result<Option<EpochSummary>, PortError> {
+    ) -> Result<Vec<EpochSummary>, PortError> {
         let Some(task_id) = self.resolve_task_id(task_id) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let Some(index) = self.load_turn_index(task_id) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         // `Epoch` / `TurnIndexMeta` carry no ids — only surface an epoch if the
         // file genuinely belongs to this task (≥1 turn matches the requested
@@ -2115,12 +2115,27 @@ impl L3EpochReader for CapMemoryHistoryReader {
             .iter()
             .any(|t| t.task_id == task_id && self.agent_matches(&t.agent_id));
         if !belongs {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        Ok(index.epochs.into_iter().next_back().map(|e| EpochSummary {
-            epoch_id: e.id,
-            summary: e.summary,
-        }))
+        // The epochs, oldest first: the assembler loads them by mode and budget (PRD §11.3.5).
+        let mut epochs: Vec<EpochSummary> = index
+            .epochs
+            .into_iter()
+            .map(|e| EpochSummary {
+                epoch_id: e.id,
+                summary: e.summary,
+                first_turn: u64::from(e.turns.0),
+                last_turn: u64::from(e.turns.1),
+            })
+            .collect();
+        epochs.sort_by_key(|e| (e.first_turn, e.last_turn));
+        // Step 7 keeps a task's newest hundred; of an index written elsewhere with more, only
+        // the newest are read.
+        let over = epochs
+            .len()
+            .saturating_sub(cap_memory::epoch::MAX_EPOCHS_KEPT);
+        epochs.drain(..over);
+        Ok(epochs)
     }
 }
 

@@ -62,15 +62,17 @@ struct FakeL3 {
 }
 #[async_trait]
 impl L3EpochReader for FakeL3 {
-    async fn read_epoch(&self, _a: &str, _t: &str) -> Result<Option<EpochSummary>, PortError> {
+    async fn read_epochs(&self, _a: &str, _t: &str) -> Result<Vec<EpochSummary>, PortError> {
         self.log.lock().unwrap().push("L3");
         if self.err {
             return Err(PortError("L3 boom".into()));
         }
-        Ok(Some(EpochSummary {
+        Ok(vec![EpochSummary {
             epoch_id: "e1".into(),
             summary: "epoch 1".into(),
-        }))
+            first_turn: 1,
+            last_turn: 20,
+        }])
     }
 }
 
@@ -197,7 +199,7 @@ async fn all_six_levels_invoked_once_in_spec_order() {
     assert_eq!(digest.l0.len(), 2); // l0_compress produced 2 verdicts
     assert_eq!(digest.l1.len(), 1);
     assert_eq!(digest.l2.len(), 1);
-    assert!(digest.l3.is_some());
+    assert_eq!(digest.l3.len(), 1);
     assert!(digest.l4.is_some());
     assert_eq!(digest.l5.len(), 1);
     assert_eq!(digest.l6.len(), 1);

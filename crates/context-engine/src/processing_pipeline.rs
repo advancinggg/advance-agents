@@ -116,10 +116,10 @@ pub async fn coordinate_processing(
         .await
         .map_err(|e| ProcessingError::L2(e.0))?;
 
-    // L3 — epoch summary.
+    // L3 — the task's epochs.
     let l3 = readers
         .l3
-        .read_epoch(agent_id, task_id)
+        .read_epochs(agent_id, task_id)
         .await
         .map_err(|e| ProcessingError::L3(e.0))?;
 

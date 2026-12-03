@@ -223,6 +223,10 @@ pub struct Components {
     // and Step 5 goes by the deterministic `reconciler`. The composition root sets it via
     // `with_relation_judge`. ──
     pub relation_judge: Option<Arc<dyn RelationJudge>>,
+    // ── PRD §11.3.3 L3: the model call that summarizes a stretch of a task's turns into an
+    // epoch at a turn end that owes one (a gateway adapter, asked as the agent). `None` ⇒
+    // Step 7 makes no epoch. The composition root sets it via `with_epoch_generator`. ──
+    pub epoch_generator: Option<Arc<dyn crate::epoch::EpochGenerator>>,
 }
 
 impl std::fmt::Debug for Components {
@@ -282,6 +286,10 @@ impl std::fmt::Debug for Components {
             .field(
                 "relation_judge",
                 &self.relation_judge.as_ref().map(|_| "<RelationJudge>"),
+            )
+            .field(
+                "epoch_generator",
+                &self.epoch_generator.as_ref().map(|_| "<EpochGenerator>"),
             )
             .finish()
     }
@@ -416,6 +424,7 @@ impl Components {
             // `with_description_indexer`. Body-only injection, signature UNCHANGED.
             description_indexer: None,
             relation_judge: None,
+            epoch_generator: None,
         }
     }
 
@@ -513,6 +522,7 @@ impl Components {
             // `with_description_indexer`.
             description_indexer: None,
             relation_judge: None,
+            epoch_generator: None,
         }
     }
 
@@ -601,6 +611,17 @@ impl Components {
     /// deterministic [`Reconciler`].
     pub fn with_relation_judge(mut self, judge: Arc<dyn RelationJudge>) -> Self {
         self.relation_judge = Some(judge);
+        self
+    }
+
+    /// Wire the model call of an L3 epoch (PRD §11.3.3, §11.4 step 7b.v;
+    /// [`crate::epoch::EpochGenerator`]): Step 7 then adds an epoch to a task's
+    /// `turn-index.yaml` at a turn end that owes one. Without one, no epoch is made.
+    pub fn with_epoch_generator(
+        mut self,
+        generator: Arc<dyn crate::epoch::EpochGenerator>,
+    ) -> Self {
+        self.epoch_generator = Some(generator);
         self
     }
 
@@ -2848,6 +2869,27 @@ impl PostProcessor {
         // 7b.iv: the older turns this turn refers to gain a reference.
         let referenced = bump_references(&mut turn_index.turns, &entry, &logged.prompt);
         turn_index.turns.push(entry.clone());
+        // 7b.v (PRD §11.3.3 L3): an epoch over the oldest turns no epoch covers, when one is due.
+        self.add_due_epoch(components, &task_id, &mut turn_index)
+            .await;
+        // The epochs are held to the task's turns and to their caps at every turn end, so an
+        // index written elsewhere is brought within them as well.
+        let stray = crate::epoch::drop_epochs_past_turns(&mut turn_index);
+        if stray > 0 {
+            eprintln!(
+                "cap-memory post-processor Step 7: task {task_id:?} held {stray} epochs past its \
+                 newest turn; they are dropped"
+            );
+        }
+        let dropped = crate::epoch::hold_epochs(&mut turn_index);
+        if dropped > 0 {
+            eprintln!(
+                "cap-memory post-processor Step 7: task {task_id:?} keeps its newest epochs, at \
+                 most {} in {} bytes; its {dropped} oldest are dropped",
+                crate::epoch::MAX_EPOCHS_KEPT,
+                crate::epoch::MAX_EPOCHS_YAML_BYTES
+            );
+        }
         let (mut ti_yaml, moved_out) = turn_index_yaml(&mut turn_index)?;
         if !moved_out.is_empty() {
             // The entries go to the archive before the index is written without them: a
@@ -2939,6 +2981,63 @@ impl PostProcessor {
             entry,
             referenced,
         })))
+    }
+
+    /// Step 7b.v (PRD §11.3.3 L3, MODULE-011 §3.6): when `index` owes an epoch
+    /// ([`crate::epoch::due_epoch_turns`]), ask the epoch generator about the turns it covers,
+    /// within [`crate::epoch::EPOCH_CALL_TIME`], and add what it answers, checked, or else a
+    /// mechanical epoch; the cursor moves past the turns either way, so they are not asked about
+    /// again. Step 2's cooldown does not hold the call back: PRD §11.4 runs 7b.v as normal, on
+    /// the degraded digests. Without a generator, nothing is done.
+    async fn add_due_epoch(&self, components: &Components, task_id: &str, index: &mut TurnIndex) {
+        let Some(generator) = &components.epoch_generator else {
+            return;
+        };
+        if crate::epoch::mend_epoch_cursor(index) {
+            eprintln!(
+                "cap-memory post-processor Step 7: the epoch cursor of task {task_id:?} was past \
+                 its newest turn; it is set back to turn {}",
+                index.meta.last_epoch_turn
+            );
+        }
+        let now = components.clock.now();
+        let Some(turns) = crate::epoch::due_epoch_turns(index, now) else {
+            return;
+        };
+        let request = crate::epoch::epoch_request(task_id, &turns);
+        let (first, last) = (request.first_turn(), request.last_turn());
+        let draft =
+            match tokio::time::timeout(crate::epoch::EPOCH_CALL_TIME, generator.generate(&request))
+                .await
+            {
+                Ok(Ok(draft)) => Some(draft),
+                Ok(Err(e)) => {
+                    eprintln!(
+                    "cap-memory post-processor Step 7: the epoch call over turns {first}–{last} \
+                     of task {task_id:?} gave no answer ({e}); a mechanical epoch takes its place"
+                );
+                    None
+                }
+                Err(_) => {
+                    eprintln!(
+                    "cap-memory post-processor Step 7: the epoch call over turns {first}–{last} \
+                     of task {task_id:?} ran out of time; a mechanical epoch takes its place"
+                );
+                    None
+                }
+            };
+        let body = match draft.map(|draft| crate::epoch::settle_epoch(draft, &request)) {
+            Some(Some(body)) => body,
+            Some(None) => {
+                eprintln!(
+                    "cap-memory post-processor Step 7: the epoch over turns {first}–{last} of \
+                     task {task_id:?} came back without a summary; a mechanical epoch takes its place"
+                );
+                crate::epoch::mechanical_epoch(&request)
+            }
+            None => crate::epoch::mechanical_epoch(&request),
+        };
+        crate::epoch::add_epoch(index, &request, body, utc_now_string(&*components.clock));
     }
 
     /// Step 0 (PRD §11.4 precondition — the turn log is on disk as soon as

@@ -2428,6 +2428,12 @@ pub(crate) fn build_live_post_processor(
     components = components.with_relation_judge(Arc::new(
         crate::memory_reconcile::LlmRelationJudge::new(gw_judge, None),
     ));
+    // PRD §11.4 step 7b.v: when an epoch is due, a stretch of the task's turns is summarized
+    // as the agent, on its own route: one call at the turn end that makes it due.
+    let gw_epoch: Arc<dyn cap_llm::LlmGatewayInternal + Send + Sync> = agent_gateway.clone();
+    components = components.with_epoch_generator(Arc::new(
+        crate::epoch_generator::LlmEpochGenerator::new(gw_epoch, None),
+    ));
     // Prefer the composition-root shared index (one writer for root + children).
     // Else open the on-disk rusqlite file; degrade to the in-memory default
     // (+ log) if `open` fails — never fail the turn pipeline.

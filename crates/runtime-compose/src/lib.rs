@@ -185,6 +185,9 @@ pub mod l6_classifier;
 // cap_memory::BatchExtractor → cap_llm CONTRACT-081 (cap-memory has no cap-llm dep).
 pub mod memory_extractor;
 pub mod memory_reconcile;
+// The model call of an L3 epoch: bridges the cap-memory `EpochGenerator` seam to cap-llm
+// CONTRACT-081 (cap-memory has no cap-llm dependency).
+pub mod epoch_generator;
 // The MCP client of a root that declares `mcp`: the operator's server files
 // (`<ws>/.advance/mcp-servers/*.yaml`), the client built from them and the gated
 // `mcp-client` host functions, composed by `wiring.rs`.
