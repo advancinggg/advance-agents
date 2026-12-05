@@ -1005,19 +1005,20 @@ fn the_mark_of_an_agent_left_with_no_entry_outlives_a_restart() {
     store.insert("agent:other", theirs).unwrap();
     store.rollback_to_snapshot(AGENT, Vec::new(), AT).unwrap();
     assert!(store.list(AGENT).is_empty());
-    let mark = std::fs::read(store.agent_dir(AGENT).unwrap().join("_memory_rows_reset")).unwrap();
+    let _ = std::fs::read(store.agent_dir(AGENT).unwrap().join("_memory_rows_reset")).unwrap();
     std::fs::write(
         store
             .agent_dir("agent:other")
             .unwrap()
             .join("_memory_rows_reset"),
-        mark,
+        b"agent:stray\n",
     )
     .unwrap();
     drop(store);
     let reopened = MemoryStore::open(&root, 1_000).unwrap();
     assert!(reopened.take_memory_rows_reset(AGENT));
     assert!(!reopened.take_memory_rows_reset("agent:other"));
+    assert!(!reopened.take_memory_rows_reset("agent:stray"));
 }
 
 /// An index whose memory rows cannot be deleted; it lists and writes them as the in-memory
