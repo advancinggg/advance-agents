@@ -68,8 +68,8 @@ pub struct L6ClassificationOutput {
     pub batch_id: String,
 }
 
-/// Production wires the MODULE-009 CONTRACT-081 light LLM via the cli composition
-/// root's `LlmL6Classifier`. The seam is **async + fallible** (slice wave6-laneB):
+/// Production wires the MODULE-009 CONTRACT-081 light LLM through the composition root's
+/// `LlmL6Classifier` (runtime-compose). The seam is **async + fallible**:
 /// `classify` must be able to `.await` the gateway AND surface a transport/malformed
 /// LLM failure as `L6Error::LlmFailure` — that fallibility is what makes SYS-AC-216
 /// ("the L6 batch LLM call fails → component.error, lease cleared, no commit/event")

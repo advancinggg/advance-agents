@@ -1,11 +1,14 @@
-//! L6 single-flight lease (AC-13). MODULE-011 §1.3.6 / §2.10
+//! L6 single-flight lease (AC-13; PRD §11.3.3 L6 stage 1). MODULE-011 §1.3.6 / §2.10
 //! `memory.l6.lease_timeout_min` (10 min). Internal cap-memory seam.
 //!
-//! Observable two-phase: `begin_acquire` → `Pending` (stake), `confirm_acquire`
-//! → `Active` (promote). A live (Pending or Active, non-expired) lease blocks a
-//! second `begin_acquire` (`AlreadyHeld`). `release` is token-checked — a
-//! stale-token release is a no-op (this is the primitive the L6 runnable's
-//! Step 6 late-`component.finished` mis-clearing defense builds on).
+//! Two phases: `begin_acquire` sets a `Pending` lease (it stops a second trigger),
+//! `confirm_acquire` makes it `Active` once `memory.l6_consolidation_due` is out, and the
+//! timeout counts from then (PRD: "仅 active 状态计时") — a `Pending` lease does not time
+//! out; the caller clears it when the emit fails. A live lease (Pending, or Active within
+//! its timeout) blocks a second `begin_acquire` (`AlreadyHeld`). `release` is
+//! token-checked — a stale-token release is a no-op (the primitive the L6 runnable's
+//! late-`component.finished` mis-clearing defense builds on). The store holds the leases of
+//! the L6 component only, so the PRD's `component_id` is implied.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -29,16 +32,16 @@ pub enum LeaseDecision {
 }
 
 pub trait LeaseStore: Send + Sync {
-    /// Phase 1 — stake a `Pending` lease. `Acquired{token}` iff no live
-    /// (Pending or Active, non-expired) lease for `agent_id`.
+    /// Phase 1 — set a `Pending` lease whose timeout, once it is `Active`, is `ttl`.
+    /// `Acquired{token}` iff `agent_id` holds no live lease at `now`.
     fn begin_acquire(&self, agent_id: &str, now: SystemTime, ttl: Duration) -> LeaseDecision;
-    /// Phase 2 — promote `Pending` → `Active` for a matching token. Returns
-    /// `false` (no-op) if the token does not match the current lease.
-    fn confirm_acquire(&self, agent_id: &str, token: &str) -> bool;
+    /// Phase 2 — `Pending` → `Active` for a matching token; the timeout counts from `now`.
+    /// Returns `false` (no-op) if the token does not match a `Pending` lease.
+    fn confirm_acquire(&self, agent_id: &str, token: &str, now: SystemTime) -> bool;
     /// Clear the lease ONLY if `token` matches the current lease's token.
     /// Stale-token release is a no-op (returns `false`).
     fn release(&self, agent_id: &str, token: &str) -> bool;
-    /// Current lease token if a live (non-expired) lease exists.
+    /// Current lease token if a live lease exists.
     fn current_token(&self, agent_id: &str, now: SystemTime) -> Option<String>;
     /// Observable lease state (AC-13 two-phase visibility).
     fn state(&self, agent_id: &str, now: SystemTime) -> Option<LeaseState>;
@@ -48,7 +51,9 @@ pub trait LeaseStore: Send + Sync {
 struct LeaseSlot {
     token: String,
     state: LeaseState,
-    deadline: SystemTime,
+    /// When it became `Active` (`None` while `Pending`).
+    started_at: Option<SystemTime>,
+    timeout: Duration,
 }
 
 #[derive(Default)]
@@ -63,12 +68,18 @@ impl InMemoryLeaseStore {
         }
     }
 
-    /// A slot is live iff present AND `now < deadline`. Expired slots are
-    /// treated as free.
-    fn live<'a>(slot: Option<&'a LeaseSlot>, now: SystemTime) -> Option<&'a LeaseSlot> {
-        match slot {
-            Some(s) if now < s.deadline => Some(s),
-            _ => None,
+    /// A slot is live iff present and `Pending`, or `Active` with `now` before
+    /// `started_at + timeout`. Expired slots are treated as free.
+    fn live(slot: Option<&LeaseSlot>, now: SystemTime) -> Option<&LeaseSlot> {
+        let s = slot?;
+        match (s.state, s.started_at) {
+            (LeaseState::Pending, _) => Some(s),
+            (LeaseState::Active, Some(started)) => match started.checked_add(s.timeout) {
+                Some(deadline) if now < deadline => Some(s),
+                Some(_) => None,
+                None => Some(s),
+            },
+            (LeaseState::Active, None) => None,
         }
     }
 }
@@ -83,26 +94,27 @@ impl LeaseStore for InMemoryLeaseStore {
             return LeaseDecision::AlreadyHeld;
         }
         let token = Uuid::new_v4().simple().to_string();
-        let deadline = now.checked_add(ttl).unwrap_or(now);
         guard.insert(
             agent_id.to_string(),
             LeaseSlot {
                 token: token.clone(),
                 state: LeaseState::Pending,
-                deadline,
+                started_at: None,
+                timeout: ttl,
             },
         );
         LeaseDecision::Acquired { token }
     }
 
-    fn confirm_acquire(&self, agent_id: &str, token: &str) -> bool {
+    fn confirm_acquire(&self, agent_id: &str, token: &str, now: SystemTime) -> bool {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.get_mut(agent_id) {
-            Some(slot) if slot.token == token => {
+            Some(slot) if slot.token == token && slot.state == LeaseState::Pending => {
                 slot.state = LeaseState::Active;
+                slot.started_at = Some(now);
                 true
             }
             _ => false,
@@ -169,8 +181,12 @@ mod tests {
             other => panic!("expected Acquired, got {other:?}"),
         };
         assert_eq!(ls.state("a", t0), Some(LeaseState::Pending));
-        assert!(ls.confirm_acquire("a", &token));
+        assert!(ls.confirm_acquire("a", &token, t0));
         assert_eq!(ls.state("a", t0), Some(LeaseState::Active));
+        assert!(
+            !ls.confirm_acquire("a", &token, t0),
+            "an Active lease is not confirmed twice"
+        );
     }
 
     #[test]
@@ -181,24 +197,39 @@ mod tests {
         // Pending blocks.
         assert_eq!(ls.begin_acquire("a", t0, ttl()), LeaseDecision::AlreadyHeld);
         let tok = ls.current_token("a", t0).unwrap();
-        ls.confirm_acquire("a", &tok);
+        ls.confirm_acquire("a", &tok, t0);
         // Active also blocks.
         assert_eq!(ls.begin_acquire("a", t0, ttl()), LeaseDecision::AlreadyHeld);
     }
 
     #[test]
-    fn expiry_allows_fresh_acquire() {
+    fn the_timeout_counts_from_active_only() {
         let ls = InMemoryLeaseStore::new();
         let t0 = at(1000);
         let LeaseDecision::Acquired { token: t1 } = ls.begin_acquire("a", t0, ttl()) else {
             panic!()
         };
-        // After TTL+1s the slot is free.
-        let later = at(1000 + DEFAULT_LEASE_TTL_SECS + 1);
-        let LeaseDecision::Acquired { token: t2 } = ls.begin_acquire("a", later, ttl()) else {
-            panic!("expired lease must be re-acquirable")
+        // A Pending lease does not time out.
+        let much_later = at(1000 + 10 * DEFAULT_LEASE_TTL_SECS);
+        assert_eq!(ls.state("a", much_later), Some(LeaseState::Pending));
+        assert_eq!(
+            ls.begin_acquire("a", much_later, ttl()),
+            LeaseDecision::AlreadyHeld
+        );
+        // Active from `much_later`: live until much_later + TTL.
+        assert!(ls.confirm_acquire("a", &t1, much_later));
+        let just_before = much_later + ttl() - Duration::from_secs(1);
+        assert_eq!(ls.state("a", just_before), Some(LeaseState::Active));
+        let after = much_later + ttl();
+        assert_eq!(ls.state("a", after), None);
+        let LeaseDecision::Acquired { token: t2 } = ls.begin_acquire("a", after, ttl()) else {
+            panic!("an expired lease must be re-acquirable")
         };
         assert_ne!(t1, t2);
+        assert!(
+            !ls.release("a", &t1),
+            "the expired run's token no longer clears"
+        );
     }
 
     #[test]
@@ -208,7 +239,7 @@ mod tests {
         let LeaseDecision::Acquired { token } = ls.begin_acquire("a", t0, ttl()) else {
             panic!()
         };
-        ls.confirm_acquire("a", &token);
+        ls.confirm_acquire("a", &token, t0);
         assert!(!ls.release("a", "stale-token"), "stale release is a no-op");
         assert_eq!(
             ls.state("a", t0),

@@ -100,6 +100,27 @@ pub const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 /// guest's keeps it, and reads as handed over.
 pub const FROM_AGENT_TAG_PREFIX: &str = "from-agent:";
 
+/// The tag prefix of the user preferences an L6 run consolidated (`l6_batch:<batch id>`):
+/// a retry of the same batch finds them by it (PRD §11.5.2).
+pub const L6_BATCH_TAG_PREFIX: &str = "l6_batch:";
+
+/// The file beside an agent's `knowledge.jsonl` that keeps the mark of
+/// [`MemoryStore::take_memory_rows_reset`] across a restart (rollback-memory set it, and the
+/// process stopped before the sync that takes it). Runtime-private, as the L6 cursor: no
+/// commit carries it.
+pub const MEMORY_ROWS_RESET_FILENAME: &str = "_memory_rows_reset";
+
+/// The tag of a file-description row (the description the turn end indexed for a file the
+/// turn changed; PRD §11.3.2 keeps file descriptions in the file's `.meta.yaml`).
+pub const FILE_DESCRIPTION_TAG: &str = "file-description";
+
+/// Whether `entry` is a row that is not knowledge the agent learned: a file-description row,
+/// or the mechanical-digest row earlier builds added when a turn's extraction failed.
+pub fn is_not_learned_knowledge(entry: &MemoryEntry) -> bool {
+    let has = |tag: &str| entry.tags.iter().any(|t| t == tag);
+    has(FILE_DESCRIPTION_TAG) || (has("mechanical-digest") && has("fallback"))
+}
+
 /// The agent `entry` was handed over from — the agent that wrote it — when it was handed over
 /// ([`FROM_AGENT_TAG_PREFIX`]).
 pub fn handed_over_from(entry: &MemoryEntry) -> Option<&str> {
@@ -292,6 +313,11 @@ pub struct MemoryStore {
     /// Per-agent ids of the entries `remember()` wrote that no turn end has traced to its
     /// turn yet ([`Self::note_remembered`], [`Self::take_remembered`]). In-process only.
     remembered: Mutex<HashMap<String, Vec<String>>>,
+    /// The agents whose memory rows the next sync writes again, their access counts zeroed:
+    /// rollback-memory ran ([`Self::rollback_to_snapshot`], [`Self::rollback`]). Kept on disk
+    /// too, by a store kept on disk ([`MEMORY_ROWS_RESET_FILENAME`]), until the rows are
+    /// written ([`Self::memory_rows_written`]).
+    memory_rows_reset: Mutex<HashSet<String>>,
     /// The cap on an agent's active entries of its own ([`own_active`]: those handed over
     /// to it not counted): an insert, and a supersede of an inactive entry, are refused once
     /// they reach it (MODULE-011 §3.6).
@@ -322,6 +348,7 @@ impl MemoryStore {
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
             remembered: Mutex::new(HashMap::new()),
+            memory_rows_reset: Mutex::new(HashSet::new()),
             max_active_per_agent: DEFAULT_MAX_ACTIVE_PER_AGENT,
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
@@ -335,6 +362,7 @@ impl MemoryStore {
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
             remembered: Mutex::new(HashMap::new()),
+            memory_rows_reset: Mutex::new(HashSet::new()),
             max_active_per_agent,
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
@@ -359,6 +387,7 @@ impl MemoryStore {
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
             remembered: Mutex::new(HashMap::new()),
+            memory_rows_reset: Mutex::new(HashSet::new()),
             max_active_per_agent,
             max_inactive_per_agent,
             max_inactive_bytes_per_agent,
@@ -400,11 +429,15 @@ impl MemoryStore {
         max_active_per_agent: usize,
     ) -> Result<Self, PersistError> {
         let (jsonl, buckets) = KnowledgeJsonlStore::open(dir)?;
+        // The marks rollback-memory left on disk: the process stopped before a sync wrote
+        // the rows — of an agent the rollback left with no entry too.
+        let rows_reset = memory_rows_marks(jsonl.root());
         Ok(Self {
             inner: Mutex::new(buckets),
             journal: Mutex::new(HashMap::new()),
             access: Mutex::new(HashMap::new()),
             remembered: Mutex::new(HashMap::new()),
+            memory_rows_reset: Mutex::new(rows_reset),
             max_active_per_agent,
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
@@ -647,6 +680,49 @@ impl MemoryStore {
             }
         }
         Ok(id)
+    }
+
+    /// The rows `agent_id`'s knowledge holds (active or not): the rows of its
+    /// `knowledge.jsonl`.
+    pub fn row_count(&self, agent_id: &str) -> usize {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(agent_id).map_or(0, Vec::len)
+    }
+
+    /// The knowledge rows `agent_id` gained after `after` (L6 condition 2, PRD §11.3.3: read
+    /// at every turn end): the rows created after it, to the second, counted from the newest
+    /// back, since rows join the file in the order they are created. A row handed over from
+    /// another agent ([`handed_over_from`]) and a preference an L6 run consolidated
+    /// ([`L6_BATCH_TAG_PREFIX`]) are passed over: their `created_at` is not when they joined.
+    /// Rows that are not learned knowledge ([`is_not_learned_knowledge`]) are not counted.
+    /// The cost is the rows created since `after`, not the whole file.
+    pub fn rows_created_after(&self, agent_id: &str, after: SystemTime) -> u64 {
+        let bound = crate::clock::rfc3339_z(after);
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bucket) = guard.get(agent_id) else {
+            return 0;
+        };
+        let mut n = 0u64;
+        for e in bucket.iter().rev() {
+            if handed_over_from(e).is_some()
+                || e.tags.iter().any(|t| t.starts_with(L6_BATCH_TAG_PREFIX))
+            {
+                continue;
+            }
+            if e.created_at.as_str() <= bound.as_str() {
+                break;
+            }
+            if !is_not_learned_knowledge(e) {
+                n += 1;
+            }
+        }
+        n
     }
 
     pub fn get(&self, agent_id: &str, id: &str) -> Option<MemoryEntry> {
@@ -1018,42 +1094,251 @@ impl MemoryStore {
         count
     }
 
-    /// Slice B in-process rollback: drop entries with `created_at > timestamp`.
-    /// Full AC-18 git-backed rollback is deferred.
+    /// rollback-memory (PRD §11.6) without the knowledge history: the agent's entries created
+    /// after `timestamp` (compared as text: the caller takes only the canonical `Z` form) are
+    /// dropped, and each entry one of them superseded is active again. As
+    /// [`Self::rollback_to_snapshot`] does, the agent's memory rows are marked to be written
+    /// again (PRD §11.6 step 4: the access counts are zeroed) before the file is written, on
+    /// disk too, and its L6 journal, its access times and the `remember()` ids of entries it no
+    /// longer holds go.
     ///
-    /// Slice D: returns the exact count of entries dropped, computed **inside
-    /// the same `inner` lock** immediately before `retain` so the count is
-    /// atomic with the drop (no read-modify-read race) and exact (not an
-    /// `is_active` proxy). Powers `memory.rollback.entries_deactivated`
-    /// (PRD §15.3.12; MODULE-011 §3.8 note 7). `Ok(0)` when the agent has no
-    /// bucket.
+    /// The count of the entries dropped, computed under the same lock as the drop: it powers
+    /// `memory.rollback.entries_deactivated` (PRD §15.3.12; MODULE-011 §3.8 note 7). `Ok(0)`
+    /// when the agent has no entry after the time; the file is written only when one is
+    /// dropped. `Err`: the file could not be written — the entries and the mark are as they
+    /// were.
     pub fn rollback(&self, agent_id: &str, timestamp: &str) -> Result<usize, PostProcessorError> {
+        let was_marked = self.memory_rows_marked(agent_id);
+        self.reset_memory_rows(agent_id);
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pre = Self::snapshot(&guard, agent_id);
-        let dropped = if let Some(bucket) = guard.get_mut(agent_id) {
-            let d = bucket
-                .iter()
-                .filter(|e| e.created_at.as_str() > timestamp)
-                .count();
-            bucket.retain(|e| e.created_at.as_str() <= timestamp);
-            d
-        } else {
-            0
+        let dropped = match guard.get_mut(agent_id) {
+            Some(bucket) => {
+                let gone: HashSet<String> = bucket
+                    .iter()
+                    .filter(|e| e.created_at.as_str() > timestamp)
+                    .map(|e| e.id.clone())
+                    .collect();
+                bucket.retain(|e| e.created_at.as_str() <= timestamp);
+                reactivate_superseded(bucket, |by| gone.contains(by));
+                pre.len() - bucket.len()
+            }
+            None => 0,
         };
-        // Persist only when the drop actually changed the bucket (W3: no-op
-        // branches do not persist); roll back in-memory on a disk failure.
+        // Persist only when the drop changed the bucket; roll back in-memory on a disk
+        // failure.
         if dropped > 0 {
-            self.persist_or_restore(&mut guard, agent_id, pre)
-                .map_err(|e| {
-                    PostProcessorError::Invalid(format!(
-                        "persist failed, rolled back rollback: {e}"
-                    ))
-                })?;
+            if let Err(e) = self.persist_or_restore(&mut guard, agent_id, pre) {
+                drop(guard);
+                if !was_marked {
+                    self.unmark_memory_rows(agent_id);
+                }
+                return Err(PostProcessorError::Invalid(format!(
+                    "persist failed, rolled back rollback: {e}"
+                )));
+            }
         }
+        let held: HashSet<String> = guard
+            .get(agent_id)
+            .map(|bucket| bucket.iter().map(|e| e.id.clone()).collect())
+            .unwrap_or_default();
+        drop(guard);
+        self.forget_rolled_back(agent_id, &held);
         Ok(dropped)
+    }
+
+    /// rollback-memory (PRD §11.6) with the knowledge history holds: the agent's entries
+    /// become those [`rows_after_rollback`] makes of `snapshot` — its `knowledge.jsonl` as the
+    /// latest commit at or before `timestamp` held it, read by
+    /// [`crate::persistence::parse_knowledge_jsonl`] — and of those it holds now, written to
+    /// its file at once (under the store's lock: cache and file never part; a failed write
+    /// leaves both as they were). What the store keeps of the entries besides goes with them
+    /// (PRD §11.6 step 4: the access counts are zeroed): the agent's L6 journal, its access
+    /// times, the `remember()` ids of entries it no longer holds; and its memory rows are
+    /// written again at the next sync ([`Self::take_memory_rows_reset`]) — marked before the
+    /// file is written, on disk too, so a restart in between still writes them again.
+    ///
+    /// `Err` (nothing changed): an entry of the snapshot belongs to another agent, or one is
+    /// larger than an entry may be.
+    pub fn rollback_to_snapshot(
+        &self,
+        agent_id: &str,
+        snapshot: Vec<MemoryEntry>,
+        timestamp: &str,
+    ) -> Result<RolledBack, PostProcessorError> {
+        Self::check_snapshot(agent_id, &snapshot)?;
+        let was_marked = self.memory_rows_marked(agent_id);
+        self.reset_memory_rows(agent_id);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pre = Self::snapshot(&guard, agent_id);
+        let after = rows_after_rollback(snapshot, &pre, timestamp);
+        let active_after: HashSet<&str> = after
+            .iter()
+            .filter(|e| e.is_active)
+            .map(|e| e.id.as_str())
+            .collect();
+        let deactivated = pre
+            .iter()
+            .filter(|e| e.is_active && !active_after.contains(e.id.as_str()))
+            .count();
+        let held: HashSet<String> = after.iter().map(|e| e.id.clone()).collect();
+        let rewritten = after != pre;
+        if rewritten {
+            if after.is_empty() {
+                guard.remove(agent_id);
+            } else {
+                guard.insert(agent_id.to_string(), after);
+            }
+            if let Err(e) = self.persist_or_restore(&mut guard, agent_id, pre) {
+                drop(guard);
+                if !was_marked {
+                    self.unmark_memory_rows(agent_id);
+                }
+                return Err(PostProcessorError::Invalid(format!(
+                    "persist failed, rolled back rollback: {e}"
+                )));
+            }
+        }
+        drop(guard);
+        self.forget_rolled_back(agent_id, &held);
+        Ok(RolledBack {
+            deactivated,
+            rewritten,
+        })
+    }
+
+    /// Whether `snapshot` can become `agent_id`'s entries ([`Self::rollback_to_snapshot`]):
+    /// each is the agent's, and none is larger than an entry may be. For rollback-memory to
+    /// check before it changes anything.
+    pub fn check_snapshot(
+        agent_id: &str,
+        snapshot: &[MemoryEntry],
+    ) -> Result<(), PostProcessorError> {
+        if let Some(stray) = snapshot.iter().find(|e| e.agent_id != agent_id) {
+            return Err(PostProcessorError::Invalid(format!(
+                "rollback-memory: the knowledge of that time holds entry {} of another agent",
+                stray.id
+            )));
+        }
+        for entry in snapshot {
+            Self::check_entry_size(entry)?;
+        }
+        Ok(())
+    }
+
+    /// What the store keeps of the agent's entries besides them goes after a rollback: its
+    /// L6 journal, its access times, and the `remember()` ids of entries it no longer holds
+    /// (`held`: those it holds).
+    fn forget_rolled_back(&self, agent_id: &str, held: &HashSet<String>) {
+        self.journal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+        self.access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+        if let Some(ids) = self
+            .remembered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(agent_id)
+        {
+            ids.retain(|id| held.contains(id));
+        }
+    }
+
+    /// Whether the agent's memory rows are to be written again from its entries, their
+    /// access counts zeroed (PRD §11.6 step 4), because rollback-memory ran
+    /// ([`Self::rollback_to_snapshot`], [`Self::rollback`]) since they were last written so.
+    /// The mark is taken from memory; the one on disk stays until the sync has written the
+    /// rows ([`Self::memory_rows_written`]), so a stop before that writes them again after
+    /// the restart. The sync that could not write them puts the mark back
+    /// ([`Self::reset_memory_rows`]).
+    pub fn take_memory_rows_reset(&self, agent_id: &str) -> bool {
+        self.memory_rows_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id)
+    }
+
+    /// The sync has written the agent's memory rows again ([`Self::take_memory_rows_reset`]):
+    /// the mark on disk goes, unless the agent was marked again since.
+    pub fn memory_rows_written(&self, agent_id: &str) {
+        let marks = self
+            .memory_rows_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !marks.contains(agent_id) {
+            self.remove_memory_rows_file(agent_id);
+        }
+    }
+
+    /// Mark the agent's memory rows to be written again (see [`Self::take_memory_rows_reset`]),
+    /// on disk too when the store is: [`MEMORY_ROWS_RESET_FILENAME`] in the agent's folder,
+    /// naming the agent, so a restart finds the mark of an agent left with no entry too. A
+    /// mark the disk refuses is kept in memory; so is the mark of an agent with no folder
+    /// (it holds no entry whose rows a rollback could leave behind).
+    pub fn reset_memory_rows(&self, agent_id: &str) {
+        let mut marks = self
+            .memory_rows_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        marks.insert(agent_id.to_string());
+        let Some(folder) = self.agent_dir(agent_id) else {
+            return;
+        };
+        if !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        if let Err(e) = crate::persistence::atomic_write(
+            &folder.join(MEMORY_ROWS_RESET_FILENAME),
+            agent_id.as_bytes(),
+        ) {
+            eprintln!("cap-memory: the memory rows mark of {agent_id} was not written: {e}");
+        }
+    }
+
+    /// Undo the mark [`Self::reset_memory_rows`] set for a rollback that did not happen.
+    fn unmark_memory_rows(&self, agent_id: &str) {
+        let mut marks = self
+            .memory_rows_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        marks.remove(agent_id);
+        self.remove_memory_rows_file(agent_id);
+    }
+
+    /// Whether the agent's memory rows are marked, in memory or on disk.
+    fn memory_rows_marked(&self, agent_id: &str) -> bool {
+        let marks = self
+            .memory_rows_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        marks.contains(agent_id)
+            || self.agent_dir(agent_id).is_some_and(|folder| {
+                std::fs::symlink_metadata(folder.join(MEMORY_ROWS_RESET_FILENAME)).is_ok()
+            })
+    }
+
+    /// Remove the agent's mark on disk, if any (a failure is logged).
+    fn remove_memory_rows_file(&self, agent_id: &str) {
+        let Some(folder) = self.agent_dir(agent_id) else {
+            return;
+        };
+        match std::fs::remove_file(folder.join(MEMORY_ROWS_RESET_FILENAME)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("cap-memory: the memory rows mark of {agent_id} was not removed: {e}");
+            }
+        }
     }
 
     /// Apply a `MemoryAction` produced by the `Reconciler`. Dispatched by the
@@ -1343,14 +1628,15 @@ impl MemoryStore {
     /// L6 Step 3/5b consolidated-preference append (AC-32). Validates
     /// `entry_type == UserPreference` and sources empty-or-task-turn-only,
     /// inserts, and journals a `ConsolidatedPrefInsert` so `rollback_l6` can
-    /// drop it. Retry-idempotency: if an active entry with the SAME
-    /// `l6_batch:{id}` tag already exists, skip (returns its id).
+    /// drop it. `Ok(None)`, nothing written: the agent holds an entry of that id already.
+    /// The batch a run's preferences belong to is checked once, before the first of them
+    /// ([`Self::holds_batch`]): every preference of a run carries the same `l6_batch` tag.
     pub fn append_consolidated_preference(
         &self,
         agent_id: &str,
         entry: MemoryEntry,
         l6_commit_ts: SystemTime,
-    ) -> Result<MemoryId, PostProcessorError> {
+    ) -> Result<Option<MemoryId>, PostProcessorError> {
         if entry.entry_type != MemoryType::UserPreference {
             return Err(PostProcessorError::Invalid(
                 "consolidated_preference must be type=user-preference".into(),
@@ -1371,25 +1657,16 @@ impl MemoryStore {
                 "consolidated_preference sources must be empty or task-turn only".into(),
             ));
         }
-        let batch_tag = entry
-            .tags
-            .iter()
-            .find(|t| t.starts_with("l6_batch:"))
-            .cloned();
-        // Retry-idempotency: skip a re-append carrying an l6_batch tag that an
-        // active entry already has.
-        if let Some(tag) = &batch_tag {
+        {
             let guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(bucket) = guard.get(agent_id) {
-                if let Some(existing) = bucket
-                    .iter()
-                    .find(|e| e.is_active && e.tags.iter().any(|t| t == tag))
-                {
-                    return Ok(existing.id.clone());
-                }
+            if guard
+                .get(agent_id)
+                .is_some_and(|bucket| bucket.iter().any(|e| e.id == entry.id))
+            {
+                return Ok(None);
             }
         }
         let id = self.insert(agent_id, entry)?;
@@ -1404,7 +1681,19 @@ impl MemoryStore {
                 old: None,
                 l6_commit_ts,
             });
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    /// Whether the agent holds an entry of L6 batch `batch_id` (an [`L6_BATCH_TAG_PREFIX`]
+    /// tag), active or not: a run that retries the batch writes its preferences no more
+    /// (PRD §11.3.3: the batch already in `knowledge.jsonl` is skipped).
+    pub fn holds_batch(&self, agent_id: &str, batch_id: &str) -> bool {
+        let tag = format!("{L6_BATCH_TAG_PREFIX}{batch_id}");
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent_id)
+            .is_some_and(|bucket| bucket.iter().any(|e| e.tags.iter().any(|t| *t == tag)))
     }
 
     /// AC-34 `GROUP BY cluster_id`. Active entries grouped by `cluster_id`;
@@ -1453,6 +1742,11 @@ impl MemoryStore {
                     agent_id, entry.agent_id
                 )));
             }
+            // A row superseded or forgotten since the caller read it stays as it is: a
+            // status mark never brings a row back (L6 runs beside the turns that write).
+            if !entry.is_active {
+                return Ok(());
+            }
             // W3 (CW1): skip the rewrite when the row is already in the exact
             // target state (no redundant fsync on an idempotent re-mark).
             let already = entry.status == status
@@ -1496,6 +1790,30 @@ impl MemoryStore {
             .entry(agent_id.to_string())
             .or_default()
             .insert(entry_id.to_string(), now);
+    }
+
+    /// When the entry was last used, if it was since the process started (the access times
+    /// are not kept on disk).
+    pub fn last_access(&self, agent_id: &str, entry_id: &str) -> Option<SystemTime> {
+        self.access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent_id)
+            .and_then(|m| m.get(entry_id))
+            .copied()
+    }
+
+    /// The folder an agent's memory files are in (`<root>/<agent slug>/`: `knowledge.jsonl`,
+    /// `_knowledge_map.yaml`, `syntheses/`), for a store kept on disk.
+    pub fn agent_dir(&self, agent_id: &str) -> Option<PathBuf> {
+        self.persistence
+            .as_ref()
+            .map(|p| p.root().join(crate::persistence::slug(agent_id)))
+    }
+
+    /// The directory the per-agent folders are in, for a store kept on disk.
+    pub fn memory_root(&self) -> Option<PathBuf> {
+        self.persistence.as_ref().map(|p| p.root().to_path_buf())
     }
 
     /// True iff the entry has NO recorded access OR its last access is older
@@ -1624,6 +1942,147 @@ fn matches(needle_lower: &str, entry: &MemoryEntry) -> bool {
         .tags
         .iter()
         .any(|t| t.to_lowercase().contains(needle_lower))
+}
+
+/// What [`MemoryStore::rollback_to_snapshot`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RolledBack {
+    /// How many of the entries active before are not active after: `memory.rollback`'s
+    /// `entries_deactivated` (PRD §15.3).
+    pub deactivated: usize,
+    /// Whether the agent's entries changed, and its `knowledge.jsonl` was written again.
+    pub rewritten: bool,
+}
+
+/// The entries an agent holds after rollback-memory to `timestamp` (PRD §11.6), made of
+/// `snapshot` — its entries as the latest commit at or before the time held them — and
+/// `current`, those it holds now:
+///
+/// - each entry of the snapshot, as the snapshot holds it; but superseded, as it is now,
+///   by an entry kept from now (below): the supersession came with that entry, which the
+///   commit did not hold yet;
+/// - then each entry it holds now that the snapshot lacks and that was created at or before
+///   the time — written after that commit but before the time, so not committed yet; or
+///   handed over to it since, with the time its writer wrote it —, in the order it holds
+///   them, as it was before L6 saw it: out of any cluster, and neither contested nor
+///   orphaned (the L6 runs that made those ran after the commit). One whose `created_at`
+///   does not read as a time is kept: when it was written is not known. When the time is
+///   before 1970 (the clock reads none such), none whose `created_at` reads as a time is
+///   kept: each was created after it. One L6 wrote (an [`L6_BATCH_TAG_PREFIX`] tag) is not
+///   kept: L6 wrote it after the commit, and its `created_at` is not when.
+///
+/// An entry superseded by one the result does not hold is active again. An entry the
+/// snapshot holds comes back as the commit held it: a change made to it between the commit
+/// and the time is not known, so not kept.
+pub(crate) fn rows_after_rollback(
+    snapshot: Vec<MemoryEntry>,
+    current: &[MemoryEntry],
+    timestamp: &str,
+) -> Vec<MemoryEntry> {
+    // `None`: a time before 1970 (the caller reads `timestamp` as RFC3339 first).
+    let cut = crate::clock::parse_rfc3339(timestamp);
+    let in_snapshot: HashSet<String> = snapshot.iter().map(|e| e.id.clone()).collect();
+    let mut kept: Vec<MemoryEntry> = Vec::new();
+    for entry in current {
+        if in_snapshot.contains(&entry.id)
+            || entry
+                .tags
+                .iter()
+                .any(|t| t.starts_with(L6_BATCH_TAG_PREFIX))
+        {
+            continue;
+        }
+        let before = match (crate::clock::parse_rfc3339(&entry.created_at), cut) {
+            (Some(created), Some(cut)) => created <= cut,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if before {
+            let mut entry = entry.clone();
+            entry.cluster_id = None;
+            if matches!(
+                entry.status,
+                MemoryStatus::Contested | MemoryStatus::Orphaned
+            ) {
+                entry.status = MemoryStatus::Active;
+            }
+            kept.push(entry);
+        }
+    }
+    let mut rows = snapshot;
+    {
+        let kept_ids: HashSet<&str> = kept.iter().map(|e| e.id.as_str()).collect();
+        let now: HashMap<&str, &MemoryEntry> = current.iter().map(|e| (e.id.as_str(), e)).collect();
+        for entry in rows.iter_mut() {
+            let Some(now) = now.get(entry.id.as_str()) else {
+                continue;
+            };
+            let by_kept = now.status == MemoryStatus::Superseded
+                && now
+                    .superseded_by
+                    .as_deref()
+                    .is_some_and(|by| kept_ids.contains(by));
+            if by_kept {
+                entry.status = MemoryStatus::Superseded;
+                entry.is_active = false;
+                entry.superseded_by = now.superseded_by.clone();
+                entry.supersession_reason = now.supersession_reason;
+            }
+        }
+    }
+    rows.extend(kept);
+    let held: HashSet<String> = rows.iter().map(|e| e.id.clone()).collect();
+    reactivate_superseded(&mut rows, |by| !held.contains(by));
+    rows
+}
+
+/// Make active again each superseded entry of `rows` whose superseder `gone` names: the
+/// supersession came after the time rollback-memory goes back to. How many.
+fn reactivate_superseded(rows: &mut [MemoryEntry], gone: impl Fn(&str) -> bool) -> usize {
+    let mut reactivated = 0;
+    for entry in rows.iter_mut() {
+        let superseder_gone = entry.superseded_by.as_deref().is_some_and(|by| gone(by));
+        if entry.status == MemoryStatus::Superseded && superseder_gone {
+            entry.status = MemoryStatus::Active;
+            entry.is_active = true;
+            entry.superseded_by = None;
+            entry.supersession_reason = None;
+            reactivated += 1;
+        }
+    }
+    reactivated
+}
+
+/// The agents whose memory rows mark ([`MEMORY_ROWS_RESET_FILENAME`]) is in their folder
+/// under the store's `root`: the file names the agent, and counts only in the folder of
+/// that agent. A link, a file larger than a mark is or one that cannot be read is passed
+/// over.
+fn memory_rows_marks(root: &std::path::Path) -> HashSet<String> {
+    let mut marks = HashSet::new();
+    let Ok(listing) = std::fs::read_dir(root) else {
+        return marks;
+    };
+    for dirent in listing.flatten() {
+        if !dirent.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = dirent.path().join(MEMORY_ROWS_RESET_FILENAME);
+        let plain =
+            std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= 4096);
+        if !plain {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let agent = text.trim();
+        let its_folder =
+            dirent.file_name().to_str() == Some(crate::persistence::slug(agent).as_str());
+        if !agent.is_empty() && its_folder {
+            marks.insert(agent.to_string());
+        }
+    }
+    marks
 }
 
 #[cfg(test)]

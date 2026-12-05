@@ -77,7 +77,8 @@ pub use extractor::{
 };
 pub use host_fn::{
     register_agent_memory, register_agent_memory_with_git,
-    register_agent_memory_with_git_and_policy, CAPABILITY, NAMESPACE,
+    register_agent_memory_with_git_and_policy, register_agent_memory_with_rollback, CAPABILITY,
+    NAMESPACE,
 };
 pub use knowledge::{
     Freshness, LineRange, MemoryEntry, MemoryError, MemorySource, MemoryStatus, MemoryType,
@@ -87,16 +88,15 @@ pub use l6::{
     compute_health_snapshot, list_contested, list_orphaned, list_partial_stale, should_synthesize,
     BatchIdSource, ClusterAssignment, ClusterClassification, ComponentFinished, EventBusL6Emitter,
     FailingCommitter, FileBlobResolver, FixedBatchIdSource, InMemoryCommitter, InMemoryEmitter,
-    InMemoryLeaseStore, InMemoryStalenessProbe, KnowledgeMap, KnowledgeMapError,
-    KnowledgeMapTaskSynthesis, KnowledgeMapTopic, L6ClassificationInput, L6ClassificationOutput,
-    L6Classifier, L6ClusterBuilder, L6CommitError, L6Committer, L6CompletedPayload, L6CursorStore,
-    L6Delta, L6Emitter, L6Runnable, L6TriggerEvaluator, L6TriggerInput, L6TriggerState,
-    L6TriggerThresholds, LeaseDecision, LeaseState, LeaseStore, ResolverStalenessProbe,
-    SkillHealthFile, SkillHealthWriteError, SkillHealthWriter, SkillHealthYamlEntry,
-    StaleDetectionReport, StaleStateSnapshot, StalenessJudgment, StalenessProbe, StubL6Classifier,
-    StubSynthesisGenerator, Synthesis, SynthesisGate, SynthesisGateResult, SynthesisGenerator,
-    SynthesisInput, TaskRef, TriggerCond, TriggerOutcome, UuidBatchIdSource, L6_CANONICAL_STEPS,
-    SKILL_HEALTH_FILENAME,
+    InMemoryLeaseStore, InMemoryStalenessProbe, KnowledgeMapDoc, L6ClassificationInput,
+    L6ClassificationOutput, L6Classifier, L6ClusterBuilder, L6CommitError, L6Committer,
+    L6CompletedPayload, L6CursorError, L6CursorStore, L6Delta, L6EmitError, L6Emitter, L6Runnable,
+    L6TriggerEvaluator, L6TriggerThresholds, LeaseDecision, LeaseState, LeaseStore,
+    ResolverStalenessProbe, SkillHealthFile, SkillHealthWriteError, SkillHealthWriter,
+    SkillHealthYamlEntry, StaleDetectionReport, StaleStateSnapshot, StalenessJudgment,
+    StalenessProbe, StubL6Classifier, StubSynthesisGenerator, Synthesis, SynthesisGate,
+    SynthesisGateResult, SynthesisGenerator, SynthesisInput, TaskRef, TriggerCond, TriggerOutcome,
+    UuidBatchIdSource, L6_CANONICAL_STEPS, SKILL_HEALTH_FILENAME,
 };
 pub use persistence::{
     slug as agent_dir_slug, KnowledgeJsonlStore, PersistError,
@@ -105,7 +105,8 @@ pub use persistence::{
 };
 pub use post_processor::{
     default_task_partition, is_default_task_partition, CatchUpError, Components,
-    DescriptionIndexer, IndexedDescription, L6Dispatch, PostProcessor,
+    DescriptionIndexer, IndexedDescription, L6Dispatch, L6Hold, L6RunControl, L6Start,
+    PostProcessor,
 };
 pub use reconcile::{
     cosine, merged_entry, same_text, FactRelation, InMemorySimilarityIndex, MemoryAction,
@@ -113,7 +114,10 @@ pub use reconcile::{
     DEFAULT_THRESHOLD, FILE_DEDUPE_ROWS, FILE_DEDUPE_THRESHOLD, MAX_MERGED_SOURCES,
     MAX_MERGED_TAGS, RECONCILE_FACTS_PER_TURN_END,
 };
-pub use rollback::{MemoryGitRestore, ROLLBACK_GIT_PATHS};
+pub use rollback::{
+    is_rollback_path, remove_l6_views, MemoryGitRestore, MemorySnapshot, RollbackPorts,
+    ROLLBACK_GIT_PATHS,
+};
 pub use search_ingest::{memory_search_docs, MemorySearchDoc};
 pub use skill_candidate::{
     compute_candidate_id, Resolution, SkillCandidate, SkillCandidateError, SkillCandidateEvent,
@@ -126,7 +130,8 @@ pub use sqlite_index::{
 pub use sqlite_index_rusqlite::{RusqliteSqliteIndex, SqliteIndexError};
 pub use store::{
     handed_over_from, ActiveCount, ForgetError, HandedOver, L6JournalEntry, L6JournalField,
-    MemoryId, MemoryStore, DEFAULT_MAX_ACTIVE_PER_AGENT, FROM_AGENT_TAG_PREFIX, MAX_ENTRY_BYTES,
+    MemoryId, MemoryStore, RolledBack, DEFAULT_MAX_ACTIVE_PER_AGENT, FROM_AGENT_TAG_PREFIX,
+    MAX_ENTRY_BYTES,
 };
 pub use summary::{
     Confidence, Correction, Finding, KeyDecision, Summary, SummaryMeta, MAX_FINDINGS,

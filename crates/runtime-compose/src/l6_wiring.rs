@@ -1,65 +1,61 @@
-//! SAT-C (slice satC-l6) — L6 consolidation production construction at the cli
-//! composition root.
+//! L6 consolidation at the runtime's composition root (PRD §11.3.3 L6 stage 2: a
+//! background runnable).
 //!
-//! Three pieces, all kept HERE (cli) rather than in cap-memory so cap-memory
-//! retains NO dependency on `advance-git` (the committer) or `advance-scheduler`
-//! (the `component.error` emit) — preserving the acyclic crate graph:
+//! The pieces live HERE rather than in cap-memory so cap-memory keeps NO dependency on
+//! `advance-git` (the committer), `advance-scheduler` (the `component.*` events) or the
+//! runtime's tasks — preserving the acyclic crate graph:
 //!
 //! 1. [`GitQueueL6Committer`] — a production `cap_memory::L6Committer` over
 //!    `advance_git::GitCommitQueue` (CONTRACT-020): a REAL on-disk commit with
-//!    `CommitType::L6`. The trait method is SYNC but `submit()` returns an async
-//!    `oneshot::Receiver`. Because the CLI runtime is current-thread (tokio
-//!    `oneshot::blocking_recv` PANICS in-async, `block_in_place` panics on a
-//!    current-thread runtime, and `Handle::block_on` re-enters), a FRESH std
-//!    thread — spawned via `std::thread::Builder::spawn` so a thread-creation
-//!    failure maps to an `L6CommitError` instead of panicking — builds a tiny
-//!    `current_thread` runtime and AWAITS the oneshot under
-//!    `tokio::time::timeout(L6_COMMIT_TIMEOUT)`, returning the outcome over a std
-//!    mpsc. The timeout bounds BOTH ends — the caller AND the helper thread (it
-//!    exits on timeout) — so a wedged/contended git worker can neither hang the
-//!    turn indefinitely nor leak a parked helper thread across retries. The git
-//!    worker runs on tokio's INDEPENDENT `spawn_blocking` pool and resolves the
-//!    oneshot regardless of the parked helper, so the bridge is deadlock-free.
-//!    See §3.8 note 19(c).
+//!    `CommitType::L6`, awaited under [`L6_COMMIT_TIMEOUT`] (the git worker runs on
+//!    tokio's blocking pool; nothing here blocks the runtime).
 //!
-//! 2. [`L6DispatchAdapter`] — a `cap_memory::L6Dispatch` that builds the
-//!    `L6Context`, awaits `L6Runnable::handle` on the live turn, and on `Err`
-//!    emits `component.error` via `advance_scheduler::emit_component_error`
-//!    (returning `false` so Step-9 skips `mark_l6_ran` → the next trigger
-//!    retries, SYS-AC-216 shape).
+//! 2. [`L6Runs`] — the L6 runs of one home: one at a time (a run holds the home's slot
+//!    until it ends), each cancellable by agent. [`L6Spawner`] is the
+//!    `cap_memory::L6Dispatch` post-processor Step 9 starts runs through: Step 9 takes the
+//!    slot, sets the lease, emits `memory.l6_consolidation_due` and starts the run, which
+//!    goes on in a task of its own — the turn never waits for it. A run that ends well
+//!    clears its lease (PRD Step 5) and emits `component.finished` with the lease id; one
+//!    that fails emits `component.error` (the lease as the runnable's failure branches
+//!    leave it); one that is cancelled (terminate, rollback-memory, shutdown) or outlives
+//!    its lease's timeout is stopped, its lease cleared, and `component.error` emitted
+//!    (`error_type` `killed` / `timeout`).
 //!
 //! 3. [`attach_l6`] — wires the above onto a `Components`, SHARING the live
-//!    `store` / `lease` / `l6_emitter` (the `EventBusL6Emitter`) / `clock` Arcs
-//!    (HARD REQUIREMENT — a fresh lease would make Step-9 confirm + the
-//!    runnable's lease gate diverge → `LeaseLost` every run) and a ROOTED
-//!    cursor store (durable Step-5a flush).
+//!    `store` / `lease` / `l6_emitter` (the `EventBusL6Emitter`) / `clock` /
+//!    `cursor_store` Arcs (HARD REQUIREMENT — a fresh lease would make Step 9's confirm
+//!    and the runnable's lease gate diverge → `LeaseLost` every run; the cursor store is
+//!    the home's one, which rollback-memory resets).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use advance_shared_types::memory::{L6Context, L6Error, L6Handler};
-
-/// SAT-C adversarial r1 (#1): upper bound on how long the SYNC git-commit bridge
-/// may park the (current-thread) CLI runtime waiting for the async commit reply.
-/// Normal L6 commits of small memory files resolve in milliseconds; this only
-/// bounds a pathological case (git worker stuck on the per-repo coord mutex /
-/// libgit2 / a slow filesystem) so a hung commit cannot hang the agent turn
-/// INDEFINITELY — it fails the L6 run (lease released → next trigger retries)
-/// instead. L6 fires rarely (post `mark_l6_ran`), so a 30 s ceiling is generous.
-const L6_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
 use advance_shared_types::agent_tree::AgentTreeSnapshot;
+use advance_shared_types::memory::{L6Context, L6Error, L6Handler};
 use advance_shared_types::traits::EventBusEmit;
 use async_trait::async_trait;
 use cap_fs::{DefaultVirtualPathResolver, VirtualPathResolver};
-use cap_memory::l6::{CommitFile, FileBlobResolver};
-use cap_memory::{Components, L6CommitError, L6Committer, L6Dispatch};
+use cap_memory::l6::{CommitFile, ComponentFinished, FileBlobResolver, L6Runnable};
+use cap_memory::{Components, L6CommitError, L6Committer, L6Dispatch, L6RunControl, L6Start};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// Upper bound on how long an L6 commit may wait for the git queue's reply. Normal L6
+/// commits of small memory files resolve in milliseconds; this only bounds a pathological
+/// case (git worker stuck on the per-repo coord mutex / libgit2 / a slow filesystem) so a
+/// hung commit fails the L6 run (the commit-failure branch: lease kept, retry after a
+/// wait) instead of holding the run until its lease times out.
+const L6_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The component type of the L6 runnable in `component.*` events.
+const L6_COMPONENT_TYPE: &str = "l6";
 
 /// Production `L6Committer`: translate the L6 `CommitFile` set into a single
 /// `advance_git` `CommitRequest` (`CommitType::L6`, initiator `runtime:l6`) and
-/// commit it through the live `GitCommitQueue`, bridging the async oneshot reply
-/// to this SYNC trait method on an off-runtime thread.
+/// commit it through the live `GitCommitQueue`.
 pub struct GitQueueL6Committer {
     queue: Arc<dyn advance_git::GitCommitQueue>,
     /// Resolves a relative `CommitFile.vpath` against the git workdir root. In
@@ -77,8 +73,9 @@ impl GitQueueL6Committer {
     }
 }
 
+#[async_trait]
 impl L6Committer for GitQueueL6Committer {
-    fn commit(
+    async fn commit(
         &self,
         agent_id: &str,
         batch_id: &str,
@@ -105,128 +102,543 @@ impl L6Committer for GitQueueL6Committer {
             advance_git::CommitType::L6,
             "runtime:l6",
         );
-        let rx = self.queue.submit(req);
-        // Async->sync bridge (adversarial r1 #1 + r2): the SYNC trait method must
-        // wait for the async oneshot reply, but on the current-thread CLI runtime
-        // tokio's `block_in_place`/`oneshot::blocking_recv` panic in-async, and
-        // `Handle::current().block_on` re-enters. So a FRESH std thread (no tokio
-        // context) builds a tiny single-thread runtime and AWAITS the oneshot
-        // under `tokio::time::timeout(L6_COMMIT_TIMEOUT)`, mapping the outcome to
-        // a `Result<String, L6CommitError>` it sends back over a std mpsc.
-        //
-        // The timeout bounds BOTH ends (r2 fix — no leaked detached thread): the
-        // caller parks only until the helper reports, and the helper itself EXITS
-        // within ~L6_COMMIT_TIMEOUT even if the git worker is wedged forever (the
-        // timeout drops `rx` and the helper returns), so repeated L6 failures
-        // against a stuck worker cannot accumulate permanently-parked OS threads.
-        // The git worker runs on tokio's INDEPENDENT spawn_blocking pool, so it
-        // resolves the oneshot regardless of the parked helper (deadlock-free). On
-        // failure/timeout the L6 run errors, the lease releases, and the next
-        // trigger retries (SYS-AC-216 shape).
-        let (tx, done) = mpsc::channel::<Result<String, L6CommitError>>();
-        // `Builder::spawn` (NOT `thread::spawn`) so an OS thread-creation failure
-        // (thread/fd exhaustion) maps to an `L6CommitError` instead of PANICKING
-        // out of the sync trait method and aborting the agent turn (adversarial
-        // r3). The commit was already `submit`ted to the queue, so on spawn
-        // failure the worker may still commit (idempotent on `l6_batch_id` if the
-        // next trigger retries) — but the bridge never panics.
-        let spawned = crate::threads::spawn_named("l6-git-bridge", move || {
-            let outcome = match tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-            {
-                Ok(rt) => rt.block_on(async {
-                    // timeout(dur, rx).await:
-                    //   Result<Result<Result<Oid, GitError>, RecvError>, Elapsed>
-                    match tokio::time::timeout(L6_COMMIT_TIMEOUT, rx).await {
-                        Ok(Ok(Ok(oid))) => Ok(oid.to_string()),
-                        Ok(Ok(Err(e))) => Err(L6CommitError::Failed(format!("{e:?}"))),
-                        Ok(Err(_canceled)) => Err(L6CommitError::Failed(
-                            "git commit worker closed (oneshot canceled)".to_string(),
-                        )),
-                        Err(_elapsed) => Err(L6CommitError::Failed(format!(
-                            "git commit timed out after {}s",
-                            L6_COMMIT_TIMEOUT.as_secs()
-                        ))),
-                    }
-                }),
-                Err(e) => Err(L6CommitError::Failed(format!(
-                    "git commit bridge runtime build failed: {e}"
-                ))),
-            };
-            let _ = tx.send(outcome);
-        });
-        if spawned.is_err() {
-            return Err(L6CommitError::Failed(
-                "git commit bridge thread spawn failed (host thread exhaustion)".to_string(),
-            ));
-        }
-        // Belt-and-suspenders: the helper self-bounds to ~L6_COMMIT_TIMEOUT, so a
-        // small slack here only catches a helper that never reports (e.g. its
-        // runtime build hung) — never a normal slow commit.
-        match done.recv_timeout(L6_COMMIT_TIMEOUT.saturating_add(Duration::from_secs(5))) {
-            Ok(result) => result,
-            Err(_) => Err(L6CommitError::Failed(
-                "git commit bridge did not report a result in time".to_string(),
+        match tokio::time::timeout(L6_COMMIT_TIMEOUT, self.queue.submit(req)).await {
+            Ok(Ok(Ok(oid))) => Ok(oid.to_string()),
+            Ok(Ok(Err(e))) => Err(L6CommitError::Failed(format!("{e:?}"))),
+            Ok(Err(_canceled)) => Err(L6CommitError::Failed(
+                "git commit worker closed (oneshot canceled)".to_string(),
             )),
+            Err(_elapsed) => Err(L6CommitError::Failed(format!(
+                "git commit timed out after {}s",
+                L6_COMMIT_TIMEOUT.as_secs()
+            ))),
         }
     }
 }
 
-/// Production `L6Dispatch`: run the L6 consolidation on the live turn and
-/// surface a `handle()` failure as `component.error`.
-pub struct L6DispatchAdapter {
-    handler: Arc<dyn L6Handler + Send + Sync>,
-    /// `Arc<dyn EventBusEmit>` is the exact type `emit_component_error` takes
-    /// (the trait's `Send + Sync` supertraits make `dyn EventBusEmit` itself
-    /// `Send + Sync`, so the adapter stays `Send + Sync`).
-    bus: Arc<dyn EventBusEmit>,
-    clock: Arc<dyn cap_memory::Clock + Send + Sync>,
+/// The L6 runs of one home (PRD §11.3.3 L6 stage 2): one at a time — a run holds the
+/// home's slot until it ends — and each can be cancelled by agent. Every post-processor of
+/// the home (the root's and each child's) starts its runs through an [`L6Spawner`] over
+/// the same `L6Runs`. An agent's runs can be held ([`Self::hold_now`]): rollback-memory
+/// holds them while it restores the agent's memory, terminate while it hands the agent's
+/// knowledge over. The home's stop closes them ([`Self::cancel_all_and_wait`]): no run
+/// starts after.
+pub struct L6Runs {
+    slot: Arc<Semaphore>,
+    state: Arc<Mutex<RunsState>>,
+    next_id: AtomicU64,
 }
 
-impl L6DispatchAdapter {
-    /// Construct an adapter from a runnable handler, the `component.error`
-    /// emit bus, and the clock used for `L6Context.triggered_at`.
-    pub fn new(
-        handler: Arc<dyn L6Handler + Send + Sync>,
-        bus: Arc<dyn EventBusEmit>,
-        clock: Arc<dyn cap_memory::Clock + Send + Sync>,
-    ) -> Self {
+#[derive(Default)]
+struct RunsState {
+    running: HashMap<String, RunningL6>,
+    /// How many holds each agent's runs are under ([`L6Runs::hold_now`]): none of its runs
+    /// starts while one is kept.
+    held: HashMap<String, usize>,
+    /// The home is stopping: no run starts.
+    closed: bool,
+}
+
+impl RunsState {
+    fn may_start(&self, agent_id: &str) -> bool {
+        !self.closed && !self.held.contains_key(agent_id)
+    }
+}
+
+fn lock_state(state: &Mutex<RunsState>) -> std::sync::MutexGuard<'_, RunsState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct RunningL6 {
+    id: u64,
+    cancel: CancellationToken,
+    /// Closed when the run's task ends.
+    ended: watch::Receiver<()>,
+}
+
+/// A hold on an agent's L6 runs ([`L6Runs::hold_now`]): none of them starts until it is
+/// dropped.
+pub struct L6RunsHold {
+    state: Arc<Mutex<RunsState>>,
+    agent_id: String,
+    stopped_a_run: bool,
+}
+
+impl L6RunsHold {
+    /// Whether a run of the agent was going when the hold was taken — cancelled then, it ends
+    /// at its next await ([`L6Runs::wait`]). Read under the lock runs register by: no other
+    /// run of the agent starts after the hold.
+    pub fn stopped_a_run(&self) -> bool {
+        self.stopped_a_run
+    }
+}
+
+impl Drop for L6RunsHold {
+    fn drop(&mut self) {
+        let mut state = lock_state(&self.state);
+        let last = match state.held.get_mut(&self.agent_id) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if last {
+            state.held.remove(&self.agent_id);
+        }
+    }
+}
+
+impl std::fmt::Debug for L6RunsHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("L6RunsHold")
+            .field("agent_id", &self.agent_id)
+            .field("stopped_a_run", &self.stopped_a_run)
+            .finish()
+    }
+}
+
+impl L6Runs {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: Arc::new(Semaphore::new(1)),
+            state: Arc::new(Mutex::new(RunsState::default())),
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, RunsState> {
+        lock_state(&self.state)
+    }
+
+    /// Whether a run of `agent_id` may start now: the home is not stopping, and the agent's
+    /// runs are not held.
+    fn may_start(&self, agent_id: &str) -> bool {
+        self.state().may_start(agent_id)
+    }
+
+    /// Register `agent_id`'s run — or not, when the home is stopping or the agent's runs are
+    /// held (`None`: the run does not start). Under the lock [`Self::hold_now`] and
+    /// [`Self::cancel_all_and_wait`] take: a run registers before them, and they cancel it,
+    /// or not at all.
+    fn register(
+        &self,
+        agent_id: &str,
+        cancel: CancellationToken,
+        ended: watch::Receiver<()>,
+    ) -> Option<u64> {
+        let mut state = self.state();
+        if !state.may_start(agent_id) {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        state
+            .running
+            .insert(agent_id.to_string(), RunningL6 { id, cancel, ended });
+        Some(id)
+    }
+
+    fn deregister(&self, agent_id: &str, id: u64) {
+        let mut state = self.state();
+        if state.running.get(agent_id).is_some_and(|r| r.id == id) {
+            state.running.remove(agent_id);
+        }
+    }
+
+    /// Whether a run of `agent_id`'s L6 is going.
+    pub fn is_running(&self, agent_id: &str) -> bool {
+        self.state().running.contains_key(agent_id)
+    }
+
+    /// Wait until `agent_id`'s run, if one is going, has ended; it is not cancelled.
+    pub async fn wait(&self, agent_id: &str) {
+        let ended = self
+            .state()
+            .running
+            .get(agent_id)
+            .map(|run| run.ended.clone());
+        if let Some(mut ended) = ended {
+            // `changed` fails once the run's task has dropped the sender: it has ended.
+            while ended.changed().await.is_ok() {}
+        }
+    }
+
+    /// Wait until every run going now has ended; none is cancelled.
+    pub async fn wait_all(&self) {
+        let ended: Vec<watch::Receiver<()>> = self
+            .state()
+            .running
+            .values()
+            .map(|run| run.ended.clone())
+            .collect();
+        for mut run in ended {
+            while run.changed().await.is_ok() {}
+        }
+    }
+
+    /// Hold `agent_id`'s runs: its run, if one is going, is cancelled — it stops at its next
+    /// await; [`Self::wait`] waits for that, and the hold tells whether there was one
+    /// ([`L6RunsHold::stopped_a_run`]) —, and none of its runs starts until the hold is
+    /// dropped.
+    pub fn hold_now(&self, agent_id: &str) -> L6RunsHold {
+        let mut state = self.state();
+        let count = state.held.entry(agent_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        let stopped_a_run = match state.running.get(agent_id) {
+            Some(run) => {
+                run.cancel.cancel();
+                true
+            }
+            None => false,
+        };
+        L6RunsHold {
+            state: Arc::clone(&self.state),
+            agent_id: agent_id.to_string(),
+            stopped_a_run,
+        }
+    }
+
+    /// Close the home's runs — none starts after —, cancel every run going and wait until
+    /// each has ended, for at most `bound`. Whether all ended within it.
+    pub async fn cancel_all_and_wait(&self, bound: Duration) -> bool {
+        let ended: Vec<watch::Receiver<()>> = {
+            let mut state = self.state();
+            state.closed = true;
+            state
+                .running
+                .values()
+                .map(|run| {
+                    run.cancel.cancel();
+                    run.ended.clone()
+                })
+                .collect()
+        };
+        tokio::time::timeout(bound, async move {
+            for mut run in ended {
+                while run.changed().await.is_ok() {}
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+/// What the L6 runs of one home share: the agents' cursors (one store, so the trigger, the
+/// run and rollback-memory read and write the same cursor) and the runs ([`L6Runs`]).
+#[derive(Clone, Debug)]
+pub struct L6Home {
+    pub cursors: Arc<cap_memory::L6CursorStore>,
+    pub runs: Arc<L6Runs>,
+}
+
+impl L6Home {
+    /// The home whose memory root is `memory_root` (`<workspace>/.agent/memory`): each
+    /// agent's cursor is `<memory_root>/<agent slug>/_knowledge_cursor.yaml`.
+    pub fn new(memory_root: PathBuf) -> Self {
         Self {
-            handler,
-            bus,
-            clock,
+            cursors: Arc::new(cap_memory::L6CursorStore::with_root(memory_root)),
+            runs: L6Runs::new(),
         }
     }
 }
 
 #[async_trait]
-impl L6Dispatch for L6DispatchAdapter {
-    async fn dispatch(&self, agent_id: &str, lease_token: &str) -> bool {
-        let ctx = L6Context {
+impl L6RunControl for L6Runs {
+    async fn hold(&self, agent_id: &str) -> cap_memory::L6Hold {
+        let hold = self.hold_now(agent_id);
+        self.wait(agent_id).await;
+        cap_memory::L6Hold::new(hold)
+    }
+}
+
+impl std::fmt::Debug for L6Runs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state();
+        f.debug_struct("L6Runs")
+            .field("running", &state.running.len())
+            .field("held", &state.held.len())
+            .field("closed", &state.closed)
+            .finish()
+    }
+}
+
+/// Production `L6Dispatch`: starts an agent's L6 run, in a task of its own, over the
+/// home's [`L6Runs`].
+pub struct L6Spawner {
+    runs: Arc<L6Runs>,
+    runnable: Arc<L6Runnable>,
+    /// `Arc<dyn EventBusEmit>` is the exact type the `component.*` emit helpers take.
+    bus: Arc<dyn EventBusEmit>,
+    /// The lease's timeout: a run still going then is stopped.
+    ttl: Duration,
+}
+
+impl L6Spawner {
+    pub fn new(runs: Arc<L6Runs>, runnable: Arc<L6Runnable>, bus: Arc<dyn EventBusEmit>) -> Self {
+        Self {
+            runs,
+            runnable,
+            bus,
+            ttl: Duration::from_secs(cap_memory::l6::DEFAULT_LEASE_TTL_SECS),
+        }
+    }
+
+    /// The same, stopping a run that is still going after `ttl` (tests).
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+}
+
+impl L6Dispatch for L6Spawner {
+    fn try_reserve(&self, agent_id: &str) -> Option<Box<dyn L6Start>> {
+        // A run that may not start (the home is stopping, or the agent's runs are held)
+        // takes no slot.
+        if !self.runs.may_start(agent_id) {
+            return None;
+        }
+        let permit = Arc::clone(&self.runs.slot).try_acquire_owned().ok()?;
+        Some(Box::new(ReservedL6 {
+            permit,
+            runs: Arc::clone(&self.runs),
+            runnable: Arc::clone(&self.runnable),
+            bus: Arc::clone(&self.bus),
+            ttl: self.ttl,
             agent_id: agent_id.to_string(),
-            triggered_at: self.clock.now(),
-            cursor: None,
-            lease_token: lease_token.to_string(),
+        }))
+    }
+}
+
+/// The home's slot, taken for one agent's run.
+struct ReservedL6 {
+    permit: OwnedSemaphorePermit,
+    runs: Arc<L6Runs>,
+    runnable: Arc<L6Runnable>,
+    bus: Arc<dyn EventBusEmit>,
+    ttl: Duration,
+    agent_id: String,
+}
+
+impl L6Start for ReservedL6 {
+    fn start(self: Box<Self>, lease_token: String) {
+        let ReservedL6 {
+            permit,
+            runs,
+            runnable,
+            bus,
+            ttl,
+            agent_id,
+        } = *self;
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to run it in: the lease is cleared and a later turn end retries.
+            runnable.lease.release(&agent_id, &lease_token);
+            return;
         };
-        match self.handler.handle(ctx).await {
-            Ok(_) => true,
-            Err(e) => {
-                // component.error lives here (cli) so cap-memory keeps no
-                // scheduler dependency. component_id == the L6 component id
-                // ("memory.l6" — same id the runnable was built with).
-                //
-                // adversarial r1 (#3): emit a COARSE, variant-based reason — NOT
-                // the raw `{e:?}` Debug, whose StorageError/GitCommitFailed
-                // strings embed ABSOLUTE filesystem paths (OS username + workspace
-                // layout). Those would otherwise reach every observability-bus
-                // consumer (the scheduler helper only truncates, it does not
-                // redact). The coarse reason carries the failure class for triage
-                // without disclosing on-disk paths/PII.
-                let reason = coarse_l6_error(&e);
-                advance_scheduler::emit_component_error(Some(&self.bus), "memory.l6", "l6", reason);
-                false
+        let cancel = CancellationToken::new();
+        let (ended_tx, ended_rx) = watch::channel(());
+        let Some(id) = runs.register(&agent_id, cancel.clone(), ended_rx) else {
+            // The home began to stop, or the agent's runs were held, since the slot was
+            // taken: the run does not start, its lease is cleared, and a later turn end tries
+            // again.
+            runnable.lease.release(&agent_id, &lease_token);
+            return;
+        };
+        // Built before the task is spawned: the run's place is given up however its task
+        // ends, even dropped before it ran (the runtime stopping as it is spawned).
+        let mut registered = Registered {
+            runs,
+            agent_id,
+            id,
+            unfinished: Some((Arc::clone(&runnable), lease_token.clone(), Arc::clone(&bus))),
+            permit: Some(permit),
+            ended: Some(ended_tx),
+        };
+        rt.spawn(async move {
+            run_l6(
+                &runnable,
+                &bus,
+                &registered.agent_id,
+                lease_token,
+                ttl,
+                &cancel,
+            )
+            .await;
+            registered.unfinished = None;
+        });
+    }
+}
+
+/// A run's place in [`L6Runs`], given up when the run's task ends — however it ends, even
+/// dropped before it ran. A run that did not come to its end has its lease cleared: one that
+/// panicked has its failure noted, so the agent's next run waits out the cursor's back-off
+/// rather than the lease's time; one whose task was dropped without a panic (the runtime
+/// stopped under it) is reported stopped (`killed`), as a cancelled run is, and is no failure.
+struct Registered {
+    runs: Arc<L6Runs>,
+    agent_id: String,
+    id: u64,
+    /// The run's runnable, lease and bus, while the run has not come to its end.
+    unfinished: Option<(Arc<L6Runnable>, String, Arc<dyn EventBusEmit>)>,
+    /// The home's slot, given back after the run's place.
+    permit: Option<OwnedSemaphorePermit>,
+    /// Dropped last: whoever waits for the run's end ([`L6Runs::wait`]) finds its place and
+    /// the slot given up.
+    ended: Option<watch::Sender<()>>,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        if let Some((runnable, lease_token, bus)) = self.unfinished.take() {
+            runnable.lease.release(&self.agent_id, &lease_token);
+            if std::thread::panicking() {
+                runnable.note_failure(&self.agent_id, None);
+                advance_scheduler::emit_component_error(
+                    Some(&bus),
+                    runnable.component_id.as_str(),
+                    L6_COMPONENT_TYPE,
+                    "l6 run panicked",
+                );
+            } else {
+                advance_scheduler::emit_component_error_typed(
+                    Some(&bus),
+                    runnable.component_id.as_str(),
+                    L6_COMPONENT_TYPE,
+                    "killed",
+                    "l6 run stopped",
+                );
             }
+        }
+        self.runs.deregister(&self.agent_id, self.id);
+        drop(self.permit.take());
+        drop(self.ended.take());
+    }
+}
+
+/// A run of an agent registered as a run's task registers it, for the tests of what holds
+/// and terminates do while a run is going: dropping it ends the run.
+#[cfg(test)]
+pub(crate) struct RunForTest {
+    runs: Arc<L6Runs>,
+    agent_id: String,
+    id: u64,
+    pub(crate) cancel: CancellationToken,
+    _ended: watch::Sender<()>,
+}
+
+#[cfg(test)]
+impl Drop for RunForTest {
+    fn drop(&mut self) {
+        self.runs.deregister(&self.agent_id, self.id);
+    }
+}
+
+#[cfg(test)]
+impl L6Runs {
+    /// Register a run of `agent_id`, as [`ReservedL6::start`]'s task does.
+    pub(crate) fn run_for_test(self: &Arc<Self>, agent_id: &str) -> RunForTest {
+        let cancel = CancellationToken::new();
+        let (ended, waits) = watch::channel(());
+        let id = self
+            .register(agent_id, cancel.clone(), waits)
+            .expect("the agent's runs may start");
+        RunForTest {
+            runs: Arc::clone(self),
+            agent_id: agent_id.to_string(),
+            id,
+            cancel,
+            _ended: ended,
+        }
+    }
+}
+
+enum Ended {
+    Done,
+    Failed(L6Error),
+    Killed,
+    TimedOut,
+}
+
+/// One L6 run: the runnable, stopped when `cancel` fires or `ttl` passes.
+async fn run_l6(
+    runnable: &L6Runnable,
+    bus: &Arc<dyn EventBusEmit>,
+    agent_id: &str,
+    lease_token: String,
+    ttl: Duration,
+    cancel: &CancellationToken,
+) {
+    let component_id = runnable.component_id.as_str();
+    let ctx = L6Context {
+        agent_id: agent_id.to_string(),
+        triggered_at: runnable.clock.now(),
+        cursor: runnable.cursor_store.read(agent_id),
+        lease_token: lease_token.clone(),
+    };
+    let started = std::time::Instant::now();
+    advance_scheduler::emit_component_started(Some(bus), component_id, L6_COMPONENT_TYPE);
+    let ended = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ended::Killed,
+        r = tokio::time::timeout(ttl, runnable.handle(ctx)) => match r {
+            Ok(Ok(_)) => Ended::Done,
+            Ok(Err(e)) => Ended::Failed(e),
+            Err(_elapsed) => Ended::TimedOut,
+        },
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match ended {
+        Ended::Done => {
+            // PRD Step 5: the lease is cleared after the commit; its id comes back with
+            // `component.finished` (a digest on the bus, never the token).
+            runnable.on_component_finished(
+                agent_id,
+                &ComponentFinished {
+                    component_id: component_id.to_string(),
+                    lease_id: lease_token.clone(),
+                },
+            );
+            advance_scheduler::emit_component_finished_with_lease(
+                Some(bus),
+                component_id,
+                L6_COMPONENT_TYPE,
+                elapsed_ms,
+                &advance_scheduler::RunStatus::Completed,
+                &cap_memory::events::lease_id_digest(&lease_token),
+            );
+        }
+        Ended::Failed(e) => {
+            // component.error carries a COARSE, variant-based reason — NOT the raw `{e:?}`
+            // Debug, whose StorageError/GitCommitFailed strings embed ABSOLUTE filesystem
+            // paths (OS username + workspace layout).
+            advance_scheduler::emit_component_error(
+                Some(bus),
+                component_id,
+                L6_COMPONENT_TYPE,
+                coarse_l6_error(&e),
+            );
+        }
+        Ended::Killed => {
+            runnable.lease.release(agent_id, &lease_token);
+            advance_scheduler::emit_component_error_typed(
+                Some(bus),
+                component_id,
+                L6_COMPONENT_TYPE,
+                "killed",
+                "l6 run stopped",
+            );
+        }
+        Ended::TimedOut => {
+            runnable.lease.release(agent_id, &lease_token);
+            runnable.note_failure(agent_id, None);
+            advance_scheduler::emit_component_error_typed(
+                Some(bus),
+                component_id,
+                L6_COMPONENT_TYPE,
+                "timeout",
+                "l6 run outlived its lease",
+            );
         }
     }
 }
@@ -297,33 +709,27 @@ pub fn build_l6_stale_resolver(
 
 /// Wire the production L6 construction onto `components` and return it.
 ///
-/// Shares the live `store` / `lease` / `l6_emitter` / `clock` Arcs out of
-/// `components` (HARD REQUIREMENT), roots the cursor store at `mem_root`
-/// (durable Step-5a flush; coordinates with the WIT rollback handler via the
-/// same on-disk root), builds the [`GitQueueL6Committer`] + [`L6Runnable`] +
-/// [`L6DispatchAdapter`], and attaches the dispatch handler.
+/// Shares the live `store` / `lease` / `l6_emitter` / `clock` / `cursor_store` Arcs out of
+/// `components` (HARD REQUIREMENT; the caller puts the home's cursor store on `components`
+/// first — the one rollback-memory resets), builds the [`GitQueueL6Committer`] +
+/// [`L6Runnable`] + [`L6Spawner`] over `runs` (the home's), and attaches the spawner.
 ///
 /// `workspace_root` is the git workdir (for the committer's relative-vpath
-/// fallback); `mem_root` is `<workspace>/.agent/memory` (the runnable's fs_root
-/// + the cursor root + the skill-candidate store root).
+/// fallback); `mem_root` is `<workspace>/.agent/memory` (the skill-candidate store root,
+/// and the runnable's memory root when the store is not kept on disk).
 ///
-/// `classifier` is INJECTED (slice wave6-laneB): production passes the real
-/// `LlmL6Classifier` (dials MODULE-009 CONTRACT-081); the system-acceptance harness
-/// passes `StubL6Classifier` so the scripted-FIFO loopback is NOT consumed
-/// (SYS-AC-070/215 stay green). This is also the seam the 069/216 harvest injects a
-/// fake gateway into. Keeping the swap inside `attach_l6`'s signature (not a hardcode)
-/// is the round-1 plan-eval Critical fix — an internal stub→Llm swap would have
-/// regressed 070/215 by desyncing the harness loopback FIFO.
+/// `classifier` is INJECTED: production passes the real `LlmL6Classifier` (dials
+/// MODULE-009 CONTRACT-081); the system-acceptance harness passes `StubL6Classifier` so
+/// its scripted-FIFO loopback is NOT consumed.
 pub fn attach_l6(
     components: Components,
     classifier: Arc<dyn cap_memory::l6::L6Classifier + Send + Sync>,
     git_queue: Arc<dyn advance_git::GitCommitQueue>,
     workspace_root: PathBuf,
     mem_root: PathBuf,
+    runs: Arc<L6Runs>,
 ) -> Components {
-    // Byte-identical delegating shim (Wave-9 Lane B): a `None` stale-resolver ⇒ the
-    // historical empty `InMemoryStalenessProbe`. The system-acceptance harness calls THIS
-    // form, so its empty-stub→orphaned→069-deferred behaviour is UNCHANGED (zero flip).
+    // A `None` stale-resolver ⇒ the empty `InMemoryStalenessProbe` (the harness path).
     attach_l6_with_stale_resolver(
         components,
         classifier,
@@ -331,84 +737,62 @@ pub fn attach_l6(
         workspace_root,
         mem_root,
         None,
+        runs,
     )
 }
 
-/// Like [`attach_l6`] but with an optional production `FileBlobResolver` (Wave-9 Lane B).
+/// Like [`attach_l6`] but with an optional production `FileBlobResolver`.
 /// `Some(resolver)` ⇒ the L6 Step-1 probe is the real `ResolverStalenessProbe` (MODULE-002
-/// blob lookup); `None` ⇒ the historical empty `InMemoryStalenessProbe` (the harness path).
+/// blob lookup); `None` ⇒ the empty `InMemoryStalenessProbe` (the harness path).
 /// Production (`build_live_post_processor`) ALWAYS passes `Some(build_l6_stale_resolver(..))`.
 pub fn attach_l6_with_stale_resolver(
-    mut components: Components,
+    components: Components,
     classifier: Arc<dyn cap_memory::l6::L6Classifier + Send + Sync>,
     git_queue: Arc<dyn advance_git::GitCommitQueue>,
     workspace_root: PathBuf,
     mem_root: PathBuf,
     stale_resolver: Option<Arc<dyn FileBlobResolver>>,
+    runs: Arc<L6Runs>,
 ) -> Components {
-    // Step-1 staleness probe: the real MODULE-002-backed `ResolverStalenessProbe` when a
-    // resolver is supplied (production), else the empty `InMemoryStalenessProbe` (harness
-    // path — byte-identical to pre-Lane-B). This is the ONLY behavioural delta vs the
-    // pre-split `attach_l6`; everything below is moved verbatim.
     let staleness: Arc<dyn cap_memory::l6::StalenessProbe + Send + Sync> = match stale_resolver {
         Some(resolver) => Arc::new(cap_memory::l6::ResolverStalenessProbe::new(resolver)),
         None => Arc::new(cap_memory::l6::InMemoryStalenessProbe::new()),
     };
-
-    // Share the live Arcs by reference (NOT fresh constructions).
-    let store = Arc::clone(&components.store);
-    let lease = Arc::clone(&components.lease);
-    let emitter = Arc::clone(&components.l6_emitter);
-    let clock = Arc::clone(&components.clock);
-
-    // Rooted cursor store: durable `_knowledge_cursor.yaml` Step-5a flush; the
-    // SAME Arc is shared onto `Components.cursor_store` (the WIT rollback reset
-    // destination within the post-processor). Full in-memory-Arc unification
-    // with the separately-registered WIT rollback handler stays deferred
-    // (SYS-AC-160) — they coordinate via the on-disk file (same root).
-    let cursor = Arc::new(cap_memory::l6::L6CursorStore::with_root(mem_root.clone()));
-    components.cursor_store = Arc::clone(&cursor);
-
     let committer: Arc<dyn L6Committer + Send + Sync> =
         Arc::new(GitQueueL6Committer::new(git_queue, workspace_root));
-
     let runnable = cap_memory::l6::L6Runnable::new(
         "memory.l6",
-        Arc::clone(&clock),
+        Arc::clone(&components.clock),
         Arc::new(cap_memory::l6::UuidBatchIdSource),
-        store,
-        lease,
+        // Share the live Arcs by reference (NOT fresh constructions).
+        Arc::clone(&components.store),
+        Arc::clone(&components.lease),
         staleness,
         Arc::new(cap_memory::l6::L6ClusterBuilder::new()),
         classifier,
-        Arc::new(cap_memory::l6::StubSynthesisGenerator),
-        Arc::new(Mutex::new(cap_memory::l6::KnowledgeMap::new())),
-        Arc::new(Mutex::new(HashMap::new())),
         committer,
-        emitter,
-        cursor,
+        Arc::clone(&components.l6_emitter),
+        Arc::clone(&components.cursor_store),
     )
-    .with_fs_root(mem_root.clone())
-    // slice wave6-laneB (186): the L6 producer writes skill candidates to
-    // `<mem_root>/_skill_candidates.jsonl` — the SAME flat file the cap-skills
-    // consumer host-fns read (leg 3, wired via `with_candidate_dir(<ws>/.agent/memory)`
-    // in `wiring.rs`). Built from `mem_root` (borrowed) before it is consumed above.
+    // The map and the syntheses go beside the agent's `knowledge.jsonl`: in the store's
+    // memory root (the home's, for a child too), else `mem_root`. No synthesis generator is
+    // set: none writes a real synthesis yet, so the map's topics have no `path`.
+    .with_fs_root(
+        components
+            .store
+            .memory_root()
+            .unwrap_or_else(|| mem_root.clone()),
+    )
+    // The L6 producer writes skill candidates to `<mem_root>/_skill_candidates.jsonl` —
+    // the SAME flat file the cap-skills consumer host-fns read (wired via
+    // `with_candidate_dir(<ws>/.agent/memory)` in `wiring.rs`).
     .with_skill_candidate_store(Arc::new(cap_memory::SkillCandidateStore::in_dir(&mem_root)));
-
-    let handler: Arc<dyn L6Handler + Send + Sync> = Arc::new(runnable);
-    // `Components.event_bus` is `Arc<dyn EventBusEmit + Send + Sync>`; coerce to
-    // the plain `Arc<dyn EventBusEmit>` that `emit_component_error` consumes.
-    // The coercion (drop the redundant Send+Sync auto-trait annotation — the
-    // trait already requires them) must happen at a plain `let`-binding, NOT
-    // through `Arc::clone` (which fixes its return type to the argument type).
+    // `Components.event_bus` is `Arc<dyn EventBusEmit + Send + Sync>`; coerce to the plain
+    // `Arc<dyn EventBusEmit>` the emit helpers take, at a plain `let`-binding.
     let bus_ss = Arc::clone(&components.event_bus);
     let bus: Arc<dyn EventBusEmit> = bus_ss;
-    let adapter = L6DispatchAdapter {
-        handler,
-        bus,
-        clock,
-    };
-    components.with_l6_handler(Arc::new(adapter))
+    let spawner = L6Spawner::new(runs, Arc::new(runnable), bus);
+    components.with_l6_handler(Arc::new(spawner))
 }
 
 #[cfg(test)]

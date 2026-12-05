@@ -49,6 +49,12 @@
 //!   preference become knowledge entries traced to the turn, as does what the turn wrote
 //!   with `remember()`; a finding and a decision go to the task's summary; the turn's index
 //!   entry carries the judgement.
+//! - L6 runs only when it is due: a home's first turn end starts its clock and a restart reads
+//!   it back. A due turn end starts the run off the turn — the turn ends while the run waits on
+//!   the model — and the run writes the map, commits it as `[l6]` and moves the cursor on. The
+//!   map is read at each assembly: the next turn's ⑨ lists its topics, one with an issue first
+//!   and without a path; a file that is not a map is reported once and ⑨ lists the agent's
+//!   newest facts instead.
 //!
 //! A turn is awaited to its END — the reply and the whole turn-end pipeline — before
 //! anything it sent is looked at, so no request it makes is missed.
@@ -169,6 +175,12 @@ struct Peer {
     epoch: Option<Value>,
     /// The epoch requests asked, apart from [`Self::chats`].
     epoch_asks: Mutex<Vec<Sent>>,
+    /// Whether the turn end's L6 classification is held unanswered ([`Self::hold_l6`]).
+    l6_held: AtomicBool,
+    /// Opened by [`Self::release_l6`].
+    l6_gate: tokio::sync::Semaphore,
+    /// The L6 classifications asked, apart from [`Self::chats`].
+    l6_asks: Mutex<Vec<Sent>>,
 }
 
 /// The vector the peer answers an embedding request with — but a query's, once it embeds
@@ -223,6 +235,9 @@ impl Peer {
             reconciles: Mutex::new(Vec::new()),
             epoch: None,
             epoch_asks: Mutex::new(Vec::new()),
+            l6_held: AtomicBool::new(false),
+            l6_gate: tokio::sync::Semaphore::new(0),
+            l6_asks: Mutex::new(Vec::new()),
         })
     }
 
@@ -280,6 +295,23 @@ impl Peer {
         self.epoch_asks.lock().unwrap().clone()
     }
 
+    /// Hold the L6 classification unanswered until [`Self::release_l6`].
+    fn hold_l6(&self) {
+        self.l6_held.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer the L6 classification held, and every later one at once.
+    fn release_l6(&self) {
+        self.l6_held.store(false, Ordering::SeqCst);
+        self.l6_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    }
+
+    /// The L6 classifications asked so far.
+    fn l6_asks(&self) -> Vec<Sent> {
+        self.l6_asks.lock().unwrap().clone()
+    }
+
     /// The relation judgements asked so far.
     fn reconciles(&self) -> Vec<Sent> {
         self.reconciles.lock().unwrap().clone()
@@ -317,6 +349,9 @@ impl Peer {
             reconciles: Mutex::new(Vec::new()),
             epoch: None,
             epoch_asks: Mutex::new(Vec::new()),
+            l6_held: AtomicBool::new(false),
+            l6_gate: tokio::sync::Semaphore::new(0),
+            l6_asks: Mutex::new(Vec::new()),
         })
     }
 
@@ -472,6 +507,28 @@ impl HttpExecutor for Peer {
                 self.epoch_asks.lock().unwrap().push(sent);
                 json_response(200, text_completion(&answer))
             }
+            "v1/chat/completions" if is_l6_classification(&sent.body) => {
+                // Every cluster it lists is consistent.
+                let decisions: serde_json::Map<String, Value> = last_user(&sent.body)
+                    .lines()
+                    .filter_map(|line| line.trim_start().strip_prefix("- cluster `"))
+                    .filter_map(|rest| rest.split_once('`'))
+                    .map(|(id, _)| (id.to_string(), json!("consistent")))
+                    .collect();
+                let held = self.l6_held.load(Ordering::SeqCst);
+                self.l6_asks.lock().unwrap().push(sent);
+                if held {
+                    let _open = self
+                        .l6_gate
+                        .acquire()
+                        .await
+                        .expect("the gate is never closed");
+                }
+                json_response(
+                    200,
+                    text_completion(&json!({ "cluster_decisions": decisions }).to_string()),
+                )
+            }
             "v1/chat/completions" if is_follow_up_judgement(&sent.body) => {
                 let asked = last_user(&sent.body);
                 let message = asked
@@ -587,6 +644,11 @@ fn messages_of(body: &Value) -> Vec<Value> {
 
 /// Whether a chat body is task routing's follow-up judgement (MODULE-010 §1.4.2): it asks
 /// for one word, `follow-up` or `new`.
+/// The L6 classification a due turn end's run asks (`l6_classifier::LlmL6Classifier`).
+fn is_l6_classification(body: &Value) -> bool {
+    contents(body).contains("L6 memory-consolidation classifier")
+}
+
 fn is_follow_up_judgement(body: &Value) -> bool {
     last_user(body).contains("Reply with one word: follow-up or new.")
 }
@@ -3457,4 +3519,306 @@ async fn an_epoch_the_model_does_not_make_is_made_of_the_turns_digests() {
         .as_array()
         .is_none_or(Vec::is_empty));
     assert_eq!(index["_meta"]["last_epoch_turn"], json!(20), "{index}");
+}
+
+// ---------------------------------------------------------------------------
+// L6: the consolidation a turn end starts when it is due, and the map ⑨ reads
+// ---------------------------------------------------------------------------
+
+const HEATER_PROMPT: &str = "the greenhouse heater runs at eighteen degrees";
+const HEATER_DIGEST: &str = "The user gave the greenhouse heater setting.";
+const HEATER_NIGHT_PROMPT: &str = "keep the greenhouse heater at eighteen overnight";
+const HEATER_NIGHT_DIGEST: &str = "The user asked to keep the heater setting overnight.";
+const HEATER_CHECK_PROMPT: &str = "is the greenhouse heater still on?";
+const HEATER_CHECK_DIGEST: &str = "The user asked whether the heater is on.";
+const HEATER_LATER_PROMPT: &str = "what does the greenhouse heater run at?";
+const HEATER_LATER_DIGEST: &str = "The user asked for the heater setting.";
+/// Two facts close enough for L6 to put in one cluster (a word apart), under one tag.
+const HEATER_FACT: &str = "The greenhouse heater runs at 18 degrees";
+const HEATER_FACT_NIGHT: &str = "The greenhouse heater runs at 18 degrees overnight";
+
+/// The root agent's memory folder (`.agent/memory/<slug>`): the one that holds a
+/// `knowledge.jsonl`.
+fn root_memory_dir(home: &FixtureHome) -> PathBuf {
+    let memory = home.home().join(".agent/memory");
+    let dirs: Vec<PathBuf> = std::fs::read_dir(&memory)
+        .unwrap_or_else(|e| panic!("{memory:?}: {e}"))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.join("knowledge.jsonl").is_file())
+        .collect();
+    assert_eq!(dirs.len(), 1, "one agent's knowledge: {dirs:?}");
+    dirs[0].clone()
+}
+
+/// The `[l6]` commits of the home's history, newest first (none before its first commit).
+fn l6_commits(home: &FixtureHome) -> Vec<String> {
+    let repo = git2::Repository::open(home.home()).expect("the home is a repository");
+    let mut walk = repo.revwalk().expect("a revwalk");
+    if walk.push_head().is_err() {
+        return Vec::new();
+    }
+    walk.filter_map(|oid| repo.find_commit(oid.ok()?).ok())
+        .filter_map(|commit| commit.message().map(str::to_string))
+        .filter(|message| message.starts_with("[l6] "))
+        .collect()
+}
+
+/// Wait (at most [`WAIT`]) until `ready` holds.
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what} within {WAIT:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// PRD §11.3.3 L6 through the production composition. A home's first turn end starts the
+/// agent's L6 clock (its cursor is written; nothing runs), and a restart reads it back: no
+/// run. Once the cursor is a day old, the next turn end starts a run OFF the turn — the turn
+/// ends while the run's model request is still unanswered — and the run writes the map, in
+/// the PRD's layout, commits it as `[l6]` and moves the cursor on. The next turn's ⑨ lists
+/// the topic the run compiled from the agent's two close facts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_due_l6_run_leaves_the_turn_and_its_map_reaches_the_next() {
+    let home = memory_home(
+        &[],
+        &[(MAIN, entry(MAIN, MAIN_HOST, &[]))],
+        &["provider: main"],
+    );
+    let peer = &Peer::judged(
+        &[
+            (HEATER_PROMPT, HEATER_DIGEST),
+            (HEATER_NIGHT_PROMPT, HEATER_NIGHT_DIGEST),
+            (HEATER_CHECK_PROMPT, HEATER_CHECK_DIGEST),
+            (HEATER_LATER_PROMPT, HEATER_LATER_DIGEST),
+        ],
+        &[
+            (
+                HEATER_PROMPT,
+                json!({ "knowledge": [
+                    { "content": HEATER_FACT, "class": "cross_task", "tags": ["heating"] }
+                ] }),
+            ),
+            (
+                HEATER_NIGHT_PROMPT,
+                json!({ "knowledge": [
+                    { "content": HEATER_FACT_NIGHT, "class": "cross_task", "tags": ["heating"] }
+                ] }),
+            ),
+        ],
+        &[],
+    );
+
+    // The first turn end starts the clock.
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, HEATER_PROMPT).await;
+    })
+    .await;
+    let folder = root_memory_dir(&home);
+    let cursor_file = folder.join("_knowledge_cursor.yaml");
+    let cursor =
+        std::fs::read_to_string(&cursor_file).expect("the first turn end writes the cursor");
+    assert!(!cursor.contains("1970-01-01"), "{cursor}");
+    assert!(peer.l6_asks().is_empty(), "no run at the first turn end");
+
+    // A restart reads the cursor back: not due.
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, HEATER_NIGHT_PROMPT).await;
+    })
+    .await;
+    assert!(peer.l6_asks().is_empty(), "no run after a restart");
+
+    // A day has gone by since the last run.
+    let aged: String = std::fs::read_to_string(&cursor_file)
+        .expect("the cursor")
+        .lines()
+        .map(|line| {
+            if line.starts_with("last_l6_at:") {
+                "last_l6_at: \"1970-01-01T00:00:00Z\"\n".to_string()
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&cursor_file, aged).expect("the cursor is aged");
+
+    peer.hold_l6();
+    let map_file = folder.join("_knowledge_map.yaml");
+    let (home_ref, map_ref) = (&home, &map_file);
+    serve(&home, peer, |client| async move {
+        // The turn ends while the run's classification is held unanswered.
+        client.turn(ROOT_MAILBOX, HEATER_CHECK_PROMPT).await;
+        wait_until("the run's classification request", || {
+            peer.l6_asks().len() == 1
+        })
+        .await;
+        assert!(!map_ref.exists(), "no map before the run ends");
+        peer.release_l6();
+        wait_until("the run's [l6] commit", || !l6_commits(home_ref).is_empty()).await;
+
+        client.turn(ROOT_MAILBOX, HEATER_LATER_PROMPT).await;
+    })
+    .await;
+
+    let map: Value =
+        serde_yml::from_str(&std::fs::read_to_string(&map_file).expect("the map")).expect("YAML");
+    assert!(map["generated_at"].is_string(), "{map:#?}");
+    let topics = map["topics"].as_array().expect("topics");
+    assert_eq!(topics.len(), 1, "{map:#?}");
+    assert_eq!(topics[0]["slug"], json!("heating"));
+    assert_eq!(topics[0]["entries"], json!(2));
+    assert_eq!(topics[0]["issues"], Value::Null);
+    assert_eq!(
+        topics[0]["path"],
+        Value::Null,
+        "no synthesis is generated yet"
+    );
+    assert_eq!(
+        topics[0]["summary"],
+        json!(HEATER_FACT_NIGHT),
+        "the newest entry"
+    );
+    let commits = l6_commits(&home);
+    assert_eq!(commits.len(), 1, "{commits:?}");
+    assert!(commits[0].starts_with("[l6] [runtime:l6] "), "{commits:?}");
+    let cursor = std::fs::read_to_string(&cursor_file).expect("the cursor");
+    assert!(
+        !cursor.contains("1970-01-01"),
+        "the run moved the cursor on: {cursor}"
+    );
+    assert!(cursor.contains("pending_batch_id: null"), "{cursor}");
+    assert!(cursor.contains("consecutive_failures: 0"), "{cursor}");
+    assert_eq!(peer.l6_asks().len(), 1, "one run");
+
+    let before = peer.turn_prompt(HEATER_CHECK_PROMPT);
+    assert!(!before.contains("- heating ("), "{before}");
+    let after = peer.turn_prompt(HEATER_LATER_PROMPT);
+    let section = section_text(&after, "# Knowledge Map\n").unwrap_or_else(|| panic!("⑨: {after}"));
+    assert!(
+        section.contains(&format!(
+            "- heating (2 entries, fresh): {HEATER_FACT_NIGHT}\n"
+        )),
+        "{section}"
+    );
+}
+
+const FRAME_PROMPT: &str = "the cold frame opens at noon";
+const FRAME_DIGEST: &str = "The user said when the cold frame opens.";
+const FRAME_FACT: &str = "The cold frame opens at noon.";
+const FRAME_MAP_PROMPT: &str = "when does the cold frame open?";
+const FRAME_MAP_DIGEST: &str = "The user asked when the cold frame opens.";
+const FRAME_BROKEN_PROMPT: &str = "and when does the cold frame close?";
+const FRAME_BROKEN_DIGEST: &str = "The user asked when the cold frame closes.";
+const FRAME_AGAIN_PROMPT: &str = "is the cold frame open now?";
+const FRAME_AGAIN_DIGEST: &str = "The user asked whether the cold frame is open.";
+
+/// A map in the PRD's layout: a clean topic with a synthesis, and a contested one whose
+/// synthesis path must not be shown.
+const FRAME_MAP: &str = "generated_at: \"2026-12-01T00:00:00Z\"
+topics:
+  - slug: heating
+    path: syntheses/heating.md
+    summary: The heater runs at 18 degrees.
+    entries: 3
+    freshness: fresh
+    issues: null
+  - slug: watering
+    path: syntheses/watering.md
+    summary: Two watering days were given.
+    entries: 2
+    freshness: aging
+    issues: contested
+task_syntheses: []
+";
+
+/// Write `text` as the agent's map the way L6 does: aside, then renamed over it.
+fn put_map(folder: &Path, text: &str) {
+    let aside = folder.join("_knowledge_map.yaml.tmp");
+    std::fs::write(&aside, text).expect("the map is written");
+    std::fs::rename(&aside, folder.join("_knowledge_map.yaml")).expect("the map is renamed");
+}
+
+/// PRD §11.3.2 ⑨ through the production builder: the map is read at each assembly — a map
+/// written between two turns is in the second's system prompt, its contested topic first and
+/// without a path, its clean topic with the path the agent opens its synthesis at. A file
+/// that is not a map is reported once (`component.error`, without its text) and the section
+/// falls back to the agent's newest facts until a map is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_map_is_read_at_each_assembly_and_a_broken_one_is_reported_once() {
+    let home = memory_home(
+        &[],
+        &[(MAIN, entry(MAIN, MAIN_HOST, &[]))],
+        &["provider: main"],
+    );
+    let peer = &Peer::with_facts(
+        &[
+            (FRAME_PROMPT, FRAME_DIGEST),
+            (FRAME_MAP_PROMPT, FRAME_MAP_DIGEST),
+            (FRAME_BROKEN_PROMPT, FRAME_BROKEN_DIGEST),
+            (FRAME_AGAIN_PROMPT, FRAME_AGAIN_DIGEST),
+        ],
+        &[(FRAME_PROMPT, FRAME_FACT)],
+    );
+    let home_ref = &home;
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, FRAME_PROMPT).await;
+        let folder = root_memory_dir(home_ref);
+        put_map(&folder, FRAME_MAP);
+        client.turn(ROOT_MAILBOX, FRAME_MAP_PROMPT).await;
+        put_map(&folder, "topics: [ this is not a map\n");
+        client.turn(ROOT_MAILBOX, FRAME_BROKEN_PROMPT).await;
+        client.turn(ROOT_MAILBOX, FRAME_AGAIN_PROMPT).await;
+    })
+    .await;
+
+    let slug_dir = root_memory_dir(&home)
+        .strip_prefix(home.home())
+        .expect("in the home")
+        .to_string_lossy()
+        .to_string();
+    let with_map = peer.turn_prompt(FRAME_MAP_PROMPT);
+    let section =
+        section_text(&with_map, "# Knowledge Map\n").unwrap_or_else(|| panic!("⑨: {with_map}"));
+    let contested = "- watering (2 entries, aging, contested): Two watering days were given.\n";
+    let clean = format!(
+        "- heating (3 entries, fresh): The heater runs at 18 degrees. → {slug_dir}/syntheses/heating.md\n"
+    );
+    let (at_contested, at_clean) = (
+        section
+            .find(contested)
+            .unwrap_or_else(|| panic!("{section}")),
+        section.find(&clean).unwrap_or_else(|| panic!("{section}")),
+    );
+    assert!(
+        at_contested < at_clean,
+        "the topic with an issue first: {section}"
+    );
+    assert!(!section.contains("syntheses/watering.md"), "{section}");
+    assert!(
+        !section.contains(FRAME_FACT),
+        "a map, not the facts: {section}"
+    );
+
+    for prompt in [FRAME_BROKEN_PROMPT, FRAME_AGAIN_PROMPT] {
+        let sent = peer.turn_prompt(prompt);
+        let section =
+            section_text(&sent, "# Knowledge Map\n").unwrap_or_else(|| panic!("⑨: {sent}"));
+        assert!(
+            section.contains(&format!("- {FRAME_FACT}\n")),
+            "the facts: {section}"
+        );
+        assert!(!section.contains("heating"), "{section}");
+    }
+    let errors: Vec<Value> = home_events(&home, "component.error")
+        .into_iter()
+        .filter(|event| event["payload"]["id"] == json!("memory.knowledge_map"))
+        .collect();
+    assert_eq!(errors.len(), 1, "once for the file: {errors:#?}");
+    assert_eq!(errors[0]["payload"]["error_type"], json!("invalid-file"));
+    assert_eq!(
+        errors[0]["payload"]["component_type"],
+        json!("knowledge-map")
+    );
+    let message = errors[0]["payload"]["message"].as_str().expect("a message");
+    assert!(!message.contains("this is not a map"), "{message}");
 }

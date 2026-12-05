@@ -403,6 +403,11 @@ impl KnowledgeJsonlStore {
         ))
     }
 
+    /// The directory the per-agent folders are in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn agent_dir(&self, agent_id: &str) -> PathBuf {
         self.root.join(slug(agent_id))
     }
@@ -676,6 +681,46 @@ fn fsync_dir(dir: &Path) {
 
 #[cfg(not(unix))]
 fn fsync_dir(_dir: &Path) {}
+
+/// The entries of a `knowledge.jsonl` file's bytes, read strictly (rollback-memory reads one
+/// from history): each line that is not blank is one entry, at most [`MAX_LINE_BYTES`], that
+/// keeps the entry invariants, with an id no other line has. Any other line fails the read:
+/// unlike the boot read, nothing is healed or passed over. The errors name the line, not
+/// what it holds.
+pub fn parse_knowledge_jsonl(bytes: &[u8]) -> Result<Vec<MemoryEntry>, PersistError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| PersistError::Corrupt("the file is not UTF-8".to_string()))?;
+    let mut entries: Vec<MemoryEntry> = Vec::new();
+    let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let line_no = index + 1;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err(PersistError::Corrupt(format!(
+                "line {line_no}: longer than {MAX_LINE_BYTES} bytes"
+            )));
+        }
+        let entry: MemoryEntry = serde_json::from_str(line).map_err(|e| {
+            PersistError::Corrupt(format!(
+                "line {line_no}: not an entry (column {})",
+                e.column()
+            ))
+        })?;
+        entry.validate_invariants().map_err(|e| {
+            PersistError::Corrupt(format!("line {line_no}: invariant violation: {e}"))
+        })?;
+        if !ids.insert(entry.id.clone()) {
+            return Err(PersistError::Corrupt(format!(
+                "line {line_no}: an id an earlier line has"
+            )));
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
 
 #[cfg(test)]
 mod tests {

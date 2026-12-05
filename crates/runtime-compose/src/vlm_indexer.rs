@@ -4,7 +4,7 @@
 //! cap-memory has ZERO cap-llm/cap-fs dep, so the post-processor's Step-3
 //! description-indexing seam ([`cap_memory::DescriptionIndexer`]) is implemented
 //! here, at the composition root, exactly like the SAT-B `LlmBatchExtractor`
-//! (CONTRACT-081) and the SAT-C `L6DispatchAdapter`. Given a changed file's
+//! (CONTRACT-081) and the L6 spawner ([`crate::l6_wiring`]). Given a changed file's
 //! (raw, LLM-produced, UNTRUSTED) workspace-relative path, [`VlmDescriptionIndexer`]:
 //!
 //! 1. **confines + normalizes** the path — rejecting workspace-escape, symlink

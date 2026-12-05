@@ -197,11 +197,24 @@ pub struct DefaultWorkspaceRollback {
 /// consumption when an agent creates a deeply-nested tree.
 const MAX_WALK_DEPTH: u32 = 8;
 
-/// Defensive cap on `memory_rollback_paths` result size. PRD §11.6 does
+/// Defensive cap on `memory_rollback_paths` result size, and on the entries
+/// [`DefaultWorkspaceRollback::memory_files_at`] looks at. PRD §11.6 does
 /// not pin an upper bound, but an adversarial synthesis dir with
 /// 10M+ files would starve the caller. 10k files is ~20× the realistic
 /// corpus for the intended L6 consolidation workflow.
 const MAX_MEMORY_PATHS: usize = 10_000;
+
+/// The bytes [`DefaultWorkspaceRollback::memory_files_at`] reads at most, in all.
+pub const MAX_MEMORY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// What a memory folder held at a commit ([`DefaultWorkspaceRollback::memory_files_at`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryFilesAt {
+    /// The commit read.
+    pub commit: String,
+    /// Each file under the folder: its path under the folder, and its bytes.
+    pub files: Vec<(PathBuf, Vec<u8>)>,
+}
 
 /// Defensive cap on `expand_full_domain` result size. A target commit tree
 /// with 10M+ blobs would OOM the caller; 100k is >>realistic per-agent
@@ -578,6 +591,209 @@ impl DefaultWorkspaceRollback {
         .map_err(|e| {
             crate::error::GitError::Io(std::io::Error::other(format!(
                 "restore_committed worker join error: {e}"
+            )))
+        })?
+    }
+
+    /// The files a memory folder held at the latest commit at or before
+    /// `timestamp_rfc3339` (the read of rollback-memory, PRD §11.6): the blobs under
+    /// `rel_dir` (workspace-relative, e.g. `.agent/memory/<agent slug>`) in that commit's
+    /// tree that `select` takes, as `(path under rel_dir, bytes)`, with the commit's id.
+    /// `select` is asked of each path under `rel_dir`, `/` between its parts: a folder's
+    /// path ends with `/` (its entries are looked at when it says yes), a file's does not
+    /// (it is read when it says yes). Symbolic links are left out. `Ok(None)` when no commit
+    /// is at or before the timestamp (an unborn HEAD too); no `rel_dir` in that commit's
+    /// tree, or a file there, holds nothing. Read-only: nothing in the workdir changes.
+    ///
+    /// An error, never a part of the set: history that cannot be read; a name under
+    /// `rel_dir` that is not UTF-8 and that `select` takes, read as best it can be (one it
+    /// does not take is passed over: it is no path of the set); more than
+    /// [`MAX_MEMORY_PATHS`] entries looked at; more than [`MAX_MEMORY_SNAPSHOT_BYTES`] bytes
+    /// in the files taken (each file's size is read from its header before its bytes are).
+    pub async fn memory_files_at(
+        &self,
+        rel_dir: &str,
+        timestamp_rfc3339: &str,
+        select: fn(&str) -> bool,
+    ) -> Result<Option<MemoryFilesAt>, RollbackError> {
+        let ts_epoch = chrono::DateTime::parse_from_rfc3339(timestamp_rfc3339)
+            .map_err(|e| RollbackError::NotFound {
+                what: format!(
+                    "memory_files_at timestamp {timestamp_rfc3339:?} is not RFC3339: {e}"
+                ),
+            })?
+            .timestamp();
+        let rel = Path::new(rel_dir);
+        let plain = !rel_dir.is_empty()
+            && !rel_dir.contains('\\')
+            && rel_dir.chars().all(|c| !c.is_control())
+            && rel.components().all(|c| matches!(c, Component::Normal(_)));
+        if !plain {
+            return Err(RollbackError::PermissionDenied {
+                path: rel.to_path_buf(),
+                reason: DeniedReason::Encoding,
+            });
+        }
+        let canonical = self.canonical_repo.clone();
+        let rel = rel.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<Option<MemoryFilesAt>, RollbackError> {
+            let coord = git_repo_lock(&canonical);
+            let _guard = coord
+                .lock()
+                .expect("git coord mutex poisoned in memory_files_at");
+            let repo = open_repo_internal(&canonical)?;
+            match repo.head() {
+                Ok(_) => {}
+                // An unborn HEAD: nothing at any time.
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let mut walk = repo.revwalk()?;
+            walk.push_head()?;
+            walk.set_sorting(git2::Sort::TIME)?;
+            let mut target: Option<git2::Commit> = None;
+            for (i, oid) in walk.enumerate() {
+                if i >= MAX_WALK_ENTRIES {
+                    return Err(RollbackError::NotFound {
+                        what: format!(
+                            "memory_files_at revwalk cap exceeded \
+                             (MAX_WALK_ENTRIES={MAX_WALK_ENTRIES}) before reaching \
+                             a commit at-or-before the timestamp"
+                        ),
+                    });
+                }
+                let commit = repo.find_commit(oid?)?;
+                if commit.time().seconds() <= ts_epoch {
+                    target = Some(commit);
+                    break;
+                }
+            }
+            let Some(commit) = target else {
+                return Ok(None);
+            };
+            let commit_id = commit.id().to_string();
+            let tree = commit.tree()?;
+            let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            let entry = match tree.get_path(&rel) {
+                Ok(entry) => entry,
+                // No such folder then: it held nothing.
+                Err(e) if e.code() == git2::ErrorCode::NotFound => {
+                    return Ok(Some(MemoryFilesAt {
+                        commit: commit_id,
+                        files,
+                    }));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if entry.kind() != Some(ObjectType::Tree) {
+                // A file, not a folder, at `rel_dir`: no file under it.
+                return Ok(Some(MemoryFilesAt {
+                    commit: commit_id,
+                    files,
+                }));
+            }
+            let subtree = repo.find_tree(entry.id())?;
+            let odb = repo.odb()?;
+            let mut looked_at: usize = 0;
+            let mut total: usize = 0;
+            let mut failed: Option<RollbackError> = None;
+            let walked = subtree.walk(git2::TreeWalkMode::PreOrder, |root, e| {
+                looked_at = looked_at.saturating_add(1);
+                if looked_at > MAX_MEMORY_PATHS {
+                    failed = Some(RollbackError::NotFound {
+                        what: format!(
+                            "memory_files_at entry cap exceeded (MAX_MEMORY_PATHS={MAX_MEMORY_PATHS})"
+                        ),
+                    });
+                    return git2::TreeWalkResult::Abort as i32;
+                }
+                let Some(name) = e.name() else {
+                    // Not UTF-8: no path `select` names, unless it takes the name as best it
+                    // can be read — then the set cannot be given whole.
+                    let lossy = String::from_utf8_lossy(e.name_bytes());
+                    let tree = e.kind() == Some(ObjectType::Tree);
+                    let asked = if tree {
+                        format!("{root}{lossy}/")
+                    } else {
+                        format!("{root}{lossy}")
+                    };
+                    if select(&asked) {
+                        failed = Some(RollbackError::PermissionDenied {
+                            path: PathBuf::from(root),
+                            reason: DeniedReason::Encoding,
+                        });
+                        return git2::TreeWalkResult::Abort as i32;
+                    }
+                    return if tree {
+                        git2::TreeWalkResult::Skip as i32
+                    } else {
+                        git2::TreeWalkResult::Ok as i32
+                    };
+                };
+                let path = format!("{root}{name}");
+                match e.kind() {
+                    Some(ObjectType::Tree) => {
+                        return if select(&format!("{path}/")) {
+                            git2::TreeWalkResult::Ok as i32
+                        } else {
+                            git2::TreeWalkResult::Skip as i32
+                        };
+                    }
+                    Some(ObjectType::Blob) if e.filemode() != 0o120000 => {}
+                    // A link, or a submodule: left out.
+                    _ => return git2::TreeWalkResult::Ok as i32,
+                }
+                if !select(&path) {
+                    return git2::TreeWalkResult::Ok as i32;
+                }
+                let size = match odb.read_header(e.id()) {
+                    Ok((size, _)) => size,
+                    Err(err) => {
+                        failed = Some(err.into());
+                        return git2::TreeWalkResult::Abort as i32;
+                    }
+                };
+                total = total.saturating_add(size);
+                if total > MAX_MEMORY_SNAPSHOT_BYTES {
+                    failed = Some(RollbackError::NotFound {
+                        what: format!(
+                            "memory_files_at byte cap exceeded \
+                             (MAX_MEMORY_SNAPSHOT_BYTES={MAX_MEMORY_SNAPSHOT_BYTES})"
+                        ),
+                    });
+                    return git2::TreeWalkResult::Abort as i32;
+                }
+                match repo.find_blob(e.id()) {
+                    Ok(blob) => {
+                        files.push((PathBuf::from(path), blob.content().to_vec()));
+                        git2::TreeWalkResult::Ok as i32
+                    }
+                    Err(err) => {
+                        failed = Some(err.into());
+                        git2::TreeWalkResult::Abort as i32
+                    }
+                }
+            });
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            walked?;
+            Ok(Some(MemoryFilesAt {
+                commit: commit_id,
+                files,
+            }))
+        })
+        .await
+        .map_err(|e| {
+            RollbackError::Io(std::io::Error::other(format!(
+                "memory_files_at worker join error: {e}"
             )))
         })?
     }

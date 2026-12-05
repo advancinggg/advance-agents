@@ -87,14 +87,46 @@ pub enum PostProcessorError {
     CooldownActive,
 }
 
-/// MODULE-011 §2.3:537-540 — L6 lease cursor. Tracks the `last_knowledge_id`
-/// watermark for incremental L6 consolidation. `None` on first run or after
-/// rollback-memory.
+/// MODULE-011 §2.3 — the L6 cursor, `.agent/memory/<agent>/_knowledge_cursor.yaml`
+/// (PRD §11.3.3 L6: runtime-private, not tracked by Git). The three PRD fields are the
+/// watermarks the turn end's trigger reads (`last_l6_at` for the 24 h condition, the
+/// knowledge offset for the new-rows condition, the completed-task count for the third);
+/// rollback-memory resets them to epoch/0/0 (PRD §11.6) so the next turn end runs L6
+/// again. The last three fields are runtime-private retry state the PRD leaves to the
+/// runtime: a run that failed waits `next_attempt_at` before the next try, and a run whose
+/// commit failed after its flush keeps its batch id so the retry reuses it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct L6Cursor {
-    pub last_knowledge_id: Option<String>,
-    pub last_completed_at: SystemTime,
+    /// When the last L6 run started its persistence phase (UNIX_EPOCH: never, or reset).
+    pub last_l6_at: SystemTime,
+    /// The agent's knowledge rows counted at that run (see `MemoryStore::knowledge_rows`).
+    pub last_l6_knowledge_offset: u64,
+    /// The agent's completed tasks counted at that run.
+    pub last_l6_completed_tasks: u64,
+    /// Runs that failed in a row since the last one that committed.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// No run before this time (`None`: no wait).
+    #[serde(default)]
+    pub next_attempt_at: Option<SystemTime>,
+    /// The batch id of a run whose commit has not succeeded yet: the next run retries it.
+    #[serde(default)]
+    pub pending_batch_id: Option<String>,
+}
+
+impl L6Cursor {
+    /// The initial state (PRD §11.6: `last_l6_at` → epoch, offset → 0, completed → 0).
+    pub fn initial() -> Self {
+        Self {
+            last_l6_at: SystemTime::UNIX_EPOCH,
+            last_l6_knowledge_offset: 0,
+            last_l6_completed_tasks: 0,
+            consecutive_failures: 0,
+            next_attempt_at: None,
+            pending_batch_id: None,
+        }
+    }
 }
 
 /// MODULE-011 §2.3:526-535 — L6 handler invocation context. Carries the

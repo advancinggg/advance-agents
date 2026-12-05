@@ -36,9 +36,9 @@ pub mod webhook_hmac;
 
 pub use catchup::{catch_up_components, CatchupDispatcher, CatchupKind, CatchupOutcome};
 pub use component_emit::{
-    emit_component_error, emit_component_finished, emit_component_started,
-    COMPONENT_ERROR_EVENT_TYPE, COMPONENT_FINISHED_EVENT_TYPE, COMPONENT_STARTED_EVENT_TYPE,
-    ERROR_MESSAGE_ECHO_MAX,
+    emit_component_error, emit_component_error_typed, emit_component_finished,
+    emit_component_finished_with_lease, emit_component_started, COMPONENT_ERROR_EVENT_TYPE,
+    COMPONENT_FINISHED_EVENT_TYPE, COMPONENT_STARTED_EVENT_TYPE, ERROR_MESSAGE_ECHO_MAX,
 };
 pub use contracts::{AgentLoopDriver, ComponentSubmitApi, SchedulerExtension, TriggerBusDispatch};
 pub use cron::compute_jitter;

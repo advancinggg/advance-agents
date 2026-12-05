@@ -80,7 +80,22 @@ impl Clock for MutableClock {
 /// `post_processor::mechanical_digest_fallback` (the LLM-unavailable degraded
 /// path) so both emit the IDENTICAL `created_at` form.
 pub fn clock_now_rfc3339_z(clock: &dyn Clock) -> String {
+    rfc3339_z(clock.now())
+}
+
+/// `t` as a second-granularity `Z`-form RFC3339 string (the form of
+/// [`clock_now_rfc3339_z`]).
+pub fn rfc3339_z(t: SystemTime) -> String {
     use advance_shared_types::chrono::{DateTime, SecondsFormat, Utc};
-    let dt: DateTime<Utc> = clock.now().into();
+    let dt: DateTime<Utc> = t.into();
     dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// An RFC3339 timestamp as a `SystemTime` (`None` when it does not parse, or names a time
+/// before the UNIX epoch).
+pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
+    use advance_shared_types::chrono::DateTime;
+    let dt = DateTime::parse_from_rfc3339(s.trim()).ok()?;
+    let secs = u64::try_from(dt.timestamp()).ok()?;
+    Some(SystemTime::UNIX_EPOCH + std::time::Duration::new(secs, dt.timestamp_subsec_nanos()))
 }

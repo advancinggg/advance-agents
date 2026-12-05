@@ -9,7 +9,7 @@
 //! MODULE-011 §2.7, mirroring the §1.3.5 → `post_processor::CANONICAL_STEPS`
 //! precedent).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,7 +33,9 @@ use super::cluster::L6ClusterBuilder;
 use super::commit::{CommitFile, ContentKind, L6Committer};
 use super::cursor::L6CursorStore;
 use super::emit::{L6CompletedPayload, L6Delta, L6Emitter};
-use super::knowledge_map::{KnowledgeMap, KnowledgeMapTopic};
+use super::knowledge_map::{
+    build_map, render_map, topic_slug_of, MapCluster, KNOWLEDGE_MAP_FILENAME,
+};
 use super::lease::LeaseStore;
 use super::stale::{run_stale_detection, StaleStateSnapshot, StalenessProbe};
 use super::synthesis::{
@@ -73,23 +75,21 @@ pub struct L6Runnable {
     pub staleness: Arc<dyn StalenessProbe + Send + Sync>,
     pub cluster_builder: Arc<L6ClusterBuilder>,
     pub classifier: Arc<dyn L6Classifier + Send + Sync>,
-    pub synthesis_gen: Arc<dyn SynthesisGenerator + Send + Sync>,
-    pub knowledge_map: Arc<Mutex<KnowledgeMap>>,
-    pub syntheses: Arc<Mutex<HashMap<String, String>>>,
+    /// Writes a topic's synthesis. `None` (the `new` default): Step 4 writes none and every
+    /// topic of the map has no `path` — no generator writes a real one yet.
+    pub synthesis_gen: Option<Arc<dyn SynthesisGenerator + Send + Sync>>,
     pub committer: Arc<dyn L6Committer + Send + Sync>,
     pub emitter: Arc<dyn L6Emitter + Send + Sync>,
     pub cursor_store: Arc<L6CursorStore>,
     trace: Arc<Mutex<Vec<String>>>,
     sub_trace_5: Arc<Mutex<Vec<String>>>,
     stale_state: Arc<Mutex<StaleStateSnapshot>>,
-    /// SAT-C (slice satC-l6): the cap-memory memory root
-    /// (`<workspace>/.agent/memory`). `None` (the `new` default) keeps Step-5b
-    /// in-memory-only with the historical flat `.agent/memory/...` CommitFile
-    /// vpaths — preserving every rootless integration test + AC-15. `Some(root)`
-    /// (set via [`L6Runnable::with_fs_root`] at the cli composition root) makes
-    /// Step-5b serialize `_knowledge_map.yaml` + the accepted `syntheses/*.md`
-    /// to disk under `<root>/<slug(agent)>/` and emit ABSOLUTE on-disk vpaths so
-    /// the production `GitQueueL6Committer` commits real files. See §3.8 note 19(f).
+    /// The memory root the per-agent folders are in (the store's: `<home>/.agent/memory`).
+    /// `None` (the `new` default): Step 5b writes no file and commits the flat
+    /// `.agent/memory/...` vpaths (the in-memory tests + AC-15). `Some(root)` (set via
+    /// [`L6Runnable::with_fs_root`] by the composition root): Step 5b writes
+    /// `_knowledge_map.yaml` and the syntheses under `<root>/<slug(agent)>/`, beside the
+    /// agent's `knowledge.jsonl`, and commits their absolute paths.
     fs_root: Option<PathBuf>,
     /// slice wave6-laneB: optional skill-candidate producer store (rooted at
     /// `<mem_root>/_skill_candidates.jsonl` by the cli `attach_l6`). `None` (the
@@ -112,9 +112,6 @@ impl L6Runnable {
         staleness: Arc<dyn StalenessProbe + Send + Sync>,
         cluster_builder: Arc<L6ClusterBuilder>,
         classifier: Arc<dyn L6Classifier + Send + Sync>,
-        synthesis_gen: Arc<dyn SynthesisGenerator + Send + Sync>,
-        knowledge_map: Arc<Mutex<KnowledgeMap>>,
-        syntheses: Arc<Mutex<HashMap<String, String>>>,
         committer: Arc<dyn L6Committer + Send + Sync>,
         emitter: Arc<dyn L6Emitter + Send + Sync>,
         cursor_store: Arc<L6CursorStore>,
@@ -128,33 +125,31 @@ impl L6Runnable {
             staleness,
             cluster_builder,
             classifier,
-            synthesis_gen,
-            knowledge_map,
-            syntheses,
+            synthesis_gen: None,
             committer,
             emitter,
             cursor_store,
             trace: Arc::new(Mutex::new(Vec::new())),
             sub_trace_5: Arc::new(Mutex::new(Vec::new())),
             stale_state: Arc::new(Mutex::new(StaleStateSnapshot::default())),
-            // SAT-C: rootless by default (in-memory Step-5b + flat vpaths) —
-            // the cli composition root opts into on-disk serialization via
-            // `with_fs_root`. Keeps the 14-arg ctor + all callers UNCHANGED.
+            // Rootless by default (no file written, flat vpaths); the composition root
+            // sets the memory root with `with_fs_root`.
             fs_root: None,
-            // slice wave6-laneB: no candidate production unless opted in via
-            // `with_skill_candidate_store` (keeps the 14-arg ctor + callers UNCHANGED).
+            // No candidate production unless set with `with_skill_candidate_store`.
             skill_candidate_store: None,
         }
     }
 
-    /// SAT-C (slice satC-l6): set the cap-memory memory root so Step-5b
-    /// serializes `_knowledge_map.yaml` + the accepted `syntheses/*.md` to disk
-    /// under `<root>/<slug(agent)>/` and emits absolute on-disk CommitFile
-    /// vpaths. Consuming builder (mirrors `Components::with_fs_root`). Absent ⇒
-    /// the historical in-memory + flat-vpath behaviour (rootless tests + AC-15
-    /// unchanged).
+    /// Set the memory root (the store's), so Step 5b writes `_knowledge_map.yaml` and the
+    /// syntheses under `<root>/<slug(agent)>/` and commits their absolute paths.
     pub fn with_fs_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.fs_root = Some(root.into());
+        self
+    }
+
+    /// Set the generator of the topics' syntheses (Step 4).
+    pub fn with_synthesis(mut self, generator: Arc<dyn SynthesisGenerator + Send + Sync>) -> Self {
+        self.synthesis_gen = Some(generator);
         self
     }
 
@@ -227,13 +222,38 @@ impl L6Runnable {
         }
     }
 
+    /// Note a failed run in the agent's cursor (the wait before the next try; `pending_batch`
+    /// when the commit failed). A cursor that cannot be written keeps the note in memory, and
+    /// is logged. The runtime notes so a run that panicked or ran out of its time.
+    pub fn note_failure(&self, agent_id: &str, pending_batch: Option<&str>) {
+        if let Err(e) = self
+            .cursor_store
+            .record_failure(agent_id, self.clock.now(), pending_batch)
+        {
+            eprintln!(
+                "cap-memory: the L6 cursor of {agent_id} was not written after a failure: {e}"
+            );
+        }
+    }
+
+    /// A consolidated preference of batch `batch_id`. Its id names the batch and the whole
+    /// content (its first characters, then a digest), so two preferences of a run that
+    /// begin alike are two entries.
     fn build_pref_entry(&self, agent_id: &str, content: &str, batch_id: &str) -> MemoryEntry {
         MemoryEntry {
-            id: format!("l6-pref-{}-{}", batch_id, sanitize_id(content)),
+            id: format!(
+                "l6-pref-{}-{}-{}",
+                batch_id,
+                sanitize_id(content),
+                content_digest(content)
+            ),
             agent_id: agent_id.to_string(),
             entry_type: MemoryType::UserPreference,
             content: content.to_string(),
-            tags: vec![format!("l6_batch:{batch_id}"), "consolidated".into()],
+            tags: vec![
+                format!("{}{batch_id}", crate::store::L6_BATCH_TAG_PREFIX),
+                "consolidated".into(),
+            ],
             created_at: "1970-01-01T00:00:00Z".into(),
             task_origin: None,
             is_active: true,
@@ -244,6 +264,29 @@ impl L6Runnable {
             sources: vec![],
         }
     }
+}
+
+/// `syntheses/<name>.md`, the name of ASCII letters, digits, `-` and `_`: the syntheses L6
+/// writes, and the only ones rollback-memory restores or removes.
+pub(crate) fn is_synthesis_path(path: &str) -> bool {
+    path.strip_prefix("syntheses/")
+        .and_then(|rest| rest.strip_suffix(".md"))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+/// The first 12 hex digits of the SHA-256 of `content`.
+fn content_digest(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(content.as_bytes())
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn sanitize_id(s: &str) -> String {
@@ -278,9 +321,18 @@ fn reject_symlinked_dir(dir: &std::path::Path) -> Result<(), L6Error> {
 impl L6Handler for L6Runnable {
     async fn handle(&self, ctx: L6Context) -> Result<L6Outcome, L6Error> {
         let agent = ctx.agent_id.clone();
-        let batch_id = self.batch_id_source.next();
+        // A run whose commit failed left its batch id in the cursor: the retry reuses it, so
+        // what it writes again is found by it (PRD §11.3.3 retry idempotency).
+        let batch_id = ctx
+            .cursor
+            .as_ref()
+            .and_then(|c| c.pending_batch_id.clone())
+            .filter(|b| super::cursor::is_batch_id(b))
+            .unwrap_or_else(|| self.batch_id_source.next());
         let l6_commit_ts = self.clock.now();
         let now = l6_commit_ts;
+        // The rows the agent's knowledge holds as the run reads it (the cursor's offset).
+        let rows_at_start = self.store.row_count(&agent) as u64;
 
         // Per-run reset: stale_state is NEVER a cross-run freshness cache
         // (AC-23 non-regression).
@@ -337,12 +389,9 @@ impl L6Handler for L6Runnable {
             .take(MAX_STALE_ENTRIES)
             .cloned()
             .collect();
-        let completed_tasks: Vec<TaskRef> = ctx
-            .cursor
-            .as_ref()
-            .and_then(|c| c.last_knowledge_id.clone())
-            .map(|_| Vec::new())
-            .unwrap_or_default();
+        // Nothing marks a task complete yet (PRD §15: the agent marks it; no host function
+        // does), so Step 3a extracts from no task (at most MAX_TASK_EXTRACTS once one can).
+        let completed_tasks: Vec<TaskRef> = Vec::new();
         let _ = MAX_TASK_EXTRACTS;
         let cls_input = L6ClassificationInput {
             agent_id: agent.clone(),
@@ -351,27 +400,31 @@ impl L6Handler for L6Runnable {
             clusters: clusters_with_entries.clone(),
             completed_tasks,
         };
-        // Step-3 LLM-failure abort (slice wave6-laneB / the 216 "lease cleared"
-        // shape): on classify failure, token-checked-release the live lease so the
-        // next trigger retries, then propagate the error (the L6DispatchAdapter then
-        // emits component.error). The release is a NO-OP when the lease is already
-        // lost — it never clears a lease we do not own, identical to the lease-loss
-        // gate below and the 5b commit-failure release at the bottom of Step 5. A
-        // lease release is control state, NOT a persisted MEMORY-STORE mutation, so
-        // the Steps-1–4 "no store side effects" invariant above still holds.
+        // Step 3 — the classification. On a failure (the transport, or an answer outside the
+        // schema) nothing was written yet: the lease is cleared — a token-checked release, a
+        // no-op when the lease is already lost, so it never clears a lease this run does not
+        // own — and the cursor waits before the next try (the wait doubles with each failure
+        // in a row). The error goes back to the spawner, which emits `component.error`. A
+        // lease release is control state, not a store mutation, so the Steps 1–4 "no store
+        // side effects" invariant above still holds.
         let cls_out = match self.classifier.classify(&cls_input).await {
             Ok(out) => out,
             Err(e) => {
                 self.lease.release(&agent, &ctx.lease_token);
+                self.note_failure(&agent, None);
                 return Err(e);
             }
         };
 
         // Step 4 — synthesis generation (5-gate per cluster, max 3; pure —
-        // collect planned (assignment, synthesis), mutate in 5b).
+        // collect planned (assignment, synthesis), written in 5b). With no generator set,
+        // none is planned.
         self.push(L6_CANONICAL_STEPS[3]);
         let mut planned: Vec<(String /*cluster_id*/, super::synthesis::Synthesis)> = Vec::new();
         for (assignment, entries) in &clusters_with_entries {
+            let Some(generator) = self.synthesis_gen.as_ref() else {
+                break;
+            };
             if planned.len() >= MAX_SYNTHESES {
                 break;
             }
@@ -395,17 +448,15 @@ impl L6Handler for L6Runnable {
                 .copied()
                 .unwrap_or(ClusterClassification::Consistent);
             if let SynthesisGateResult::Pass = should_synthesize(&view, classification) {
-                let slug = assignment
-                    .cluster_id
-                    .strip_prefix("cl-")
-                    .and_then(|r| r.rfind('-').map(|i| r[..i].to_string()))
-                    .unwrap_or_else(|| "topic".to_string());
-                let synth = self.synthesis_gen.generate(&SynthesisInput {
+                let synth = generator.generate(&SynthesisInput {
                     cluster_id: assignment.cluster_id.clone(),
-                    topic_slug: slug,
+                    topic_slug: topic_slug_of(&assignment.cluster_id),
                     entries: view,
                 });
-                planned.push((assignment.cluster_id.clone(), synth));
+                // Only `syntheses/<name>.md` is written: a path that leaves the folder is not.
+                if is_synthesis_path(&synth.path) {
+                    planned.push((assignment.cluster_id.clone(), synth));
+                }
             }
         }
 
@@ -415,9 +466,14 @@ impl L6Handler for L6Runnable {
         // above mutate no store content, so that holds. (The Step-3 classify path
         // may have token-checked-released the lease on an LLM failure and returned
         // already — that release is control state, not store content.)
+        // A run that lost its lease (it outlived the lease's time) is a failed run: the next
+        // waits ([`Self::note_failure`]), else each lease's end would pay for a classification.
         match self.lease.current_token(&agent, now) {
             Some(tok) if tok == ctx.lease_token => {}
-            _ => return Err(L6Error::LeaseLost),
+            _ => {
+                self.note_failure(&agent, None);
+                return Err(L6Error::LeaseLost);
+            }
         }
 
         // ───── Step 5 — persistence phase (flush → commit → emit) ─────
@@ -427,14 +483,31 @@ impl L6Handler for L6Runnable {
         // `_skill_candidates.jsonl` producer flush when a candidate store is wired.
         // (`_skill_health.yaml` flush stays deferred.)
         self.push5("5a flush");
-        let last_knowledge_id = active.last().map(|e| e.id.clone());
-        self.cursor_store.flush(
-            &agent,
-            L6Cursor {
-                last_knowledge_id,
-                last_completed_at: l6_commit_ts,
-            },
-        );
+        // The cursor's watermarks move to this run, with its batch id pending until the
+        // commit succeeds. A flush that fails stops the run before 4b, and the lease stays
+        // until it times out (PRD §11.3.3 failure compensation: 4a); the failure is noted
+        // in the cursor in memory, so the next run waits.
+        let previous = self
+            .cursor_store
+            .read(&agent)
+            .or_else(|| ctx.cursor.clone())
+            .unwrap_or_else(L6Cursor::initial);
+        self.cursor_store
+            .flush(
+                &agent,
+                L6Cursor {
+                    last_l6_at: l6_commit_ts,
+                    last_l6_knowledge_offset: rows_at_start,
+                    last_l6_completed_tasks: previous.last_l6_completed_tasks,
+                    consecutive_failures: previous.consecutive_failures,
+                    next_attempt_at: None,
+                    pending_batch_id: Some(batch_id.clone()),
+                },
+            )
+            .map_err(|e| {
+                self.note_failure(&agent, None);
+                L6Error::StorageError(e.to_string())
+            })?;
 
         // slice wave6-laneB (186): promote skill candidates from the classifier's
         // real `skill_health` (status `stale`/`unhealthy` → candidate) into the
@@ -485,15 +558,15 @@ impl L6Handler for L6Runnable {
             }
         }
 
-        // 5b commit. Wrapped so a mid-run Step-5 failure (StorageError /
-        // GitCommitFailed) releases the live lease (token-checked) BEFORE
-        // propagating — the crate-side of SYS-AC-216 (slice m011-mem-product).
-        // Without the release the lease would sit Active until TTL, blocking
-        // the next consolidation. The partial 5a cursor flush + any 5b store
-        // mutations already applied are NOT rolled back (pre-existing posture);
-        // retry idempotency rests on l6_batch_id (AC-32). See §3.8 note 16(d).
+        // 5b commit. A failure here (StorageError / GitCommitFailed) keeps the lease (PRD
+        // §11.3.3 failure compensation: 4b — the lease is not cleared and the next L6
+        // retries the commit): the cursor keeps the batch id pending and waits before the
+        // retry, which reuses the batch id. The 5a flush and any 5b store mutations already
+        // applied are NOT rolled back; retry idempotency rests on l6_batch_id (AC-32).
+        // See §3.8 note 16(d).
         self.push5("5b commit");
-        let commit_result: Result<(u32, u32, u32), L6Error> = (|| {
+        #[allow(clippy::type_complexity)]
+        let written: Result<((u32, u32, u32, bool), Vec<CommitFile>), L6Error> = (|| {
             // (i) stale → Orphaned (the §1.3.6 "stale detection failed" persisted
             //     status mutation).
             for id in &report.stale_ids {
@@ -515,93 +588,83 @@ impl L6Handler for L6Runnable {
                         .map_err(|e| L6Error::StorageError(format!("{e:?}")))?;
                 }
             }
-            // (iii) consolidated_preferences append (tagged l6_batch:{id}).
+            // (iii) consolidated_preferences append (tagged l6_batch:{id}). A retry of a
+            //     batch the knowledge holds already writes none of them (PRD §11.3.3); in
+            //     one run, a preference given twice is written once (one id per content).
             let mut entries_written = 0u32;
-            for pref in &cls_out.consolidated_preferences {
-                let entry = self.build_pref_entry(&agent, pref, &batch_id);
-                self.store
-                    .append_consolidated_preference(&agent, entry, l6_commit_ts)
-                    .map_err(|e| L6Error::StorageError(format!("{e:?}")))?;
-                entries_written = entries_written.saturating_add(1);
-            }
-            // (iv) KnowledgeMap + syntheses map (in memory). SAT-C: track the
-            // per-run ACCEPTED set (paths that passed the budget gate) — the
-            // rooted disk-serialization + commit list reference ONLY these real
-            // files, NOT the raw `planned` (which includes budget-rejected
-            // entries) nor `self.syntheses` (which accumulates ACROSS L6 runs).
-            let mut syntheses_written = 0u32;
-            let mut accepted: Vec<(String, String)> = Vec::new();
-            let mut km_yaml_to_write: Option<String> = None;
-            {
-                let mut km = self
-                    .knowledge_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut sy = self
-                    .syntheses
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (cluster_id, synth) in &planned {
-                    let topic_slug = synth
-                        .path
-                        .strip_prefix("syntheses/")
-                        .and_then(|p| p.strip_suffix(".md"))
-                        .unwrap_or("topic")
-                        .to_string();
-                    let topic = KnowledgeMapTopic {
-                        topic_slug,
-                        synthesis_path: synth.path.clone(),
-                        cluster_id: cluster_id.clone(),
-                        tokens: 50,
-                    };
-                    // Budget-aware; over-budget topics are skipped (AC-16).
-                    if km.add_topic(topic).is_ok() {
-                        sy.insert(synth.path.clone(), synth.content.clone());
-                        accepted.push((synth.path.clone(), synth.content.clone()));
-                        syntheses_written = syntheses_written.saturating_add(1);
+            if !self.store.holds_batch(&agent, &batch_id) {
+                for pref in &cls_out.consolidated_preferences {
+                    let entry = self.build_pref_entry(&agent, pref, &batch_id);
+                    let appended = self
+                        .store
+                        .append_consolidated_preference(&agent, entry, l6_commit_ts)
+                        .map_err(|e| L6Error::StorageError(format!("{e:?}")))?;
+                    if appended.is_some() {
+                        entries_written = entries_written.saturating_add(1);
                     }
                 }
-                // SAT-C: serialize the knowledge map UNDER the lock (CPU only),
-                // but defer the disk writes to AFTER the lock is dropped so an
-                // fsync never blocks a concurrent km/syntheses reader.
-                if self.fs_root.is_some() {
-                    km_yaml_to_write = Some(serde_yml::to_string(&*km).map_err(|e| {
-                        L6Error::StorageError(format!("_knowledge_map.yaml serialize: {e}"))
-                    })?);
-                }
             }
-            // (iv.b) SAT-C: when rooted, write `_knowledge_map.yaml` + the
-            // ACCEPTED syntheses to disk under `<root>/<slug(agent)>/` so the
-            // production committer commits real files (the in-memory committer
-            // masked their absence). `atomic_write` create_dir_all's the parent
-            // (incl. `syntheses/`). Rootless ⇒ skipped → in-memory-only behaviour
-            // (rootless tests + AC-15 unchanged). See §3.8 note 19(f).
+            // (iv) the syntheses and the map. The map lists the clusters this run
+            //     classified as they stand after (i)–(iii) (PRD §11.3.3 4b); it is written,
+            //     with the syntheses, beside the agent's knowledge.jsonl when rooted.
+            let syntheses_written = u32::try_from(planned.len()).unwrap_or(u32::MAX);
+            let current: HashMap<String, MemoryEntry> = self
+                .store
+                .list(&agent)
+                .into_iter()
+                .map(|e| (e.id.clone(), e))
+                .collect();
+            let contested: HashSet<&str> = cls_out
+                .cluster_decisions
+                .iter()
+                .filter(|(_, c)| **c == ClusterClassification::Contested)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            let map_clusters: Vec<MapCluster> = clusters_with_entries
+                .iter()
+                .map(|(a, _)| MapCluster {
+                    cluster_id: a.cluster_id.clone(),
+                    entries: a
+                        .entry_ids
+                        .iter()
+                        .filter_map(|id| current.get(id).cloned())
+                        .collect(),
+                    contested: contested.contains(a.cluster_id.as_str()),
+                    synthesis_path: planned
+                        .iter()
+                        .find(|(cid, _)| *cid == a.cluster_id)
+                        .map(|(_, synth)| synth.path.clone()),
+                })
+                .collect();
+            let map = build_map(now, map_clusters, |e| self.store.last_access(&agent, &e.id));
+            let mut map_written = false;
             if let Some(root) = &self.fs_root {
                 let dir = root.join(crate::persistence::slug(&agent));
-                // adversarial r1 (#5): symlink-reject the agent dir + `syntheses`
-                // subdir before writing. `atomic_write`'s `create_dir_all` would
-                // otherwise FOLLOW a pre-planted parent symlink and write the L6
-                // artifacts OUTSIDE the per-agent memory root. Mirrors the SAT-B
-                // audit-r15 `ensure_agent_dir` hardening (the knowledge.jsonl
-                // path). Non-guest-reachable (`.agent/memory` is owner-only 0700)
-                // but hardened for parity.
+                // A symlinked agent folder (or `syntheses/`) is refused: a write through it
+                // would land outside the memory root.
                 reject_symlinked_dir(&dir)?;
-                if !accepted.is_empty() {
+                if !planned.is_empty() {
                     reject_symlinked_dir(&dir.join("syntheses"))?;
                 }
-                if let Some(yaml) = &km_yaml_to_write {
+                let yaml = render_map(&map).map_err(|e| {
+                    L6Error::StorageError(format!("{KNOWLEDGE_MAP_FILENAME} serialize: {e}"))
+                })?;
+                crate::persistence::atomic_write(
+                    &dir.join(KNOWLEDGE_MAP_FILENAME),
+                    yaml.as_bytes(),
+                )
+                .map_err(|e| {
+                    L6Error::StorageError(format!("{KNOWLEDGE_MAP_FILENAME} write: {e:?}"))
+                })?;
+                map_written = true;
+                for (_, synth) in &planned {
                     crate::persistence::atomic_write(
-                        &dir.join("_knowledge_map.yaml"),
-                        yaml.as_bytes(),
+                        &dir.join(&synth.path),
+                        synth.content.as_bytes(),
                     )
                     .map_err(|e| {
-                        L6Error::StorageError(format!("_knowledge_map.yaml write: {e:?}"))
+                        L6Error::StorageError(format!("synthesis write {}: {e:?}", synth.path))
                     })?;
-                }
-                for (path, content) in &accepted {
-                    crate::persistence::atomic_write(&dir.join(path), content.as_bytes()).map_err(
-                        |e| L6Error::StorageError(format!("synthesis write {path}: {e:?}")),
-                    )?;
                 }
             }
             // (v) commit. ROOTED → absolute on-disk paths (matching the per-slug
@@ -632,12 +695,14 @@ impl L6Handler for L6Runnable {
                         content_kind: ContentKind::KnowledgeMapYaml,
                     });
                 }
-                for (path, _) in &accepted {
-                    let p = dir.join(path);
+                for (_, synth) in &planned {
+                    let p = dir.join(&synth.path);
                     if p.exists() {
                         v.push(CommitFile {
                             vpath: p.to_string_lossy().into_owned(),
-                            content_kind: ContentKind::Synthesis { path: path.clone() },
+                            content_kind: ContentKind::Synthesis {
+                                path: synth.path.clone(),
+                            },
                         });
                     }
                 }
@@ -663,21 +728,35 @@ impl L6Handler for L6Runnable {
                 }
                 v
             };
-            self.committer
-                .commit(&agent, &batch_id, &files)
-                .map_err(|e| L6Error::GitCommitFailed(e.to_string()))?;
-            Ok((cluster_deltas, entries_written, syntheses_written))
+            Ok((
+                (
+                    cluster_deltas,
+                    entries_written,
+                    syntheses_written,
+                    map_written,
+                ),
+                files,
+            ))
         })();
-        let (cluster_deltas, entries_written, syntheses_written) = match commit_result {
+        let committed = match written {
+            Ok((counts, files)) => self
+                .committer
+                .commit(&agent, &batch_id, &files)
+                .await
+                .map(|_| counts)
+                .map_err(|e| L6Error::GitCommitFailed(e.to_string())),
+            Err(e) => Err(e),
+        };
+        let (cluster_deltas, entries_written, syntheses_written, map_written) = match committed {
             Ok(v) => v,
             Err(e) => {
-                // Mid-run-failure cleanup: token-checked release of the live
-                // lease (no-op on token mismatch — preserves the Step-6
-                // mis-clearing defense).
-                self.lease.release(&agent, &ctx.lease_token);
+                self.note_failure(&agent, Some(&batch_id));
                 return Err(e);
             }
         };
+        if let Err(e) = self.cursor_store.record_success(&agent) {
+            eprintln!("cap-memory: the L6 cursor of {agent} was not written after the commit: {e}");
+        }
 
         // 5c emit — single snapshot computation (shared by the event payload
         // and the L6Outcome return; §3.8 note 3).
@@ -726,7 +805,7 @@ impl L6Handler for L6Runnable {
         Ok(L6Outcome {
             entries_written,
             syntheses_written,
-            knowledge_map_updated: entries_written > 0 || syntheses_written > 0,
+            knowledge_map_updated: map_written,
             cluster_deltas,
             health_snapshot: snapshot,
         })
@@ -735,7 +814,25 @@ impl L6Handler for L6Runnable {
 
 #[cfg(test)]
 mod adv_r1_tests {
-    use super::reject_symlinked_dir;
+    use super::{is_synthesis_path, reject_symlinked_dir};
+
+    #[test]
+    fn only_a_synthesis_file_in_its_folder_is_written() {
+        assert!(is_synthesis_path("syntheses/pricing-2.md"));
+        assert!(is_synthesis_path("syntheses/a_b.md"));
+        for bad in [
+            "syntheses/.md",
+            "syntheses/../x.md",
+            "syntheses/a/b.md",
+            "../syntheses/a.md",
+            "/syntheses/a.md",
+            "syntheses/a.txt",
+            "syntheses/é.md",
+            "knowledge.jsonl",
+        ] {
+            assert!(!is_synthesis_path(bad), "{bad}");
+        }
+    }
 
     /// SAT-C adversarial r1 (#5): the rooted-write guard refuses a symlinked dir
     /// (would let a write escape the memory root) but allows a real or

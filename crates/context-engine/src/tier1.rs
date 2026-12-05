@@ -53,10 +53,10 @@ pub async fn build_tier1a(reader: &dyn AgentIdentityReader, agent_id: &str) -> V
     }
 }
 
-/// Tier 1b dynamic slot: the knowledge-map section (AC-16). Returns an empty
-/// `Vec` when there is no knowledge map or it has no topics/syntheses. The
-/// section's token estimate is bounded by
-/// `min(budget, KNOWLEDGE_MAP_MAX_TOKENS)` (§1.3.3 ⑨ hard cap).
+/// Tier 1b dynamic slot: the knowledge-map section ⑨ (AC-16), read at each assembly. Returns
+/// an empty `Vec` when there is no knowledge map, or it has nothing to show: no topic and no
+/// task synthesis left after the hiding, and no fact to list instead. The section's token
+/// estimate is bounded by `min(budget, KNOWLEDGE_MAP_MAX_TOKENS)` (PRD §11.3.2 ⑨ hard cap).
 pub async fn build_tier1b(
     km_reader: &dyn KnowledgeMapReader,
     agent_id: &str,
@@ -65,10 +65,10 @@ pub async fn build_tier1b(
     let Some(km) = km_reader.read_knowledge_map(agent_id).await else {
         return Vec::new();
     };
-    if km.topics.is_empty() && km.task_syntheses.is_empty() {
+    let (section, _left_out) = build_knowledge_map_section(&km, budget_tokens);
+    if section.is_empty() {
         return Vec::new();
     }
-    let (section, _truncated) = build_knowledge_map_section(&km, budget_tokens);
     vec![LlmMessage {
         role: "system".into(),
         content: section,

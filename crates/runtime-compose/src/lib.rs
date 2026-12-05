@@ -173,8 +173,8 @@ pub(crate) mod execution_turn_ingress;
 // tick (run_scheduler_tick_loop in advance start). Settle stays product-driven; flips
 // ZERO SYS-AC (dormant until the harvest wires register_session).
 pub mod auto_tick_extension;
-// SAT-C (slice satC-l6): L6 production construction at the composition root —
-// GitQueueL6Committer + L6DispatchAdapter + attach_l6 (cap-memory keeps no
+// L6 at the composition root: the git committer, the runs of a home (`L6Runs`, and the
+// `L6Spawner` Step 9 starts them through) and `attach_l6` (cap-memory keeps no
 // advance-git / advance-scheduler dep; those edges live here).
 pub mod l6_wiring;
 // slice wave6-laneB: production L6Classifier adapter (the L6 keystone, 069/216) —

@@ -38,6 +38,9 @@ pub struct ChildContextDeps {
     pub gateway: Arc<LlmGateway>,
     pub memory_store: Option<Arc<MemoryStore>>,
     pub memory_index: Option<Arc<dyn cap_memory::SqliteIndex + Send + Sync>>,
+    /// The home's L6 runs and cursors (`None`: the child's L6 runs alone, with cursors kept
+    /// in memory).
+    pub l6: Option<crate::l6_wiring::L6Home>,
     pub agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
     pub decomposition: Option<Arc<DefaultDecompositionStore>>,
     pub pack_runtime: Option<Arc<crate::pack_runtime::PackRuntime>>,
@@ -88,6 +91,7 @@ pub fn attach_child_context(
         &deps.log,
         deps.memory_index.clone(),
         deps.meta_maintainer.clone(),
+        deps.l6.as_ref(),
     );
     driver = driver.with_post_processor(post_processor);
 

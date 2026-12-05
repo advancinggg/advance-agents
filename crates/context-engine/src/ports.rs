@@ -145,28 +145,135 @@ pub struct UnifiedSearchResult {
 // hard limit 500 tokens") + §2.11 (max 10 topics / 5 task_syntheses).
 // ─────────────────────────────────────────────────────────────────────────
 
-/// One knowledge-map topic. `body` is untrusted (MODULE-011-authored from
-/// agent turns) — [`crate::knowledge_map`] sanitizes it before rendering.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct KnowledgeTopic {
-    pub name: String,
-    pub body: String,
+/// How recently the entries behind a topic or a task synthesis were created or used (PRD
+/// §11.1.2): under 7 days, 7 to 30 days, 30 days or more. L6 computes it when it writes
+/// `_knowledge_map.yaml`; ⑨ shows the stored value as it is and never computes it again, so
+/// the section stays the same bytes until L6 writes the map again. Ordered the fresher first,
+/// as ⑨ lists task syntheses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Freshness {
+    Fresh,
+    Aging,
+    Stale,
 }
 
-/// One per-task synthesis (L5). `body` is untrusted, sanitized at render.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+impl Freshness {
+    /// The word the map file and ⑨ use for it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Aging => "aging",
+            Self::Stale => "stale",
+        }
+    }
+
+    /// The value a map file names (case and surrounding spaces ignored); `None` for any
+    /// other word, which ⑨ leaves out and lists last.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        [Self::Fresh, Self::Aging, Self::Stale]
+            .into_iter()
+            .find(|f| value.eq_ignore_ascii_case(f.as_str()))
+    }
+}
+
+/// What L6 found wrong with the active entries of a topic (PRD §11.3.3 `issues`): some are
+/// contested, or some lost their sources (orphaned). A topic with an issue has no synthesis
+/// file to read (PRD rule H4.3): ⑨ never shows a path for it, and lists it first. Ordered as
+/// ⑨ lists them: contested, orphaned, then any other.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TopicIssue {
+    Contested,
+    Orphaned,
+    /// A value this build does not know, as the map names it. It still counts as an issue:
+    /// listed after `orphaned`, and never with a path.
+    Other(String),
+}
+
+impl TopicIssue {
+    /// The issue a map file names (case and surrounding spaces ignored); `None` when it
+    /// names none (blank, `null` or `none`).
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty()
+            || value.eq_ignore_ascii_case("null")
+            || value.eq_ignore_ascii_case("none")
+        {
+            None
+        } else if value.eq_ignore_ascii_case("contested") {
+            Some(Self::Contested)
+        } else if value.eq_ignore_ascii_case("orphaned") {
+            Some(Self::Orphaned)
+        } else {
+            Some(Self::Other(value.to_string()))
+        }
+    }
+}
+
+/// One topic of the agent's `_knowledge_map.yaml` (PRD §11.3.3): a cluster of its knowledge
+/// entries that L6 compiled. Every text field is model output over turns that may carry
+/// what someone else wrote: [`crate::knowledge_map`] sanitizes and shortens each before ⑨
+/// shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeTopic {
+    /// The topic's name; a topic shown without a path is recalled by it.
+    pub slug: String,
+    pub summary: String,
+    /// The topic's synthesis file, as the agent's `fs_read` opens it; `None` when the topic
+    /// has none. Never shown for a topic with an issue.
+    pub path: Option<String>,
+    /// How many active entries the topic holds.
+    pub entries: u32,
+    /// `None` when the map names no value this build knows.
+    pub freshness: Option<Freshness>,
+    pub issues: Option<TopicIssue>,
+}
+
+/// One finished task's synthesis in the agent's `_knowledge_map.yaml` (PRD §11.3.3). Its
+/// text fields are model output, sanitized and shortened at render like a topic's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSynthesis {
     pub task_id: String,
-    pub body: String,
+    pub summary: String,
+    /// The synthesis file, as the agent's `fs_read` opens it; `None` when it has none.
+    pub path: Option<String>,
+    /// `None` when the map names no value this build knows.
+    pub freshness: Option<Freshness>,
+    /// The topic slugs compiled from this task. ⑨ hides the synthesis as outdated when any
+    /// of them is a topic of the map with an issue or with a synthesis file of its own; a
+    /// slug that is not a topic of the map hides nothing.
+    pub derived_topics: Vec<String>,
 }
 
-/// `_knowledge_map.yaml` projection. **No canonical upstream struct exists**
-/// (CONTRACT-101 `read_knowledge_map` only names `Option<KnowledgeMap>` as a
-/// bare return type). Field set is materialized from MODULE-010 §1.3.3⑨.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// One of the agent's facts, which ⑨ lists while it has no compiled map to show. The reader
+/// picks them: active cross-task facts, the newest first, never a user preference (⑧ lists
+/// those). Tags are never carried. `content` is untrusted, sanitized and shortened at render.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeFact {
+    pub content: String,
+    /// L6 found the fact in tension with another entry.
+    pub contested: bool,
+    /// The fact lost the sources it was learnt from.
+    pub orphaned: bool,
+}
+
+/// What ⑨ shows (PRD §11.3.2): the topics and task syntheses of the agent's
+/// `_knowledge_map.yaml`, or, while the map shows none of them, the newest facts. **No
+/// canonical upstream struct exists** (CONTRACT-101 `read_knowledge_map` only names
+/// `Option<KnowledgeMap>` as a bare return type).
+///
+/// A reader returns the map as it read it: [`crate::knowledge_map`] hides the outdated task
+/// syntheses, sorts, applies the count and token caps and sanitizes. `recent_facts` is shown
+/// only when no topic and no task synthesis is left to show
+/// ([`KnowledgeMap::has_visible_entries`]); a reader may leave it empty otherwise.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeMap {
     pub topics: Vec<KnowledgeTopic>,
     pub task_syntheses: Vec<TaskSynthesis>,
+    /// The newest facts, the newest first, listed in that order.
+    pub recent_facts: Vec<KnowledgeFact>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────

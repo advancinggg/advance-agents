@@ -35,8 +35,9 @@ pub struct RecordedCommit {
     pub oid: String,
 }
 
+#[async_trait::async_trait]
 pub trait L6Committer: Send + Sync {
-    fn commit(
+    async fn commit(
         &self,
         agent_id: &str,
         batch_id: &str,
@@ -64,8 +65,9 @@ impl InMemoryCommitter {
     }
 }
 
+#[async_trait::async_trait]
 impl L6Committer for InMemoryCommitter {
-    fn commit(
+    async fn commit(
         &self,
         agent_id: &str,
         batch_id: &str,
@@ -118,8 +120,9 @@ impl FailingCommitter {
     }
 }
 
+#[async_trait::async_trait]
 impl L6Committer for FailingCommitter {
-    fn commit(
+    async fn commit(
         &self,
         _agent_id: &str,
         _batch_id: &str,
@@ -133,14 +136,14 @@ impl L6Committer for FailingCommitter {
 mod tests {
     use super::*;
 
-    #[test]
-    fn records_commit_with_pseudo_oid() {
+    #[tokio::test]
+    async fn records_commit_with_pseudo_oid() {
         let c = InMemoryCommitter::new();
         let files = vec![CommitFile {
             vpath: ".agent/memory/knowledge.jsonl".into(),
             content_kind: ContentKind::KnowledgeJsonl,
         }];
-        let oid = c.commit("a", "b0c1d2e3", &files).unwrap();
+        let oid = c.commit("a", "b0c1d2e3", &files).await.unwrap();
         assert_eq!(oid, "l6-oid-b0c1d2e3");
         let recorded = c.commits();
         assert_eq!(recorded.len(), 1);
