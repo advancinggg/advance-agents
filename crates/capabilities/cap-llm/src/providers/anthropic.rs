@@ -303,6 +303,7 @@ mod tests {
             generate_timeout: None,
             reasoning_effort: None,
             system_messages: None,
+            private: false,
         }
     }
 
@@ -1005,6 +1006,7 @@ mod stream_tests {
             generate_timeout: None,
             reasoning_effort: None,
             system_messages: None,
+            private: false,
         }
     }
 

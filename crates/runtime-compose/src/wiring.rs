@@ -3369,7 +3369,8 @@ pub(crate) async fn wire_capabilities_inner(
         if let Some(p) = probe.as_ref() {
             p.set_vlm_catalog(Arc::downgrade(&vlm_concrete.catalog()));
         }
-        let vlm: Arc<dyn VlmExtractor> = Arc::new(vlm_concrete);
+        let vlm_concrete = Arc::new(vlm_concrete);
+        let vlm: Arc<dyn VlmExtractor> = Arc::clone(&vlm_concrete) as Arc<dyn VlmExtractor>;
         vlm_extractor = Some(vlm);
         // S4 final (2026-07-29, dev-task-s4-final): live streaming re-wired via
         // `install_live_streaming` below — the chain (with its stream executor
@@ -3476,8 +3477,19 @@ pub(crate) async fn wire_capabilities_inner(
         // moves one into the host-fn handlers (all clones share the one gateway,
         // so its per-agent assembled-context store is the same on both sides).
         llm_gateway = Some(gateway.clone());
-        // From here on the model-facing `read` sizes its page by this gateway's chat model.
+        // From here on the model-facing `read` sizes its page by this gateway's chat model,
+        // VLM media descriptions resolve only the agent's own chat route, and the shared
+        // memory store gates handed-over knowledge on the live route's privacy.
         let _ = read_page_gateway.set(Arc::downgrade(&gateway));
+        vlm_concrete.attach_gateway(&gateway);
+        if let Some(mem) = &memory_store {
+            let gw_weak = Arc::downgrade(&gateway);
+            mem.set_handed_over_gate(Arc::new(move |agent_id: &str| {
+                gw_weak
+                    .upgrade()
+                    .is_some_and(|gw| gw.handed_over_knowledge_allowed(agent_id))
+            }));
+        }
         {
             let mut fallback = Vec::new();
             for name in [

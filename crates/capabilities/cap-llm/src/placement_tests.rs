@@ -74,6 +74,7 @@ fn provider(
         reasoning_effort: None,
         system_messages: None,
         model_context_windows: Default::default(),
+        private_inference: None,
     }
 }
 
@@ -1077,6 +1078,7 @@ async fn t133_after_a_failover_the_agent_is_followed_to_the_entry_that_answered(
         Ok(crate::EmbeddingRoute {
             provider_id: "slow".into(),
             model: "slow-embed".into(),
+            private: true,
         })
     );
     let embedded = gw

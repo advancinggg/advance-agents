@@ -66,6 +66,8 @@ pub struct ResolvedProvider {
     /// and preflight request sends its system messages as one
     /// ([`crate::providers::outgoing_messages`]). `None` = as they stand.
     pub system_messages: Option<SystemMessages>,
+    /// Effective privacy posture (`LlmProviderConfig::is_private`).
+    pub private: bool,
 }
 
 impl ResolvedProvider {
@@ -223,6 +225,7 @@ pub(crate) fn make_resolved(p: &LlmProviderConfig, model: String) -> ResolvedPro
         generate_timeout: p.generate_timeout(),
         reasoning_effort: p.reasoning_effort,
         system_messages: p.system_messages,
+        private: p.is_private(),
     }
 }
 
@@ -261,6 +264,7 @@ mod tests {
             reasoning_effort: None,
             system_messages: None,
             model_context_windows: Default::default(),
+            private_inference: None,
         }
     }
 

@@ -414,6 +414,10 @@ pub struct ClientProviderSummary {
     /// Absent = as they stand (`separate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_messages: Option<String>,
+    /// Explicit `private-inference` setting on the entry; absent uses the backend-class default
+    /// (`local` and `mesh-remote` true; `cloud-http` and `agent-cli` false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_inference: Option<bool>,
     pub cost: ClientProviderCost,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<ClientProviderRateLimit>,
@@ -507,6 +511,9 @@ pub struct ClientCreateProviderRequest {
     /// takes it (details `system_messages_unsupported`). Absent = as they stand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_messages: Option<String>,
+    /// Explicit `private-inference` mark (refused as `true` on `agent-cli` and `chatgpt-oauth`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_inference: Option<bool>,
     pub cost: ClientProviderCost,
     /// Required (the runtime refuses an entry without a rate limit).
     pub rate_limit: ClientProviderRateLimit,
@@ -587,6 +594,14 @@ pub struct ClientUpdateProviderRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub system_messages: Option<Option<String>>,
+    /// A boolean sets `private-inference`; an explicit `null` clears it (back to the
+    /// backend-class default); absent leaves it unchanged.
+    #[serde(
+        default,
+        deserialize_with = "explicit_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub private_inference: Option<Option<bool>>,
 }
 
 /// An update field that an explicit `null` clears: absent stays `None` (`#[serde(default)]`),
@@ -619,6 +634,7 @@ impl ClientUpdateProviderRequest {
             && self.generate_timeout_secs.is_none()
             && self.reasoning_effort.is_none()
             && self.system_messages.is_none()
+            && self.private_inference.is_none()
     }
 }
 
@@ -1110,6 +1126,18 @@ pub fn validate_create_request(req: &ClientCreateProviderRequest) -> Result<(), 
             _ => entry_backend(&req.provider_id, class, req.backend.as_deref()),
         };
         check_system_messages_support(class, backend, source)?;
+    }
+    if req.private_inference == Some(true) {
+        if class == AGENT_CLI_BACKEND_CLASS {
+            return Err(invalid(
+                "private_inference true is invalid for agent-cli providers",
+            ));
+        }
+        if source == CHATGPT_OAUTH_AUTH_SOURCE {
+            return Err(invalid(
+                "private_inference true is invalid for chatgpt-oauth providers",
+            ));
+        }
     }
     validate_cost(&req.cost)?;
     validate_rate_limit(&req.rate_limit)?;

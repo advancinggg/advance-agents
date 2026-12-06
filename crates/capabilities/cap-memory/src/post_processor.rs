@@ -901,8 +901,16 @@ impl Components {
             return Ok(0);
         }
         // From each table, enough to find a full pass of open rows behind every
-        // text kept back.
+        // text kept back. Handed-over memory rows are withheld on a non-private route, so
+        // widen the memory scan by their count to avoid starving the agent's own rows.
         let limit = VECTORS_PER_TURN_END + upkeep.kept_back(agent_id);
+        let allow_handed_over = self.store.allows_handed_over(agent_id);
+        let handed_over_ids = if allow_handed_over {
+            HashSet::new()
+        } else {
+            self.store.handed_over_ids(agent_id)
+        };
+        let mem_limit = limit.saturating_add(handed_over_ids.len());
         let index = self.sqlite_index.as_ref();
         let listed = index
             .list_tasks_not_of_model(agent_id, &model, limit)
@@ -913,7 +921,7 @@ impl Components {
             })
             .and_then(|(tasks, turns)| {
                 index
-                    .list_memory_not_of_model(agent_id, &model, limit)
+                    .list_memory_not_of_model(agent_id, &model, mem_limit)
                     .map(|memories| (tasks, turns, memories))
             })
             .and_then(|(tasks, turns, memories)| {
@@ -921,7 +929,7 @@ impl Components {
                     .list_content_not_of_model(agent_id, &model, limit)
                     .map(|contents| (tasks, turns, memories, contents))
             });
-        let (tasks, turns, memories, contents) = match listed {
+        let (tasks, turns, mut memories, contents) = match listed {
             Ok(listed) => listed,
             Err(e) => {
                 // What is left is not known, which is not "nothing is left": the
@@ -931,6 +939,13 @@ impl Components {
                 return Err(e.into());
             }
         };
+        let mut withheld_handed_over = false;
+        if !handed_over_ids.is_empty() {
+            let before = memories.len();
+            memories.retain(|row| !handed_over_ids.contains(&row.memory_id));
+            withheld_handed_over = memories.len() < before;
+            memories.truncate(limit);
+        }
         let mut open = Vec::new();
         let mut put_off = Vec::new();
         // A turn's vector is computed from its digest and its collapsed view; the row
@@ -953,8 +968,11 @@ impl Components {
             }
         }
         if open.is_empty() && put_off.is_empty() {
-            // Nothing is left but texts the service refused.
-            upkeep.settle(agent_id);
+            // Nothing is left on this route (settle only when no handed-over row was withheld,
+            // so switching to a private route on the same embedding model still catches up).
+            if !withheld_handed_over {
+                upkeep.settle(agent_id);
+            }
             return Ok(0);
         }
         // Open rows: the briefs, then the digests, then the knowledge entries, then the
@@ -1092,11 +1110,16 @@ impl Components {
         candidates: &mut Vec<Candidate>,
         remembered: &[String],
     ) -> Vec<RememberedVector> {
+        let allow_handed_over = self.store.allows_handed_over(agent_id);
         let held: Vec<MemoryEntry> = self
             .store
             .list(agent_id)
             .into_iter()
-            .filter(|e| e.is_active && e.entry_type == MemoryType::Fact)
+            .filter(|e| {
+                e.is_active
+                    && e.entry_type == MemoryType::Fact
+                    && crate::store::usable_on_route(e, allow_handed_over)
+            })
             .collect();
         let upkeep = &self.embedding_upkeep;
         let started = self.clock.now();
@@ -1294,7 +1317,13 @@ impl Components {
             candidates,
             remembered,
         } = items;
-        let stored = self.store.list(agent_id);
+        let allow_handed_over = self.store.allows_handed_over(agent_id);
+        let stored: Vec<MemoryEntry> = self
+            .store
+            .list(agent_id)
+            .into_iter()
+            .filter(|e| crate::store::usable_on_route(e, allow_handed_over))
+            .collect();
         let stored_facts: HashMap<&str, &MemoryEntry> = stored
             .iter()
             .filter(|e| e.is_active && e.entry_type == MemoryType::Fact)

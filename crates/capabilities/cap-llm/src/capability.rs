@@ -237,6 +237,7 @@ mod tests {
             reasoning_effort: None,
             system_messages: None,
             model_context_windows: Default::default(),
+            private_inference: None,
         }
     }
 

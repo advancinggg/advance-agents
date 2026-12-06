@@ -173,6 +173,7 @@ mod tests {
             generate_timeout: None,
             reasoning_effort: None,
             system_messages: None,
+            private: false,
         }
     }
 

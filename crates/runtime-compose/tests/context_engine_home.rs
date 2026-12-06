@@ -1106,7 +1106,11 @@ async fn agents_on_one_embedding_model_recall_only_their_own_turns() {
         &["messaging"],
         &[(
             MAIN,
-            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+            entry(
+                MAIN,
+                MAIN_HOST,
+                &["embedding-model: main-embed", "private-inference: true"],
+            ),
         )],
         &["provider: main"],
     );
@@ -1574,7 +1578,11 @@ async fn a_deleted_agent_hands_its_knowledge_over_to_its_parent() {
         &["messaging"],
         &[(
             MAIN,
-            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+            entry(
+                MAIN,
+                MAIN_HOST,
+                &["embedding-model: main-embed", "private-inference: true"],
+            ),
         )],
         &["provider: main"],
     );
@@ -2785,7 +2793,11 @@ async fn a_deleted_childs_task_history_is_archived_to_its_parent() {
         &["messaging"],
         &[(
             MAIN,
-            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+            entry(
+                MAIN,
+                MAIN_HOST,
+                &["embedding-model: main-embed", "private-inference: true"],
+            ),
         )],
         &["provider: main"],
     );
@@ -2882,7 +2894,11 @@ async fn a_deleted_childs_history_stays_when_its_archive_fails() {
         &["messaging"],
         &[(
             MAIN,
-            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+            entry(
+                MAIN,
+                MAIN_HOST,
+                &["embedding-model: main-embed", "private-inference: true"],
+            ),
         )],
         &["provider: main"],
     );
@@ -3821,4 +3837,106 @@ async fn the_map_is_read_at_each_assembly_and_a_broken_one_is_reported_once() {
     );
     let message = errors[0]["payload"]["message"].as_str().expect("a message");
     assert!(!message.contains("this is not a map"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handed_over_knowledge_is_withheld_on_non_private_route_and_deepseek_judgement_disables_thinking(
+) {
+    let home = memory_home(
+        &["messaging"],
+        &[(
+            MAIN,
+            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+        )],
+        &[
+            "provider: main",
+            "model: deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ],
+    );
+    let peer = &Peer::with_facts(
+        &[
+            (HELPER_FIRST_PROMPT, HELPER_FIRST_DIGEST),
+            (ROOT_PROMPT, ROOT_DIGEST),
+            (ROUTE_FIRST_PROMPT, ROUTE_FIRST_DIGEST),
+            (FOLLOW_WHY_PROMPT, FOLLOW_WHY_DIGEST),
+            (ROUTE_THIRD_PROMPT, ROUTE_THIRD_DIGEST),
+        ],
+        &[(HELPER_FIRST_PROMPT, HELPER_FACT)],
+    );
+    serve(&home, peer, |client| async move {
+        client
+            .create_unpinned_child(HELPER, &["fs", "llm", "memory"])
+            .await;
+    })
+    .await;
+    give_child_the_default_driver(&home, HELPER);
+    let memory_root = home.home().join(".agent/memory");
+    let noted = Arc::new(Mutex::new(None));
+    let ids = noted.clone();
+    let knowledge_dir = memory_root.clone();
+
+    serve(&home, peer, |client| async move {
+        client.child_turn(HELPER_MAILBOX, HELPER_FIRST_PROMPT).await;
+        client.context_with_turns(Agent::Child(HELPER), 1).await;
+        let root_id = client.listed_id(Agent::Root).await.expect("root");
+        let helper_id = client
+            .listed_id(Agent::Child(HELPER))
+            .await
+            .expect("helper");
+
+        let index = RusqliteSqliteIndex::open(knowledge_dir.join("index.sqlite")).expect("index");
+        let deadline = Instant::now() + WAIT;
+        while !index
+            .list_memory_for_agent(&helper_id)
+            .iter()
+            .any(|row| row.content.contains(HELPER_FACT) && row.embedding.is_some())
+        {
+            assert!(Instant::now() < deadline, "helper fact vector");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(index);
+
+        client.delete_child(HELPER).await;
+        // Root chats on an unmarked cloud-http (non-private) entry: the handed-over fact stays
+        // out of both ⑨ and ⑮ on root's turn.
+        client.turn(ROOT_MAILBOX, ROOT_PROMPT).await;
+        client.context_with_turns(Agent::Root, 1).await;
+        let root_prompt = peer.turn_prompt(ROOT_PROMPT);
+        assert!(
+            !root_prompt.contains(HELPER_FACT),
+            "non-private route must withhold handed-over fact from assembled prompt: {root_prompt}"
+        );
+
+        // Exercise DeepSeek V4 follow-up routing judgement on the same root entry.
+        client.turn(ROOT_MAILBOX, ROUTE_FIRST_PROMPT).await;
+        client.context_with_turns(Agent::Root, 2).await;
+        peer.embed_digests_apart();
+        client.turn(ROOT_MAILBOX, FOLLOW_WHY_PROMPT).await;
+        client.context_with_turns(Agent::Root, 3).await;
+        client.turn(ROOT_MAILBOX, ROUTE_THIRD_PROMPT).await;
+        client.context_with_turns(Agent::Root, 4).await;
+
+        let judged = peer.judgements();
+        assert!(!judged.is_empty(), "expected follow-up judgement");
+        assert_eq!(
+            judged[0].body["chat_template_kwargs"],
+            json!({"thinking": false}),
+            "DeepSeek V4 routing judgement must disable thinking: {}",
+            judged[0].body
+        );
+        *ids.lock().unwrap() = Some(root_id);
+    })
+    .await;
+
+    let root_id = noted.lock().unwrap().clone().expect("root id");
+    let store =
+        cap_memory::MemoryStore::open(&memory_root, cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT)
+            .expect("store");
+    assert!(
+        store
+            .list(&root_id)
+            .iter()
+            .any(|e| e.content.contains(HELPER_FACT) && cap_memory::handed_over_from(e).is_some()),
+        "handed-over fact is still preserved on disk under root's bucket"
+    );
 }

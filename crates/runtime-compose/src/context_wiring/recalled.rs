@@ -214,6 +214,12 @@ impl SqliteIndexRecall {
         let Some(required) = query_model.required_of_rows() else {
             return Vec::new();
         };
+        let handed_over_ids = match &self.memory_store {
+            Some(store) if !store.allows_handed_over(&self.write_agent_id) => {
+                store.handed_over_ids(&self.write_agent_id)
+            }
+            _ => std::collections::HashSet::new(),
+        };
         let rows = self
             .index
             .list_memory_vectors(&self.write_agent_id, required)
@@ -221,7 +227,8 @@ impl SqliteIndexRecall {
         let mut hits: Vec<MemoryHit> = rows
             .into_iter()
             .filter(|row| {
-                cap_memory::is_recallable_status(&row.epistemic_status)
+                !handed_over_ids.contains(&row.memory_id)
+                    && cap_memory::is_recallable_status(&row.epistemic_status)
                     && same_embedding_model(row.embedding_model.as_deref(), required)
                     && !row.content.trim().is_empty()
             })

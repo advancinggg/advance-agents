@@ -308,6 +308,10 @@ pub struct ChatParams {
     pub max_tokens: Option<u32>,
     pub stop_sequences: Option<Vec<String>>,
     pub tools: Option<Vec<ToolDefinition>>,
+    /// Ask the model not to reason before answering where the entry's model takes a known
+    /// switch (such as DeepSeek V4 on an OpenAI-chat API-key cloud entry); ignored elsewhere
+    /// and never sent on embeddings. `false` leaves every request body byte-identical.
+    pub reasoning_off: bool,
 }
 
 /// Tool definition for function-calling. OpenAI-chat adapters serialize this
@@ -1769,6 +1773,23 @@ pub struct EmbeddingRoute {
     pub provider_id: String,
     /// The embedding model id sent to it. Index consumers bind every vector to this id.
     pub model: String,
+    /// Whether the provider entry is a private inference route (`LlmProviderConfig::is_private`).
+    pub private: bool,
+}
+
+/// The provider entry and model an agent's own chat requests use right now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatRoute {
+    pub provider: LlmProviderConfig,
+    pub model: String,
+}
+
+/// Why [`LlmGateway::chat_route_for`] names no route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoChatRoute {
+    NotAdmitted(LlmError),
+    NotServedYet,
+    NotUsableNow(String),
 }
 
 /// One embedding and where it came from.
@@ -2138,10 +2159,74 @@ impl LlmGateway {
         &self,
         agent_id: &str,
     ) -> Result<EmbeddingRoute, EmbeddingUnavailable> {
-        self.embedding_plan(agent_id).map(|plan| EmbeddingRoute {
-            provider_id: plan.provider_cfg.id,
-            model: plan.model,
+        self.embedding_plan(agent_id).map(|plan| {
+            let private = plan.provider_cfg.is_private();
+            EmbeddingRoute {
+                provider_id: plan.provider_cfg.id,
+                model: plan.model,
+                private,
+            }
         })
+    }
+
+    /// Resolve the provider entry and bound chat model `agent_id` chats on right now, from a
+    /// single snapshot of the live config and policy. Makes no request.
+    pub fn chat_route_for(&self, agent_id: &str) -> Result<ChatRoute, NoChatRoute> {
+        let bare = agent_id.strip_prefix("agent:").unwrap_or(agent_id);
+        let cfg = self.config_provider.current();
+        let mut ctx = LlmRequestContext {
+            agent_id: bare.to_string(),
+            ..Default::default()
+        };
+        let providers = self
+            .apply_agent_policy(&mut ctx, &cfg.llm_providers)
+            .map_err(NoChatRoute::NotAdmitted)?;
+        let entry = self
+            .chat_entry(bare, &providers, &ctx.user_constraints)
+            .map_err(|none| match none {
+                NoChatEntry::NotAdmitted(e) => NoChatRoute::NotAdmitted(e),
+                NoChatEntry::NotServedYet => NoChatRoute::NotServedYet,
+                NoChatEntry::NotUsableNow(id) => NoChatRoute::NotUsableNow(id),
+            })?;
+        let p = &entry.provider;
+        let policy_model = ctx.params.model.clone();
+        let model = match crate::placement::bind_model(p, policy_model.as_deref()) {
+            Some(bound) => Some(bound),
+            None if entry.known_from == ChatEntrySource::Served
+                && policy_model
+                    .as_deref()
+                    .is_some_and(|m| !crate::placement::places_model_on(&providers, m, &p.id)) =>
+            {
+                crate::placement::bind_model(p, None)
+            }
+            None => policy_model,
+        }
+        .unwrap_or_default();
+        Ok(ChatRoute {
+            provider: entry.provider,
+            model,
+        })
+    }
+
+    /// Whether `agent_id` may recall or send knowledge handed over from another agent on its
+    /// current route: `true` iff its policy admits at least one entry under its hard constraints
+    /// and EVERY admitted entry is private (`LlmProviderConfig::is_private`). Reads the live
+    /// config and policy on every call; makes no request.
+    pub fn handed_over_knowledge_allowed(&self, agent_id: &str) -> bool {
+        let bare = agent_id.strip_prefix("agent:").unwrap_or(agent_id);
+        let cfg = self.config_provider.current();
+        let mut ctx = LlmRequestContext {
+            agent_id: bare.to_string(),
+            ..Default::default()
+        };
+        let Ok(providers) = self.apply_agent_policy(&mut ctx, &cfg.llm_providers) else {
+            return false;
+        };
+        let mut admitted = providers
+            .iter()
+            .filter(|p| crate::placement::admits(p, &ctx.user_constraints))
+            .peekable();
+        admitted.peek().is_some() && admitted.all(LlmProviderConfig::is_private)
     }
 
     /// The model `agent_id` (the BARE cap agent id) chats on, and the context window its
@@ -3693,6 +3778,7 @@ impl LlmGateway {
                 max_tokens: Some(16),
                 stop_sequences: None,
                 tools: None,
+                reasoning_off: false,
             },
             ..Default::default()
         };
@@ -7138,6 +7224,7 @@ mod tests {
             Ok(EmbeddingRoute {
                 provider_id: "openai".into(),
                 model: "text-embedding-3-small".into(),
+                private: false,
             })
         );
         h.chain
@@ -7342,6 +7429,7 @@ mod tests {
             generate_timeout: None,
             reasoning_effort: None,
             system_messages: None,
+            private: false,
         };
         let cfg1 = LlmProviderConfig {
             id: "openai".into(),
@@ -7368,6 +7456,7 @@ mod tests {
             reasoning_effort: None,
             system_messages: None,
             model_context_windows: Default::default(),
+            private_inference: None,
         };
         let cap1 = build_http_cap(&p1, &cfg1).unwrap();
         assert_eq!(
@@ -7396,6 +7485,7 @@ mod tests {
             generate_timeout: None,
             reasoning_effort: None,
             system_messages: None,
+            private: false,
         };
         let cfg2 = LlmProviderConfig {
             id: "local-llm".into(),
@@ -7422,6 +7512,7 @@ mod tests {
             reasoning_effort: None,
             system_messages: None,
             model_context_windows: Default::default(),
+            private_inference: None,
         };
         let cap2 = build_http_cap(&p2, &cfg2).unwrap();
         assert_eq!(
@@ -7460,6 +7551,7 @@ mod tests {
                     generate_timeout: None,
                     reasoning_effort: None,
                     system_messages: None,
+                    private: false,
                 },
                 LlmProviderConfig {
                     id: "openai".into(),
@@ -7486,6 +7578,7 @@ mod tests {
                     reasoning_effort: None,
                     system_messages: None,
                     model_context_windows: Default::default(),
+                    private_inference: None,
                 },
             )
         };

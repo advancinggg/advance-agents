@@ -8,8 +8,9 @@
 //! contract change regenerates the artifacts with `gen_client_sdk --write`, never for a
 //! change of the composition library. It was re-captured when the providers family gained
 //! `model_context_windows` and the context family its model and history fields, all optional
-//! (MODULE-010; `api_version` unchanged), and when the context family's routing method gained
-//! the value `follow-up` (PRD §11.3.1; `api_version` unchanged).
+//! (MODULE-010; `api_version` unchanged), when the context family's routing method gained
+//! the value `follow-up` (PRD §11.3.1; `api_version` unchanged), and when the providers
+//! family gained optional `private_inference` (MODULE-011; `api_version` unchanged).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const LANE_BASE: &str = include_str!("fixtures/sdk_artifacts_lane_base.sha256");
-const SCHEMA_HASH: &str = "3e7c7f3c4a655be6af5ab356fd5c3a06f665559a2b6fe64be6e1feae62c044e7";
+const SCHEMA_HASH: &str = "c3221a7aad366046bb04549d66a0cc5c4fc406bd023a9b10ab17ff241a2c52b2";
 const API_VERSION: &str = "2026-09-17";
 
 fn artifacts_dir() -> PathBuf {

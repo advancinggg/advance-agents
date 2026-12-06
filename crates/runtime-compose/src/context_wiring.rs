@@ -459,6 +459,9 @@ pub struct SqliteIndexRecall {
     /// The agent's workspace, whose files ⑮ recalls only as the index read them
     /// ([`Self::with_workspace_root`]); `None` → no file is checked.
     workspace_root: Option<std::path::PathBuf>,
+    /// Optional handle to the live memory store so ⑮ checks route privacy for handed-over
+    /// entries before ranking.
+    memory_store: Option<Arc<MemoryStore>>,
 }
 
 /// The model a search binds stored vectors to.
@@ -495,7 +498,14 @@ impl SqliteIndexRecall {
             query_model: None,
             history: None,
             workspace_root: None,
+            memory_store: None,
         }
+    }
+
+    /// Gate handed-over memory rows on `store`'s live route-privacy check before ranking.
+    pub fn with_memory_store(mut self, store: Arc<MemoryStore>) -> Self {
+        self.memory_store = Some(store);
+        self
     }
 
     /// Bind stored vectors to the model the query vector comes from: a row
@@ -1028,9 +1038,11 @@ impl LightLlmFallbackPort for StubLightLlm {
 ///   A chat error, an answer that names neither, or no answer within
 ///   [`FOLLOW_UP_JUDGEMENT_SECS`] is an `Err`: routing starts a new task.
 ///
-/// Each answer may come after the model's reasoning, which shares its token budget
-/// ([`ROUTING_MAX_TOKENS`]). The request carries the agent's query, so it is made as that agent
-/// ([`cap_llm::AgentGateway`]): on the entry its own turns chat with.
+/// Each answer asks the model not to reason where its entry's model takes a known switch
+/// (`ChatParams::reasoning_off`; DeepSeek V4: `chat_template_kwargs.thinking = false`), while
+/// keeping [`ROUTING_MAX_TOKENS`] and [`FOLLOW_UP_JUDGEMENT_SECS`] for models without one. The
+/// request carries the agent's query, so it is made as that agent ([`cap_llm::AgentGateway`]):
+/// on the entry its own turns chat with.
 pub struct GatewayLightLlm {
     gateway: cap_llm::AgentGateway,
 }
@@ -1139,6 +1151,7 @@ impl LightLlmFallbackPort for GatewayLightLlm {
         let params = cap_llm::ChatParams {
             max_tokens: Some(ROUTING_MAX_TOKENS),
             temperature: Some(0.0),
+            reasoning_off: true,
             ..Default::default()
         };
         match self
@@ -1163,6 +1176,7 @@ impl LightLlmFallbackPort for GatewayLightLlm {
         let params = cap_llm::ChatParams {
             max_tokens: Some(ROUTING_MAX_TOKENS),
             temperature: Some(0.0),
+            reasoning_off: true,
             ..Default::default()
         };
         let call = self.gateway.chat(
@@ -1587,6 +1601,7 @@ impl L5SynthesisReader for StubL5Synthesis {
 pub struct DiskL5SynthesisReader {
     memory_root: PathBuf,
     write_agent_id: String,
+    store: Option<Arc<MemoryStore>>,
 }
 
 impl DiskL5SynthesisReader {
@@ -1594,7 +1609,13 @@ impl DiskL5SynthesisReader {
         Self {
             memory_root,
             write_agent_id: write_agent_id.to_string(),
+            store: None,
         }
+    }
+
+    pub fn with_memory_store_opt(mut self, store: Option<Arc<MemoryStore>>) -> Self {
+        self.store = store;
+        self
     }
 
     fn agent_dir(&self) -> PathBuf {
@@ -1631,8 +1652,15 @@ impl L5SynthesisReader for DiskL5SynthesisReader {
         let Some(map) = self.load_map() else {
             return Ok(Vec::new());
         };
+        let allow_handed_over = self
+            .store
+            .as_ref()
+            .is_none_or(|s| s.allows_handed_over(&self.write_agent_id));
         let mut out = Vec::new();
         for synth in &map.task_syntheses {
+            if !allow_handed_over && synth.has_handed_over {
+                continue;
+            }
             if !task_id.is_empty() && synth.task_id == task_id {
                 continue;
             }
@@ -1653,6 +1681,9 @@ impl L5SynthesisReader for DiskL5SynthesisReader {
         for topic in &map.topics {
             if out.len() >= MAX_L5_READ {
                 break;
+            }
+            if !allow_handed_over && topic.has_handed_over {
+                continue;
             }
             // A topic with an issue has no synthesis to read (PRD rule H4.3).
             if topic
@@ -2755,11 +2786,16 @@ impl AgentKnowledgeReader {
         Some(format!("{dir}/{path}"))
     }
 
-    fn knowledge_map_of(&self, doc: &cap_memory::KnowledgeMapDoc) -> KnowledgeMap {
+    fn knowledge_map_of(
+        &self,
+        doc: &cap_memory::KnowledgeMapDoc,
+        allow_handed_over: bool,
+    ) -> KnowledgeMap {
         KnowledgeMap {
             topics: doc
                 .topics
                 .iter()
+                .filter(|topic| allow_handed_over || !topic.has_handed_over)
                 .map(|topic| KnowledgeTopic {
                     slug: topic.slug.clone(),
                     summary: topic.summary.clone(),
@@ -2772,6 +2808,7 @@ impl AgentKnowledgeReader {
             task_syntheses: doc
                 .task_syntheses
                 .iter()
+                .filter(|synthesis| allow_handed_over || !synthesis.has_handed_over)
                 .map(|synthesis| TaskSynthesis {
                     task_id: synthesis.task_id.clone(),
                     summary: synthesis.summary.clone(),
@@ -2786,13 +2823,14 @@ impl AgentKnowledgeReader {
 
     /// The agent's newest learnt facts, the newest first: active `fact` entries, not a file
     /// description nor a row the post-processor wrote when no LLM answered.
-    fn recent_facts(&self) -> Vec<KnowledgeFact> {
+    fn recent_facts(&self, allow_handed_over: bool) -> Vec<KnowledgeFact> {
         self.store
             .newest_active_entries(
                 &self.write_agent_id,
                 advance_context_engine::MAX_RECENT_FACTS,
                 |entry| {
                     entry.entry_type == MemoryType::Fact
+                        && cap_memory::usable_on_route(entry, allow_handed_over)
                         && !cap_memory::store::is_not_learned_knowledge(entry)
                         && !entry.content.trim().is_empty()
                 },
@@ -2813,12 +2851,13 @@ impl KnowledgeMapReader for AgentKnowledgeReader {
         if !self.aliases.iter().any(|alias| alias == agent_id) {
             return None;
         }
+        let allow_handed_over = self.store.allows_handed_over(&self.write_agent_id);
         let mut km = match self.map_file() {
-            MapFile::Map(doc) => self.knowledge_map_of(&doc),
+            MapFile::Map(doc) => self.knowledge_map_of(&doc, allow_handed_over),
             MapFile::Absent | MapFile::OtherShape | MapFile::Unusable(_) => KnowledgeMap::default(),
         };
         if !km.has_visible_entries() {
-            km.recent_facts = self.recent_facts();
+            km.recent_facts = self.recent_facts(allow_handed_over);
         }
         if km.topics.is_empty() && km.task_syntheses.is_empty() && km.recent_facts.is_empty() {
             return None;
@@ -2830,9 +2869,11 @@ impl KnowledgeMapReader for AgentKnowledgeReader {
         if !self.aliases.iter().any(|alias| alias == agent_id) {
             return Vec::new();
         }
+        let allow_handed_over = self.store.allows_handed_over(&self.write_agent_id);
         self.store
             .newest_active_entries(&self.write_agent_id, USER_PREFERENCES_READ, |entry| {
                 entry.entry_type == MemoryType::UserPreference
+                    && cap_memory::usable_on_route(entry, allow_handed_over)
             })
             .into_iter()
             .map(|entry| UserPreference {
@@ -3169,6 +3210,7 @@ pub fn build_context_assembler_for_agent_production(
     // The folder the store keeps the agents' notes in: L6 writes an agent's map and syntheses
     // beside its knowledge there (a child's included, which the home's store keeps).
     let store_memory_root = memory.as_ref().and_then(|store| store.memory_root());
+    let store_for_l5 = memory.clone();
     let assembler = match memory {
         Some(store) => {
             // Real L2/L3/L4 history readers ONLY when a tasks_root is supplied
@@ -3219,7 +3261,8 @@ pub fn build_context_assembler_for_agent_production(
                 match (&sqlite_index, embedding_live) {
                     (Some(idx), true) => {
                         let recall =
-                            SqliteIndexRecall::new(idx.clone(), write_agent_id, query_aliases);
+                            SqliteIndexRecall::new(idx.clone(), write_agent_id, query_aliases)
+                                .with_memory_store(Arc::clone(&store));
                         // The turns it finds are scored from their tasks' indexes.
                         let recall = match &history_reader {
                             Some(history) => recall.with_task_history(history.clone()),
@@ -3328,10 +3371,13 @@ pub fn build_context_assembler_for_agent_production(
         None => assembler,
     };
     let assembler = match memory_root {
-        Some(root) => assembler.with_l5_synthesis(Arc::new(DiskL5SynthesisReader::new(
-            store_memory_root.unwrap_or_else(|| root.to_path_buf()),
-            write_agent_id,
-        ))),
+        Some(root) => assembler.with_l5_synthesis(Arc::new(
+            DiskL5SynthesisReader::new(
+                store_memory_root.unwrap_or_else(|| root.to_path_buf()),
+                write_agent_id,
+            )
+            .with_memory_store_opt(store_for_l5),
+        )),
         None => assembler,
     };
     let assembler = match light_llm {

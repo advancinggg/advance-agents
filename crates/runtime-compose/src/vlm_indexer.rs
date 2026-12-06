@@ -34,13 +34,16 @@
 //! (its criterion's video→per-frame / audio→Whisper legs are unbuilt — `sniff_mime`
 //! routes them to no-index; the criterion re-word is `/spec`-owned). See MODULE-011 §2.7/§2.9.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use cap_fs::{DefaultAtomicWriter, MetaMaintainer, MetaSchemaLoader};
-use cap_llm::{dispatch_for_indexing, LlmGatewayInternal, VlmExtractor};
+use cap_llm::{
+    dispatch_for_indexing_for_agent, LlmGatewayInternal, VlmDescriptionOutcome, VlmExtractor,
+};
 use cap_memory::{DescriptionIndexer, IndexedDescription};
 
 use crate::api::log_keys;
@@ -69,6 +72,8 @@ pub struct VlmDescriptionIndexer {
     /// Where a failed `.meta.yaml` writeback is reported ([`Self::with_log`]; none by
     /// default).
     log: LogHandle,
+    /// Deduplicates `vlm.description_skipped` per `(agent_id, provider_id, reason)` per process.
+    skipped_logged: Mutex<HashSet<(String, Option<String>, String)>>,
 }
 
 impl VlmDescriptionIndexer {
@@ -90,6 +95,7 @@ impl VlmDescriptionIndexer {
             meta,
             workspace_root,
             log: LogHandle::null(),
+            skipped_logged: Mutex::new(HashSet::new()),
         }
     }
 
@@ -181,15 +187,42 @@ impl VlmDescriptionIndexer {
 
 #[async_trait]
 impl DescriptionIndexer for VlmDescriptionIndexer {
-    async fn index_description(&self, _agent_id: &str, path: &str) -> Option<IndexedDescription> {
+    async fn index_description(&self, agent_id: &str, path: &str) -> Option<IndexedDescription> {
         let (abs, vpath) = confine(&self.workspace_root, path)?;
         let bytes = read_capped_bytes(&abs, MAX_INDEX_BYTES)?;
         let mime = sniff_mime(&vpath);
-        // 071/217: text → chat, image/pdf → VLM, binary/unknown → None. A soft
-        // LLM/VLM error also collapses to None (never fails the turn).
-        let description = dispatch_for_indexing(&mime, &bytes, &self.gateway, &self.vlm)
-            .await
-            .ok()??;
+        // 071/217: text → chat, image/pdf → VLM on the agent's own provider and model,
+        // binary/unknown → None. A soft LLM/VLM error also collapses to None (never fails
+        // the turn); a Skipped outcome logs once per (agent, entry, reason) without touching
+        // `.meta.yaml`.
+        let outcome =
+            dispatch_for_indexing_for_agent(agent_id, &mime, &bytes, &self.gateway, &self.vlm)
+                .await
+                .ok()??;
+        let description = match outcome {
+            VlmDescriptionOutcome::Described(desc) => desc,
+            VlmDescriptionOutcome::Skipped {
+                provider_id,
+                reason,
+            } => {
+                let key = (agent_id.to_string(), provider_id.clone(), reason.clone());
+                let first = self
+                    .skipped_logged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key);
+                if first {
+                    let entry = provider_id.as_deref().unwrap_or("none");
+                    self.log.err(
+                        log_keys::VLM_DESCRIPTION_SKIPPED,
+                        format!(
+                            "vlm-indexer: skipped media description for agent={agent_id} entry={entry}: {reason}"
+                        ),
+                    );
+                }
+                return None;
+            }
+        };
         let description = description.trim();
         if description.is_empty() {
             // Empty output → skip (update_entry_meta rejects an empty description).
@@ -807,5 +840,79 @@ mod tests {
             let m = MetaMaintainer::new(loader, Arc::new(DefaultAtomicWriter));
             m.load(root).await.unwrap().expect("meta exists")
         }
+    }
+
+    #[tokio::test]
+    async fn skipped_vlm_leaves_meta_untouched_and_logs_once() {
+        use crate::api::{ComposeLog, ComposeLogLine};
+
+        struct SkippingVlm;
+        #[async_trait]
+        impl VlmExtractor for SkippingVlm {
+            async fn extract_description(
+                &self,
+                _content: &cap_llm::FileContent,
+            ) -> Result<String, cap_llm::LlmError> {
+                unreachable!("agent-scoped path must be called")
+            }
+            async fn extract_description_for_agent(
+                &self,
+                agent_id: &str,
+                _content: &cap_llm::FileContent,
+            ) -> Result<VlmDescriptionOutcome, cap_llm::LlmError> {
+                assert_eq!(agent_id, "agent-local");
+                Ok(VlmDescriptionOutcome::Skipped {
+                    provider_id: Some("local-mlx".into()),
+                    reason: "provider cannot read images".into(),
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<ComposeLogLine>>);
+        impl ComposeLog for Sink {
+            fn line(&self, line: &ComposeLogLine) {
+                self.0.lock().unwrap().push(line.clone());
+            }
+
+            fn ready(&self, line: &ComposeLogLine) -> std::io::Result<()> {
+                self.line(line);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "one.png", b"\x89PNG-1");
+        write_file(root, "two.png", b"\x89PNG-2");
+
+        let sink = Arc::new(Sink::default());
+        let gw = MockGateway::new("unused");
+        let indexer = VlmDescriptionIndexer::new(
+            gw as Arc<dyn LlmGatewayInternal>,
+            Arc::new(SkippingVlm),
+            root.to_path_buf(),
+        )
+        .with_log(LogHandle::new(sink.clone()));
+
+        assert!(indexer
+            .index_description("agent-local", "one.png")
+            .await
+            .is_none());
+        assert!(indexer
+            .index_description("agent-local", "two.png")
+            .await
+            .is_none());
+        assert!(
+            !root.join(".meta.yaml").exists(),
+            "Skipped outcome must not write .meta.yaml"
+        );
+        let lines = sink.0.lock().unwrap();
+        assert_eq!(
+            lines.len(),
+            1,
+            "logged once across two skipped images: {lines:?}"
+        );
+        assert_eq!(lines[0].key, log_keys::VLM_DESCRIPTION_SKIPPED);
     }
 }

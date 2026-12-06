@@ -124,6 +124,7 @@ fn summary(id: &str, selected: bool) -> ClientProviderSummary {
         generate_timeout_secs: None,
         reasoning_effort: None,
         system_messages: None,
+        private_inference: None,
         cost: ClientProviderCost {
             input_per_mtoken: 1.0,
             output_per_mtoken: 2.0,
@@ -2751,4 +2752,34 @@ fn pa24_system_messages_wire_shape() {
     assert_eq!(wire["system_messages"], "merge");
     let back: ClientProviderSummary = serde_json::from_value(wire).unwrap();
     assert_eq!(back, entry);
+}
+
+#[test]
+fn pa25_private_inference_wire_shape_and_validation() {
+    let parse = |body: Value| -> ClientUpdateProviderRequest {
+        serde_json::from_value(body).expect("update parses")
+    };
+    let absent = parse(json!({"endpoint": "https://p.example"}));
+    assert_eq!(absent.private_inference, None);
+    let null = parse(json!({"private_inference": null}));
+    assert_eq!(null.private_inference, Some(None));
+    assert!(!null.is_empty());
+    let flag = parse(json!({"private_inference": true}));
+    assert_eq!(flag.private_inference, Some(Some(true)));
+
+    let mut body = create_body("managed");
+    body["private_inference"] = json!(true);
+    let created: ClientCreateProviderRequest = serde_json::from_value(body).unwrap();
+    assert_eq!(created.private_inference, Some(true));
+
+    let mut sum = summary("managed", true);
+    assert!(serde_json::to_value(&sum)
+        .unwrap()
+        .get("private_inference")
+        .is_none());
+    sum.private_inference = Some(true);
+    let wire = serde_json::to_value(&sum).unwrap();
+    assert_eq!(wire["private_inference"], true);
+    let round: ClientProviderSummary = serde_json::from_value(wire).unwrap();
+    assert_eq!(round, sum);
 }

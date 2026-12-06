@@ -25,7 +25,7 @@
 //!   body deferred per §3.6 "Real Whisper multipart body" entry. §1.5 AC-09
 //!   audio leg explicitly scoped to dispatch-routing verification only.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 
 use advance_runtime::config::RuntimeConfigProvider;
 use advance_shared_types::security_validator::{
@@ -54,16 +54,43 @@ pub enum FileContent {
     Audio { bytes: Vec<u8>, mime: String },
 }
 
+/// Outcome of describing a multimodal file on an agent's own provider route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VlmDescriptionOutcome {
+    Described(String),
+    Skipped {
+        provider_id: Option<String>,
+        reason: String,
+    },
+}
+
 /// CONTRACT-082 — VLM extraction trait. Producer: cap-llm (Slice D).
 /// Consumer: MODULE-011 post-processor (cross-module hookup in M011's slice).
 #[async_trait]
 pub trait VlmExtractor: Send + Sync {
     async fn extract_description(&self, content: &FileContent) -> Result<String, LlmError>;
+
+    /// Agent-scoped description extraction: uses ONLY `agent_id`'s own chat provider and model,
+    /// returning [`VlmDescriptionOutcome::Skipped`] when the agent has no usable image-capable
+    /// route (never falling through to another entry in the home). Default delegates to
+    /// [`Self::extract_description`] for standalone unit doubles.
+    async fn extract_description_for_agent(
+        &self,
+        _agent_id: &str,
+        content: &FileContent,
+    ) -> Result<VlmDescriptionOutcome, LlmError> {
+        self.extract_description(content)
+            .await
+            .map(VlmDescriptionOutcome::Described)
+    }
 }
 
 /// Slice D production impl. Owns its own collaborators — does NOT consume
 /// `LlmGateway` because the multimodal Vision body cannot be built through
-/// CONTRACT-081's `ChatMessage.content: String` flat-string surface.
+/// CONTRACT-081's `ChatMessage.content: String` flat-string surface. When a
+/// gateway handle is attached via [`Self::attach_gateway`], every extraction
+/// resolves `agent_id`'s own chat route through [`crate::gateway::LlmGateway::chat_route_for`]
+/// and sends nowhere else.
 pub struct LlmGatewayVlm {
     config_provider: Arc<dyn RuntimeConfigProvider>,
     chain: Arc<dyn HttpSecurityChain>,
@@ -71,6 +98,7 @@ pub struct LlmGatewayVlm {
     event_bus: Arc<dyn EventBusEmit>,
     default_agent_id: String,
     catalog: Arc<crate::catalog::ModelProfileCatalog>,
+    gateway: RwLock<Option<Weak<crate::gateway::LlmGateway>>>,
 }
 
 impl LlmGatewayVlm {
@@ -86,7 +114,14 @@ impl LlmGatewayVlm {
             event_bus,
             default_agent_id,
             catalog: Arc::new(crate::catalog::ModelProfileCatalog::new()),
+            gateway: RwLock::new(None),
         }
+    }
+
+    /// Attach the live gateway (`Weak`, no `Arc` cycle) so media descriptions resolve only the
+    /// agent's own chat provider and model.
+    pub fn attach_gateway(&self, gateway: &Arc<crate::gateway::LlmGateway>) {
+        *self.gateway.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(gateway));
     }
 
     pub fn with_catalog(mut self, catalog: crate::catalog::ModelProfileCatalog) -> Self {
@@ -175,6 +210,101 @@ impl VlmExtractor for LlmGatewayVlm {
         .await
         .map_err(map_http_err_to_llm)?;
         parse_vlm_response(response.status, &response.body)
+    }
+
+    async fn extract_description_for_agent(
+        &self,
+        agent_id: &str,
+        content: &FileContent,
+    ) -> Result<VlmDescriptionOutcome, LlmError> {
+        let bare = agent_id.strip_prefix("agent:").unwrap_or(agent_id);
+        let maybe_weak = self
+            .gateway
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(weak) = maybe_weak else {
+            return self
+                .extract_description(content)
+                .await
+                .map(VlmDescriptionOutcome::Described);
+        };
+        let Some(gw) = weak.upgrade() else {
+            return Ok(VlmDescriptionOutcome::Skipped {
+                provider_id: None,
+                reason: "gateway shut down".into(),
+            });
+        };
+        let route = match gw.chat_route_for(bare) {
+            Ok(route) => route,
+            Err(crate::gateway::NoChatRoute::NotAdmitted(_)) => {
+                return Ok(VlmDescriptionOutcome::Skipped {
+                    provider_id: None,
+                    reason: "no chat provider admitted".into(),
+                });
+            }
+            Err(crate::gateway::NoChatRoute::NotServedYet) => {
+                return Ok(VlmDescriptionOutcome::Skipped {
+                    provider_id: None,
+                    reason: "chat provider not yet settled".into(),
+                });
+            }
+            Err(crate::gateway::NoChatRoute::NotUsableNow(provider_id)) => {
+                return Ok(VlmDescriptionOutcome::Skipped {
+                    provider_id: Some(provider_id),
+                    reason: "chat provider not usable now".into(),
+                });
+            }
+        };
+        let provider_cfg = route.provider;
+        let need = crate::capability::CapabilityNeed {
+            tools: false,
+            output_schema: false,
+            image: true,
+            prompt_tokens_est: None,
+            max_tokens: None,
+        };
+        let descriptor = match crate::capability::descriptor_for(&provider_cfg, &self.catalog) {
+            Ok(desc) => desc,
+            Err(_) => {
+                return Ok(VlmDescriptionOutcome::Skipped {
+                    provider_id: Some(provider_cfg.id),
+                    reason: "unknown catalog profile".into(),
+                });
+            }
+        };
+        if crate::capability::missing_capability(&descriptor, &need).is_some() {
+            return Ok(VlmDescriptionOutcome::Skipped {
+                provider_id: Some(provider_cfg.id),
+                reason: "provider cannot read images".into(),
+            });
+        }
+        if provider_cfg.backend_class.uses_inference_port() || provider_cfg.uses_chatgpt_sign_in() {
+            return Ok(VlmDescriptionOutcome::Skipped {
+                provider_id: Some(provider_cfg.id),
+                reason: "backend does not support VLM HTTP image input".into(),
+            });
+        }
+        let resolved = crate::provider::make_resolved(&provider_cfg, route.model);
+        let http_cap = build_http_cap(&resolved, &provider_cfg)?;
+        let bearer_positioned = http_cap
+            .credentials
+            .iter()
+            .any(|c| matches!(c.position, CredentialPosition::BearerToken));
+        if !bearer_positioned {
+            return Ok(VlmDescriptionOutcome::Skipped {
+                provider_id: Some(resolved.id),
+                reason: "non-Bearer credential position".into(),
+            });
+        }
+        let req = build_vlm_request(&resolved, content)?;
+        let response = under_entry_timeout(
+            resolved.generate_timeout,
+            self.chain.execute(bare, req, &http_cap),
+        )
+        .await
+        .map_err(map_http_err_to_llm)?;
+        parse_vlm_response(response.status, &response.body).map(VlmDescriptionOutcome::Described)
     }
 }
 
@@ -440,6 +570,68 @@ pub async fn dispatch_for_indexing(
     Ok(None) // binary / unknown — no indexing per §1.4.3b
 }
 
+/// Agent-scoped [`dispatch_for_indexing`]: routes multimodal files ONLY through `agent_id`'s
+/// own provider and model ([`VlmExtractor::extract_description_for_agent`]), returning
+/// `Ok(Some(VlmDescriptionOutcome::Skipped { .. }))` when the agent's entry cannot read them.
+pub async fn dispatch_for_indexing_for_agent(
+    agent_id: &str,
+    mime: &str,
+    bytes: &[u8],
+    gateway: &Arc<dyn LlmGatewayInternal>,
+    vlm: &Arc<dyn VlmExtractor>,
+) -> Result<Option<VlmDescriptionOutcome>, LlmError> {
+    validate_mime(mime)?;
+
+    if mime.starts_with("text/") {
+        return dispatch_for_indexing(mime, bytes, gateway, vlm)
+            .await
+            .map(|opt| opt.map(VlmDescriptionOutcome::Described));
+    }
+    if mime == "application/pdf" {
+        return vlm
+            .extract_description_for_agent(agent_id, &FileContent::Pdf(bytes.to_vec()))
+            .await
+            .map(Some);
+    }
+    if mime.starts_with("image/") {
+        return vlm
+            .extract_description_for_agent(
+                agent_id,
+                &FileContent::Image {
+                    bytes: bytes.to_vec(),
+                    mime: mime.to_string(),
+                },
+            )
+            .await
+            .map(Some);
+    }
+    if mime.starts_with("video/") {
+        return vlm
+            .extract_description_for_agent(
+                agent_id,
+                &FileContent::VideoFrame {
+                    bytes: bytes.to_vec(),
+                    mime: mime.to_string(),
+                },
+            )
+            .await
+            .map(Some);
+    }
+    if mime.starts_with("audio/") {
+        return vlm
+            .extract_description_for_agent(
+                agent_id,
+                &FileContent::Audio {
+                    bytes: bytes.to_vec(),
+                    mime: mime.to_string(),
+                },
+            )
+            .await
+            .map(Some);
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +821,7 @@ mod tests {
             reasoning_effort: None,
             system_messages: None,
             model_context_windows: Default::default(),
+            private_inference: None,
         };
         let mut cfg = fixture_runtime_config();
         cfg.llm_providers.insert(0, local);
@@ -684,6 +877,7 @@ mod tests {
             reasoning_effort: None,
             system_messages: None,
             model_context_windows: Default::default(),
+            private_inference: None,
         };
         let mut cfg = fixture_runtime_config();
         cfg.llm_providers = vec![local];
@@ -743,6 +937,7 @@ mod tests {
             reasoning_effort: None,
             system_messages: None,
             model_context_windows: Default::default(),
+            private_inference: None,
         };
         let png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -915,6 +1110,115 @@ mod tests {
         // Verify call counts
         assert_eq!(gateway.chat_call_count(), 1, "chat called once for text");
         assert_eq!(vlm.calls(), vec!["Image"], "vlm called once for image");
+    }
+
+    #[tokio::test]
+    async fn extract_description_for_agent_uses_only_agents_own_entry_and_model() {
+        use crate::gateway::LlmGateway;
+        use crate::policy::{AgentLlmPolicy, AgentLlmPolicySource};
+        use crate::test_support::{no_op_repetition_guard, MockRunBudget};
+        use advance_runtime::config::InferenceBackendClass;
+        use std::collections::HashMap;
+
+        struct MapPolicy(Mutex<HashMap<String, AgentLlmPolicy>>);
+        impl AgentLlmPolicySource for MapPolicy {
+            fn policy_for(&self, agent_id: &str) -> Option<AgentLlmPolicy> {
+                self.0.lock().unwrap().get(agent_id).cloned()
+            }
+        }
+
+        let mut cfg = fixture_runtime_config();
+        cfg.llm_providers.retain(|p| p.id == "openai");
+        cfg.llm_providers[0]
+            .model_aliases
+            .insert("alpha".into(), "gpt-4o-alpha".into());
+        cfg.llm_providers[0]
+            .model_aliases
+            .insert("vision".into(), "gpt-4o-vision-bound".into());
+        let mut local = cfg.llm_providers[0].clone();
+        local.id = "local-mlx".into();
+        local.backend_class = InferenceBackendClass::Local;
+        local.endpoint.clear();
+        cfg.llm_providers.push(local);
+
+        let cfg_provider = Arc::new(MockRuntimeConfigProvider::new(cfg));
+        let chain = Arc::new(MockHttpSecurityChain::default());
+        let bus = Arc::new(MockEventBusEmit::default());
+        let policies = Arc::new(MapPolicy(Mutex::new(HashMap::from([
+            (
+                "local-kid".into(),
+                AgentLlmPolicy {
+                    provider: Some("local-mlx".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "cloud-kid".into(),
+                AgentLlmPolicy {
+                    provider: Some("openai".into()),
+                    model: Some("vision".into()),
+                    ..Default::default()
+                },
+            ),
+        ]))));
+
+        let gw = Arc::new(
+            LlmGateway::new(
+                cfg_provider.clone(),
+                chain.clone(),
+                Arc::new(MockRunBudget::default()),
+                bus.clone(),
+                no_op_repetition_guard(),
+                "root".into(),
+            )
+            .with_agent_policy(policies),
+        );
+        let vlm = LlmGatewayVlm::new(cfg_provider, chain.clone(), bus, "root".into());
+        vlm.attach_gateway(&gw);
+
+        let img = FileContent::Image {
+            bytes: b"\x89PNG".to_vec(),
+            mime: "image/png".into(),
+        };
+        // Agent on text-only local entry gets Skipped; zero HTTP calls hit the sibling cloud entry.
+        let skipped = vlm
+            .extract_description_for_agent("agent:local-kid", &img)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                skipped,
+                VlmDescriptionOutcome::Skipped {
+                    provider_id: Some(ref id),
+                    ..
+                } if id == "local-mlx"
+            ),
+            "got {skipped:?}"
+        );
+        assert!(chain.call_log.lock().unwrap().is_empty());
+
+        // Agent on cloud entry uses its own bound policy model ("gpt-4o-vision-bound"), not the
+        // alphabetically first alias ("gpt-4o-alpha").
+        chain.push_response(
+            "/v1/chat/completions",
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"message":{"content":"a blue chart"}}]}"#.to_vec(),
+            }),
+        );
+        let described = vlm
+            .extract_description_for_agent("agent:cloud-kid", &img)
+            .await
+            .unwrap();
+        assert_eq!(
+            described,
+            VlmDescriptionOutcome::Described("a blue chart".into())
+        );
+        let calls = chain.call_log.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&calls[0].body).unwrap();
+        assert_eq!(body["model"], "gpt-4o-vision-bound");
     }
 }
 

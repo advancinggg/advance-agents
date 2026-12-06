@@ -239,7 +239,20 @@ impl L6Runnable {
     /// A consolidated preference of batch `batch_id`. Its id names the batch and the whole
     /// content (its first characters, then a digest), so two preferences of a run that
     /// begin alike are two entries.
-    fn build_pref_entry(&self, agent_id: &str, content: &str, batch_id: &str) -> MemoryEntry {
+    fn build_pref_entry(
+        &self,
+        agent_id: &str,
+        content: &str,
+        batch_id: &str,
+        handed_over_origin: Option<&str>,
+    ) -> MemoryEntry {
+        let mut tags = vec![
+            format!("{}{batch_id}", crate::store::L6_BATCH_TAG_PREFIX),
+            "consolidated".into(),
+        ];
+        if let Some(origin) = handed_over_origin {
+            tags.push(format!("{}{origin}", crate::store::FROM_AGENT_TAG_PREFIX));
+        }
         MemoryEntry {
             id: format!(
                 "l6-pref-{}-{}-{}",
@@ -250,10 +263,7 @@ impl L6Runnable {
             agent_id: agent_id.to_string(),
             entry_type: MemoryType::UserPreference,
             content: content.to_string(),
-            tags: vec![
-                format!("{}{batch_id}", crate::store::L6_BATCH_TAG_PREFIX),
-                "consolidated".into(),
-            ],
+            tags,
             created_at: "1970-01-01T00:00:00Z".into(),
             task_origin: None,
             is_active: true,
@@ -353,12 +363,14 @@ impl L6Handler for L6Runnable {
         let partial_set: std::collections::HashSet<String> =
             report.partial_stale_ids.iter().cloned().collect();
 
-        // Active snapshot for clustering/synthesis (taken once, pure).
+        // Active snapshot for clustering/synthesis (taken once, pure). Handed-over entries
+        // participate only when the agent's current model route is private.
+        let allow_handed_over = self.store.allows_handed_over(&agent);
         let active: Vec<MemoryEntry> = self
             .store
             .list(&agent)
             .into_iter()
-            .filter(|e| e.is_active)
+            .filter(|e| e.is_active && crate::store::usable_on_route(e, allow_handed_over))
             .collect();
         let stale_ids: std::collections::HashSet<String> =
             report.stale_ids.iter().cloned().collect();
@@ -591,10 +603,22 @@ impl L6Handler for L6Runnable {
             // (iii) consolidated_preferences append (tagged l6_batch:{id}). A retry of a
             //     batch the knowledge holds already writes none of them (PRD §11.3.3); in
             //     one run, a preference given twice is written once (one id per content).
+            //     When the classified clusters held handed-over entries, consolidated
+            //     preferences inherit that provenance so a later non-private route withholds
+            //     them too.
+            let handed_over_origin: Option<String> = clusters_with_entries
+                .iter()
+                .flat_map(|(_, es)| es.iter())
+                .find_map(|e| crate::store::handed_over_from(e).map(str::to_string));
             let mut entries_written = 0u32;
             if !self.store.holds_batch(&agent, &batch_id) {
                 for pref in &cls_out.consolidated_preferences {
-                    let entry = self.build_pref_entry(&agent, pref, &batch_id);
+                    let entry = self.build_pref_entry(
+                        &agent,
+                        pref,
+                        &batch_id,
+                        handed_over_origin.as_deref(),
+                    );
                     let appended = self
                         .store
                         .append_consolidated_preference(&agent, entry, l6_commit_ts)

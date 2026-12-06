@@ -163,6 +163,12 @@ impl Live {
         (id, item, self.key.clone())
     }
 
+    fn private_entry(&self, id: &'static str, embeds: bool) -> (&'static str, String, String) {
+        let (id, mut item, key) = self.entry(id, embeds);
+        item.push_str("    private-inference: true\n");
+        (id, item, key)
+    }
+
     fn host(&self) -> &str {
         let rest = self
             .endpoint
@@ -896,7 +902,20 @@ async fn a_real_model_routes_a_question_into_the_task_of_the_turn_it_is_about() 
 
         // Two notes about something else: neither joins the codename's task.
         for (turns, note) in [(2, PLANTS_NOTE), (3, LUNCH_NOTE)] {
-            root_turn(tap, &client, live, note).await;
+            let note_turn = root_turn(tap, &client, live, note).await;
+            if live.chat_model.to_ascii_lowercase().contains("deepseek-v4") {
+                for ex in note_turn
+                    .exchanges
+                    .iter()
+                    .filter(|ex| is_follow_up_judgement(&ex.request))
+                {
+                    assert_eq!(
+                        ex.request["chat_template_kwargs"],
+                        json!({"thinking": false}),
+                        "live DeepSeek V4 follow-up judgement must disable thinking"
+                    );
+                }
+            }
             let context = client.context_with_turns(Agent::Root, turns).await;
             report_routing(&context, note, &task);
             assert_ne!(
@@ -1123,7 +1142,7 @@ async fn a_child_agents_question_joins_its_own_turns_task_and_sees_nothing_of_it
     let home = memory_home(
         true,
         &["messaging"],
-        &[live.entry(NEAR, true)],
+        &[live.private_entry(NEAR, true)],
         &["provider: near"],
     );
     let tap = &Tap::new();
@@ -1209,7 +1228,7 @@ async fn a_deleted_agents_knowledge_is_taken_over_by_its_parent() {
     let home = memory_home(
         true,
         &["messaging"],
-        &[live.entry(NEAR, true)],
+        &[live.private_entry(NEAR, true)],
         &["provider: near"],
     );
     let tap = &Tap::new();

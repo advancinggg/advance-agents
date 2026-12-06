@@ -87,6 +87,7 @@ fn cloud(id: &str, endpoint: &str, aliases: &[(&str, &str)]) -> LlmProviderConfi
         reasoning_effort: None,
         system_messages: None,
         model_context_windows: Default::default(),
+        private_inference: None,
     }
 }
 
@@ -602,6 +603,7 @@ fn route(provider_id: &str, model: &str) -> crate::EmbeddingRoute {
     crate::EmbeddingRoute {
         provider_id: provider_id.into(),
         model: model.into(),
+        private: matches!(provider_id, "on-device" | "on-phone"),
     }
 }
 
@@ -2060,4 +2062,46 @@ async fn chat_model_follows_the_chat_entry_the_policy_model_and_the_declared_win
     assert_eq!(rig.gateway.chat_model_for("researcher"), None);
     // Nothing left the gateway for any of these reads but the one served request.
     assert_eq!(urls(&rig.chain).len(), 1);
+}
+
+#[test]
+fn handed_over_knowledge_allowed_and_chat_route_follow_live_policy() {
+    let mut managed = cloud(
+        "managed",
+        "https://cloud-api.near.ai",
+        &[("default", "deepseek-ai/DeepSeek-V4.1-Flash-1017")],
+    );
+    managed.private_inference = Some(true);
+    let byok = cloud("openai", "https://api.openai.com", &[("gpt4o", "gpt-4o")]);
+    let mut local = cloud("on-device", "http://127.0.0.1:8080", &[("qwen", "qwen3")]);
+    local.backend_class = InferenceBackendClass::Local;
+
+    let rig = embed_rig(vec![managed.clone(), byok.clone(), local.clone()]);
+    // Unpinned across mixed private + non-private entries → false.
+    assert!(!rig.gateway.handed_over_knowledge_allowed("root"));
+
+    // Pinned to private cloud entry → true; chat_route_for binds the policy model.
+    rig.policy.set("root", pin("managed"));
+    assert!(rig.gateway.handed_over_knowledge_allowed("root"));
+    assert!(rig.gateway.handed_over_knowledge_allowed("agent:root"));
+    let route = rig
+        .gateway
+        .chat_route_for("agent:root")
+        .expect("managed route");
+    assert_eq!(route.provider.id, "managed");
+    assert_eq!(route.model, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+
+    // Pinned to BYOK cloud entry → false without restart.
+    rig.policy.set("root", pin("openai"));
+    assert!(!rig.gateway.handed_over_knowledge_allowed("root"));
+
+    // Pinned to local entry → true by class default.
+    rig.policy.set("root", pin("on-device"));
+    assert!(rig.gateway.handed_over_knowledge_allowed("root"));
+
+    // Empty provider list → false.
+    let mut empty = fixture_runtime_config();
+    empty.llm_providers.clear();
+    rig.config.set_config(empty);
+    assert!(!rig.gateway.handed_over_knowledge_allowed("root"));
 }

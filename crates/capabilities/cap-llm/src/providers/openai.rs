@@ -54,9 +54,20 @@ impl OpenAiAdapter {
                 }))
                 .collect::<Vec<_>>());
         }
-        // The entry's reasoning setting, top-level as OpenAI-compatible reasoning models take
-        // it. Absent = the body is byte-identical to an entry without one.
-        if let Some(effort) = provider.reasoning_effort {
+        // When the caller asks not to reason (`params.reasoning_off`) and the entry's model
+        // takes a known switch, send that switch and omit the entry's `reasoning_effort` on
+        // this call. Otherwise keep the entry's `reasoning_effort` unchanged.
+        if let Some(switch) = params
+            .reasoning_off
+            .then(|| super::reasoning_off_switch(provider))
+            .flatten()
+        {
+            if let (Some(dst), Some(src)) = (body.as_object_mut(), switch.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        } else if let Some(effort) = provider.reasoning_effort {
             body["reasoning_effort"] = json!(effort.as_str());
         }
         body
@@ -809,6 +820,7 @@ mod tests {
             generate_timeout: None,
             reasoning_effort: None,
             system_messages: None,
+            private: false,
         }
     }
 
@@ -1402,5 +1414,47 @@ mod tests {
             Err(LlmError::ProviderError(msg)) => assert_eq!(msg, "invalid stream frame"),
             other => panic!("expected static invalid-frame error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reasoning_off_sends_thinking_false_for_deepseek_v4_cloud_api_key_only() {
+        let adapter = OpenAiAdapter;
+        let messages = vec![ChatMessage::new(ChatRole::User, "follow-up or new?")];
+        let mut ds = provider("https://cloud-api.near.ai");
+        ds.model = "deepseek-ai/DeepSeek-V4.1-Flash-1017".into();
+        ds.reasoning_effort = Some(advance_runtime::config::ReasoningEffort::Low);
+
+        let off_params = ChatParams {
+            max_tokens: Some(256),
+            reasoning_off: true,
+            ..Default::default()
+        };
+        let req = adapter
+            .build_chat_request(&ds, &messages, &off_params)
+            .unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"thinking": false}),
+            "DeepSeek V4 cloud API-key call with reasoning_off disables thinking: {body}"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "entry reasoning_effort is omitted when reasoning_off switch applies: {body}"
+        );
+
+        let normal_req = adapter
+            .build_chat_request(&ds, &messages, &ChatParams::default())
+            .unwrap();
+        let normal_body: Value = serde_json::from_slice(&normal_req.body).unwrap();
+        assert!(normal_body.get("chat_template_kwargs").is_none());
+        assert_eq!(normal_body["reasoning_effort"], "low");
+
+        let gpt = provider("https://api.openai.com");
+        let gpt_req = adapter
+            .build_chat_request(&gpt, &messages, &off_params)
+            .unwrap();
+        let gpt_body: Value = serde_json::from_slice(&gpt_req.body).unwrap();
+        assert!(gpt_body.get("chat_template_kwargs").is_none());
     }
 }

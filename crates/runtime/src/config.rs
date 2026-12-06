@@ -594,6 +594,13 @@ impl InferenceBackendClass {
     pub fn is_remote_egress(self) -> bool {
         matches!(self, Self::AgentCli)
     }
+
+    /// Whether an entry of this backend class is private by default when `private-inference` is
+    /// omitted: `local` and `mesh-remote` stay on the user's own devices; `cloud-http` and
+    /// `agent-cli` leave them unless `cloud-http` explicitly declares `private-inference: true`.
+    pub fn private_by_default(self) -> bool {
+        matches!(self, Self::Local | Self::MeshRemote)
+    }
 }
 
 /// Which vendor CLI an `agent-cli` entry drives. The recipe (flags, prompt
@@ -964,6 +971,29 @@ pub struct LlmProviderConfig {
     /// 1..=[`MAX_MODEL_CONTEXT_WINDOW`]; at most [`MAX_MODEL_CONTEXT_WINDOWS`] models. Empty =
     /// none declared.
     pub model_context_windows: BTreeMap<String, u32>,
+    /// `private-inference`: whether this entry is a private inference route that may receive
+    /// knowledge handed over from another agent. `None` uses [`InferenceBackendClass::private_by_default`]
+    /// (`local` and `mesh-remote` true; `cloud-http` and `agent-cli` false). `Some(true)` is
+    /// refused on `agent-cli` and with `auth-source: chatgpt-oauth`.
+    pub private_inference: Option<bool>,
+}
+
+/// Why `private_inference` is invalid for `(class, auth_source)`, if it is.
+pub fn private_inference_refusal(
+    class: InferenceBackendClass,
+    auth_source: ProviderAuthSource,
+    private_inference: Option<bool>,
+) -> Option<&'static str> {
+    if private_inference != Some(true) {
+        return None;
+    }
+    if class == InferenceBackendClass::AgentCli {
+        return Some("private-inference: true is invalid on backend-class: agent-cli");
+    }
+    if auth_source == ProviderAuthSource::ChatGptOAuth {
+        return Some("private-inference: true is invalid with auth-source: chatgpt-oauth");
+    }
+    None
 }
 
 /// The largest `model-context-windows` figure an entry may declare, in tokens.
@@ -1018,6 +1048,13 @@ impl LlmProviderConfig {
     pub fn merges_system_messages(&self) -> bool {
         self.system_messages == Some(SystemMessages::Merge)
     }
+
+    /// Whether this entry is a private inference route (`private-inference`, else the
+    /// backend-class default).
+    pub fn is_private(&self) -> bool {
+        self.private_inference
+            .unwrap_or_else(|| self.backend_class.private_by_default())
+    }
 }
 
 #[derive(Deserialize)]
@@ -1070,6 +1107,8 @@ struct LlmProviderConfigRaw {
     system_messages: Option<String>,
     #[serde(rename = "model-context-windows", default)]
     model_context_windows: BTreeMap<String, u32>,
+    #[serde(rename = "private-inference", default)]
+    private_inference: Option<bool>,
 }
 
 impl TryFrom<LlmProviderConfigRaw> for LlmProviderConfig {
@@ -1251,6 +1290,11 @@ impl TryFrom<LlmProviderConfigRaw> for LlmProviderConfig {
         if let Some(why) = model_context_windows_refusal(&raw.model_context_windows) {
             return Err(why);
         }
+        if let Some(why) =
+            private_inference_refusal(backend_class, auth_source, raw.private_inference)
+        {
+            return Err(why.into());
+        }
         Ok(Self {
             id: raw.id,
             endpoint: raw.endpoint,
@@ -1276,6 +1320,7 @@ impl TryFrom<LlmProviderConfigRaw> for LlmProviderConfig {
             reasoning_effort,
             system_messages,
             model_context_windows: raw.model_context_windows,
+            private_inference: raw.private_inference,
         })
     }
 }
@@ -1316,6 +1361,7 @@ impl fmt::Debug for LlmProviderConfig {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("system_messages", &self.system_messages)
             .field("model_context_windows", &self.model_context_windows)
+            .field("private_inference", &self.private_inference)
             .finish()
     }
 }
@@ -3645,5 +3691,108 @@ database:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         watched.stop().await;
+    }
+
+    #[test]
+    fn private_inference_defaults_by_class_and_refuses_cli_or_sign_in() {
+        let with_providers = |providers_block: &str| {
+            let mut lines = Vec::new();
+            let mut in_providers = false;
+            for line in MINIMAL_YAML.lines() {
+                if line.starts_with("llm-providers:") {
+                    in_providers = true;
+                    lines.push(providers_block);
+                    continue;
+                }
+                if in_providers {
+                    if !line.starts_with(' ') && !line.is_empty() {
+                        in_providers = false;
+                        lines.push(line);
+                    }
+                } else {
+                    lines.push(line);
+                }
+            }
+            lines.join("\n")
+        };
+
+        let ok_yaml = with_providers(
+            "llm-providers:
+  - id: cloud-default
+    endpoint: \"https://api.openai.com\"
+    api-key-secret: \"k1\"
+    model-aliases: { default: \"gpt-4o\" }
+    cost-per-mtoken-in: 1.0
+    cost-per-mtoken-out: 2.0
+    rate-limit: { requests-per-minute: 60, tokens-per-minute: 60000 }
+  - id: cloud-private
+    endpoint: \"https://cloud-api.near.ai\"
+    api-key-secret: \"k2\"
+    model-aliases: { default: \"deepseek-ai/DeepSeek-V4.1-Flash-1017\" }
+    cost-per-mtoken-in: 0.3
+    cost-per-mtoken-out: 1.2
+    rate-limit: { requests-per-minute: 60, tokens-per-minute: 60000 }
+    private-inference: true
+  - id: local-default
+    backend-class: local
+    endpoint: \"\"
+    api-key-secret: \"\"
+    model-aliases: { default: \"qwen\" }
+    cost-per-mtoken-in: 0.0
+    cost-per-mtoken-out: 0.0
+    rate-limit: { requests-per-minute: 60, tokens-per-minute: 60000 }
+  - id: mesh-default
+    backend-class: mesh-remote
+    device-id: \"mac-studio\"
+    endpoint: \"\"
+    api-key-secret: \"\"
+    model-aliases: { default: \"qwen\" }
+    cost-per-mtoken-in: 0.0
+    cost-per-mtoken-out: 0.0
+    rate-limit: { requests-per-minute: 60, tokens-per-minute: 60000 }
+",
+        );
+        let cfg: RuntimeConfig = serde_yml::from_str(&ok_yaml).expect("valid config");
+        assert!(!cfg.llm_providers[0].is_private());
+        assert_eq!(cfg.llm_providers[0].private_inference, None);
+        assert!(cfg.llm_providers[1].is_private());
+        assert_eq!(cfg.llm_providers[1].private_inference, Some(true));
+        assert!(cfg.llm_providers[2].is_private());
+        assert!(cfg.llm_providers[3].is_private());
+
+        let cli_bad = with_providers(
+            "llm-providers:
+  - id: claude-cli
+    backend-class: agent-cli
+    agent-cli:
+      vendor: claude
+      command: \"/usr/local/bin/claude\"
+    endpoint: \"\"
+    api-key-secret: \"claude-cli-api-key\"
+    model-aliases: { default: \"sonnet\" }
+    cost-per-mtoken-in: 0.0
+    cost-per-mtoken-out: 0.0
+    rate-limit: { requests-per-minute: 60, tokens-per-minute: 60000 }
+    private-inference: true
+",
+        );
+        assert!(serde_yml::from_str::<RuntimeConfig>(&cli_bad).is_err());
+
+        let oauth_bad = with_providers(
+            "llm-providers:
+  - id: chatgpt
+    backend: openai-responses
+    auth-scheme: bearer
+    auth-source: chatgpt-oauth
+    endpoint: \"https://api.openai.com\"
+    api-key-secret: \"chatgpt-api-key\"
+    model-aliases: { default: \"gpt-5\" }
+    cost-per-mtoken-in: 0.0
+    cost-per-mtoken-out: 0.0
+    rate-limit: { requests-per-minute: 60, tokens-per-minute: 60000 }
+    private-inference: true
+",
+        );
+        assert!(serde_yml::from_str::<RuntimeConfig>(&oauth_bad).is_err());
     }
 }

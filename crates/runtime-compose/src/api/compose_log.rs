@@ -159,6 +159,8 @@ pub mod log_keys {
     pub const VLM_META_UPDATE_FAILED: &str = "vlm.meta_update_failed";
     /// stderr: a `.meta.yaml` write failed.
     pub const VLM_META_WRITE_FAILED: &str = "vlm.meta_write_failed";
+    /// stderr: media description was skipped because the agent's own route cannot read images.
+    pub const VLM_DESCRIPTION_SKIPPED: &str = "vlm.description_skipped";
 
     // Packs, data and the component registry.
     /// stderr: a data operation is bound to a tool that is not registered.
@@ -343,6 +345,7 @@ pub mod log_keys {
         VLM_META_ENSURE_FAILED,
         VLM_META_UPDATE_FAILED,
         VLM_META_WRITE_FAILED,
+        VLM_DESCRIPTION_SKIPPED,
         DATA_OP_TOOL_MISSING,
         PACKS_WARN,
         PACKS_RESCAN_FAILED,

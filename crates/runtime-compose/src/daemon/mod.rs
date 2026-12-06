@@ -2472,9 +2472,9 @@ pub(crate) fn build_live_post_processor(
     // (`build_harness_live_post_processor` + `.with_vlm_indexer()`), so the harness e2e
     // witnesses reflect this production path.
     if let Some(vlm) = vlm {
-        // The TEXT branch of the description dispatch chats through this handle, as the
-        // agent. (A pdf / image / video / audio goes to the shared `vlm` extractor, which
-        // picks the first image-capable entry of the home: CONTRACT-082 names no agent.)
+        // Both text and multimodal descriptions route only through this agent's own chat
+        // provider and model (`VlmDescriptionIndexer` forwards `write_agent_id` to
+        // `dispatch_for_indexing_for_agent`).
         let gw_vlm: Arc<dyn cap_llm::LlmGatewayInternal> = agent_gateway.clone();
         components = components.with_description_indexer(Arc::new(
             crate::vlm_indexer::VlmDescriptionIndexer::new(gw_vlm, vlm, workspace.to_path_buf())

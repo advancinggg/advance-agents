@@ -857,6 +857,7 @@ impl WiredProviderAdmin {
             generate_timeout_secs: entry.generate_timeout_secs,
             reasoning_effort: entry.reasoning_effort.map(|e| e.as_str().to_string()),
             system_messages: entry.system_messages.map(|m| m.as_str().to_string()),
+            private_inference: entry.private_inference,
             cost: ClientProviderCost {
                 input_per_mtoken: entry.cost_per_mtoken_in,
                 output_per_mtoken: entry.cost_per_mtoken_out,
@@ -2237,6 +2238,9 @@ fn create_mapping(req: &ClientCreateProviderRequest, secret: &str) -> Value {
     if let Some(mode) = &req.system_messages {
         m.insert(key(SYSTEM_MESSAGES_KEY), key(mode));
     }
+    if let Some(priv_inf) = req.private_inference {
+        m.insert(key("private-inference"), Value::from(priv_inf));
+    }
     cost_into(&mut m, &req.cost);
     m.insert(key("rate-limit"), rate_limit_value(&req.rate_limit));
     if let Some(retry) = &req.retry_default {
@@ -2329,6 +2333,12 @@ fn update_mapping(provider_id: &str, req: &ClientUpdateProviderRequest) -> Value
         m.insert(
             key(SYSTEM_MESSAGES_KEY),
             mode.as_deref().map_or(Value::Null, key),
+        );
+    }
+    if let Some(priv_inf) = req.private_inference {
+        m.insert(
+            key("private-inference"),
+            priv_inf.map_or(Value::Null, Value::from),
         );
     }
     Value::Mapping(m)
@@ -3785,6 +3795,7 @@ database:
             generate_timeout_secs: None,
             reasoning_effort: None,
             system_messages: None,
+            private_inference: None,
             cost: ClientProviderCost {
                 input_per_mtoken: 0.001,
                 output_per_mtoken: 0.001,

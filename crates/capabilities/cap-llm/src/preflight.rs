@@ -86,6 +86,7 @@ pub async fn chat_preflight(
         max_tokens: Some(16),
         stop_sequences: None,
         tools: None,
+        reasoning_off: false,
     };
     let messages = vec![ChatMessage {
         role: ChatRole::User,

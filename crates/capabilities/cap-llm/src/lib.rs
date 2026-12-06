@@ -121,9 +121,10 @@ pub use credential::{CredentialFailure, ProviderCredentialSource};
 pub use error::{FailureClassNote, LlmError, SUBSCRIPTION_USAGE_LIMIT_CLASS};
 pub use events::{LLM_ERROR, LLM_REQUEST, LLM_RESPONSE, LLM_RETRY};
 pub use gateway::{
-    AgentGateway, ChatDelta, ChatMessage, ChatModel, ChatParams, ChatResponse, ChatRole,
+    AgentGateway, ChatDelta, ChatMessage, ChatModel, ChatParams, ChatResponse, ChatRole, ChatRoute,
     ChatWindowSource, Embedded, EmbeddingIncapable, EmbeddingRoute, EmbeddingUnavailable,
-    LlmGateway, LlmGatewayInternal, LocalSidecarBinder, ToolCall, ToolDefinition, TranscriptMode,
+    LlmGateway, LlmGatewayInternal, LocalSidecarBinder, NoChatRoute, ToolCall, ToolDefinition,
+    TranscriptMode,
 };
 pub use host_fn::{
     register_agent_llm, register_agent_llm_with_turn_cost, AgentLlmGenerateHandler,
@@ -147,7 +148,10 @@ pub use retry::{
     backoff_ms, backoff_ms_with_fraction, classify_retryable, PartialRetry, RetryConfig,
 };
 pub use structured_output::try_parse_and_validate;
-pub use vlm::{dispatch_for_indexing, FileContent, LlmGatewayVlm, VlmExtractor};
+pub use vlm::{
+    dispatch_for_indexing, dispatch_for_indexing_for_agent, FileContent, LlmGatewayVlm,
+    VlmDescriptionOutcome, VlmExtractor,
+};
 // `executor::*` (LlmExecutor / ExecutionOutcome / execute_with_retry / MAX_RETRIES_HARD_CAP)
 // stays crate-internal — Slice B-1 ships them as cap-llm internals consumed by gateway.rs;
 // not part of CONTRACT-081's `LlmGatewayInternal` public surface, so kept off `pub use`.

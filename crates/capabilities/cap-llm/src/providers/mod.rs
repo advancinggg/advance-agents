@@ -58,6 +58,27 @@ pub(crate) fn merge_system_messages(messages: &[ChatMessage]) -> Cow<'_, [ChatMe
     Cow::Owned(merged)
 }
 
+/// Request-body fields that ask `provider`'s model not to reason when [`ChatParams::reasoning_off`]
+/// is set. Returned only for an `openai-chat` `cloud-http` API-key entry whose model belongs to the
+/// DeepSeek V4 family (`{"chat_template_kwargs": {"thinking": false}}`); every other entry gets
+/// `None`, leaving its request body unchanged.
+pub(crate) fn reasoning_off_switch(provider: &ResolvedProvider) -> Option<serde_json::Value> {
+    use advance_runtime::config::{InferenceBackendClass, ProviderAuthSource, ProviderBackend};
+    if provider.backend != ProviderBackend::OpenAiChat
+        || provider.backend_class != InferenceBackendClass::CloudHttp
+        || provider.auth_source != ProviderAuthSource::ApiKey
+    {
+        return None;
+    }
+    if provider.model.to_ascii_lowercase().contains("deepseek-v4") {
+        Some(serde_json::json!({
+            "chat_template_kwargs": { "thinking": false }
+        }))
+    } else {
+        None
+    }
+}
+
 pub mod anthropic;
 pub mod local;
 pub mod openai;
@@ -229,6 +250,7 @@ mod cred_tests {
             generate_timeout: None,
             reasoning_effort: None,
             system_messages: None,
+            private: false,
         }
     }
 

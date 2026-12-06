@@ -73,6 +73,9 @@ pub struct MapTopic {
     pub freshness: Option<String>,
     /// `contested`, `orphaned` or `None`.
     pub issues: Option<String>,
+    /// Whether any active entry in the cluster was handed over from another agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_handed_over: bool,
 }
 
 /// One finished task's synthesis.
@@ -84,6 +87,9 @@ pub struct MapTaskSynthesis {
     pub summary: String,
     pub freshness: Option<String>,
     pub derived_topics: Vec<String>,
+    /// Whether this synthesis incorporates entries handed over from another agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_handed_over: bool,
 }
 
 /// The file.
@@ -161,6 +167,14 @@ pub fn build_map(
         else {
             continue;
         };
+        let has_handed_over = active
+            .iter()
+            .any(|e| crate::store::handed_over_from(e).is_some());
+        let summary_source = active
+            .iter()
+            .filter(|e| crate::store::handed_over_from(e).is_none())
+            .max_by_key(|e| (parse_rfc3339(&e.created_at), e.id.clone()))
+            .unwrap_or(newest);
         let issues =
             if cluster.contested || active.iter().any(|e| e.status == MemoryStatus::Contested) {
                 Some("contested")
@@ -176,10 +190,11 @@ pub fn build_map(
         topics.push(MapTopic {
             slug: unique_slug(topic_slug_of(&cluster.cluster_id), &mut used),
             path: cluster.synthesis_path.filter(|_| issues.is_none()),
-            summary: one_line(&newest.content, MAP_SUMMARY_MAX_CHARS),
+            summary: one_line(&summary_source.content, MAP_SUMMARY_MAX_CHARS),
             entries: u32::try_from(active.len()).unwrap_or(u32::MAX),
             freshness: latest.map(|t| MapFreshness::at(now, t).as_str().to_string()),
             issues: issues.map(str::to_string),
+            has_handed_over,
         });
     }
     topics.sort_by(|a, b| {
@@ -474,5 +489,33 @@ mod tests {
         };
         assert_eq!(m.topics[0].freshness.as_deref(), Some("ripe"));
         assert_eq!(m.topics[0].issues.as_deref(), Some("disputed"));
+    }
+
+    #[test]
+    fn map_marks_handed_over_topics_and_prefers_own_summary() {
+        let own = entry(
+            "own-1",
+            "2026-11-01T00:00:00Z",
+            "root own note",
+            MemoryStatus::Active,
+        );
+        let mut inherited = entry(
+            "inh-2",
+            "2026-11-02T00:00:00Z",
+            "child secret note",
+            MemoryStatus::Active,
+        );
+        inherited.tags.push("from-agent:child".into());
+        let doc = build_map(
+            at(NOW),
+            vec![cluster("cl-mixed-aaaaaaaa", vec![own, inherited])],
+            |_| None,
+        );
+        assert_eq!(doc.topics.len(), 1);
+        assert!(doc.topics[0].has_handed_over);
+        assert_eq!(doc.topics[0].summary, "root own note");
+        let text = render_map(&doc).unwrap();
+        assert!(text.contains("has_handed_over: true"), "{text}");
+        assert_eq!(parse_map(&text), MapRead::Map(doc));
     }
 }

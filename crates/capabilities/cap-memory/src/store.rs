@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime};
 
 use advance_shared_types::memory::PostProcessorError;
@@ -128,6 +128,17 @@ pub fn handed_over_from(entry: &MemoryEntry) -> Option<&str> {
         .tags
         .iter()
         .find_map(|t| t.strip_prefix(FROM_AGENT_TAG_PREFIX))
+}
+
+/// Live route-privacy check for `agent_id`: returns `true` when knowledge handed over from a
+/// terminated agent may be recalled or sent on `agent_id`'s current model route.
+pub type HandedOverGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Whether `entry` may be used on a route whose handed-over knowledge allowance is
+/// `allow_handed_over`. Own entries are always usable; handed-over entries require a private
+/// route (`allow_handed_over == true`).
+pub fn usable_on_route(entry: &MemoryEntry, allow_handed_over: bool) -> bool {
+    allow_handed_over || handed_over_from(entry).is_none()
 }
 
 /// Whether `tag` reads as a [`FROM_AGENT_TAG_PREFIX`] tag once spelt plainly ([`plain`]): in
@@ -339,6 +350,9 @@ pub struct MemoryStore {
     /// `journal` and `access` maps are in-process only and NOT persisted).
     /// See MODULE-011 §3.8 note 15.
     persistence: Option<Arc<KnowledgeJsonlStore>>,
+    /// Live route-privacy gate for handed-over knowledge; `None` permits handed-over entries
+    /// (in-memory/standalone store default).
+    handed_over_gate: RwLock<Option<HandedOverGate>>,
 }
 
 impl MemoryStore {
@@ -353,6 +367,7 @@ impl MemoryStore {
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
             persistence: None,
+            handed_over_gate: RwLock::new(None),
         }
     }
 
@@ -367,6 +382,7 @@ impl MemoryStore {
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
             persistence: None,
+            handed_over_gate: RwLock::new(None),
         }
     }
 
@@ -392,6 +408,7 @@ impl MemoryStore {
             max_inactive_per_agent,
             max_inactive_bytes_per_agent,
             persistence: None,
+            handed_over_gate: RwLock::new(None),
         }
     }
 
@@ -442,7 +459,46 @@ impl MemoryStore {
             max_inactive_per_agent: DEFAULT_MAX_INACTIVE_PER_AGENT,
             max_inactive_bytes_per_agent: DEFAULT_MAX_INACTIVE_BYTES_PER_AGENT,
             persistence: Some(Arc::new(jsonl)),
+            handed_over_gate: RwLock::new(None),
         })
+    }
+
+    /// Install the live route-privacy gate consulted before recalling or sending handed-over
+    /// entries on behalf of an agent.
+    pub fn set_handed_over_gate(&self, gate: HandedOverGate) {
+        *self
+            .handed_over_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
+    /// Whether `agent_id` may recall or send handed-over entries right now (`true` when no
+    /// gate is installed).
+    pub fn allows_handed_over(&self, agent_id: &str) -> bool {
+        let gate = self
+            .handed_over_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        gate.is_none_or(|check| check(agent_id))
+    }
+
+    /// The entry ids in `agent_id`'s bucket that carry [`FROM_AGENT_TAG_PREFIX`] provenance.
+    pub fn handed_over_ids(&self, agent_id: &str) -> HashSet<String> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(agent_id)
+            .map(|bucket| {
+                bucket
+                    .iter()
+                    .filter(|e| handed_over_from(e).is_some())
+                    .map(|e| e.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Serialized line of `entry`, rejecting it (`Invalid`) if longer than
@@ -623,10 +679,21 @@ impl MemoryStore {
         agent_id: &str,
         entry: MemoryEntry,
     ) -> Result<MemoryId, PostProcessorError> {
+        self.insert_inner(agent_id, entry, false)
+    }
+
+    fn insert_inner(
+        &self,
+        agent_id: &str,
+        entry: MemoryEntry,
+        allow_provenance: bool,
+    ) -> Result<MemoryId, PostProcessorError> {
         entry
             .validate_invariants()
             .map_err(|e| PostProcessorError::Invalid(e.to_string()))?;
-        Self::refuse_reserved_tags(&entry)?;
+        if !allow_provenance {
+            Self::refuse_reserved_tags(&entry)?;
+        }
         // Single-serialize: the per-entry write cap check yields the serialized
         // line, reused by the append fast-path below (no double serialization).
         let line = Self::check_entry_size(&entry)?;
@@ -746,6 +813,7 @@ impl MemoryStore {
     /// per the §3.3 T01 expected-behavior contract. No embeddings yet
     /// (AC-19 deferred).
     pub fn recall(&self, agent_id: &str, query: &str, limit: u32) -> Vec<MemoryEntry> {
+        let allow_handed_over = self.allows_handed_over(agent_id);
         let q = query.to_lowercase();
         let guard = self
             .inner
@@ -762,6 +830,7 @@ impl MemoryStore {
                 bucket
                     .iter()
                     .filter(|e| e.is_active)
+                    .filter(|e| usable_on_route(e, allow_handed_over))
                     .filter(|e| matches(&q, e))
                     .take(take)
                     .cloned()
@@ -836,6 +905,7 @@ impl MemoryStore {
         timestamp: &str,
         limit: u32,
     ) -> Vec<MemoryEntry> {
+        let allow_handed_over = self.allows_handed_over(agent_id);
         let q = query.to_lowercase();
         let guard = self
             .inner
@@ -852,6 +922,7 @@ impl MemoryStore {
                 bucket
                     .iter()
                     .filter(|e| e.is_active)
+                    .filter(|e| usable_on_route(e, allow_handed_over))
                     .filter(|e| e.created_at.as_str() <= timestamp)
                     .filter(|e| matches(&q, e))
                     .take(take)
@@ -929,8 +1000,8 @@ impl MemoryStore {
     /// agent terminated below it. The inactive ones join `to`'s inactive tail under its
     /// retention, compacted on this rewrite as on every one: past the window the earliest
     /// inserted go, whoever wrote them, and the entries handed over count as inserted now,
-    /// after `to`'s own. An entry too large to carry the tag — within a few bytes of
-    /// [`MAX_ENTRY_BYTES`] — moves without it, and counts as `to`'s own. The entries' access
+    /// after `to`'s own. An entry at [`MAX_ENTRY_BYTES`] trims its trailing text on a UTF-8
+    /// boundary so it always carries its provenance tag. The entries' access
     /// times go with them; `from`'s L6 journal is dropped, since what it would roll back is
     /// no longer `from`'s. Returns what moved.
     pub fn hand_over(&self, from: &str, to: &str) -> Result<HandedOver, PostProcessorError> {
@@ -989,9 +1060,21 @@ impl MemoryStore {
                 entry.cluster_id = None;
                 if handed_over_from(&entry).is_none() {
                     entry.tags.push(tag.clone());
-                    // An entry at the size cap moves untagged rather than not at all.
-                    if Self::check_entry_size(&entry).is_err() {
-                        entry.tags.pop();
+                    // Preserve provenance even when the entry stood right at MAX_ENTRY_BYTES.
+                    while Self::check_entry_size(&entry).is_err() {
+                        if !entry.content.is_empty() {
+                            let drop_bytes = (tag.len() + 16).min(entry.content.len());
+                            let mut new_len = entry.content.len() - drop_bytes;
+                            while new_len > 0 && !entry.content.is_char_boundary(new_len) {
+                                new_len -= 1;
+                            }
+                            entry.content.truncate(new_len);
+                        } else if entry.tags.len() > 1 {
+                            let prev = entry.tags.len() - 2;
+                            entry.tags.remove(prev);
+                        } else {
+                            break;
+                        }
                     }
                 }
                 entry
@@ -1669,7 +1752,7 @@ impl MemoryStore {
                 return Ok(None);
             }
         }
-        let id = self.insert(agent_id, entry)?;
+        let id = self.insert_inner(agent_id, entry, true)?;
         self.journal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3154,5 +3237,64 @@ mod tests {
             0,
             "another agent's bucket holds none of them"
         );
+    }
+
+    #[test]
+    fn handed_over_gate_filters_recall_before_limit_and_caps_preserve_provenance() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = MemoryStore::new();
+        let allowed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&allowed);
+        store.set_handed_over_gate(Arc::new(move |_| flag.load(Ordering::SeqCst)));
+
+        store
+            .insert(
+                "kid",
+                fact(
+                    "child-entry",
+                    "kid",
+                    "alpha secret from child",
+                    "2026-01-01T00:00:00Z",
+                ),
+            )
+            .unwrap();
+        store.hand_over("kid", "root").unwrap();
+        store
+            .insert(
+                "root",
+                fact(
+                    "root-entry",
+                    "root",
+                    "alpha note of root",
+                    "2026-01-02T00:00:00Z",
+                ),
+            )
+            .unwrap();
+
+        // With gate false, limit=1 still returns root's own entry rather than returning empty.
+        assert_eq!(ids(&store.recall("root", "alpha", 1)), ["root-entry"]);
+        assert_eq!(
+            ids(&store.recall_at("root", "alpha", "2026-01-05T00:00:00Z", 1)),
+            ["root-entry"]
+        );
+
+        // Flipping the live gate to true exposes the handed-over entry immediately.
+        allowed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            ids(&store.recall("root", "alpha", 2)),
+            ["child-entry", "root-entry"]
+        );
+
+        // An entry right at MAX_ENTRY_BYTES trims trailing content so provenance is never dropped.
+        let mut probe = fact("big", "kid2", "", "2026-01-01T00:00:00Z");
+        let overhead = serde_json::to_string(&probe).unwrap().len();
+        probe.content = "x".repeat(MAX_ENTRY_BYTES - overhead);
+        assert!(MemoryStore::check_entry_size(&probe).is_ok());
+        store.insert("kid2", probe).unwrap();
+        store.hand_over("kid2", "root").unwrap();
+        let moved = store.get("root", "big").unwrap();
+        assert_eq!(handed_over_from(&moved), Some("kid2"));
+        assert!(MemoryStore::check_entry_size(&moved).is_ok());
     }
 }

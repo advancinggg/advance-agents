@@ -273,6 +273,8 @@ impl ClientApiServer {
         );
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
+            use axum::serve::ListenerExt;
+            let listener = listener.tap_io(set_accepted_nodelay);
             axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1856,6 +1858,10 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
 }
 
+fn set_accepted_nodelay(tcp: &mut tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2202,5 +2208,18 @@ mod tests {
         headers.insert(AUTHORIZATION, "Bearer ignored".parse().unwrap());
         assert_eq!(websocket_bearer(&headers).as_deref(), Some("abc123"));
         assert_eq!(websocket_version(&headers), API_VERSION);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn accepted_tcp_connections_enable_nodelay() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await });
+        let (mut accepted, _) = listener.accept().await.expect("accept");
+        set_accepted_nodelay(&mut accepted);
+        assert!(accepted.nodelay().expect("nodelay"));
+        let _ = client.await;
     }
 }
