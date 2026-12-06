@@ -22,10 +22,32 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use advance_shared_types::memory::L6Cursor;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Filename of the per-agent on-disk cursor (not tracked by Git).
 pub const KNOWLEDGE_CURSOR_FILENAME: &str = "_knowledge_cursor.yaml";
+
+/// Filename of the per-agent append-only completed-task log (runtime-private, not tracked by Git).
+pub const COMPLETED_TASKS_FILENAME: &str = "_completed_tasks.jsonl";
+
+/// Upper bound on `_completed_tasks.jsonl` bytes read on load.
+const MAX_COMPLETED_TASKS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Durable record of one completed task appended to `_completed_tasks.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedTaskRecord {
+    pub task_id: String,
+    pub total_turns: u32,
+    pub completed_at: String,
+}
+
+/// Pending task completion recorded by `complete-task` during a turn and applied in Step 7.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingTaskCompletion {
+    pub task_id: Option<String>,
+    pub trace_id: String,
+    pub run_id: Option<String>,
+}
 
 /// A cursor file larger than this is not read (it is a few lines).
 pub const MAX_CURSOR_FILE_BYTES: u64 = 4096;
@@ -57,6 +79,14 @@ pub enum L6CursorError {
 pub struct L6CursorStore {
     /// agent → its cursor once read: `Some` a cursor, `None` none on disk.
     inner: Mutex<HashMap<String, Option<L6Cursor>>>,
+    /// agent → its completed-task records once read from `_completed_tasks.jsonl`.
+    completed: Mutex<HashMap<String, Vec<CompletedTaskRecord>>>,
+    /// agent → pending completions queued during the active turn, drained at Step 7.
+    pending: Mutex<HashMap<String, Vec<PendingTaskCompletion>>>,
+    /// agent → its active tasks directory (`<ws>/.agent/tasks/active`).
+    tasks_roots: Mutex<HashMap<String, PathBuf>>,
+    /// Fallback tasks directory for single-agent tests that do not set `write_agent_id`.
+    default_tasks_root: Mutex<Option<PathBuf>>,
     /// Where the files live (`None`: memory only).
     root: Option<PathBuf>,
 }
@@ -86,6 +116,10 @@ impl L6CursorStore {
     pub fn with_root(root: PathBuf) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            completed: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            tasks_roots: Mutex::new(HashMap::new()),
+            default_tasks_root: Mutex::new(None),
             root: Some(root),
         }
     }
@@ -96,6 +130,138 @@ impl L6CursorStore {
             r.join(crate::persistence::slug(agent_id))
                 .join(KNOWLEDGE_CURSOR_FILENAME)
         })
+    }
+
+    /// The file this store keeps `agent_id`'s completed-task records in (`None` in memory only).
+    pub fn completed_file_path(&self, agent_id: &str) -> Option<PathBuf> {
+        self.root.as_ref().map(|r| {
+            r.join(crate::persistence::slug(agent_id))
+                .join(COMPLETED_TASKS_FILENAME)
+        })
+    }
+
+    /// Register the active tasks directory for `agent_id` (or as fallback when `None`).
+    pub fn register_tasks_root(&self, agent_id: Option<&str>, root: PathBuf) {
+        match agent_id {
+            Some(id) => {
+                self.tasks_roots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(id.to_string(), root);
+            }
+            None => {
+                *self
+                    .default_tasks_root
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root);
+            }
+        }
+    }
+
+    /// Look up `agent_id`'s active tasks directory.
+    pub fn tasks_root_of(&self, agent_id: &str) -> Option<PathBuf> {
+        if let Some(p) = self
+            .tasks_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent_id)
+            .cloned()
+        {
+            return Some(p);
+        }
+        self.default_tasks_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Queue a pending task completion for `agent_id`, deduplicating by target `task_id`.
+    pub fn queue_pending_completion(&self, agent_id: &str, item: PendingTaskCompletion) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard.entry(agent_id.to_string()).or_default();
+        if !list.iter().any(|existing| existing.task_id == item.task_id) {
+            list.push(item);
+        }
+    }
+
+    /// Drain pending task completions queued for `agent_id`.
+    pub fn take_pending_completions(&self, agent_id: &str) -> Vec<PendingTaskCompletion> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id)
+            .unwrap_or_default()
+    }
+
+    /// Drop pending task completions queued for `agent_id` (on turn failure or terminate).
+    pub fn clear_pending_completions(&self, agent_id: &str) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+    }
+
+    /// Durable count of completed tasks for `agent_id` (O(1) once loaded into memory).
+    pub fn completed_task_count(&self, agent_id: &str) -> u64 {
+        let mut guard = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard
+            .entry(agent_id.to_string())
+            .or_insert_with(|| self.load_completed(agent_id));
+        list.len() as u64
+    }
+
+    /// Completed-task records after `watermark`, oldest first, at most `limit`.
+    pub fn completed_tasks_since(
+        &self,
+        agent_id: &str,
+        watermark: u64,
+        limit: usize,
+    ) -> Vec<CompletedTaskRecord> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut guard = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard
+            .entry(agent_id.to_string())
+            .or_insert_with(|| self.load_completed(agent_id));
+        let start = usize::try_from(watermark).unwrap_or(usize::MAX);
+        if start >= list.len() {
+            return Vec::new();
+        }
+        list[start..].iter().take(limit).cloned().collect()
+    }
+
+    /// Append one completed-task record to memory and `_completed_tasks.jsonl`.
+    pub fn record_task_completed(&self, agent_id: &str, record: CompletedTaskRecord) {
+        let mut guard = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = guard
+            .entry(agent_id.to_string())
+            .or_insert_with(|| self.load_completed(agent_id));
+        if let Some(path) = self.completed_file_path(agent_id) {
+            if let Err(e) = append_completed_record(&path, &record) {
+                eprintln!("cap-memory: completed-task log of {agent_id} could not be written: {e}");
+            }
+        }
+        list.push(record);
+    }
+
+    fn load_completed(&self, agent_id: &str) -> Vec<CompletedTaskRecord> {
+        let Some(path) = self.completed_file_path(agent_id) else {
+            return Vec::new();
+        };
+        load_completed_file(&path)
     }
 
     /// The agent's cursor: the one in memory, else the one on disk (read once), else
@@ -152,6 +318,21 @@ impl L6CursorStore {
             let _ = std::fs::remove_file(path);
         }
         guard.remove(agent_id);
+        drop(guard);
+        let mut completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = self.completed_file_path(agent_id) {
+            let _ = std::fs::remove_file(path);
+        }
+        completed.remove(agent_id);
+        drop(completed);
+        self.clear_pending_completions(agent_id);
+        self.tasks_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
     }
 
     /// Reset the agent's cursor to the initial state, epoch/0/0 (PRD §11.6, rollback-memory
@@ -345,6 +526,88 @@ fn log_unreadable(path: &Path, why: &str) {
         "cap-memory: {} not read as an L6 cursor ({why}); L6 runs at the next turn end",
         path.display()
     );
+}
+
+fn load_completed_file(path: &Path) -> Vec<CompletedTaskRecord> {
+    use std::io::Read as _;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_COMPLETED_TASKS_FILE_BYTES {
+        return Vec::new();
+    }
+    let Ok(Some(file)) = crate::task_storage::open_regular_file(path) else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    if file
+        .take(MAX_COMPLETED_TASKS_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_COMPLETED_TASKS_FILE_BYTES
+    {
+        return Vec::new();
+    }
+    // Only newline-terminated lines count so a torn final write is ignored.
+    let mut out = Vec::new();
+    let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') else {
+        return out;
+    };
+    for line in raw[..last_nl].split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_slice::<CompletedTaskRecord>(line) {
+            if !rec.task_id.is_empty() {
+                out.push(rec);
+            }
+        }
+    }
+    out
+}
+
+fn append_completed_record(path: &Path, record: &CompletedTaskRecord) -> Result<(), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    if let Some(dir) = path.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if !meta.file_type().is_dir() {
+                return Err("the agent's memory directory is not a directory".into());
+            }
+        }
+        std::fs::create_dir_all(dir).map_err(|e| e.kind().to_string())?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err("the completed-tasks path is not a regular file".into());
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| e.kind().to_string())?;
+    if !file.metadata().map_err(|e| e.kind().to_string())?.is_file() {
+        return Err("the completed-tasks path is not a regular file".into());
+    }
+    let len = file.metadata().map_err(|e| e.kind().to_string())?.len();
+    let mut buf = Vec::new();
+    if len > 0 {
+        file.seek(SeekFrom::End(-1))
+            .map_err(|e| e.kind().to_string())?;
+        let mut last = [0u8; 1];
+        if file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+            buf.push(b'\n');
+        }
+    }
+    serde_json::to_writer(&mut buf, record).map_err(|e| e.to_string())?;
+    buf.push(b'\n');
+    file.write_all(&buf).map_err(|e| e.kind().to_string())?;
+    file.sync_data().map_err(|e| e.kind().to_string())
 }
 
 impl std::fmt::Debug for L6CursorStore {
@@ -570,5 +833,52 @@ mod tests {
         std::fs::write(&dir, b"not a directory").unwrap();
         assert!(cs.flush("a", cursor(9)).is_err());
         assert_eq!(cs.read("a").unwrap().last_l6_knowledge_offset, 5);
+    }
+
+    #[test]
+    fn completed_tasks_survive_restart_ignore_torn_line_and_survive_rollback_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("mem");
+        {
+            let cs = L6CursorStore::with_root(root.clone());
+            for i in 1..=7 {
+                cs.record_task_completed(
+                    "a",
+                    CompletedTaskRecord {
+                        task_id: format!("task-{i}"),
+                        total_turns: i,
+                        completed_at: format!("2026-12-06T00:0{i}:00Z"),
+                    },
+                );
+            }
+            assert_eq!(cs.completed_task_count("a"), 7);
+            // Simulate a torn trailing line with no newline.
+            let path = cs.completed_file_path("a").unwrap();
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(b"{\"task_id\":\"torn\"").unwrap();
+        }
+        let reopened = L6CursorStore::with_root(root);
+        assert_eq!(reopened.completed_task_count("a"), 7);
+        let first_five = reopened.completed_tasks_since("a", 0, 5);
+        assert_eq!(first_five.len(), 5);
+        assert_eq!(first_five[0].task_id, "task-1");
+        assert_eq!(first_five[4].task_id, "task-5");
+        let rest = reopened.completed_tasks_since("a", 5, 5);
+        assert_eq!(rest.len(), 2);
+        assert_eq!(rest[0].task_id, "task-6");
+        assert_eq!(rest[1].task_id, "task-7");
+
+        // rollback-memory resets the cursor to 0 without erasing completed tasks.
+        reopened.reset_to_epoch("a").unwrap();
+        assert_eq!(reopened.read("a").unwrap().last_l6_completed_tasks, 0);
+        assert_eq!(reopened.completed_task_count("a"), 7);
+
+        // terminate forgets both cursor and completed tasks.
+        reopened.forget("a");
+        assert_eq!(reopened.completed_task_count("a"), 0);
     }
 }

@@ -547,6 +547,7 @@ interface agent-memory {
     forget: func(id: memory-id) -> result<_, memory-error>;
     recall-at: func(query: string, timestamp: string, limit: u32) -> result<list<memory-entry>, memory-error>;
     rollback-memory: func(timestamp: string) -> result<_, memory-error>;
+    complete-task: func(task-id: option<string>) -> result<string, memory-error>;
 
     type memory-id = string;
 

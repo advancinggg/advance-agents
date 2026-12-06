@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS cap_turn_index (
 CREATE TABLE IF NOT EXISTS cap_task_index (
     task_id         TEXT    NOT NULL,
     agent_id        TEXT    NOT NULL,
+    status          TEXT    NOT NULL DEFAULT 'active',
     last_turn_at    TEXT    NOT NULL,
     turns_total     INTEGER NOT NULL,
     updated_at      TEXT    NOT NULL,
@@ -209,6 +210,7 @@ impl RusqliteSqliteIndex {
         // model columns (`CREATE TABLE IF NOT EXISTS` never alters a table) ...
         ensure_text_column(&conn, "cap_turn_index", "embedding_model")?;
         ensure_text_column(&conn, "cap_task_index", "brief_embedding_model")?;
+        ensure_text_column(&conn, "cap_task_index", "status")?;
         // ... and one created before task rows were kept per agent still has the
         // `task_id`-only key. Runs after the column exists: the rebuild copies it.
         ensure_task_rows_per_agent(&mut conn)?;
@@ -269,12 +271,18 @@ impl RusqliteSqliteIndex {
             .map_err(|e| SqliteIndexError::Pool(e.to_string()))?;
         let brief_blob: Option<Vec<u8>> =
             row.brief_embedding.as_ref().map(|e| embedding_to_blob(e));
+        let status = if row.status.is_empty() {
+            "active"
+        } else {
+            row.status.as_str()
+        };
         conn.execute(
             "INSERT INTO cap_task_index
-               (task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
+               (task_id, agent_id, status, last_turn_at, turns_total, updated_at, brief_snapshot,
                 brief_embedding, brief_embedding_model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(agent_id, task_id) DO UPDATE SET
+               status          = excluded.status,
                last_turn_at    = excluded.last_turn_at,
                turns_total     = excluded.turns_total,
                updated_at      = excluded.updated_at,
@@ -284,6 +292,7 @@ impl RusqliteSqliteIndex {
             params![
                 row.task_id,
                 row.agent_id,
+                status,
                 row.last_turn_at,
                 row.turns_total,
                 row.updated_at,
@@ -328,7 +337,7 @@ impl RusqliteSqliteIndex {
             .map_err(|e| SqliteIndexError::Pool(e.to_string()))?;
         conn.query_row(
             "SELECT task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
-                    brief_embedding, brief_embedding_model
+                    brief_embedding, brief_embedding_model, status
              FROM cap_task_index WHERE agent_id = ?1 AND task_id = ?2",
             params![agent_id, task_id],
             row_to_task,
@@ -421,7 +430,7 @@ impl RusqliteSqliteIndex {
         let mut stmt = conn
             .prepare(
                 "SELECT task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
-                    brief_embedding, brief_embedding_model
+                    brief_embedding, brief_embedding_model, status
                  FROM cap_task_index
                  WHERE agent_id = ?1
                    AND trim(brief_snapshot, ?4) != ''
@@ -586,7 +595,7 @@ impl RusqliteSqliteIndex {
         let mut stmt = conn
             .prepare(
                 "SELECT task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
-                    brief_embedding, brief_embedding_model
+                    brief_embedding, brief_embedding_model, status
                  FROM cap_task_index WHERE agent_id = ?1",
             )
             .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
@@ -838,9 +847,13 @@ fn row_to_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnIndexRow> {
 
 fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskIndexRow> {
     let brief_blob: Option<Vec<u8>> = r.get(6)?;
+    let status: Option<String> = r.get(8)?;
     Ok(TaskIndexRow {
         task_id: r.get(0)?,
         agent_id: r.get(1)?,
+        status: status
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "active".to_string()),
         last_turn_at: r.get(2)?,
         turns_total: r.get(3)?,
         updated_at: r.get(4)?,
@@ -938,6 +951,7 @@ fn ensure_task_rows_per_agent(conn: &mut rusqlite::Connection) -> Result<(), Sql
              CREATE TABLE cap_task_index_per_agent (
                  task_id         TEXT    NOT NULL,
                  agent_id        TEXT    NOT NULL,
+                 status          TEXT    NOT NULL DEFAULT 'active',
                  last_turn_at    TEXT    NOT NULL,
                  turns_total     INTEGER NOT NULL,
                  updated_at      TEXT    NOT NULL,
@@ -947,10 +961,10 @@ fn ensure_task_rows_per_agent(conn: &mut rusqlite::Connection) -> Result<(), Sql
                  PRIMARY KEY (agent_id, task_id)
              );
              INSERT INTO cap_task_index_per_agent
-                 (task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
+                 (task_id, agent_id, status, last_turn_at, turns_total, updated_at, brief_snapshot,
                   brief_embedding, brief_embedding_model)
-             SELECT task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
-                    brief_embedding, brief_embedding_model
+             SELECT task_id, agent_id, COALESCE(status, 'active'), last_turn_at, turns_total,
+                    updated_at, brief_snapshot, brief_embedding, brief_embedding_model
              FROM cap_task_index;
              DROP TABLE cap_task_index;
              ALTER TABLE cap_task_index_per_agent RENAME TO cap_task_index;
@@ -1067,6 +1081,7 @@ mod tests {
         TaskIndexRow {
             task_id: task_id.into(),
             agent_id: agent.into(),
+            status: "active".into(),
             last_turn_at: "2026-06-06T00:00:00Z".into(),
             turns_total: 3,
             updated_at: "2026-06-06T00:00:00Z".into(),
@@ -1463,6 +1478,7 @@ mod tests {
         let first = TaskIndexRow {
             task_id: "task-001".into(),
             agent_id: "agent:r".into(),
+            status: "active".into(),
             last_turn_at: "t1".into(),
             turns_total: 4,
             updated_at: "u1".into(),

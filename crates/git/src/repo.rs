@@ -19,6 +19,11 @@ pub(crate) const DEFAULT_GITIGNORE: &str = "\
 *.sqlite-shm
 /.runtime/
 /.advance/packs/*/tmp
+**/.agent/memory/_knowledge_cursor.yaml
+**/.agent/memory/_memory_rows_reset
+**/.agent/memory/_completed_tasks.jsonl
+**/.agent/memory/_skill_candidates.jsonl
+**/.agent/memory/_skill_health.yaml
 ";
 
 /// Bootstrap a single-branch Git repository at `path`, returning `()` on success.

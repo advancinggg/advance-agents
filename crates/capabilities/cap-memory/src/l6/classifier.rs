@@ -57,6 +57,8 @@ pub struct TaskSummary {
 pub struct L6ClassificationOutput {
     /// cluster_id → consistent|contested.
     pub cluster_decisions: HashMap<String, ClusterClassification>,
+    /// Optional concise summary per cluster_id produced by the classifier.
+    pub topic_summaries: HashMap<String, String>,
     /// consolidated_preference contents (the runnable appends each as a
     /// `type=user-preference` entry tagged `l6_batch:{batch_id}`).
     pub consolidated_preferences: Vec<String>,
@@ -134,6 +136,7 @@ impl L6Classifier for StubL6Classifier {
         // semantics live in the cli `LlmL6Classifier`.
         Ok(L6ClassificationOutput {
             cluster_decisions,
+            topic_summaries: HashMap::new(),
             consolidated_preferences: self.consolidated_preferences.clone(),
             task_summaries: input
                 .completed_tasks

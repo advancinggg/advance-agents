@@ -172,10 +172,11 @@ pub struct TurnIndexRow {
 /// recompute `brief_embedding`. `brief_embedding_model` binds that vector to
 /// the model that produced it (same contract as
 /// [`TurnIndexRow::embedding_model`]); a model change re-embeds the brief.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskIndexRow {
     pub task_id: String,
     pub agent_id: String,
+    pub status: String,
     pub last_turn_at: String,
     pub turns_total: u32,
     pub updated_at: String,
@@ -1111,6 +1112,7 @@ pub(crate) mod conformance {
             TaskIndexRow {
                 task_id: "shared".into(),
                 agent_id: agent.into(),
+                status: "active".into(),
                 last_turn_at: "2026-05-22T00:00:00Z".into(),
                 turns_total: 1,
                 updated_at: "2026-05-22T00:00:00Z".into(),
@@ -1348,6 +1350,7 @@ pub(crate) mod conformance {
         TaskIndexRow {
             task_id: id.into(),
             agent_id: "agent:r".into(),
+            status: "active".into(),
             last_turn_at: "2026-05-22T00:00:00Z".into(),
             turns_total: 3,
             updated_at: at.into(),
@@ -2106,6 +2109,7 @@ mod tests {
         TaskIndexRow {
             task_id: task_id.into(),
             agent_id: agent.into(),
+            status: "active".into(),
             last_turn_at: "2026-05-22T00:00:00Z".into(),
             turns_total: 1,
             updated_at: "2026-05-22T00:00:00Z".into(),

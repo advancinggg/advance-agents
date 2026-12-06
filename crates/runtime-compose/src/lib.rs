@@ -181,6 +181,7 @@ pub mod l6_wiring;
 // bridges the cap-memory `L6Classifier` seam to cap-llm CONTRACT-081, injected into
 // `attach_l6` (the system-acceptance harness keeps StubL6Classifier).
 pub mod l6_classifier;
+pub mod l6_synthesis;
 // SAT-B (slice satB-postproc): production BatchExtractor adapter (AC-43) — bridges
 // cap_memory::BatchExtractor → cap_llm CONTRACT-081 (cap-memory has no cap-llm dep).
 pub mod memory_extractor;

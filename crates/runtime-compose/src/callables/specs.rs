@@ -95,7 +95,7 @@ pub fn register_fs_callables(
     }
 }
 
-/// Register model-facing memory callables: remember / recall / forget.
+/// Register model-facing memory callables: remember / recall / forget / complete-task.
 pub fn register_memory_callables(callables: &dyn CallableRegistry, hosts: &dyn HostRegistry) {
     register_one(
         callables,
@@ -150,6 +150,21 @@ pub fn register_memory_callables(callables: &dyn CallableRegistry, hosts: &dyn H
         }),
         false,
         EncodeKind::Forget,
+    );
+    register_one(
+        callables,
+        hosts,
+        "memory",
+        "complete-task",
+        MEMORY_NS,
+        "Mark the current task as completed once its goal is finished, or pass task_id to mark another of your tasks as completed.",
+        json!({
+            "type": "object",
+            "properties": { "task_id": { "type": "string" } },
+            "additionalProperties": false
+        }),
+        true,
+        EncodeKind::CompleteTask,
     );
 }
 
@@ -218,6 +233,7 @@ enum EncodeKind {
     Remember,
     Recall,
     Forget,
+    CompleteTask,
     EmitDocument,
 }
 
@@ -282,6 +298,18 @@ impl EncodeKind {
                 Ok(vec![Val::String(query.to_string()), Val::U32(limit)])
             }
             Self::Forget => Ok(vec![Val::String(require_str(args, "id")?.to_string())]),
+            Self::CompleteTask => {
+                let opt = match args.get("task_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(Box::new(Val::String(s.clone()))),
+                    Some(_) => {
+                        return Err(CallableError::InvalidArguments(
+                            "field `task_id` must be a string".into(),
+                        ))
+                    }
+                };
+                Ok(vec![Val::Option(opt)])
+            }
             Self::EmitDocument => Ok(vec![Val::String(
                 require_str(args, "document-json")?.to_string(),
             )]),
@@ -391,5 +419,51 @@ fn val_to_json(val: &Val) -> Value {
         Val::Result(Err(inner)) => json!({ "err": inner.as_deref().map(val_to_json) }),
         Val::Flags(names) => json!(names),
         other => json!(format!("{other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod complete_task_tests {
+    use super::*;
+    use advance_runtime::callable_registry::InMemoryCallableRegistry;
+    use advance_runtime::host_registry::InMemoryHostRegistry;
+
+    #[tokio::test]
+    async fn memory_callables_include_complete_task_and_encode_optional_task_id() {
+        let hosts = InMemoryHostRegistry::new();
+        let store = Arc::new(cap_memory::MemoryStore::new());
+        let cursors = Arc::new(cap_memory::L6CursorStore::new());
+        cap_memory::register_agent_memory(
+            &hosts,
+            store,
+            Arc::new(cap_memory::NoopEventBus),
+            cursors.clone(),
+        );
+        let callables = InMemoryCallableRegistry::new();
+        register_memory_callables(&callables, &hosts);
+        let spec = callables
+            .lookup("complete-task")
+            .expect("complete-task callable registered");
+        assert_eq!(spec.capability, "memory");
+        assert!(spec.idempotent);
+
+        let ctx = HostCallContext {
+            agent_id: "root".into(),
+            trace_id: "tr-1".into(),
+            turn_id: None,
+            transcript_scope: None,
+            capability: "memory".into(),
+            function: spec.original_function.clone(),
+            run_id: None,
+            iteration: None,
+        };
+        let out = spec
+            .handler
+            .call(ctx, "c1".into(), json!({}))
+            .await
+            .expect("call ok");
+        assert!(!out.is_error);
+        assert_eq!(out.content, "current-task");
+        assert_eq!(cursors.take_pending_completions("root").len(), 1);
     }
 }

@@ -918,6 +918,7 @@ impl TaskIndexPort for SqliteIndexRecall {
             .filter(|t| {
                 !cap_memory::is_default_task_partition(&t.task_id)
                     && !t.task_id.starts_with("auto:")
+                    && t.status != "completed"
             })
             .filter_map(|t| Some((parse_rfc3339(&t.last_turn_at)?, t.task_id)))
             .max()
@@ -937,6 +938,7 @@ impl TaskIndexPort for SqliteIndexRecall {
             .filter(|t| {
                 !cap_memory::is_default_task_partition(&t.task_id)
                     && !t.task_id.starts_with("auto:")
+                    && t.status != "completed"
             })
             .count();
         Some(u32::try_from(count).unwrap_or(u32::MAX))
@@ -3965,6 +3967,7 @@ mod tests {
         TaskIndexRow {
             task_id: task.into(),
             agent_id: "root".into(),
+            status: "active".into(),
             last_turn_at: "2026-06-15T00:00:00Z".into(),
             turns_total: 1,
             updated_at: "2026-06-15T00:00:00Z".into(),
@@ -4202,6 +4205,7 @@ mod tests {
         idx.upsert_task(TaskIndexRow {
             task_id: "_agent-root".into(),
             agent_id: "root".into(),
+            status: "active".into(),
             last_turn_at: "2026-06-16T00:00:03Z".into(),
             turns_total: 3,
             updated_at: "2026-06-16T00:00:03Z".into(),
@@ -4212,6 +4216,7 @@ mod tests {
         idx.upsert_task(TaskIndexRow {
             task_id: "deploy-task".into(),
             agent_id: "root".into(),
+            status: "active".into(),
             last_turn_at: "2026-06-15T00:00:00Z".into(),
             turns_total: 7,
             updated_at: "2026-06-15T00:00:00Z".into(),
@@ -5384,6 +5389,17 @@ task_syntheses:
             recall.current_task("root").await.unwrap().as_deref(),
             Some("task-b")
         );
+        assert_eq!(recall.active_tasks_count("root").await, Some(4));
+        // Once task-b is completed, current_task moves to the latest active task (task-a)
+        // and active_tasks_count drops to 3.
+        let mut finished = at("task-b", "root", "2026-11-22T10:05:00Z");
+        finished.status = "completed".into();
+        idx.upsert_task(finished);
+        assert_eq!(
+            recall.current_task("root").await.unwrap().as_deref(),
+            Some("task-a")
+        );
+        assert_eq!(recall.active_tasks_count("root").await, Some(3));
         assert_eq!(recall.current_task("stranger").await.unwrap(), None);
     }
 

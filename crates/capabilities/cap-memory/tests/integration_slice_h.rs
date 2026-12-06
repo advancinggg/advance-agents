@@ -87,6 +87,7 @@ fn t05_b_summary_serde_yaml_roundtrip_via_public_api() {
             last_brief_update: 5,
             last_decisions_update: 3,
             last_state_update: 1,
+            completed_at: None,
         },
         brief: "AC-05 SPEC contract via TASK_STORAGE_FILES".into(),
         key_decisions: vec![KeyDecision {

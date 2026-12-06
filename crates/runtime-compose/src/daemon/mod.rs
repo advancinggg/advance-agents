@@ -2448,13 +2448,17 @@ pub(crate) fn build_live_post_processor(
         cooldown,
         clock,
         event_bus_ss,
-    )
-    .with_tasks_root(cap_memory::turn_log::tasks_root(workspace))
-    .with_workspace_root(workspace.to_path_buf())
-    .with_transcript_source(
-        gateway.clone() as Arc<dyn advance_shared_types::turn_log::TurnTranscriptSource>
-    )
-    .with_write_agent_id(write_agent_id);
+    );
+    if let Some(home) = l6_home {
+        components.cursor_store = Arc::clone(&home.cursors);
+    }
+    components = components
+        .with_tasks_root(cap_memory::turn_log::tasks_root(workspace))
+        .with_workspace_root(workspace.to_path_buf())
+        .with_transcript_source(
+            gateway.clone() as Arc<dyn advance_shared_types::turn_log::TurnTranscriptSource>
+        )
+        .with_write_agent_id(write_agent_id);
     // PRD §11.5.1: a new fact is compared with the agent's stored facts, and the closest
     // pairs are judged — duplicate, contradiction or supplement — as the agent, on its own
     // route: one call at a turn end that found a pair.
@@ -2515,6 +2519,10 @@ pub(crate) fn build_live_post_processor(
         let gw_l6: Arc<dyn cap_llm::LlmGatewayInternal + Send + Sync> = agent_gateway.clone();
         let l6_classifier: Arc<dyn cap_memory::l6::L6Classifier + Send + Sync> =
             Arc::new(crate::l6_classifier::LlmL6Classifier::new(gw_l6, None));
+        let gw_synth: Arc<dyn cap_llm::LlmGatewayInternal + Send + Sync> = agent_gateway.clone();
+        let l6_synthesis: Arc<dyn cap_memory::l6::SynthesisGenerator + Send + Sync> = Arc::new(
+            crate::l6_synthesis::LlmSynthesisGenerator::new(gw_synth, None),
+        );
         // Wave-9 Lane B: ALWAYS wire the real `ResolverStalenessProbe` on the production
         // L6 path (not gated on `agent_tree.is_some()` — the FileRef producer is llm-gated,
         // not fs-gated). `build_l6_stale_resolver` falls back to `EmptyAgentTree` when no fs
@@ -2522,13 +2530,10 @@ pub(crate) fn build_live_post_processor(
         // byte-identical `attach_l6` shim.
         // The trigger, the run and rollback-memory share the home's cursor of the agent.
         let runs = match l6_home {
-            Some(home) => {
-                components.cursor_store = Arc::clone(&home.cursors);
-                Arc::clone(&home.runs)
-            }
+            Some(home) => Arc::clone(&home.runs),
             None => crate::l6_wiring::L6Runs::new(),
         };
-        components = crate::l6_wiring::attach_l6_with_stale_resolver(
+        components = crate::l6_wiring::attach_l6_with_synthesis(
             components,
             l6_classifier,
             gq,
@@ -2538,6 +2543,7 @@ pub(crate) fn build_live_post_processor(
                 workspace.to_path_buf(),
                 agent_tree,
             )),
+            Some(l6_synthesis),
             runs,
         );
     }

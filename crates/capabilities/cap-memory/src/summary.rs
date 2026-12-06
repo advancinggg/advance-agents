@@ -34,6 +34,8 @@ pub struct SummaryMeta {
     pub last_brief_update: u32,
     pub last_decisions_update: u32,
     pub last_state_update: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
 }
 
 /// Confidence level for a [`Finding`]. Matches MODULE-011 §1.3.3
@@ -285,6 +287,7 @@ mod tests {
                 last_brief_update: 60,
                 last_decisions_update: 55,
                 last_state_update: 50,
+                completed_at: None,
             },
             brief: "分析5家竞品Q3定价。A涨价15%因AI功能。".into(),
             key_decisions: vec![KeyDecision {
@@ -439,6 +442,7 @@ turn: 1
                 last_brief_update: brief,
                 last_decisions_update: decisions,
                 last_state_update: state,
+                completed_at: None,
             },
             brief: String::new(),
             key_decisions: vec![],

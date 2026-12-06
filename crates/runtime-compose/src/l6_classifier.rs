@@ -54,6 +54,11 @@ const L6_SCHEMA: &str = r#"{
       "maxProperties": 64,
       "additionalProperties": { "type": "string", "enum": ["consistent", "contested"] }
     },
+    "topic_summaries": {
+      "type": "object",
+      "maxProperties": 64,
+      "additionalProperties": { "type": "string", "maxLength": 240 }
+    },
     "consolidated_preferences": {
       "type": "array",
       "maxItems": 32,
@@ -91,6 +96,8 @@ const L6_SCHEMA: &str = r#"{
 struct L6OutputDto {
     #[serde(default)]
     cluster_decisions: HashMap<String, String>,
+    #[serde(default)]
+    topic_summaries: HashMap<String, String>,
     #[serde(default)]
     consolidated_preferences: Vec<String>,
     #[serde(default)]
@@ -172,7 +179,8 @@ impl LlmL6Classifier {
         }
         s.push_str(
             "\nFor EACH listed cluster id, decide `consistent` (members agree) or \
-             `contested` (members conflict). Optionally propose durable \
+             `contested` (members conflict), and optionally provide a concise single-line \
+             `topic_summaries` entry (<= 120 chars). Optionally propose durable \
              `consolidated_preferences`, per-task `task_summaries`, and `skill_health` \
              ({skill, status: healthy|stale|unhealthy}). Respond ONLY with JSON matching the schema.",
         );
@@ -242,6 +250,7 @@ impl L6Classifier for LlmL6Classifier {
         // from `cluster_decisions.values()`) cannot inflate. A missing decision
         // defaults to Consistent (the conservative no-synthesis-block choice).
         let mut cluster_decisions = HashMap::with_capacity(input.clusters.len());
+        let mut topic_summaries = HashMap::new();
         for (assignment, _) in &input.clusters {
             let decision = match dto
                 .cluster_decisions
@@ -252,6 +261,13 @@ impl L6Classifier for LlmL6Classifier {
                 _ => ClusterClassification::Consistent,
             };
             cluster_decisions.insert(assignment.cluster_id.clone(), decision);
+            if let Some(summary) = dto.topic_summaries.get(&assignment.cluster_id) {
+                let trimmed = summary.trim();
+                if !trimmed.is_empty() {
+                    topic_summaries
+                        .insert(assignment.cluster_id.clone(), bounded_str(trimmed, 200));
+                }
+            }
         }
 
         let task_summaries = dto
@@ -273,6 +289,7 @@ impl L6Classifier for LlmL6Classifier {
 
         Ok(L6ClassificationOutput {
             cluster_decisions,
+            topic_summaries,
             consolidated_preferences: dto.consolidated_preferences,
             task_summaries,
             skill_health,

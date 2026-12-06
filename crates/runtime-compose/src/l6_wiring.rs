@@ -754,13 +754,39 @@ pub fn attach_l6_with_stale_resolver(
     stale_resolver: Option<Arc<dyn FileBlobResolver>>,
     runs: Arc<L6Runs>,
 ) -> Components {
+    attach_l6_with_synthesis(
+        components,
+        classifier,
+        git_queue,
+        workspace_root,
+        mem_root,
+        stale_resolver,
+        None,
+        runs,
+    )
+}
+
+/// Wire the full production L6 runnable onto `components`, including an optional
+/// `SynthesisGenerator`, the durable `SqliteIndex` for vector clustering, and the active
+/// tasks directory for completed-task syntheses.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_l6_with_synthesis(
+    components: Components,
+    classifier: Arc<dyn cap_memory::l6::L6Classifier + Send + Sync>,
+    git_queue: Arc<dyn advance_git::GitCommitQueue>,
+    workspace_root: PathBuf,
+    mem_root: PathBuf,
+    stale_resolver: Option<Arc<dyn FileBlobResolver>>,
+    synthesis_gen: Option<Arc<dyn cap_memory::l6::SynthesisGenerator + Send + Sync>>,
+    runs: Arc<L6Runs>,
+) -> Components {
     let staleness: Arc<dyn cap_memory::l6::StalenessProbe + Send + Sync> = match stale_resolver {
         Some(resolver) => Arc::new(cap_memory::l6::ResolverStalenessProbe::new(resolver)),
         None => Arc::new(cap_memory::l6::InMemoryStalenessProbe::new()),
     };
     let committer: Arc<dyn L6Committer + Send + Sync> =
         Arc::new(GitQueueL6Committer::new(git_queue, workspace_root));
-    let runnable = cap_memory::l6::L6Runnable::new(
+    let mut runnable = cap_memory::l6::L6Runnable::new(
         "memory.l6",
         Arc::clone(&components.clock),
         Arc::new(cap_memory::l6::UuidBatchIdSource),
@@ -774,19 +800,23 @@ pub fn attach_l6_with_stale_resolver(
         Arc::clone(&components.l6_emitter),
         Arc::clone(&components.cursor_store),
     )
-    // The map and the syntheses go beside the agent's `knowledge.jsonl`: in the store's
-    // memory root (the home's, for a child too), else `mem_root`. No synthesis generator is
-    // set: none writes a real synthesis yet, so the map's topics have no `path`.
     .with_fs_root(
         components
             .store
             .memory_root()
             .unwrap_or_else(|| mem_root.clone()),
     )
+    .with_sqlite_index(components.sqlite_index())
     // The L6 producer writes skill candidates to `<mem_root>/_skill_candidates.jsonl` —
     // the SAME flat file the cap-skills consumer host-fns read (wired via
     // `with_candidate_dir(<ws>/.agent/memory)` in `wiring.rs`).
     .with_skill_candidate_store(Arc::new(cap_memory::SkillCandidateStore::in_dir(&mem_root)));
+    if let Some(tasks_root) = components.tasks_root() {
+        runnable = runnable.with_tasks_root(tasks_root.to_path_buf());
+    }
+    if let Some(gen) = synthesis_gen {
+        runnable = runnable.with_synthesis(gen);
+    }
     // `Components.event_bus` is `Arc<dyn EventBusEmit + Send + Sync>`; coerce to the plain
     // `Arc<dyn EventBusEmit>` the emit helpers take, at a plain `let`-binding.
     let bus_ss = Arc::clone(&components.event_bus);

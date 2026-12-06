@@ -35,7 +35,10 @@ pub use commit::{
     CommitFile, ContentKind, FailingCommitter, InMemoryCommitter, L6CommitError, L6Committer,
     RecordedCommit,
 };
-pub use cursor::{L6CursorError, L6CursorStore};
+pub use cursor::{
+    CompletedTaskRecord, L6CursorError, L6CursorStore, PendingTaskCompletion,
+    COMPLETED_TASKS_FILENAME, KNOWLEDGE_CURSOR_FILENAME,
+};
 pub use emit::{
     EventBusL6Emitter, InMemoryEmitter, L6CompletedPayload, L6Delta, L6EmitError, L6Emitter,
 };
@@ -43,9 +46,9 @@ pub use health_snapshot::{
     compute_health_snapshot, list_contested, list_orphaned, list_partial_stale,
 };
 pub use knowledge_map::{
-    build_map, parse_map, render_map, topic_slug_of, KnowledgeMapDoc, MapCluster, MapFreshness,
-    MapRead, MapTaskSynthesis, MapTopic, KNOWLEDGE_MAP_FILENAME, MAP_SUMMARY_MAX_CHARS,
-    MAX_MAP_TASK_SYNTHESES, MAX_MAP_TOPICS,
+    build_map, build_map_with_tasks, parse_map, render_map, topic_slug_of, KnowledgeMapDoc,
+    MapCluster, MapFreshness, MapRead, MapTaskSynthesis, MapTopic, KNOWLEDGE_MAP_FILENAME,
+    MAP_SUMMARY_MAX_CHARS, MAX_MAP_TASK_SYNTHESES, MAX_MAP_TOPICS,
 };
 pub use lease::{
     InMemoryLeaseStore, LeaseDecision, LeaseState, LeaseStore, DEFAULT_LEASE_TTL_SECS,
@@ -60,7 +63,8 @@ pub use stale::{
     StaleDetectionReport, StaleStateSnapshot, StalenessJudgment, StalenessProbe,
 };
 pub use synthesis::{
-    should_synthesize, StubSynthesisGenerator, Synthesis, SynthesisGate, SynthesisGateResult,
-    SynthesisGenerator, SynthesisInput, MAX_SYNTHESES,
+    render_task_synthesis_markdown, render_topic_synthesis_markdown, should_synthesize,
+    task_synthesis_path, StubSynthesisGenerator, Synthesis, SynthesisGate, SynthesisGateResult,
+    SynthesisGenerator, SynthesisInput, TaskSynthesisInput, TaskSynthesisOutput, MAX_SYNTHESES,
 };
 pub use trigger::{L6TriggerEvaluator, L6TriggerThresholds, TriggerCond, TriggerOutcome};

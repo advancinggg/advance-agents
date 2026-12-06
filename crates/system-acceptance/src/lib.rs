@@ -2725,9 +2725,10 @@ impl SystemUnderTestBuilder {
         // dial via `l6_chat_request_count()` / `l6_chat_request_bodies()`. (The build()
         // guards above already proved with_live_memory + Cap::Memory + a main loopback, so the
         // live-PP install below will actually drive this classifier.)
-        let (l6_llm, l6_classifier): (
+        let (l6_llm, l6_classifier, l6_synthesis): (
             Option<llm_loopback::LoopbackLlm>,
             Option<Arc<dyn cap_memory::l6::L6Classifier + Send + Sync>>,
+            Option<Arc<dyn cap_memory::l6::SynthesisGenerator + Send + Sync>>,
         ) = if self.with_recording_l6 || self.with_failing_l6_gateway {
             let script = if self.with_failing_l6_gateway {
                 // GENERIC non-retryable HTTP 400 → real OpenAI adapter maps to
@@ -2737,11 +2738,16 @@ impl SystemUnderTestBuilder {
                     400,
                     r#"{"error":{"message":"bad request"}}"#,
                 )]
+            } else if self.with_real_l6_probe {
+                vec![
+                    llm_loopback::ScriptedResponse::ok_chat(L6_RECORDING_OUTPUT, 7, 9),
+                    llm_loopback::ScriptedResponse::ok_chat(
+                        "# Pricing Synthesis\n\n- Consolidated SaaS pricing facts.\n",
+                        12,
+                        18,
+                    ),
+                ]
             } else {
-                // ONE valid L6 output: drives the 186/187 skill candidates + the 069 keystone dial,
-                // and (under `.with_real_l6_probe()`) the Consistent classification that lets the
-                // synthesis 5-gate pass. (Without the real probe, attach_l6's empty staleness probe
-                // orphans file-refs so the synthesis gate never passes — default empty-stub path.)
                 vec![llm_loopback::ScriptedResponse::ok_chat(
                     L6_RECORDING_OUTPUT,
                     7,
@@ -2760,11 +2766,17 @@ impl SystemUnderTestBuilder {
             // asked as the agent it is for, on the entry that agent chats on.
             let gw: Arc<dyn cap_llm::LlmGatewayInternal + Send + Sync> =
                 Arc::new(lp.gateway.for_agent(&self.agent_id));
-            let classifier: Arc<dyn cap_memory::l6::L6Classifier + Send + Sync> =
-                Arc::new(advance_cli::l6_classifier::LlmL6Classifier::new(gw, None));
-            (Some(lp), Some(classifier))
+            let classifier: Arc<dyn cap_memory::l6::L6Classifier + Send + Sync> = Arc::new(
+                advance_cli::l6_classifier::LlmL6Classifier::new(gw.clone(), None),
+            );
+            let synthesis = self.with_real_l6_probe.then(|| {
+                Arc::new(advance_cli::l6_synthesis::LlmSynthesisGenerator::new(
+                    gw, None,
+                )) as Arc<dyn cap_memory::l6::SynthesisGenerator + Send + Sync>
+            });
+            (Some(lp), Some(classifier), synthesis)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         // --- grant mode ---
@@ -3719,6 +3731,7 @@ impl SystemUnderTestBuilder {
                     // Wave-7 Lane A: the injected L6 classifier (Some only for the recording /
                     // failing-gateway axes; None ⇒ the real attach_l6 keeps StubL6Classifier).
                     l6_classifier,
+                    l6_synthesis,
                     // Wave-10 Lane A (SYS-AC-069): swap attach_l6's None shim for the production
                     // attach_l6_with_stale_resolver(Some(real ResolverStalenessProbe)) on the
                     // non-failing branch. Default false ⇒ byte-identical empty-stub shim.
@@ -4225,6 +4238,7 @@ fn build_harness_live_post_processor(
     // byte-identical). Ignored on the `failing_l6_committer` branch (that path constructs its
     // own runnable with a Stub classifier + FailingCommitter).
     l6_classifier: Option<Arc<dyn cap_memory::l6::L6Classifier + Send + Sync>>,
+    l6_synthesis: Option<Arc<dyn cap_memory::l6::SynthesisGenerator + Send + Sync>>,
     // Wave-10 Lane A (SYS-AC-069): when true (and NOT the failing-committer branch), swap
     // `attach_l6`'s None-resolver shim for the PRODUCTION `attach_l6_with_stale_resolver(Some(
     // build_l6_stale_resolver(workspace_root, Some(OneAgentTree::new(workspace_root)))))` — the real
@@ -4344,13 +4358,14 @@ fn build_harness_live_post_processor(
                     workspace_root.clone(),
                     Some(tree),
                 );
-                advance_cli::l6_wiring::attach_l6_with_stale_resolver(
+                advance_cli::l6_wiring::attach_l6_with_synthesis(
                     components,
                     classifier,
                     git_queue,
                     workspace_root,
                     mem_root.to_path_buf(),
                     Some(resolver),
+                    l6_synthesis,
                     l6_runs,
                 )
             } else {

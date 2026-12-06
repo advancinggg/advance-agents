@@ -131,11 +131,6 @@ impl std::fmt::Debug for L6Hold {
     }
 }
 
-/// The tasks an agent has completed, for L6 condition 3 (PRD §11.3.3: ≥ 3 since the last
-/// run). Nothing marks a task complete yet (PRD §15: the agent marks it; no host function
-/// does), so the count is 0 and condition 3 never fires.
-const COMPLETED_TASKS_UNCOUNTED: u64 = 0;
-
 /// One indexed file description produced by [`DescriptionIndexer`]: the
 /// NORMALIZED workspace-relative path the impl actually resolved (so the
 /// caller's `FileRef.vpath` + idempotency key are alias-stable — `./a.png`,
@@ -564,7 +559,10 @@ impl Components {
     /// `<root>/{task_id}/llm-turns.jsonl`; Step 7 writes `summary.yaml` /
     /// `turn-index.yaml` beside it. Absent ⇒ Steps 0/7/8 stay trace-only.
     pub fn with_tasks_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.tasks_root = Some(root.into());
+        let root = root.into();
+        self.cursor_store
+            .register_tasks_root(self.write_agent_id.as_deref(), root.clone());
+        self.tasks_root = Some(root);
         self
     }
 
@@ -595,7 +593,12 @@ impl Components {
     /// keys all store/index/file writes under. `run()` receives the COLON
     /// messaging id; this maps it to the bucket `recall` reads.
     pub fn with_write_agent_id(mut self, id: impl Into<String>) -> Self {
-        self.write_agent_id = Some(id.into());
+        let id = id.into();
+        if let Some(root) = &self.tasks_root {
+            self.cursor_store
+                .register_tasks_root(Some(&id), root.clone());
+        }
+        self.write_agent_id = Some(id);
         self
     }
 
@@ -613,6 +616,11 @@ impl Components {
     /// assembler's read-side adapters so recall sees every turn-end write).
     pub fn sqlite_index(&self) -> Arc<dyn SqliteIndex + Send + Sync> {
         Arc::clone(&self.sqlite_index)
+    }
+
+    /// The active tasks directory this pipeline writes (`None` when rootless).
+    pub fn tasks_root(&self) -> Option<&Path> {
+        self.tasks_root.as_deref()
     }
 
     /// SAT-C (slice satC-l6): attach the in-process L6 dispatch handler invoked
@@ -823,9 +831,15 @@ impl Components {
                 brief_embedding_model.as_deref(),
             );
         }
+        let status = if summary.meta.status.is_empty() {
+            "active".to_string()
+        } else {
+            summary.meta.status.clone()
+        };
         self.sqlite_index.upsert_task(TaskIndexRow {
             task_id: summary.meta.task_id.clone(),
             agent_id: summary.meta.agent_id.clone(),
+            status,
             last_turn_at: summary.meta.last_turn_at.clone(),
             turns_total: summary.meta.turns_total,
             updated_at: utc_now_string(&*self.clock),
@@ -2550,6 +2564,12 @@ fn read_turn_index_for_rewrite(path: &Path) -> Result<ForRewrite<TurnIndex>, Str
     })
 }
 
+/// Bounded read of an existing `summary.yaml` used to verify ownership for `complete-task`.
+pub(crate) fn read_existing_summary_for_check(path: &Path) -> Option<Summary> {
+    let raw = read_capped_yaml(path)?;
+    serde_yml::from_str::<Summary>(&raw).ok()
+}
+
 /// [`read_for_rewrite`] of a `summary.yaml`.
 fn read_summary_for_rewrite(path: &Path) -> Result<ForRewrite<Summary>, String> {
     read_for_rewrite(path, |text| {
@@ -2577,6 +2597,11 @@ impl PostProcessor {
     }
 
     pub fn with_components(components: Components) -> Self {
+        if let Some(root) = &components.tasks_root {
+            components
+                .cursor_store
+                .register_tasks_root(components.write_agent_id.as_deref(), root.clone());
+        }
         Self {
             trace: Arc::new(Mutex::new(Vec::new())),
             summary_calls: Arc::new(Mutex::new(0)),
@@ -2719,8 +2744,13 @@ impl PostProcessor {
             if dup {
                 continue;
             }
-            let entry =
-                build_file_description_entry(write_id, &idx.vpath, &idx.description, &*c.clock);
+            let entry = build_file_description_entry(
+                write_id,
+                &idx.vpath,
+                &idx.description,
+                c.workspace_root.as_deref(),
+                &*c.clock,
+            );
             // DIRECT insert (NOT reconcile): a file-description is per-file and
             // must not be content-similarity-superseded by a DIFFERENT file's
             // similar description. Best-effort — a per-file insert error (cap /
@@ -2764,14 +2794,31 @@ impl PostProcessor {
             return Ok(TurnItems::default());
         };
         let provenance = logged.map(turn_provenance);
+        let touched_files = logged
+            .map(|l| {
+                crate::turn_log::turn_touched_file_versions(l, components.workspace_root.as_deref())
+            })
+            .unwrap_or_default();
         let mut candidates = Vec::with_capacity(ex.knowledge.len());
         for entry in &ex.knowledge {
             let mut e = entry.clone();
             e.agent_id = write_id.to_string();
+            let had_no_sources = e.sources.is_empty();
             if let Some((task_origin, source)) = &provenance {
-                if e.sources.is_empty() {
+                if had_no_sources {
                     e.task_origin = task_origin.clone();
                     e.sources = vec![source.clone()];
+                }
+            }
+            if had_no_sources && e.entry_type == MemoryType::Fact && !touched_files.is_empty() {
+                for rf in touched_files.iter().take(8) {
+                    e.sources.push(MemorySource::FileRef {
+                        agent_id: write_id.to_string(),
+                        vpath: rf.path.clone(),
+                        commit_ish: "working-tree".to_string(),
+                        blob_id: rf.blob_id.clone(),
+                        line_range: None,
+                    });
                 }
             }
             e.tags.retain(|tag| {
@@ -2868,6 +2915,16 @@ impl PostProcessor {
         let Some(components) = &self.components else {
             return Ok(TaskFiles::NotWritten);
         };
+        let pending_completions = components.cursor_store.take_pending_completions(write_id);
+        let current_task_opt = logged.as_ref().map(|l| l.task_id.as_str());
+        if !pending_completions.is_empty() {
+            self.apply_named_task_completions(
+                components,
+                write_id,
+                current_task_opt,
+                &pending_completions,
+            );
+        }
         // Step 0 resolved the task and its directory; without a tasks root, or for a
         // task id it refused, there is nothing to write.
         let Some(logged) = logged else {
@@ -3011,7 +3068,35 @@ impl PostProcessor {
         }
         summary.meta.turns_total = summary.meta.turns_total.saturating_add(1);
         summary.meta.last_turn_at = ts.clone();
-        summary.meta.last_updated = ts;
+        summary.meta.last_updated = ts.clone();
+
+        let completion_for_current = pending_completions.iter().find(|item| {
+            item.task_id.is_none() || item.task_id.as_deref() == Some(task_id.as_str())
+        });
+        let can_complete_current =
+            !is_default_task_partition(&task_id) && !task_id.starts_with("auto:");
+        let mut emit_current_completed: Option<(&str, Option<String>)> = None;
+        if let Some(req) = completion_for_current {
+            if can_complete_current {
+                let was_completed = summary.meta.status == "completed";
+                summary.meta.status = "completed".to_string();
+                if !was_completed {
+                    summary.meta.completed_at = Some(ts.clone());
+                    emit_current_completed = Some((req.trace_id.as_str(), req.run_id.clone()));
+                }
+            } else {
+                eprintln!(
+                    "cap-memory post-processor Step 7: ignoring complete-task in non-task partition {task_id:?}"
+                );
+            }
+        } else if can_complete_current {
+            if summary.meta.status == "completed" {
+                summary.meta.status = "active".to_string();
+                summary.meta.completed_at = None;
+            } else if summary.meta.status.is_empty() {
+                summary.meta.status = "active".to_string();
+            }
+        }
 
         // ── summary.yaml L4 brief (SYS-J-03 / SYS-AC-008) ──
         // Populate the rolling task brief from THIS turn's digest (`entry.digest` =
@@ -3057,11 +3142,107 @@ impl PostProcessor {
         crate::persistence::atomic_write(&summary_path, s_yaml.as_bytes())
             .map_err(|e| PostProcessorError::StorageError(e.to_string()))?;
 
+        if let Some((trace_id, run_id)) = emit_current_completed {
+            let turns = summary.meta.turns_total;
+            components.cursor_store.record_task_completed(
+                write_id,
+                crate::l6::cursor::CompletedTaskRecord {
+                    task_id: task_id.clone(),
+                    total_turns: turns,
+                    completed_at: ts,
+                },
+            );
+            components
+                .event_bus
+                .emit(crate::events::task_completed_event(
+                    write_id, &task_id, turns, trace_id, run_id,
+                ));
+        }
+
         Ok(TaskFiles::Written(Box::new(TurnArtifacts {
             summary,
             entry,
             referenced,
         })))
+    }
+
+    fn apply_named_task_completions(
+        &self,
+        components: &Components,
+        write_id: &str,
+        current_task_id: Option<&str>,
+        pending: &[crate::l6::cursor::PendingTaskCompletion],
+    ) {
+        let Some(tasks_root) = components.tasks_root.as_deref() else {
+            return;
+        };
+        let ts = utc_now_string(&*components.clock);
+        for item in pending {
+            let Some(target_id) = item.task_id.as_deref() else {
+                continue;
+            };
+            if current_task_id == Some(target_id) {
+                continue;
+            }
+            if is_default_task_partition(target_id) || target_id.starts_with("auto:") {
+                continue;
+            }
+            let Some(clean) = sanitize_task_segment(target_id) else {
+                continue;
+            };
+            let dir = tasks_root.join(&clean);
+            let summary_path = dir.join(TASK_SUMMARY_FILENAME);
+            let Some(mut summary) = read_existing_summary_for_check(&summary_path) else {
+                continue;
+            };
+            if !summary.meta.agent_id.is_empty() && summary.meta.agent_id != write_id {
+                continue;
+            }
+            if summary.meta.status == "completed" {
+                continue;
+            }
+            summary.meta.task_id = clean.clone();
+            summary.meta.agent_id = write_id.to_string();
+            summary.meta.status = "completed".to_string();
+            summary.meta.completed_at = Some(ts.clone());
+            summary.meta.last_updated = ts.clone();
+            let Ok(s_yaml) = serde_yml::to_string(&summary) else {
+                continue;
+            };
+            if crate::persistence::atomic_write(&summary_path, s_yaml.as_bytes()).is_err() {
+                continue;
+            }
+            let prev = components.sqlite_index.get_task(write_id, &clean);
+            components.sqlite_index.upsert_task(TaskIndexRow {
+                task_id: clean.clone(),
+                agent_id: write_id.to_string(),
+                status: "completed".to_string(),
+                last_turn_at: summary.meta.last_turn_at.clone(),
+                turns_total: summary.meta.turns_total,
+                updated_at: ts.clone(),
+                brief_snapshot: summary.brief.clone(),
+                brief_embedding: prev.as_ref().and_then(|r| r.brief_embedding.clone()),
+                brief_embedding_model: prev.and_then(|r| r.brief_embedding_model),
+            });
+            let turns = summary.meta.turns_total;
+            components.cursor_store.record_task_completed(
+                write_id,
+                crate::l6::cursor::CompletedTaskRecord {
+                    task_id: clean.clone(),
+                    total_turns: turns,
+                    completed_at: ts.clone(),
+                },
+            );
+            components
+                .event_bus
+                .emit(crate::events::task_completed_event(
+                    write_id,
+                    &clean,
+                    turns,
+                    &item.trace_id,
+                    item.run_id.clone(),
+                ));
+        }
     }
 
     /// Step 7b.v (PRD §11.3.3 L3, MODULE-011 §3.6): when `index` owes an epoch
@@ -3302,10 +3483,12 @@ impl PostProcessor {
             return;
         };
         let now = c.clock.now();
+        let completed_tasks = c.cursor_store.completed_task_count(agent_id);
         let Some(cursor) = c.cursor_store.read(agent_id) else {
             let start = L6Cursor {
                 last_l6_at: now,
                 last_l6_knowledge_offset: c.store.row_count(agent_id) as u64,
+                last_l6_completed_tasks: completed_tasks,
                 ..L6Cursor::initial()
             };
             if let Err(e) = c.cursor_store.start(agent_id, start) {
@@ -3313,11 +3496,9 @@ impl PostProcessor {
             }
             return;
         };
-        let due = c
-            .trigger
-            .evaluate(now, &cursor, COMPLETED_TASKS_UNCOUNTED, || {
-                c.store.rows_created_after(agent_id, cursor.last_l6_at)
-            });
+        let due = c.trigger.evaluate(now, &cursor, completed_tasks, || {
+            c.store.rows_created_after(agent_id, cursor.last_l6_at)
+        });
         if !due.fired {
             return;
         }
@@ -3386,8 +3567,12 @@ fn build_file_description_entry(
     write_id: &str,
     vpath: &str,
     description: &str,
+    workspace_root: Option<&Path>,
     clock: &dyn crate::clock::Clock,
 ) -> MemoryEntry {
+    let blob_id = workspace_root
+        .and_then(|root| crate::turn_log::workspace_blob_id(root, vpath))
+        .unwrap_or_default();
     MemoryEntry {
         id: Uuid::new_v4().to_string(),
         agent_id: write_id.to_string(),
@@ -3405,7 +3590,7 @@ fn build_file_description_entry(
             agent_id: write_id.to_string(),
             vpath: vpath.to_string(),
             commit_ish: "working-tree".to_string(),
-            blob_id: String::new(),
+            blob_id,
             line_range: None,
         }],
     }
@@ -3494,6 +3679,9 @@ impl PostProcessorHook for PostProcessor {
             .as_ref()
             .and_then(|c| c.write_agent_id.as_deref())
             .unwrap_or(agent_id);
+        if let Some(c) = &self.components {
+            c.cursor_store.clear_pending_completions(write_id);
+        }
         let logged = self.step_0_log_turn(write_id, msg, true);
         self.claim_remembered(write_id, logged.as_ref());
     }

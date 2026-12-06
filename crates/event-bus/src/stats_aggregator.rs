@@ -86,7 +86,7 @@ impl AgentStatsAccum {
                 self.active_tasks = self.active_tasks.saturating_add(1);
             }
             EventKind::TaskCompleted => {
-                self.active_tasks = self.active_tasks.saturating_sub(1);
+                self.active_tasks = self.active_tasks.saturating_sub(1).max(0);
                 self.completed_tasks = self.completed_tasks.saturating_add(1);
             }
             EventKind::Error => {

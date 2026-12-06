@@ -19,10 +19,10 @@ use std::path::{Path, PathBuf};
 
 use advance_shared_types::mailbox::Message;
 use advance_shared_types::token_estimate::tokens_from_bytes_u32;
+pub use advance_shared_types::turn_log::workspace_blob_id;
 use advance_shared_types::turn_log::{
-    annotate_transcript, file_touch, first_sentence, l0_content, truncate_at_char,
-    workspace_blob_id, FileTouch, L0Mark, TranscriptMessage, TranscriptToolCall, TurnLogLine,
-    MAX_LOGGED_CONTENT_BYTES,
+    annotate_transcript, file_touch, first_sentence, l0_content, truncate_at_char, FileTouch,
+    L0Mark, TranscriptMessage, TranscriptToolCall, TurnLogLine, MAX_LOGGED_CONTENT_BYTES,
 };
 
 use crate::turn_index::{LogOffset, ReadFileVersion, TurnEntry};
@@ -672,6 +672,42 @@ pub fn fill_turn_features(
         })
         .sum();
     entry.tokens_l0_processed = tokens_from_bytes_u32(l0_bytes);
+}
+
+/// Workspace files read or written during `logged` (excluding failed tool calls), resolved to
+/// their current Git blob OIDs for fact `file-ref` provenance.
+pub fn turn_touched_file_versions(
+    logged: &LoggedTurn,
+    workspace_root: Option<&Path>,
+) -> Vec<ReadFileVersion> {
+    let Some(root) = workspace_root else {
+        return Vec::new();
+    };
+    let calls: Vec<&TranscriptToolCall> = logged
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter())
+        .collect();
+    let failed: Vec<&TranscriptToolCall> =
+        advance_shared_types::turn_log::answered_calls(&logged.messages)
+            .into_iter()
+            .zip(&logged.messages)
+            .filter_map(|(call, m)| call.filter(|_| m.is_error))
+            .collect();
+    let mut seen = BTreeSet::new();
+    calls
+        .iter()
+        .filter(|c| !failed.iter().any(|f| std::ptr::eq(*f, **c)))
+        .filter_map(|c| match file_touch(c) {
+            Some(FileTouch::Read(path) | FileTouch::Write(path)) => Some(path),
+            None => None,
+        })
+        .filter(|p| seen.insert(p.clone()))
+        .filter_map(|path| {
+            workspace_blob_id(root, &path).map(|blob_id| ReadFileVersion { path, blob_id })
+        })
+        .take(MAX_READ_FILE_VERSIONS)
+        .collect()
 }
 
 /// The `path` argument of a tool call, if it has one.

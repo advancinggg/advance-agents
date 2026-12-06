@@ -361,6 +361,7 @@ impl Trace {
                     && !is_epoch(&exchange.request)
                     && !is_routing_judgement(&exchange.request)
                     && !is_l6_classification(&exchange.request)
+                    && !is_l6_synthesis(&exchange.request)
                     && contents(&exchange.request).contains(&self.said)
             })
             .collect()
@@ -485,7 +486,8 @@ impl Trace {
         for exchange in &self.exchanges {
             if exchange.dropped
                 && (is_follow_up_judgement(&exchange.request)
-                    || is_l6_classification(&exchange.request))
+                    || is_l6_classification(&exchange.request)
+                    || is_l6_synthesis(&exchange.request))
             {
                 continue;
             }
@@ -2622,6 +2624,12 @@ fn is_l6_classification(body: &Value) -> bool {
     contents(body).contains("L6 memory-consolidation classifier")
 }
 
+fn is_l6_synthesis(body: &Value) -> bool {
+    let text = contents(body);
+    text.contains("synthesize consolidated agent memory entries")
+        || text.contains("synthesize completed task outcomes")
+}
+
 /// The `[l6]` commits of the home's history (none before its first commit).
 fn l6_commits(home: &FixtureHome) -> Vec<String> {
     let repo = git2::Repository::open(home.home()).expect("the home is a repository");
@@ -2799,5 +2807,196 @@ async fn a_real_model_classifies_the_knowledge_an_l6_run_compiles() {
     assert!(
         section.contains(&format!("- {KILN_TAG} (2 entries")),
         "the topic is listed: {section}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "calls a real model service; set the ADVANCE_LIVE_LLM_* variables"]
+async fn l6_synthesizes_topic_from_file_ref_and_agent_completes_task() {
+    let Some(live) = live() else { return };
+    let live = &live;
+    let home = memory_home(true, &[], &[live.entry(NEAR, true)], &["provider: near"]);
+    let tap = &Tap::new();
+    let memory = home.home().join(".agent/memory");
+
+    // Seed a real workspace file so its FileRef blob_id resolves Valid under ResolverStalenessProbe.
+    let notes_dir = home.home().join("notes");
+    std::fs::create_dir_all(&notes_dir).expect("notes dir");
+    let note_bytes = b"Solar battery bank nominal voltage: 48V LiFePO4.\n";
+    std::fs::write(notes_dir.join("battery.md"), note_bytes).expect("write battery.md");
+    let blob_id = advance_git::blob_oid_of_file(&notes_dir.join("battery.md"))
+        .expect("git blob oid of battery.md");
+
+    // Turn 1 opens a real task reading notes/battery.md; Turn 2 closes it via `complete-task`.
+    let named = Arc::new(Mutex::new(String::new()));
+    let naming = named.clone();
+    serve(&home, tap.security(), WAIT, |client| async move {
+        let root = client.listed_id(Agent::Root).await.expect("the root");
+        root_turn(
+            tap,
+            &client,
+            live,
+            "Use the read tool to open notes/battery.md and tell me the nominal voltage in one short sentence.",
+        )
+        .await;
+        client.context_with_turns(Agent::Root, 1).await;
+        let finish_trace = root_turn(
+            tap,
+            &client,
+            live,
+            "That battery check is finished. You MUST invoke the `complete-task` tool right now with empty arguments `{}` before replying, then reply Closed.",
+        )
+        .await;
+        assert!(
+            finish_trace
+                .model_requests()
+                .iter()
+                .flat_map(|e| e.tool_calls())
+                .any(|name| name == "complete-task"),
+            "expected complete-task tool call in Turn 2; got: {:?}",
+            finish_trace
+                .model_requests()
+                .iter()
+                .map(|e| e.tool_calls())
+                .collect::<Vec<_>>()
+        );
+        client.context_with_turns(Agent::Root, 2).await;
+        *naming.lock().unwrap() = root;
+    })
+    .await;
+    let root = named.lock().unwrap().clone();
+    let folder = memory.join(cap_memory::agent_dir_slug(&root));
+    let completed_log = folder.join("_completed_tasks.jsonl");
+    assert!(
+        completed_log.is_file(),
+        "real model called complete-task and Step 7 wrote _completed_tasks.jsonl"
+    );
+    let completed_text = std::fs::read_to_string(&completed_log).expect("read completed log");
+    assert!(
+        completed_text.contains("\"task_id\":"),
+        "completed task logged: {completed_text}"
+    );
+
+    // Seed 3 consistent facts under tag `solar-battery` (1 with valid FileRef) and age cursor.
+    let a_day_ago = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    {
+        let store =
+            cap_memory::MemoryStore::open(memory.clone(), cap_memory::DEFAULT_MAX_ACTIVE_PER_AGENT)
+                .expect("open memory store");
+        let items = [
+            (
+                "sb-0",
+                "The solar battery bank operates at 48 volts nominal voltage",
+                true,
+            ),
+            (
+                "sb-1",
+                "The solar battery bank operates at 48 volts nominal LiFePO4",
+                false,
+            ),
+            (
+                "sb-2",
+                "The solar battery bank operates at 48 volts nominal capacity",
+                false,
+            ),
+        ];
+        for (id, text, with_ref) in items {
+            let sources = if with_ref {
+                vec![cap_memory::MemorySource::FileRef {
+                    agent_id: root.clone(),
+                    vpath: "notes/battery.md".into(),
+                    commit_ish: "working-tree".into(),
+                    blob_id: blob_id.clone(),
+                    line_range: None,
+                }]
+            } else {
+                vec![]
+            };
+            store
+                .insert(
+                    &root,
+                    cap_memory::MemoryEntry {
+                        id: id.into(),
+                        agent_id: root.clone(),
+                        entry_type: cap_memory::MemoryType::Fact,
+                        content: text.into(),
+                        tags: vec!["solar-battery".into()],
+                        created_at: a_day_ago.clone(),
+                        task_origin: None,
+                        is_active: true,
+                        superseded_by: None,
+                        status: cap_memory::MemoryStatus::Active,
+                        supersession_reason: None,
+                        cluster_id: None,
+                        sources,
+                    },
+                )
+                .expect("seed battery fact");
+        }
+    }
+    let cursor_file = folder.join("_knowledge_cursor.yaml");
+    let aged: String = std::fs::read_to_string(&cursor_file)
+        .expect("cursor")
+        .lines()
+        .map(|line| {
+            if line.starts_with("last_l6_at:") {
+                "last_l6_at: \"1970-01-01T00:00:00Z\"\n".to_string()
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&cursor_file, aged).expect("age cursor");
+
+    let home_ref = &home;
+    let seen = Arc::new(Mutex::new(String::new()));
+    let noted = seen.clone();
+    serve(&home, tap.security(), WAIT, |client| async move {
+        root_turn(tap, &client, live, READY).await;
+        client.context_with_turns(Agent::Root, 3).await;
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while l6_commits(home_ref).is_empty() && l6_errors(home_ref).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "L6 synthesis run ends within 240 s"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let after = root_turn(
+            tap,
+            &client,
+            live,
+            "What voltage does the solar battery bank use? Answer in one sentence.",
+        )
+        .await;
+        client.context_with_turns(Agent::Root, 4).await;
+        *noted.lock().unwrap() = after.prompt();
+    })
+    .await;
+
+    assert!(
+        l6_errors(&home).is_empty(),
+        "L6 errors: {:#?}",
+        l6_errors(&home)
+    );
+    let synth_file = folder.join("syntheses/solar-battery.md");
+    assert!(
+        synth_file.is_file(),
+        "LlmSynthesisGenerator wrote syntheses/solar-battery.md"
+    );
+    let synth_text = std::fs::read_to_string(&synth_file).expect("read synthesis");
+    assert!(
+        synth_text.starts_with("---\ntopic: \"solar-battery\"\n"),
+        "{synth_text}"
+    );
+    assert!(synth_text.contains("48"), "{synth_text}");
+
+    let prompt = seen.lock().unwrap().clone();
+    assert!(
+        prompt.contains("syntheses/solar-battery.md"),
+        "Tier 1b ⑨ exposes the synthesis path in the next turn's prompt: {}",
+        brief(&prompt, 2000)
     );
 }

@@ -271,6 +271,7 @@ fn task_row(task: &str, agent: &str) -> TaskIndexRow {
     TaskIndexRow {
         task_id: task.into(),
         agent_id: agent.into(),
+        status: "active".into(),
         last_turn_at: "2026-06-06T00:00:00Z".into(),
         turns_total: 4,
         updated_at: "2026-06-06T00:00:00Z".into(),
