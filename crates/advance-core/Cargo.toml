@@ -16,40 +16,40 @@ publish = false
 
 [dependencies]
 # ── seam layer (dependency-inversion home) ─────────────────────────────────
-advance-shared-types = { path = "../shared-types", version = "0.1.68" }
+advance-shared-types = { path = "../shared-types", version = "0.1.69" }
 # ── runtime host ───────────────────────────────────────────────────────────
-advance-runtime = { path = "../runtime", version = "0.1.68" }
-advance-home = { path = "../advance-home", version = "0.1.68" }
-advance-embedded-runtime-bridge = { path = "../embedded-runtime-bridge", version = "0.1.68" }
+advance-runtime = { path = "../runtime", version = "0.1.69" }
+advance-home = { path = "../advance-home", version = "0.1.69" }
+advance-embedded-runtime-bridge = { path = "../embedded-runtime-bridge", version = "0.1.69" }
 # The runtime composition (`runtime_compose`): its CONTRACT-244 API only.
-advance-runtime-compose = { path = "../runtime-compose", version = "0.1.68" }
+advance-runtime-compose = { path = "../runtime-compose", version = "0.1.69" }
 # ── capability crates (12) ─────────────────────────────────────────────────
-cap-channel = { path = "../capabilities/cap-channel", version = "0.1.68" }
-cap-fs = { path = "../capabilities/cap-fs", version = "0.1.68" }
-cap-grant = { path = "../capabilities/cap-grant", version = "0.1.68" }
-cap-http = { path = "../capabilities/cap-http", version = "0.1.68" }
-cap-lifecycle = { path = "../capabilities/cap-lifecycle", version = "0.1.68" }
-cap-llm = { path = "../capabilities/cap-llm", version = "0.1.68" }
-cap-mcp = { path = "../capabilities/cap-mcp", version = "0.1.68" }
-cap-memory = { path = "../capabilities/cap-memory", version = "0.1.68" }
-cap-secrets = { path = "../capabilities/cap-secrets", version = "0.1.68" }
-cap-skills = { path = "../capabilities/cap-skills", version = "0.1.68" }
-cap-tools = { path = "../capabilities/cap-tools", version = "0.1.68" }
-cap-ui = { path = "../capabilities/cap-ui", version = "0.1.68" }
+cap-channel = { path = "../capabilities/cap-channel", version = "0.1.69" }
+cap-fs = { path = "../capabilities/cap-fs", version = "0.1.69" }
+cap-grant = { path = "../capabilities/cap-grant", version = "0.1.69" }
+cap-http = { path = "../capabilities/cap-http", version = "0.1.69" }
+cap-lifecycle = { path = "../capabilities/cap-lifecycle", version = "0.1.69" }
+cap-llm = { path = "../capabilities/cap-llm", version = "0.1.69" }
+cap-mcp = { path = "../capabilities/cap-mcp", version = "0.1.69" }
+cap-memory = { path = "../capabilities/cap-memory", version = "0.1.69" }
+cap-secrets = { path = "../capabilities/cap-secrets", version = "0.1.69" }
+cap-skills = { path = "../capabilities/cap-skills", version = "0.1.69" }
+cap-tools = { path = "../capabilities/cap-tools", version = "0.1.69" }
+cap-ui = { path = "../capabilities/cap-ui", version = "0.1.69" }
 # ── subsystem crates ───────────────────────────────────────────────────────
-advance-client-api = { path = "../client-api", version = "0.1.68" }
-advance-genui = { path = "../genui", version = "0.1.68" }
-advance-context-engine = { path = "../context-engine", version = "0.1.68" }
-advance-cost-tracker = { path = "../cost-tracker", version = "0.1.68" }
-advance-database = { path = "../database", version = "0.1.68" }
-advance-event-bus = { path = "../event-bus", version = "0.1.68" }
-advance-git = { path = "../git", version = "0.1.68" }
-advance-messaging = { path = "../messaging", version = "0.1.68" }
-advance-pack-manager = { path = "../services/pack-manager", version = "0.1.68" }
-advance-reply-tracker = { path = "../messaging/reply-tracker", version = "0.1.68" }
-advance-run-manager = { path = "../run-manager", version = "0.1.68" }
-advance-scheduler = { path = "../scheduler", version = "0.1.68" }
-advance-scheduler-auto-loop = { path = "../scheduler/auto-loop", version = "0.1.68" }
+advance-client-api = { path = "../client-api", version = "0.1.69" }
+advance-genui = { path = "../genui", version = "0.1.69" }
+advance-context-engine = { path = "../context-engine", version = "0.1.69" }
+advance-cost-tracker = { path = "../cost-tracker", version = "0.1.69" }
+advance-database = { path = "../database", version = "0.1.69" }
+advance-event-bus = { path = "../event-bus", version = "0.1.69" }
+advance-git = { path = "../git", version = "0.1.69" }
+advance-messaging = { path = "../messaging", version = "0.1.69" }
+advance-pack-manager = { path = "../services/pack-manager", version = "0.1.69" }
+advance-reply-tracker = { path = "../messaging/reply-tracker", version = "0.1.69" }
+advance-run-manager = { path = "../run-manager", version = "0.1.69" }
+advance-scheduler = { path = "../scheduler", version = "0.1.69" }
+advance-scheduler-auto-loop = { path = "../scheduler/auto-loop", version = "0.1.69" }
 
 [lints]
 workspace = true
