@@ -120,18 +120,9 @@ async fn remember(host: &advance_runtime::RuntimeHost, agent: &str, content: &st
     }
 }
 
-/// `true` iff any per-agent subdir under `root` contains a `knowledge.jsonl` file.
+/// `true` iff `root/knowledge.jsonl` exists as a regular file.
 fn knowledge_jsonl_present(root: &std::path::Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return false;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() && p.join("knowledge.jsonl").is_file() {
-            return true;
-        }
-    }
-    false
+    root.join("knowledge.jsonl").is_file()
 }
 
 #[tokio::test(flavor = "multi_thread")]

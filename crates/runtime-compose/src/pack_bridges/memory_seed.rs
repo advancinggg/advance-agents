@@ -1,21 +1,15 @@
 //! Memory-seed bridge (§3.1 row 5): an installed pack's
 //! `memory-seeds/{name}.jsonl` → an agent's flat
-//! `<agent-root>/.agent/memory/knowledge.jsonl`, the file
-//! `advance_database::rebuild`'s `scan_knowledge_jsonl` indexes into SQLite.
+//! `<agent-root>/.agent/memory/knowledge.jsonl`, shared by `cap-memory`
+//! (`KnowledgeJsonlStore`) and `advance_database::rebuild`'s
+//! `scan_knowledge_jsonl`.
 //!
-//! Every seed line is validated the way that scanner validates (`id` / `type` /
-//! `content` / `created_at` non-empty strings, `id` free of C0 controls, one
-//! JSON object per line, 1 MiB per line), de-duplicated by `id` against the
-//! lines already in the target, and appended with pack provenance recorded in
-//! `sources` as `{"pack": "{name}@{version}"}` (the scanner stores `sources`
-//! as opaque JSON).
-//!
-//! Layout guard: cap-memory's `KnowledgeJsonlStore` hydrates the PER-AGENT
-//! buckets `<ws>/.agent/memory/<agent>/knowledge.jsonl` with a strict
-//! `MemoryEntry` parser that fails the whole store on a line it cannot parse
-//! (a seed line carries a `pack` source it does not know). Seeding such a
-//! bucket would brick the next boot, so a target of that shape is refused
-//! (`ConstraintViolation`) — seeds belong in the flat scanner layout above.
+//! Every seed line is validated (`id` / `type` / `content` / `created_at`
+//! non-empty strings, valid `MemoryType`, `id` free of C0 controls, one JSON
+//! object per line, 1 MiB per line), de-duplicated by `id` against the lines
+//! already in the target, and serialized as a full `cap_memory::MemoryEntry`
+//! with pack provenance recorded in `tags` (`pack:{name}@{version}`) and a
+//! valid `MemorySource` entry (`_manual` turn 0 when none is supplied).
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -78,8 +72,83 @@ impl PackMemorySeedBridge {
                 report.skipped_duplicates += 1;
                 continue;
             }
-            let mut sources = match obj.remove("sources") {
-                Some(Value::Array(a)) => a,
+            let entry_type: cap_memory::MemoryType = serde_json::from_value(
+                obj.get("type").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|e| {
+                PackBridgeError::Pack(PackError::InvalidManifest(format!(
+                    "memory seed {id:?}: invalid `type`: {e}"
+                )))
+            })?;
+            let content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let created_at = obj
+                .get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let agent_id = match obj.get("agent_id") {
+                Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                None => "root".to_string(),
+                Some(_) => {
+                    return Err(PackBridgeError::Pack(PackError::InvalidManifest(format!(
+                        "memory seed {id:?}: `agent_id` must be a non-empty string"
+                    ))))
+                }
+            };
+            let mut tags: Vec<String> = match obj.remove("tags") {
+                Some(Value::Array(items)) => {
+                    let mut parsed = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            Value::String(s) => parsed.push(s),
+                            _ => {
+                                return Err(PackBridgeError::Pack(PackError::InvalidManifest(
+                                    format!("memory seed {id:?}: `tags` items must be strings"),
+                                )))
+                            }
+                        }
+                    }
+                    parsed
+                }
+                None => Vec::new(),
+                Some(_) => {
+                    return Err(PackBridgeError::Pack(PackError::InvalidManifest(format!(
+                        "memory seed {id:?}: `tags` must be an array"
+                    ))))
+                }
+            };
+            let pack_tag = format!("pack:{pack}");
+            if !tags.contains(&pack_tag) {
+                tags.push(pack_tag);
+            }
+            let task_origin = match obj.remove("task_origin") {
+                Some(Value::String(s)) if !s.is_empty() => Some(s),
+                Some(Value::Null) | None => None,
+                Some(_) => {
+                    return Err(PackBridgeError::Pack(PackError::InvalidManifest(format!(
+                        "memory seed {id:?}: `task_origin` must be a string or null"
+                    ))))
+                }
+            };
+            let mut sources: Vec<cap_memory::MemorySource> = match obj.remove("sources") {
+                Some(Value::Array(items)) => {
+                    let mut parsed = Vec::new();
+                    for item in items {
+                        if let Ok(src) = serde_json::from_value::<cap_memory::MemorySource>(item) {
+                            src.validate_invariants().map_err(|e| {
+                                PackBridgeError::Pack(PackError::InvalidManifest(format!(
+                                    "memory seed {id:?}: invalid source: {e}"
+                                )))
+                            })?;
+                            parsed.push(src);
+                        }
+                    }
+                    parsed
+                }
                 Some(_) => {
                     return Err(PackBridgeError::Pack(PackError::InvalidManifest(format!(
                         "memory seed {id:?}: `sources` must be an array"
@@ -87,9 +156,28 @@ impl PackMemorySeedBridge {
                 }
                 None => Vec::new(),
             };
-            sources.push(serde_json::json!({ "pack": pack }));
-            obj.insert("sources".into(), Value::Array(sources));
-            let line = serde_json::to_string(&Value::Object(obj))
+            if sources.is_empty() {
+                sources.push(cap_memory::MemorySource::TaskTurn {
+                    task_id: "_manual".to_string(),
+                    turn: 0,
+                });
+            }
+            let entry = cap_memory::MemoryEntry {
+                id: id.clone(),
+                agent_id,
+                entry_type,
+                content,
+                tags,
+                created_at,
+                task_origin,
+                is_active: true,
+                superseded_by: None,
+                status: cap_memory::MemoryStatus::Active,
+                supersession_reason: None,
+                cluster_id: None,
+                sources,
+            };
+            let line = serde_json::to_string(&entry)
                 .map_err(|e| PackBridgeError::Io(format!("serialize seed {id:?}: {e}")))?;
             out.extend_from_slice(line.as_bytes());
             out.push(b'\n');
@@ -314,5 +402,42 @@ mod tests {
         ] {
             assert!(parse_seed_lines(bad, p).is_err(), "should reject {bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn seeded_knowledge_jsonl_opens_cleanly_in_memory_store() {
+        use advance_pack_manager::{AutoApprove, InMemoryPackRegistry, Installer};
+        let tmp = tempfile::tempdir().unwrap();
+        let pack_src = tmp.path().join("seed-pack");
+        std::fs::create_dir_all(pack_src.join("memory-seeds")).unwrap();
+        std::fs::write(
+            pack_src.join("memory-seeds/base.jsonl"),
+            "{\"id\":\"s1\",\"type\":\"fact\",\"content\":\"pack fact\",\"created_at\":\"2026-10-01T00:00:00Z\",\"tags\":[\"domain\"]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pack_src.join("pack.yaml"),
+            "name: demo\nversion: 1.0.0\nruntime-version: \">=0.1.0\"\ntrust-level: untrusted\nprovides:\n  memory-seeds:\n    - base\nchecksums:\n  algo: sha256\n  files: {}\n",
+        )
+        .unwrap();
+        let packs_dir = tmp.path().join("packs");
+        let reg = Arc::new(InMemoryPackRegistry::new(packs_dir.clone()));
+        Installer::new(&packs_dir, reg.clone(), "0.1.0", Arc::new(AutoApprove))
+            .install(pack_src.to_str().unwrap())
+            .await
+            .unwrap();
+        let mem_dir = tmp.path().join("ws/.agent/memory");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let kj = mem_dir.join("knowledge.jsonl");
+        let report = PackMemorySeedBridge::new(reg)
+            .seed("demo@1.0.0/memory-seeds/base", &kj)
+            .unwrap();
+        assert_eq!(report.appended, 1);
+
+        let store = cap_memory::MemoryStore::open(&mem_dir, 100).expect("open seeded MemoryStore");
+        let entries = store.list("root");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "s1");
+        assert!(entries[0].tags.contains(&"pack:demo@1.0.0".to_string()));
     }
 }

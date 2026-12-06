@@ -334,13 +334,19 @@ pub struct L6Home {
 }
 
 impl L6Home {
-    /// The home whose memory root is `memory_root` (`<workspace>/.agent/memory`): each
-    /// agent's cursor is `<memory_root>/<agent slug>/_knowledge_cursor.yaml`.
-    pub fn new(memory_root: PathBuf) -> Self {
+    /// The home whose memory layout resolves each agent's workspace `.agent/memory` folder.
+    pub fn with_layout(layout: Arc<cap_memory::MemoryLayout>) -> Self {
         Self {
-            cursors: Arc::new(cap_memory::L6CursorStore::with_root(memory_root)),
+            cursors: Arc::new(cap_memory::L6CursorStore::with_layout(layout)),
             runs: L6Runs::new(),
         }
+    }
+
+    /// The home whose default memory root is `memory_root` (`<workspace>/.agent/memory`).
+    pub fn new(memory_root: PathBuf) -> Self {
+        Self::with_layout(Arc::new(cap_memory::MemoryLayout::workspace_rooted(
+            memory_root,
+        )))
     }
 }
 
@@ -800,12 +806,7 @@ pub fn attach_l6_with_synthesis(
         Arc::clone(&components.l6_emitter),
         Arc::clone(&components.cursor_store),
     )
-    .with_fs_root(
-        components
-            .store
-            .memory_root()
-            .unwrap_or_else(|| mem_root.clone()),
-    )
+    .with_fs_root(mem_root.clone())
     .with_sqlite_index(components.sqlite_index())
     // The L6 producer writes skill candidates to `<mem_root>/_skill_candidates.jsonl` —
     // the SAME flat file the cap-skills consumer host-fns read (wired via

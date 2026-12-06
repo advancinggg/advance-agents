@@ -403,3 +403,56 @@ async fn the_entry_cap_counts_every_entry_looked_at() {
         .await;
     assert!(over.is_err(), "{over:?}");
 }
+
+#[tokio::test]
+async fn candidates_prefer_legacy_bucket_before_move_and_workspace_folder_after_move() {
+    let td = TempDir::new().unwrap();
+    let p = td.path().to_path_buf();
+    bootstrap_repo_at(&p).unwrap();
+
+    // Pre-move commit at T_A: root has a 0-byte spawn placeholder at `.agent/memory/knowledge.jsonl`
+    // AND its real data at `.agent/memory/root-11223344/knowledge.jsonl`.
+    commit_at(
+        &p,
+        &[
+            (".agent/memory/knowledge.jsonl", ""),
+            (
+                ".agent/memory/root-11223344/knowledge.jsonl",
+                "{\"id\":\"pre\"}\n",
+            ),
+        ],
+        &[],
+        T_A,
+    );
+
+    // Migration commit at T_B: moves data into `.agent/memory/knowledge.jsonl` and deletes the
+    // legacy `.agent/memory/root-11223344/knowledge.jsonl`.
+    commit_at(
+        &p,
+        &[(".agent/memory/knowledge.jsonl", "{\"id\":\"post\"}\n")],
+        &[".agent/memory/root-11223344/knowledge.jsonl"],
+        T_B,
+    );
+
+    let roll = DefaultWorkspaceRollback::new(p).unwrap();
+    let candidates = vec![
+        ".agent/memory/root-11223344".to_string(),
+        ".agent/memory".to_string(),
+    ];
+
+    let pre = roll
+        .memory_files_at_candidates(&candidates, &rfc3339(T_A + 5), rollback_paths)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pre.files.len(), 1);
+    assert_eq!(pre.files[0].1, b"{\"id\":\"pre\"}\n");
+
+    let post = roll
+        .memory_files_at_candidates(&candidates, &rfc3339(T_B + 5), rollback_paths)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(post.files.len(), 1);
+    assert_eq!(post.files[0].1, b"{\"id\":\"post\"}\n");
+}

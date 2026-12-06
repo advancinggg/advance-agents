@@ -714,7 +714,11 @@ impl HostFunctionHandler for RollbackMemoryHandler {
                     Err(e) => err_variant(&e.into()),
                 });
             };
-            let snapshot = match git.snapshot_at(&folder, &ts).await {
+            let legacy_folder = store.legacy_agent_dir(&ctx.agent_id);
+            let snapshot = match git
+                .snapshot_at_for_agent(&ctx.agent_id, &folder, legacy_folder.as_deref(), &ts)
+                .await
+            {
                 Ok(snapshot) => snapshot,
                 Err(reason) => {
                     return Ok(err_variant(&WitMemoryError::StorageError(format!(

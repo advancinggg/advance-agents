@@ -875,17 +875,14 @@ async fn drive_real_probe_l6(seed_content: &[u8], disk_content: &[u8]) -> RealPr
         .and_then(|d| d.get("syntheses_generated"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    // The [l6] tree paths are workspace-root-relative (`.agent/memory/<slug>/...`).
+    // The [l6] tree paths are workspace-root-relative (`.agent/memory/...`).
     let l6_paths: Vec<String> = sut
         .turn_commits()
         .into_iter()
         .filter(|c| c.message.contains("[l6]"))
         .flat_map(|c| c.tree_paths)
         .collect();
-    let map_path = sut
-        .memory_dir()
-        .join(cap_memory::agent_dir_slug(AGENT_ID))
-        .join("_knowledge_map.yaml");
+    let map_path = sut.memory_dir().join("_knowledge_map.yaml");
     let topics = match cap_memory::l6::parse_map(
         &std::fs::read_to_string(&map_path).expect("L6 wrote the map"),
     ) {

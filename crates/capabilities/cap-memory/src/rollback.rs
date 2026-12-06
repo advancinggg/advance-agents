@@ -62,6 +62,21 @@ pub trait MemoryGitRestore: Send + Sync {
         timestamp_rfc3339: &str,
     ) -> Result<MemorySnapshot, String>;
 
+    /// Read `agent_id`'s memory folder at `timestamp_rfc3339`, checking `legacy_folder`
+    /// (`<home>/.agent/memory/<slug(agent_id)>/`) first when that commit predates the
+    /// workspace layout migration so a pre-migration commit restores the legacy bucket rather
+    /// than the empty spawn placeholder.
+    async fn snapshot_at_for_agent(
+        &self,
+        agent_id: &str,
+        folder: &Path,
+        legacy_folder: Option<&Path>,
+        timestamp_rfc3339: &str,
+    ) -> Result<MemorySnapshot, String> {
+        let _ = (agent_id, legacy_folder);
+        self.snapshot_at(folder, timestamp_rfc3339).await
+    }
+
     /// Commit `paths` — the files rollback-memory wrote or removed — as a turn of
     /// `agent_id`.
     async fn commit_restored(

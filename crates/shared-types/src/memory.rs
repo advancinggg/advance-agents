@@ -87,7 +87,7 @@ pub enum PostProcessorError {
     CooldownActive,
 }
 
-/// MODULE-011 §2.3 — the L6 cursor, `.agent/memory/<agent>/_knowledge_cursor.yaml`
+/// MODULE-011 §2.3 — the L6 cursor, `<agent-workspace>/.agent/memory/_knowledge_cursor.yaml`
 /// (PRD §11.3.3 L6: runtime-private, not tracked by Git). The three PRD fields are the
 /// watermarks the turn end's trigger reads (`last_l6_at` for the 24 h condition, the
 /// knowledge offset for the new-rows condition, the completed-task count for the third);

@@ -215,14 +215,8 @@ fn t_persist_failure_rolls_back_in_memory() {
             fact("f1", "agent:a", "keep me", "2026-01-01T00:00:00Z"),
         )
         .unwrap();
-    // Locate the per-agent subdir + its knowledge.jsonl, and block the rewrite
-    // by occupying the temp path with a directory (open-for-write → EISDIR).
-    let agent_dir = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.is_dir())
-        .expect("agent dir exists");
-    let tmp_blocker = agent_dir.join("knowledge.jsonl.tmp");
+    // Block the rewrite by occupying the temp path with a directory (open-for-write → EISDIR).
+    let tmp_blocker = dir.path().join("knowledge.jsonl.tmp");
     std::fs::create_dir(&tmp_blocker).unwrap();
 
     // forget triggers a rewrite → must fail → in-memory entry restored (active).
@@ -422,30 +416,18 @@ fn ctx_for(agent: &str) -> HostCallContext {
 }
 
 fn walk_for_knowledge_jsonl(root: &std::path::Path) -> bool {
-    for entry in std::fs::read_dir(root).unwrap() {
-        let p = entry.unwrap().path();
-        if p.is_dir() && p.join("knowledge.jsonl").is_file() {
-            return true;
-        }
-    }
-    false
+    root.join("knowledge.jsonl").is_file()
 }
 
 fn corrupt_some_knowledge_jsonl(root: &std::path::Path) {
     use std::io::Write as _;
-    for entry in std::fs::read_dir(root).unwrap() {
-        let p = entry.unwrap().path();
-        let file = p.join("knowledge.jsonl");
-        if file.is_file() {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&file)
-                .unwrap();
-            f.write_all(b"{ not valid json\n").unwrap();
-            return;
-        }
-    }
-    panic!("no knowledge.jsonl found to corrupt");
+    let file = root.join("knowledge.jsonl");
+    assert!(file.is_file(), "no knowledge.jsonl found to corrupt");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    f.write_all(b"{ not valid json\n").unwrap();
 }
 
 // ───────────── retention / compaction (dev-task-mem-retention) ─────────────
@@ -457,17 +439,11 @@ fn forgotten_fact(id: &str, agent: &str, created_at: &str) -> MemoryEntry {
     e
 }
 
-/// The single per-agent `knowledge.jsonl` under `root` (the tests use exactly one
-/// agent, so there is exactly one).
+/// The `knowledge.jsonl` under `root`.
 fn find_knowledge_jsonl(root: &std::path::Path) -> std::path::PathBuf {
-    for entry in std::fs::read_dir(root).unwrap() {
-        let p = entry.unwrap().path();
-        let f = p.join("knowledge.jsonl");
-        if p.is_dir() && f.is_file() {
-            return f;
-        }
-    }
-    panic!("no knowledge.jsonl under {}", root.display());
+    let f = root.join("knowledge.jsonl");
+    assert!(f.is_file(), "no knowledge.jsonl under {}", root.display());
+    f
 }
 
 /// Materialize the agent's REAL (slug-derived) `knowledge.jsonl` path — by seeding

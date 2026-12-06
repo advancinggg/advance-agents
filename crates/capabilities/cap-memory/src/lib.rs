@@ -33,6 +33,7 @@ pub mod extractor;
 pub mod host_fn;
 pub mod knowledge;
 pub mod l6;
+pub mod layout_move;
 pub mod persistence;
 pub mod post_processor;
 pub mod reconcile;
@@ -101,6 +102,10 @@ pub use l6::{
     SynthesisGateResult, SynthesisGenerator, SynthesisInput, TaskRef, TaskSynthesisInput,
     TaskSynthesisOutput, TriggerCond, TriggerOutcome, UuidBatchIdSource, COMPLETED_TASKS_FILENAME,
     KNOWLEDGE_CURSOR_FILENAME, L6_CANONICAL_STEPS, SKILL_HEALTH_FILENAME,
+};
+pub use layout_move::{
+    adopt_legacy_memory_folders, looks_like_slug_dir_name, MemoryLayout, MigrationReport,
+    LEGACY_ORPHANS_DIR_NAME,
 };
 pub use persistence::{
     slug as agent_dir_slug, KnowledgeJsonlStore, PersistError,

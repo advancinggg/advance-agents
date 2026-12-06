@@ -128,8 +128,8 @@ pub use repo::{
     LanePolicy, Precompose, LANE_ATTRIBUTES,
 };
 pub use rollback::{
-    DefaultWorkspaceRollback, MemoryFilesAt, RestorePlanSummary, RollbackMode, RollbackTarget,
-    WorkspaceRollback, MAX_MEMORY_SNAPSHOT_BYTES,
+    tracked_files_under_dir, DefaultWorkspaceRollback, MemoryFilesAt, RestorePlanSummary,
+    RollbackMode, RollbackTarget, WorkspaceRollback, MAX_MEMORY_SNAPSHOT_BYTES,
 };
 pub use user_lane::{
     AdoptPolicy, BlobSource, ChangeRole, EntryKind, IndexStat, ItemChange, ItemKind, ItemOutcome,

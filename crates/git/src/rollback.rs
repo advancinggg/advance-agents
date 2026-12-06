@@ -616,6 +616,22 @@ impl DefaultWorkspaceRollback {
         timestamp_rfc3339: &str,
         select: fn(&str) -> bool,
     ) -> Result<Option<MemoryFilesAt>, RollbackError> {
+        self.memory_files_at_candidates(&[rel_dir.to_string()], timestamp_rfc3339, select)
+            .await
+    }
+
+    /// Like [`Self::memory_files_at`], trying `rel_dirs` in order against the single commit
+    /// selected at or before `timestamp_rfc3339` under one repository lock and one revwalk.
+    /// The first candidate present as a tree directory in that commit wins (letting
+    /// `rollback-memory` prefer a pre-migration `.agent/memory/<slug>` folder when the target
+    /// commit predates the workspace layout move, and read `<agent-ws>/.agent/memory` on
+    /// post-move commits).
+    pub async fn memory_files_at_candidates(
+        &self,
+        rel_dirs: &[String],
+        timestamp_rfc3339: &str,
+        select: fn(&str) -> bool,
+    ) -> Result<Option<MemoryFilesAt>, RollbackError> {
         let ts_epoch = chrono::DateTime::parse_from_rfc3339(timestamp_rfc3339)
             .map_err(|e| RollbackError::NotFound {
                 what: format!(
@@ -623,19 +639,28 @@ impl DefaultWorkspaceRollback {
                 ),
             })?
             .timestamp();
-        let rel = Path::new(rel_dir);
-        let plain = !rel_dir.is_empty()
-            && !rel_dir.contains('\\')
-            && rel_dir.chars().all(|c| !c.is_control())
-            && rel.components().all(|c| matches!(c, Component::Normal(_)));
-        if !plain {
+        if rel_dirs.is_empty() {
             return Err(RollbackError::PermissionDenied {
-                path: rel.to_path_buf(),
+                path: PathBuf::new(),
                 reason: DeniedReason::Encoding,
             });
         }
+        let mut rels: Vec<PathBuf> = Vec::with_capacity(rel_dirs.len());
+        for rel_dir in rel_dirs {
+            let rel = Path::new(rel_dir);
+            let plain = !rel_dir.is_empty()
+                && !rel_dir.contains('\\')
+                && rel_dir.chars().all(|c| !c.is_control())
+                && rel.components().all(|c| matches!(c, Component::Normal(_)));
+            if !plain {
+                return Err(RollbackError::PermissionDenied {
+                    path: rel.to_path_buf(),
+                    reason: DeniedReason::Encoding,
+                });
+            }
+            rels.push(rel.to_path_buf());
+        }
         let canonical = self.canonical_repo.clone();
-        let rel = rel.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<Option<MemoryFilesAt>, RollbackError> {
             let coord = git_repo_lock(&canonical);
             let _guard = coord
@@ -681,25 +706,25 @@ impl DefaultWorkspaceRollback {
             let commit_id = commit.id().to_string();
             let tree = commit.tree()?;
             let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-            let entry = match tree.get_path(&rel) {
-                Ok(entry) => entry,
-                // No such folder then: it held nothing.
-                Err(e) if e.code() == git2::ErrorCode::NotFound => {
-                    return Ok(Some(MemoryFilesAt {
-                        commit: commit_id,
-                        files,
-                    }));
+            let mut chosen_tree_oid: Option<git2::Oid> = None;
+            for rel in &rels {
+                match tree.get_path(rel) {
+                    Ok(entry) if entry.kind() == Some(ObjectType::Tree) => {
+                        chosen_tree_oid = Some(entry.id());
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) if e.code() == git2::ErrorCode::NotFound => continue,
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
-            };
-            if entry.kind() != Some(ObjectType::Tree) {
-                // A file, not a folder, at `rel_dir`: no file under it.
+            }
+            let Some(subtree_oid) = chosen_tree_oid else {
                 return Ok(Some(MemoryFilesAt {
                     commit: commit_id,
                     files,
                 }));
-            }
-            let subtree = repo.find_tree(entry.id())?;
+            };
+            let subtree = repo.find_tree(subtree_oid)?;
             let odb = repo.odb()?;
             let mut looked_at: usize = 0;
             let mut total: usize = 0;
@@ -957,6 +982,57 @@ impl DefaultWorkspaceRollback {
         )
         .await
     }
+}
+
+/// Return workspace-relative paths of all regular-file blobs tracked under `rel_dir` in
+/// `HEAD`'s tree of `workspace_path` (up to `MAX_MEMORY_PATHS`). Returns an empty vector
+/// when `workspace_path` is not a repository, `HEAD` is unborn, or `rel_dir` is absent.
+pub fn tracked_files_under_dir(workspace_path: &Path, rel_dir: &str) -> Vec<PathBuf> {
+    let rel = Path::new(rel_dir);
+    if rel_dir.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Vec::new();
+    }
+    let Ok(canonical) = std::fs::canonicalize(workspace_path) else {
+        return Vec::new();
+    };
+    let coord = git_repo_lock(&canonical);
+    let _guard = coord
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(repo) = open_repo_internal(&canonical) else {
+        return Vec::new();
+    };
+    let Ok(head) = repo.head() else {
+        return Vec::new();
+    };
+    let Ok(commit) = head.peel_to_commit() else {
+        return Vec::new();
+    };
+    let Ok(tree) = commit.tree() else {
+        return Vec::new();
+    };
+    let Ok(entry) = tree.get_path(rel) else {
+        return Vec::new();
+    };
+    if entry.kind() != Some(ObjectType::Tree) {
+        return Vec::new();
+    }
+    let Ok(subtree) = repo.find_tree(entry.id()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let _ = subtree.walk(git2::TreeWalkMode::PreOrder, |root, e| {
+        if out.len() >= MAX_MEMORY_PATHS {
+            return git2::TreeWalkResult::Abort as i32;
+        }
+        if e.kind() == Some(ObjectType::Blob) && e.filemode() != 0o120000 {
+            if let Some(name) = e.name() {
+                out.push(rel.join(format!("{root}{name}")));
+            }
+        }
+        git2::TreeWalkResult::Ok as i32
+    });
+    out
 }
 
 #[async_trait]

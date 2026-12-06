@@ -34,20 +34,9 @@ use wasmtime::component::Val;
 const MEM_SKELETON_CORE: &[u8] =
     include_bytes!("../../runtime/tests/fixtures/guest-rust-mem-skeleton.core.wasm");
 
-/// `true` iff any per-agent subdir under `root` contains a `knowledge.jsonl` file.
-/// Enumerates subdirs rather than deriving the FNV-1a-suffixed agent slug (private
-/// in cap-memory) — mirrors `integration_persistence.rs::walk_for_knowledge_jsonl`.
+/// `true` iff `root/knowledge.jsonl` exists as a regular file.
 fn knowledge_jsonl_present(root: &Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return false;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() && p.join("knowledge.jsonl").is_file() {
-            return true;
-        }
-    }
-    false
+    root.join("knowledge.jsonl").is_file()
 }
 
 /// SYS-AC-059: a guest `remember` through a real turn emits `memory.remember` AND

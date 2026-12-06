@@ -1246,6 +1246,7 @@ async fn a_deleted_agents_knowledge_is_taken_over_by_its_parent() {
     let seen = Arc::new(Mutex::new(None));
     let noted = seen.clone();
     let knowledge_root = memory_root.clone();
+    let helper_memory = home.home().join(HELPER).join(".agent/memory");
     serve(&home, tap.security(), WAIT, |client| async move {
         child_turn(tap, &client, live, HELPER_MAILBOX, ELEVATOR_FACT).await;
         client.context_with_turns(Agent::Child(HELPER), 1).await;
@@ -1254,10 +1255,10 @@ async fn a_deleted_agents_knowledge_is_taken_over_by_its_parent() {
             .listed_id(Agent::Child(HELPER))
             .await
             .expect("the helper");
-        // Before the delete: what the model extracted from the helper's turn is held under
-        // the helper's id, and its memory rows have their vectors (the catch-up at the
-        // helper's turn end).
-        let held = knowledge_ids(&knowledge_root, &helper);
+        // Before the delete: what the model extracted from the helper's turn is held in the
+        // helper's own workspace `.agent/memory/knowledge.jsonl`, and its memory rows have
+        // their vectors (the catch-up at the helper's turn end).
+        let held = knowledge_ids(&helper_memory);
         assert!(
             !held.is_empty(),
             "the model extracted no knowledge from the helper's turn"
@@ -1367,12 +1368,10 @@ async fn wait_for_memory_vectors(memory_root: &std::path::Path, agent: &str) {
     }
 }
 
-/// The ids of the knowledge entries `agent` holds, as its file in the home's store at
-/// `memory_root` has them — read while the composition runs: the file, not a second store.
-fn knowledge_ids(memory_root: &std::path::Path, agent: &str) -> Vec<String> {
-    let file = memory_root
-        .join(cap_memory::persistence::slug(agent))
-        .join(cap_memory::persistence::KNOWLEDGE_JSONL_FILENAME);
+/// The ids of the knowledge entries in `<agent_memory_dir>/knowledge.jsonl` — read while the
+/// composition runs: the file, not a second store.
+fn knowledge_ids(agent_memory_dir: &std::path::Path) -> Vec<String> {
+    let file = agent_memory_dir.join(cap_memory::persistence::KNOWLEDGE_JSONL_FILENAME);
     std::fs::read_to_string(file)
         .unwrap_or_default()
         .lines()
@@ -2688,7 +2687,7 @@ async fn a_real_model_classifies_the_knowledge_an_l6_run_compiles() {
     })
     .await;
     let root = named.lock().unwrap().clone();
-    let folder = memory.join(cap_memory::agent_dir_slug(&root));
+    let folder = memory.clone();
     let cursor_file = folder.join("_knowledge_cursor.yaml");
     assert!(
         cursor_file.is_file(),
@@ -2865,7 +2864,7 @@ async fn l6_synthesizes_topic_from_file_ref_and_agent_completes_task() {
     })
     .await;
     let root = named.lock().unwrap().clone();
-    let folder = memory.join(cap_memory::agent_dir_slug(&root));
+    let folder = memory.clone();
     let completed_log = folder.join("_completed_tasks.jsonl");
     assert!(
         completed_log.is_file(),
@@ -2995,8 +2994,8 @@ async fn l6_synthesizes_topic_from_file_ref_and_agent_completes_task() {
 
     let prompt = seen.lock().unwrap().clone();
     assert!(
-        prompt.contains("syntheses/solar-battery.md"),
-        "Tier 1b ⑨ exposes the synthesis path in the next turn's prompt: {}",
+        prompt.contains(".agent/memory/syntheses/solar-battery.md"),
+        "Tier 1b ⑨ exposes the workspace-relative synthesis path in the next turn's prompt: {}",
         brief(&prompt, 2000)
     );
 }

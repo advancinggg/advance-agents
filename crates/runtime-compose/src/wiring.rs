@@ -1039,14 +1039,9 @@ fn rollback_memory_reason(e: &advance_git::RollbackError) -> &'static str {
     }
 }
 
-#[async_trait::async_trait]
-impl MemoryGitRestore for GitMemoryRestore {
-    async fn snapshot_at(
-        &self,
-        folder: &Path,
-        timestamp_rfc3339: &str,
-    ) -> Result<cap_memory::MemorySnapshot, String> {
-        let rel = folder
+impl GitMemoryRestore {
+    fn strip_workspace_rel(&self, target: &Path) -> Option<String> {
+        target
             .strip_prefix(&self.workspace)
             .ok()
             .and_then(|rel| {
@@ -1057,17 +1052,51 @@ impl MemoryGitRestore for GitMemoryRestore {
                     })
                     .collect::<Option<Vec<&str>>>()
             })
-            .map(|parts| parts.join("/"));
-        let Some(rel) = rel else {
+            .filter(|parts| !parts.is_empty())
+            .map(|parts| parts.join("/"))
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryGitRestore for GitMemoryRestore {
+    async fn snapshot_at(
+        &self,
+        folder: &Path,
+        timestamp_rfc3339: &str,
+    ) -> Result<cap_memory::MemorySnapshot, String> {
+        self.snapshot_at_for_agent("", folder, None, timestamp_rfc3339)
+            .await
+    }
+
+    async fn snapshot_at_for_agent(
+        &self,
+        _agent_id: &str,
+        folder: &Path,
+        legacy_folder: Option<&Path>,
+        timestamp_rfc3339: &str,
+    ) -> Result<cap_memory::MemorySnapshot, String> {
+        let Some(rel) = self.strip_workspace_rel(folder) else {
             self.log.err(
                 log_keys::ROLLBACK_MEMORY_GIT_FAILED,
                 "advance: rollback-memory: the memory folder is outside the workspace",
             );
             return Err("git-restore:permission-denied".to_string());
         };
+        let mut candidates = Vec::with_capacity(2);
+        if let Some(legacy_rel) = legacy_folder
+            .and_then(|leg| self.strip_workspace_rel(leg))
+            .filter(|leg| leg != &rel)
+        {
+            candidates.push(legacy_rel);
+        }
+        candidates.push(rel.clone());
         match self
             .inner
-            .memory_files_at(&rel, timestamp_rfc3339, cap_memory::is_rollback_path)
+            .memory_files_at_candidates(
+                &candidates,
+                timestamp_rfc3339,
+                cap_memory::is_rollback_path,
+            )
             .await
         {
             Ok(None) => Ok(cap_memory::MemorySnapshot::default()),
@@ -2034,30 +2063,46 @@ pub(crate) async fn wire_capabilities_inner(
     // opened store is registered into the host registry in step 5d below; it is
     // the SAME store the WIT remember/recall/forget/recall-at handlers read+write,
     // so production memory now persists across restarts (MODULE-011-AC-39).
-    let memory_store: Option<Arc<MemoryStore>> = if declares_memory {
-        Some(Arc::new(
-            MemoryStore::open(
-                workspace.join(".agent/memory"),
-                DEFAULT_MAX_ACTIVE_PER_AGENT,
-            )
-            .map_err(CliWiringError::MemoryStore)?,
-        ))
+    let mut known_memory_agents: Vec<(String, PathBuf)> = Vec::new();
+    let mut memory_migration = cap_memory::MigrationReport::default();
+    let (memory_store, memory_root, l6_home): (
+        Option<Arc<MemoryStore>>,
+        Option<PathBuf>,
+        Option<crate::l6_wiring::L6Home>,
+    ) = if declares_memory {
+        known_memory_agents.push((root_uid.clone(), workspace.to_path_buf()));
+        if root.handle != root_uid {
+            known_memory_agents.push((root.handle.clone(), workspace.to_path_buf()));
+        }
+        if root_uid != "root" && root.handle != "root" {
+            known_memory_agents.push(("root".to_string(), workspace.to_path_buf()));
+        }
+        if let Some(tree) = agent_tree.as_ref() {
+            for node in tree.snapshot().nodes {
+                if node.id.0 != root_uid {
+                    known_memory_agents.push((node.id.0, node.workspace_path));
+                }
+            }
+        }
+        memory_migration = cap_memory::adopt_legacy_memory_folders(workspace, &known_memory_agents);
+        let default_mem_root = workspace.join(".agent/memory");
+        let layout = cap_memory::MemoryLayout::workspace_rooted(default_mem_root.clone());
+        for (id, agent_ws) in &known_memory_agents {
+            layout.register_agent_folder(id, agent_ws.join(".agent/memory"));
+        }
+        for (deferred_id, legacy_dir) in &memory_migration.deferred_legacy_folders {
+            layout.register_agent_folder(deferred_id, legacy_dir.clone());
+        }
+        let layout = Arc::new(layout);
+        let store = Arc::new(
+            MemoryStore::open_with_layout(Arc::clone(&layout), DEFAULT_MAX_ACTIVE_PER_AGENT)
+                .map_err(CliWiringError::MemoryStore)?,
+        );
+        let home = crate::l6_wiring::L6Home::with_layout(layout);
+        (Some(store), Some(default_mem_root), Some(home))
     } else {
-        None
+        (None, None, None)
     };
-
-    // Stage-C SAT-A: the cap-memory root dir — the base for the L2/L3/L4 history
-    // file readers. Gated on `declares_memory` (same gate as `memory_store`), so a
-    // no-memory-cap agent never gets a `memory_root` → no history readers reach
-    // its prompt.
-    let memory_root: Option<PathBuf> = if declares_memory {
-        Some(workspace.join(".agent/memory"))
-    } else {
-        None
-    };
-    // The L6 runs of the home and the agents' cursors, beside the knowledge the store keeps.
-    let l6_home: Option<crate::l6_wiring::L6Home> =
-        memory_root.clone().map(crate::l6_wiring::L6Home::new);
 
     // CONTRACT-217 production submission opens the exact durable registry
     // before EventBus startup. The shared mutable source is seeded from that
@@ -3070,6 +3115,60 @@ pub(crate) async fn wire_capabilities_inner(
     // `WiringHandles.memory_store` for the context-assembler to share (one store,
     // one hydration, one handle — no second `open()`).
     if let Some(store) = &memory_store {
+        if let Some(queue) = git_queue_owner.as_ref() {
+            let mut stage_set: std::collections::BTreeSet<PathBuf> = memory_migration
+                .tracked_paths_to_stage
+                .into_iter()
+                .collect();
+            let mut found_residual_legacy = false;
+            for rel in advance_git::tracked_files_under_dir(workspace, ".agent/memory") {
+                let mut comps = rel.components();
+                let dot_agent = comps.next().and_then(|c| c.as_os_str().to_str());
+                let mem_comp = comps.next().and_then(|c| c.as_os_str().to_str());
+                let sub_dir = comps.next().and_then(|c| c.as_os_str().to_str());
+                let has_leaf = comps.next().is_some();
+                if dot_agent == Some(".agent") && mem_comp == Some("memory") && has_leaf {
+                    if let Some(slug_dir) = sub_dir {
+                        if cap_memory::looks_like_slug_dir_name(slug_dir)
+                            && !workspace.join(".agent/memory").join(slug_dir).exists()
+                        {
+                            stage_set.insert(workspace.join(&rel));
+                            found_residual_legacy = true;
+                        }
+                    }
+                }
+            }
+            if found_residual_legacy {
+                for (_, agent_ws) in &known_memory_agents {
+                    let mem_dir = agent_ws.join(".agent/memory");
+                    for name in [cap_memory::KNOWLEDGE_JSONL_FILENAME, "_knowledge_map.yaml"] {
+                        let p = mem_dir.join(name);
+                        if p.is_file() {
+                            stage_set.insert(p);
+                        }
+                    }
+                    let synth_dir = mem_dir.join("syntheses");
+                    if let Ok(rd) = std::fs::read_dir(&synth_dir) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                                stage_set.insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+            if !stage_set.is_empty() {
+                let req = advance_git::CommitRequest::new(
+                    "runtime:l6",
+                    "move memory into agent workspaces",
+                    stage_set.into_iter().collect(),
+                    advance_git::CommitType::L6,
+                    "runtime:l6",
+                );
+                let _ = tokio::time::timeout(Duration::from_secs(30), queue.submit(req)).await;
+            }
+        }
         // rollback-memory (PRD §11.6): (a) the cursor store persists `_knowledge_cursor.yaml`
         // beside each agent's knowledge.jsonl (the home's, shared with the L6 runs); (b) the git
         // half reads the agent's memory folder as history held it, through `GitMemoryRestore`
@@ -3135,7 +3234,10 @@ pub(crate) async fn wire_capabilities_inner(
             event_bus_dyn.clone(),
             match l6_home.as_ref() {
                 Some(home) => Arc::clone(&home.cursors),
-                None => Arc::new(L6CursorStore::with_root(workspace.join(".agent/memory"))),
+                None => Arc::new(match store.layout() {
+                    Some(layout) => L6CursorStore::with_layout(layout),
+                    None => L6CursorStore::with_root(workspace.join(".agent/memory")),
+                }),
             },
             cap_memory::RollbackPorts {
                 git: git_restore,

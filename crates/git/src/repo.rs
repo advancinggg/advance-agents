@@ -24,6 +24,7 @@ pub(crate) const DEFAULT_GITIGNORE: &str = "\
 **/.agent/memory/_completed_tasks.jsonl
 **/.agent/memory/_skill_candidates.jsonl
 **/.agent/memory/_skill_health.yaml
+**/.agent/memory/_legacy_orphans/
 ";
 
 /// Bootstrap a single-branch Git repository at `path`, returning `()` on success.

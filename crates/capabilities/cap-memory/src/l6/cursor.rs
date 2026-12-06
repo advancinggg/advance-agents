@@ -87,8 +87,8 @@ pub struct L6CursorStore {
     tasks_roots: Mutex<HashMap<String, PathBuf>>,
     /// Fallback tasks directory for single-agent tests that do not set `write_agent_id`.
     default_tasks_root: Mutex<Option<PathBuf>>,
-    /// Where the files live (`None`: memory only).
-    root: Option<PathBuf>,
+    /// Per-agent `.agent/memory/` folder resolver (`None`: memory only).
+    layout: Option<std::sync::Arc<crate::layout_move::MemoryLayout>>,
 }
 
 /// The file as written, read leniently: unknown fields are ignored, and the field of the
@@ -111,33 +111,38 @@ impl L6CursorStore {
         Self::default()
     }
 
-    /// Cursors in `<root>/<agent-slug>/_knowledge_cursor.yaml`, `root` being the
-    /// directory the [`crate::store::MemoryStore`] keeps its `knowledge.jsonl` files in.
+    /// Cursors in `<root>/_knowledge_cursor.yaml` (and per-agent registered workspace folders
+    /// when paired with [`Self::with_layout`]).
     pub fn with_root(root: PathBuf) -> Self {
+        Self::with_layout(std::sync::Arc::new(
+            crate::layout_move::MemoryLayout::workspace_rooted(root),
+        ))
+    }
+
+    /// Cursors in each agent's workspace `.agent/memory/` folder via `layout`.
+    pub fn with_layout(layout: std::sync::Arc<crate::layout_move::MemoryLayout>) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
             completed: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             tasks_roots: Mutex::new(HashMap::new()),
             default_tasks_root: Mutex::new(None),
-            root: Some(root),
+            layout: Some(layout),
         }
     }
 
     /// The file this store keeps `agent_id`'s cursor in (`None` in memory only).
     pub fn cursor_file_path(&self, agent_id: &str) -> Option<PathBuf> {
-        self.root.as_ref().map(|r| {
-            r.join(crate::persistence::slug(agent_id))
-                .join(KNOWLEDGE_CURSOR_FILENAME)
-        })
+        self.layout
+            .as_ref()
+            .map(|l| l.folder_of(agent_id).join(KNOWLEDGE_CURSOR_FILENAME))
     }
 
     /// The file this store keeps `agent_id`'s completed-task records in (`None` in memory only).
     pub fn completed_file_path(&self, agent_id: &str) -> Option<PathBuf> {
-        self.root.as_ref().map(|r| {
-            r.join(crate::persistence::slug(agent_id))
-                .join(COMPLETED_TASKS_FILENAME)
-        })
+        self.layout
+            .as_ref()
+            .map(|l| l.folder_of(agent_id).join(COMPLETED_TASKS_FILENAME))
     }
 
     /// Register the active tasks directory for `agent_id` (or as fallback when `None`).
@@ -615,7 +620,7 @@ impl std::fmt::Debug for L6CursorStore {
         let n = self.inner.lock().map(|m| m.len()).unwrap_or(0);
         f.debug_struct("L6CursorStore")
             .field("tracked_agents", &n)
-            .field("on_disk", &self.root.is_some())
+            .field("on_disk", &self.layout.is_some())
             .finish()
     }
 }
@@ -701,7 +706,17 @@ mod tests {
     #[test]
     fn a_file_that_is_not_a_cursor_counts_as_absent() {
         let tmp = tempfile::tempdir().unwrap();
-        let cs = L6CursorStore::with_root(tmp.path().to_path_buf());
+        let layout = std::sync::Arc::new(crate::layout_move::MemoryLayout::with_agent_folders(
+            tmp.path().join("default"),
+            [
+                ("malformed", tmp.path().join("malformed")),
+                ("no-time", tmp.path().join("no-time")),
+                ("bad-time", tmp.path().join("bad-time")),
+                ("bad-batch", tmp.path().join("bad-batch")),
+                ("big", tmp.path().join("big")),
+            ],
+        ));
+        let cs = L6CursorStore::with_layout(layout);
         let write = |agent: &str, body: &[u8]| {
             let p = cs.cursor_file_path(agent).unwrap();
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -797,7 +812,11 @@ mod tests {
     #[test]
     fn a_failure_is_kept_in_memory_when_the_file_cannot_be_written() {
         let tmp = tempfile::tempdir().unwrap();
-        let cs = L6CursorStore::with_root(tmp.path().join("mem"));
+        let layout = std::sync::Arc::new(crate::layout_move::MemoryLayout::with_agent_folders(
+            tmp.path().join("mem-a"),
+            [("b", tmp.path().join("mem-b"))],
+        ));
+        let cs = L6CursorStore::with_layout(layout);
         cs.flush("a", cursor(5)).unwrap();
         let dir = cs
             .cursor_file_path("a")

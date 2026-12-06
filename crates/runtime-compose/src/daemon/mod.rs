@@ -2441,6 +2441,7 @@ pub(crate) fn build_live_post_processor(
     // agent's first turn, so each task goes on where it stopped.
     cap_memory::turn_log::adopt_legacy_tasks(workspace);
     let mem_root = workspace.join(".agent").join("memory");
+    store.register_agent_folder(write_agent_id, mem_root.clone());
     let mut components = cap_memory::Components::wired(
         extractor,
         reconciler,

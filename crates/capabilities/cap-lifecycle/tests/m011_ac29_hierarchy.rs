@@ -132,21 +132,16 @@ fn ac29_sub_memory_archived_on_cleanup_and_parent_recall_sees_it() {
     }
 
     // --- Clause 1 (live): parent reads the sub's memory file cross-tree while
-    // the sub is alive. Discover the on-disk slug dir (slug() is pub(crate)).
-    let slug_dir = std::fs::read_dir(&sub_mem_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .find(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .expect("sub memory slug dir");
+    // the sub is alive (`<sub_ws>/.agent/memory/knowledge.jsonl`).
+    assert!(sub_mem_dir.join("knowledge.jsonl").is_file());
     let resolver = DefaultVirtualPathResolver::new(
         tree.workspace_root().to_path_buf(),
         Arc::new(tree.clone()) as Arc<dyn AgentTreeSnapshot>,
     );
-    let vpath = format!(".agent/memory/{slug_dir}/knowledge.jsonl");
+    let vpath = ".agent/memory/knowledge.jsonl";
     assert!(
         resolver
-            .resolve_child_read("root", &sub_id.0, &vpath)
+            .resolve_child_read("root", &sub_id.0, vpath)
             .is_ok(),
         "clause 1: parent must read the live sub's memory cross-tree (vpath={vpath})"
     );

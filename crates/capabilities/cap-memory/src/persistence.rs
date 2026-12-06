@@ -115,10 +115,10 @@ impl std::fmt::Display for PersistError {
 
 impl std::error::Error for PersistError {}
 
-/// On-disk per-agent `knowledge.jsonl` backend rooted at a directory.
+/// On-disk per-agent `knowledge.jsonl` backend resolved via [`crate::layout_move::MemoryLayout`].
 #[derive(Debug)]
 pub struct KnowledgeJsonlStore {
-    root: PathBuf,
+    layout: std::sync::Arc<crate::layout_move::MemoryLayout>,
     /// Agents whose on-disk file was compacted DURING hydration but whose
     /// best-effort migration rewrite then FAILED (e.g. a transient disk fault) —
     /// so the on-disk file is still larger than the bounded in-memory set. The
@@ -149,76 +149,121 @@ impl KnowledgeJsonlStore {
             .remove(agent_id);
     }
 
-    /// Open (creating `root` if absent) and load every per-agent
-    /// `knowledge.jsonl` under it into per-agent buckets keyed by the entries'
-    /// own `agent_id`. Fails loud on an unparseable line.
+    /// Open (creating `root` if absent) and load `<root>/knowledge.jsonl` plus
+    /// `<root>/archive/<sub_id>/knowledge.jsonl` into per-agent buckets keyed by
+    /// the entries' own `agent_id`. Fails loud on an unparseable line.
     pub fn open(
         root: impl Into<PathBuf>,
     ) -> Result<(Self, HashMap<String, Vec<MemoryEntry>>), PersistError> {
-        let root = root.into();
+        Self::open_with_layout(std::sync::Arc::new(
+            crate::layout_move::MemoryLayout::workspace_rooted(root),
+        ))
+    }
+
+    /// Open a persistent `knowledge.jsonl` store over a shared [`crate::layout_move::MemoryLayout`],
+    /// hydrating every known agent folder's `knowledge.jsonl` plus `<folder>/archive/<sub_id>/knowledge.jsonl`.
+    pub fn open_with_layout(
+        layout: std::sync::Arc<crate::layout_move::MemoryLayout>,
+    ) -> Result<(Self, HashMap<String, Vec<MemoryEntry>>), PersistError> {
+        let root = layout.default_folder().to_path_buf();
+        reject_symlinked_memory_ancestors(&root)?;
         fs::create_dir_all(&root)
             .map_err(|e| PersistError::Io(format!("create root {}: {e}", root.display())))?;
         let mut buckets: HashMap<String, Vec<MemoryEntry>> = HashMap::new();
         let mut pending_rewrite: std::collections::HashSet<String> =
             std::collections::HashSet::new();
 
-        let read_dir = fs::read_dir(&root)
-            .map_err(|e| PersistError::Io(format!("read_dir {}: {e}", root.display())))?;
-        // Collect candidate per-agent knowledge.jsonl files: level-1 agent-slug
-        // dirs (the long-standing single-level layout) PLUS the level-2 archived
-        // sub-agent layout `<root>/archive/<sub_id>/knowledge.jsonl` (M011-AC-29).
-        // Only the literal `archive/` dir is recursed one extra level; every other
-        // second-level dir keeps the single-level contract.
         let mut files: Vec<PathBuf> = Vec::new();
-        for dirent in read_dir {
-            let dirent =
-                dirent.map_err(|e| PersistError::Io(format!("dir entry under root: {e}")))?;
-            let path = dirent.path();
-            // AW-Info2 hardening: use symlink_metadata (does NOT follow links) so
-            // a planted directory symlink under the root is skipped — otherwise
-            // the torn-file HEAL below would write THROUGH it to a target outside
-            // the root. (Defense-in-depth atop the owner-only 0700 root trust
-            // boundary; the deferred ③ wiring binds the real `.agent/memory/`
-            // root.) The per-agent knowledge.jsonl is likewise required to be a
-            // regular file, not a symlink.
-            match fs::symlink_metadata(&path) {
-                Ok(md) if md.is_dir() => {}
-                _ => continue, // symlink, file, or unreadable → not a real agent dir
-            }
-            if path.file_name().and_then(|s| s.to_str()) == Some(ARCHIVE_DIR_NAME) {
-                // Level-2 archived sub-agent memory (M011-AC-29): recurse exactly
-                // one extra level into `archive/<sub_id>/knowledge.jsonl`. Same
-                // symlink hardening as level-1 (skip symlinked dirs/files so the
-                // torn-file HEAL never writes THROUGH a planted link).
-                let archive_rd = match fs::read_dir(&path) {
-                    Ok(rd) => rd,
-                    Err(_) => continue, // unreadable archive dir → skip (non-fatal)
-                };
-                for sub in archive_rd {
-                    let sub =
-                        sub.map_err(|e| PersistError::Io(format!("dir entry under archive: {e}")))?;
-                    let sub_path = sub.path();
-                    match fs::symlink_metadata(&sub_path) {
-                        Ok(md) if md.is_dir() => {}
-                        _ => continue, // symlink/file/unreadable → not a real sub_id dir
-                    }
-                    let sub_file = sub_path.join(KNOWLEDGE_JSONL_FILENAME);
-                    match fs::symlink_metadata(&sub_file) {
-                        Ok(md) if md.is_file() => {}
-                        _ => continue,
-                    }
-                    files.push(sub_file);
-                }
+        for folder in layout.all_known_folders() {
+            if reject_symlinked_memory_ancestors(&folder).is_err() {
                 continue;
             }
-            let file = path.join(KNOWLEDGE_JSONL_FILENAME);
-            match fs::symlink_metadata(&file) {
-                Ok(md) if md.is_file() => {}
-                _ => continue, // absent, symlink, or non-regular → skip
+            match fs::symlink_metadata(&folder) {
+                Ok(md) if md.is_dir() => {}
+                _ => continue,
             }
-            files.push(file);
+            let flat = folder.join(KNOWLEDGE_JSONL_FILENAME);
+            if fs::symlink_metadata(&flat).is_ok_and(|md| md.is_file()) {
+                files.push(flat);
+            }
+            let archive_dir = folder.join(ARCHIVE_DIR_NAME);
+            if fs::symlink_metadata(&archive_dir).is_ok_and(|md| md.is_dir()) {
+                if let Ok(archive_rd) = fs::read_dir(&archive_dir) {
+                    for sub in archive_rd {
+                        let sub = sub.map_err(|e| {
+                            PersistError::Io(format!("dir entry under archive: {e}"))
+                        })?;
+                        let sub_path = sub.path();
+                        if !fs::symlink_metadata(&sub_path).is_ok_and(|md| md.is_dir()) {
+                            continue;
+                        }
+                        let sub_file = sub_path.join(KNOWLEDGE_JSONL_FILENAME);
+                        if fs::symlink_metadata(&sub_file).is_ok_and(|md| md.is_file()) {
+                            files.push(sub_file);
+                        }
+                    }
+                }
+            }
         }
         for file in files {
+            Self::hydrate_one_file(&file, &mut buckets, &mut pending_rewrite)?;
+        }
+        Ok((
+            Self {
+                layout,
+                pending_rewrite: std::sync::Mutex::new(pending_rewrite),
+            },
+            buckets,
+        ))
+    }
+
+    /// Hydrate `folder/knowledge.jsonl` (and its `archive/*/knowledge.jsonl`) for an agent
+    /// registered after `open_with_layout` (e.g., a dynamically spawned/served child).
+    pub fn hydrate_folder(
+        &self,
+        folder: &Path,
+    ) -> Result<HashMap<String, Vec<MemoryEntry>>, PersistError> {
+        let mut buckets: HashMap<String, Vec<MemoryEntry>> = HashMap::new();
+        if reject_symlinked_memory_ancestors(folder).is_err() {
+            return Ok(buckets);
+        }
+        if !fs::symlink_metadata(folder).is_ok_and(|md| md.is_dir()) {
+            return Ok(buckets);
+        }
+        let mut pending = std::collections::HashSet::new();
+        let flat = folder.join(KNOWLEDGE_JSONL_FILENAME);
+        if fs::symlink_metadata(&flat).is_ok_and(|md| md.is_file()) {
+            Self::hydrate_one_file(&flat, &mut buckets, &mut pending)?;
+        }
+        let archive_dir = folder.join(ARCHIVE_DIR_NAME);
+        if fs::symlink_metadata(&archive_dir).is_ok_and(|md| md.is_dir()) {
+            if let Ok(rd) = fs::read_dir(&archive_dir) {
+                for sub in rd.flatten() {
+                    let sp = sub.path();
+                    if fs::symlink_metadata(&sp).is_ok_and(|md| md.is_dir()) {
+                        let sf = sp.join(KNOWLEDGE_JSONL_FILENAME);
+                        if fs::symlink_metadata(&sf).is_ok_and(|md| md.is_file()) {
+                            Self::hydrate_one_file(&sf, &mut buckets, &mut pending)?;
+                        }
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.pending_rewrite
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(pending);
+        }
+        Ok(buckets)
+    }
+
+    fn hydrate_one_file(
+        file: &Path,
+        buckets: &mut HashMap<String, Vec<MemoryEntry>>,
+        pending_rewrite: &mut std::collections::HashSet<String>,
+    ) -> Result<(), PersistError> {
+        {
             // Streaming, retention-bounded hydration (slice dev-task-mem-retention).
             // Read the file line-by-line (bounded peak RAM ≤ MAX_LINE_BYTES per
             // line, vs the prior whole-file `read_to_string`). Keep ALL active
@@ -388,28 +433,27 @@ impl KnowledgeJsonlStore {
                 }
             }
             for entry in file_entries {
-                buckets
-                    .entry(entry.agent_id.clone())
-                    .or_default()
-                    .push(entry);
+                let bucket = buckets.entry(entry.agent_id.clone()).or_default();
+                if !bucket.iter().any(|existing| existing.id == entry.id) {
+                    bucket.push(entry);
+                }
             }
         }
-        Ok((
-            Self {
-                root,
-                pending_rewrite: std::sync::Mutex::new(pending_rewrite),
-            },
-            buckets,
-        ))
+        Ok(())
     }
 
-    /// The directory the per-agent folders are in.
+    /// Shared per-agent folder layout.
+    pub fn layout(&self) -> &std::sync::Arc<crate::layout_move::MemoryLayout> {
+        &self.layout
+    }
+
+    /// The default / home memory folder.
     pub fn root(&self) -> &Path {
-        &self.root
+        self.layout.default_folder()
     }
 
     fn agent_dir(&self, agent_id: &str) -> PathBuf {
-        self.root.join(slug(agent_id))
+        self.layout.folder_of(agent_id)
     }
 
     fn agent_file(&self, agent_id: &str) -> PathBuf {
@@ -417,29 +461,24 @@ impl KnowledgeJsonlStore {
     }
 
     /// Ensure the per-agent dir exists (mode `0700` on unix — owner-only,
-    /// matching the `.advance/` trust-boundary posture).
+    /// matching the `.advance/` trust-boundary posture) and neither `.agent` nor
+    /// the folder itself is a symlink.
     fn ensure_agent_dir(&self, agent_id: &str) -> Result<PathBuf, PersistError> {
         let dir = self.agent_dir(agent_id);
-        // Hardening (satB-postproc adversarial r15 / Codex W1): refuse a planted
-        // symlinked agent dir on the WRITE path. `open`-time hydration already
-        // skips symlinked dirs, but `create_dir_all` would otherwise FOLLOW a
-        // symlink-to-outside and write knowledge.jsonl outside the memory root.
-        // Non-guest-reachable (0700 tree); defense-in-depth + write/read parity.
-        if let Ok(md) = fs::symlink_metadata(&dir) {
-            if md.file_type().is_symlink() {
-                return Err(PersistError::Io(format!(
-                    "refusing symlinked agent dir {}",
-                    dir.display()
-                )));
-            }
-        }
+        reject_symlinked_memory_ancestors(&dir)?;
         fs::create_dir_all(&dir)
             .map_err(|e| PersistError::Io(format!("create agent dir {}: {e}", dir.display())))?;
         #[cfg(unix)]
         {
-            // Re-assert 0700 (create_dir_all honours umask, which may be looser).
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
                 .map_err(|e| PersistError::Io(format!("chmod agent dir {}: {e}", dir.display())))?;
+        }
+        let kj = dir.join(KNOWLEDGE_JSONL_FILENAME);
+        if fs::symlink_metadata(&kj).is_ok_and(|md| md.file_type().is_symlink()) {
+            return Err(PersistError::Io(format!(
+                "refusing symlinked knowledge.jsonl {}",
+                kj.display()
+            )));
         }
         Ok(dir)
     }
@@ -516,6 +555,26 @@ impl KnowledgeJsonlStore {
         self.ensure_agent_dir(agent_id)?;
         atomic_write(&self.agent_file(agent_id), &join_lines(lines))
     }
+}
+
+fn reject_symlinked_memory_ancestors(dir: &Path) -> Result<(), PersistError> {
+    if let Some(parent) = dir.parent() {
+        if parent.file_name().and_then(|s| s.to_str()) == Some(".agent")
+            && fs::symlink_metadata(parent).is_ok_and(|md| md.file_type().is_symlink())
+        {
+            return Err(PersistError::Io(format!(
+                "refusing symlinked .agent dir {}",
+                parent.display()
+            )));
+        }
+    }
+    if fs::symlink_metadata(dir).is_ok_and(|md| md.file_type().is_symlink()) {
+        return Err(PersistError::Io(format!(
+            "refusing symlinked agent dir {}",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Read one line (up to and including the terminating `\n`) from `r` into `buf`
@@ -789,10 +848,15 @@ mod tests {
     }
 
     #[test]
-    fn per_agent_isolation_and_slug_distinct() {
+    fn per_agent_isolation_across_workspaces_and_slug_distinct() {
         let dir = tempfile::tempdir().unwrap();
-        let (store, _) = KnowledgeJsonlStore::open(dir.path()).unwrap();
-        // Two ids that sanitize to the same prefix must NOT collide.
+        let foo_a = dir.path().join("ws-a/.agent/memory");
+        let foo_b = dir.path().join("ws-b/.agent/memory");
+        let layout = std::sync::Arc::new(crate::layout_move::MemoryLayout::with_agent_folders(
+            dir.path().join(".agent/memory"),
+            [("agent:foo", foo_a.clone()), ("agent_foo", foo_b.clone())],
+        ));
+        let (store, _) = KnowledgeJsonlStore::open_with_layout(layout.clone()).unwrap();
         store
             .append("agent:foo", &fact("a", "agent:foo", "x", "t"))
             .unwrap();
@@ -800,7 +864,9 @@ mod tests {
             .append("agent_foo", &fact("b", "agent_foo", "y", "t"))
             .unwrap();
         assert_ne!(slug("agent:foo"), slug("agent_foo"));
-        let (_store, buckets) = KnowledgeJsonlStore::open(dir.path()).unwrap();
+        assert!(foo_a.join(KNOWLEDGE_JSONL_FILENAME).is_file());
+        assert!(foo_b.join(KNOWLEDGE_JSONL_FILENAME).is_file());
+        let (_store, buckets) = KnowledgeJsonlStore::open_with_layout(layout).unwrap();
         assert_eq!(buckets.get("agent:foo").unwrap().len(), 1);
         assert_eq!(buckets.get("agent_foo").unwrap().len(), 1);
         assert_eq!(buckets.get("agent:foo").unwrap()[0].id, "a");
@@ -809,18 +875,13 @@ mod tests {
 
     #[test]
     fn archive_subtree_is_scanned_at_level_2() {
-        // M011-AC-29: `<root>/archive/<sub_id>/knowledge.jsonl` is hydrated
-        // (level-2), in ADDITION to the single-level `<root>/<agent-slug>/`
-        // layout — and a NON-archive second-level dir is NOT recursed.
         let dir = tempfile::tempdir().unwrap();
-        // Level-1: a normal agent bucket via the public append path.
         {
             let (store, _) = KnowledgeJsonlStore::open(dir.path()).unwrap();
             store
                 .append("agent:a", &fact("l1", "agent:a", "live", "t1"))
                 .unwrap();
         }
-        // Level-2: an archived sub-agent's knowledge.jsonl under archive/<sub_id>/.
         let archive_sub = dir.path().join(ARCHIVE_DIR_NAME).join("sub-1");
         fs::create_dir_all(&archive_sub).unwrap();
         let arch_line = serde_json::to_string(&fact("arch", "sub-1", "archived", "t2")).unwrap();
@@ -829,10 +890,8 @@ mod tests {
             format!("{arch_line}\n"),
         )
         .unwrap();
-        // A NON-archive second-level dir (under an agent slug dir) must NOT be
-        // recursed — the single-level contract is preserved for everything but
-        // the reserved `archive/` dir.
-        let nested = dir.path().join(slug("agent:a")).join("nested");
+        // Unrelated subdirectories (syntheses/, tasks/, leftover folders) are NOT hydrated.
+        let nested = dir.path().join("syntheses").join("nested");
         fs::create_dir_all(&nested).unwrap();
         let ghost_line = serde_json::to_string(&fact("ghost", "ghost", "no", "t3")).unwrap();
         fs::write(
@@ -842,13 +901,10 @@ mod tests {
         .unwrap();
 
         let (_store, buckets) = KnowledgeJsonlStore::open(dir.path()).unwrap();
-        // Level-1 still loaded.
         assert_eq!(buckets.get("agent:a").unwrap().len(), 1);
         assert_eq!(buckets.get("agent:a").unwrap()[0].id, "l1");
-        // Level-2 archive loaded, bucketed by the entry's own agent_id (sub-1).
         assert_eq!(buckets.get("sub-1").unwrap().len(), 1);
         assert_eq!(buckets.get("sub-1").unwrap()[0].id, "arch");
-        // The non-archive nested dir was NOT recursed (no "ghost" bucket).
         assert!(buckets.get("ghost").is_none());
     }
 
@@ -974,16 +1030,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn append_refuses_symlinked_agent_dir() {
-        // Codex W1 (satB-postproc adversarial r15): the WRITE path
-        // (ensure_agent_dir/append) must refuse a planted directory symlink —
-        // open-time hydration already skips one, but `create_dir_all` would
-        // otherwise FOLLOW it and write knowledge.jsonl outside the root.
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let (store, _) = KnowledgeJsonlStore::open(dir.path()).unwrap();
+        let evil_mem = dir.path().join("evil-ws/.agent/memory");
+        fs::create_dir_all(evil_mem.parent().unwrap()).unwrap();
+        symlink(outside.path(), &evil_mem).unwrap();
+
+        let layout = std::sync::Arc::new(crate::layout_move::MemoryLayout::with_agent_folders(
+            dir.path().join("root-mem"),
+            [("agent:evil", evil_mem)],
+        ));
+        let (store, _) = KnowledgeJsonlStore::open_with_layout(layout).unwrap();
         let agent = "agent:evil";
-        symlink(outside.path(), dir.path().join(slug(agent))).unwrap();
 
         let err = store.append(agent, &fact("k1", agent, "x", "2026-01-01T00:00:00Z"));
         assert!(
@@ -1150,9 +1209,7 @@ mod tests {
         // A committed (newline-terminated) line longer than MAX_LINE_BYTES is
         // external corruption (no cap-memory write produces one) → fail loud.
         let dir = tempfile::tempdir().unwrap();
-        let agent_dir = dir.path().join("evil-agent");
-        fs::create_dir_all(&agent_dir).unwrap();
-        let file = agent_dir.join(KNOWLEDGE_JSONL_FILENAME);
+        let file = dir.path().join(KNOWLEDGE_JSONL_FILENAME);
         let mut f = fs::File::create(&file).unwrap();
         // > MAX_LINE_BYTES of bytes, newline-terminated (committed).
         let chunk = vec![b'x'; 1024 * 1024];

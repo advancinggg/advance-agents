@@ -977,15 +977,10 @@ async fn dsp_07_rooted_runnable_serializes_map_and_syntheses_to_disk() {
     );
     assert!(outcome.knowledge_map_updated, "a rooted run writes the map");
 
-    // The runnable wrote real files under a single per-agent slug dir.
-    let agent_dir = std::fs::read_dir(tmp.path())
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.is_dir())
-        .expect("a per-agent slug dir must exist under fs_root");
+    // The runnable wrote real files directly under the agent's memory folder.
+    let agent_dir = tmp.path().to_path_buf();
     let text = std::fs::read_to_string(agent_dir.join("_knowledge_map.yaml"))
-        .expect("_knowledge_map.yaml must be serialized to disk under the slug dir");
+        .expect("_knowledge_map.yaml must be serialized to disk under the memory dir");
     // The PRD layout (§11.3.3 4b): one topic for the cluster, with its synthesis.
     let MapRead::Map(map) = cap_memory::l6::parse_map(&text) else {
         panic!("a map in the PRD layout: {text}")
@@ -1153,7 +1148,7 @@ async fn l6_invalidates_existing_topic_synthesis_when_cluster_becomes_contested_
     let out1 = runnable1.handle(ctx(&tok1)).await.unwrap();
     assert_eq!(out1.syntheses_written, 2);
     assert_eq!(cursors.read("agent:r").unwrap().last_l6_completed_tasks, 5);
-    let agent_dir = fs_root.join(cap_memory::agent_dir_slug("agent:r"));
+    let agent_dir = fs_root.clone();
     assert!(agent_dir.join("syntheses/pricing.md").is_file());
     assert!(agent_dir
         .join("syntheses/task-alpha-alpha-review.md")

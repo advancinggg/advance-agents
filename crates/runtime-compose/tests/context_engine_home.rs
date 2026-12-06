@@ -1631,6 +1631,11 @@ async fn a_deleted_agent_hands_its_knowledge_over_to_its_parent() {
     let ids = Arc::new(Mutex::new(None));
     let noted = ids.clone();
     let knowledge_dir = memory_root.clone();
+    let helper_file = home
+        .home()
+        .join(HELPER)
+        .join(".agent/memory")
+        .join(cap_memory::persistence::KNOWLEDGE_JSONL_FILENAME);
     serve(&home, peer, |client| async move {
         client.child_turn(HELPER_MAILBOX, HELPER_FIRST_PROMPT).await;
         client.context_with_turns(Agent::Child(HELPER), 1).await;
@@ -1641,10 +1646,7 @@ async fn a_deleted_agent_hands_its_knowledge_over_to_its_parent() {
             .listed_id(Agent::Child(HELPER))
             .await
             .expect("the helper");
-        // Before the delete: the helper's turn left its fact under the helper's id.
-        let helper_file = knowledge_dir
-            .join(cap_memory::persistence::slug(&helper_id))
-            .join(cap_memory::persistence::KNOWLEDGE_JSONL_FILENAME);
+        // Before the delete: the helper's turn left its fact in its own workspace `.agent/memory/knowledge.jsonl`.
         let held = std::fs::read_to_string(&helper_file).unwrap_or_default();
         assert!(
             held.contains(HELPER_FACT),
@@ -3578,17 +3580,14 @@ const HEATER_LATER_DIGEST: &str = "The user asked for the heater setting.";
 const HEATER_FACT: &str = "The greenhouse heater runs at 18 degrees";
 const HEATER_FACT_NIGHT: &str = "The greenhouse heater runs at 18 degrees overnight";
 
-/// The root agent's memory folder (`.agent/memory/<slug>`): the one that holds a
-/// `knowledge.jsonl`.
+/// The root agent's memory folder (`.agent/memory`).
 fn root_memory_dir(home: &FixtureHome) -> PathBuf {
     let memory = home.home().join(".agent/memory");
-    let dirs: Vec<PathBuf> = std::fs::read_dir(&memory)
-        .unwrap_or_else(|e| panic!("{memory:?}: {e}"))
-        .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.join("knowledge.jsonl").is_file())
-        .collect();
-    assert_eq!(dirs.len(), 1, "one agent's knowledge: {dirs:?}");
-    dirs[0].clone()
+    assert!(
+        memory.join("knowledge.jsonl").is_file(),
+        "root knowledge.jsonl persisted in {memory:?}"
+    );
+    memory
 }
 
 /// The `[l6]` commits of the home's history, newest first (none before its first commit).
@@ -4013,11 +4012,8 @@ async fn complete_task_callable_closes_task_and_l6_synthesizes_topic_in_composed
     })
     .await;
 
-    let root_id = named.lock().unwrap().clone();
-    let folder = home
-        .home()
-        .join(".agent/memory")
-        .join(cap_memory::agent_dir_slug(&root_id));
+    let _root_id = named.lock().unwrap().clone();
+    let folder = home.home().join(".agent/memory");
     assert!(
         folder.join("_completed_tasks.jsonl").is_file(),
         "complete-task callable must persist _completed_tasks.jsonl"
@@ -4028,4 +4024,161 @@ async fn complete_task_callable_closes_task_and_l6_synthesizes_topic_in_composed
     )
     .expect("parse summary");
     assert_eq!(summary["_meta"]["status"], json!("completed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_adopts_legacy_slug_memory_into_agent_workspaces_and_commits_once() {
+    let home = memory_home(
+        &["messaging"],
+        &[(
+            MAIN,
+            entry(
+                MAIN,
+                MAIN_HOST,
+                &["embedding-model: main-embed", "private-inference: true"],
+            ),
+        )],
+        &["provider: main"],
+    );
+    let peer = &Peer::new(&[(ROOT_PROMPT, ROOT_DIGEST)]);
+    let ids = Arc::new(Mutex::new((String::new(), String::new())));
+    let ids_slot = ids.clone();
+    serve(&home, peer, |client| async move {
+        client
+            .create_unpinned_child(HELPER, &["fs", "llm", "memory"])
+            .await;
+        let root_id = client.listed_id(Agent::Root).await.expect("root");
+        let helper_id = client
+            .listed_id(Agent::Child(HELPER))
+            .await
+            .expect("helper");
+        *ids_slot.lock().unwrap() = (root_id, helper_id);
+    })
+    .await;
+    give_child_the_default_driver(&home, HELPER);
+
+    let (root_id, helper_id) = ids.lock().unwrap().clone();
+    let root_legacy = home
+        .home()
+        .join(".agent/memory")
+        .join(cap_memory::agent_dir_slug(&root_id));
+    let helper_legacy = home
+        .home()
+        .join(".agent/memory")
+        .join(cap_memory::agent_dir_slug(&helper_id));
+    let orphan_legacy = home
+        .home()
+        .join(".agent/memory")
+        .join(cap_memory::agent_dir_slug("old-terminated-agent"));
+    std::fs::create_dir_all(root_legacy.join("syntheses")).unwrap();
+    std::fs::create_dir_all(&helper_legacy).unwrap();
+    std::fs::create_dir_all(&orphan_legacy).unwrap();
+
+    let root_entry = format!(
+        "{{\"id\":\"leg-root\",\"agent_id\":\"{root_id}\",\"type\":\"fact\",\"content\":\"Legacy root solar fact\",\"tags\":[\"solar\"],\"created_at\":\"2026-10-01T00:00:00Z\",\"task_origin\":null,\"is_active\":true,\"superseded_by\":null,\"status\":\"active\",\"supersession_reason\":null,\"cluster_id\":null,\"sources\":[]}}\n"
+    );
+    let helper_entry = format!(
+        "{{\"id\":\"leg-helper\",\"agent_id\":\"{helper_id}\",\"type\":\"fact\",\"content\":\"Legacy helper orchard fact\",\"tags\":[\"orchard\"],\"created_at\":\"2026-10-01T00:00:00Z\",\"task_origin\":null,\"is_active\":true,\"superseded_by\":null,\"status\":\"active\",\"supersession_reason\":null,\"cluster_id\":null,\"sources\":[]}}\n"
+    );
+    let orphan_entry = "{\"id\":\"leg-orphan\",\"agent_id\":\"old-terminated-agent\",\"type\":\"fact\",\"content\":\"Orphan retired fact\",\"tags\":[],\"created_at\":\"2026-10-01T00:00:00Z\",\"task_origin\":null,\"is_active\":true,\"superseded_by\":null,\"status\":\"active\",\"supersession_reason\":null,\"cluster_id\":null,\"sources\":[]}\n";
+
+    std::fs::write(root_legacy.join("knowledge.jsonl"), &root_entry).unwrap();
+    std::fs::write(
+        root_legacy.join("_knowledge_map.yaml"),
+        "generated_at: \"2026-10-01T00:00:00Z\"\ntopics:\n- slug: solar\n  path: syntheses/solar.md\n  summary: Solar summary.\n  entries: 1\n  freshness: fresh\n  issues: null\ntask_syntheses: []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root_legacy.join("syntheses/solar.md"),
+        "---\ntopic: \"solar\"\n---\n\nSolar body.\n",
+    )
+    .unwrap();
+    std::fs::write(helper_legacy.join("knowledge.jsonl"), &helper_entry).unwrap();
+    std::fs::write(orphan_legacy.join("knowledge.jsonl"), orphan_entry).unwrap();
+
+    // Stage the pre-move legacy files into HEAD so startup records the migration commit.
+    {
+        let repo = git2::Repository::open(home.home()).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("test", "test@local").unwrap();
+        let parents: Vec<git2::Commit> = repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .into_iter()
+            .collect();
+        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
+        repo.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "seed legacy buckets",
+            &tree,
+            &parent_refs,
+        )
+        .unwrap();
+    }
+
+    serve(&home, peer, |client| async move {
+        client.turn(ROOT_MAILBOX, ROOT_PROMPT).await;
+        client.context_with_turns(Agent::Root, 1).await;
+    })
+    .await;
+
+    assert!(!root_legacy.exists(), "root legacy dir removed");
+    assert!(!helper_legacy.exists(), "helper legacy dir removed");
+    assert!(!orphan_legacy.exists(), "orphan legacy dir moved out");
+    assert!(
+        home.home()
+            .join(".agent/memory/_legacy_orphans")
+            .join(cap_memory::agent_dir_slug("old-terminated-agent"))
+            .join("knowledge.jsonl")
+            .is_file(),
+        "orphan preserved under _legacy_orphans"
+    );
+    assert!(
+        std::fs::read_to_string(home.home().join(".agent/memory/knowledge.jsonl"))
+            .unwrap()
+            .contains("Legacy root solar fact")
+    );
+    assert!(std::fs::read_to_string(
+        home.home()
+            .join(HELPER)
+            .join(".agent/memory/knowledge.jsonl")
+    )
+    .unwrap()
+    .contains("Legacy helper orchard fact"));
+    let prompt = peer.turn_prompt(ROOT_PROMPT);
+    assert!(
+        prompt.contains(".agent/memory/syntheses/solar.md"),
+        "migrated synthesis path exposed in root prompt: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Orphan retired fact"),
+        "orphan legacy entries must not hydrate into active memory"
+    );
+
+    let repo = git2::Repository::open(home.home()).unwrap();
+    let mut walk = repo.revwalk().unwrap();
+    walk.push_head().unwrap();
+    let messages: Vec<String> = walk
+        .flatten()
+        .filter_map(|oid| repo.find_commit(oid).ok())
+        .filter_map(|c| c.message().map(str::to_string))
+        .collect();
+    let migration_commits: Vec<&String> = messages
+        .iter()
+        .filter(|m| m.contains("[l6] [runtime:l6] move memory into agent workspaces"))
+        .collect();
+    assert_eq!(
+        migration_commits.len(),
+        1,
+        "exactly one migration commit: {messages:?}"
+    );
 }

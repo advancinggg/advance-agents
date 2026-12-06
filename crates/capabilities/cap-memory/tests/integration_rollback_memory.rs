@@ -998,7 +998,14 @@ fn a_restart_keeps_the_mark_until_the_rows_are_written() {
 fn the_mark_of_an_agent_left_with_no_entry_outlives_a_restart() {
     let td = tempfile::tempdir().unwrap();
     let root = td.path().join(".agent/memory");
-    let store = MemoryStore::open(&root, 1_000).unwrap();
+    let other_dir = td.path().join("other/.agent/memory");
+    let make_layout = || {
+        Arc::new(cap_memory::MemoryLayout::with_agent_folders(
+            &root,
+            [(AGENT, root.clone()), ("agent:other", other_dir.clone())],
+        ))
+    };
+    let store = MemoryStore::open_with_layout(make_layout(), 1_000).unwrap();
     store.insert(AGENT, fact("c", "gamma", AFTER)).unwrap();
     let mut theirs = fact("o", "another agent's", BEFORE);
     theirs.agent_id = "agent:other".into();
@@ -1015,7 +1022,7 @@ fn the_mark_of_an_agent_left_with_no_entry_outlives_a_restart() {
     )
     .unwrap();
     drop(store);
-    let reopened = MemoryStore::open(&root, 1_000).unwrap();
+    let reopened = MemoryStore::open_with_layout(make_layout(), 1_000).unwrap();
     assert!(reopened.take_memory_rows_reset(AGENT));
     assert!(!reopened.take_memory_rows_reset("agent:other"));
     assert!(!reopened.take_memory_rows_reset("agent:stray"));

@@ -319,6 +319,21 @@ impl MemoryArchiver for FsMemoryArchiver {
             }
         };
         let dst_archive = parent_workspace.join(AGENT_MEMORY_REL).join(ARCHIVE_SUBDIR);
+        // Archive the Sub's flat `<sub_ws>/.agent/memory/knowledge.jsonl` when present.
+        if is_safe_component(sub_id) {
+            let flat_kf = src_mem.join(KNOWLEDGE_FILE);
+            if is_regular_file(&flat_kf)
+                && std::fs::metadata(&flat_kf)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            {
+                append_into(
+                    &flat_kf,
+                    &dst_archive.join(sub_id).join(KNOWLEDGE_FILE),
+                    parent_workspace,
+                )?;
+            }
+        }
         for ent in rd {
             let ent = ent.map_err(|e| {
                 LifecycleError::IoFailure(format!(

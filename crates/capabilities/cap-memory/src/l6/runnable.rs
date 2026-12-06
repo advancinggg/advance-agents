@@ -791,8 +791,11 @@ impl L6Handler for L6Runnable {
                 Vec::new();
             let new_task_ids: HashSet<&str> =
                 planned_tasks.iter().map(|t| t.task_id.as_str()).collect();
-            if let Some(root) = &self.fs_root {
-                let dir = root.join(crate::persistence::slug(&agent));
+            let target_dir = self
+                .store
+                .agent_dir(&agent)
+                .or_else(|| self.fs_root.clone());
+            if let Some(dir) = &target_dir {
                 if let Ok(existing_text) = std::fs::read_to_string(dir.join(KNOWLEDGE_MAP_FILENAME))
                 {
                     if let MapRead::Map(prev_doc) = parse_map(&existing_text) {
@@ -830,11 +833,10 @@ impl L6Handler for L6Runnable {
             });
             let mut map_written = false;
             let mut invalidated_paths: Vec<(PathBuf, String)> = Vec::new();
-            if let Some(root) = &self.fs_root {
-                let dir = root.join(crate::persistence::slug(&agent));
+            if let Some(dir) = &target_dir {
                 // A symlinked agent folder (or `syntheses/`) is refused: a write through it
                 // would land outside the memory root.
-                reject_symlinked_dir(&dir)?;
+                reject_symlinked_dir(dir)?;
                 reject_symlinked_dir(&dir.join("syntheses"))?;
                 // PRD §11.3.3 invalidation: when a topic has contested or orphaned entries,
                 // delete any existing topic synthesis file so stale prose cannot linger on disk.
@@ -887,8 +889,7 @@ impl L6Handler for L6Runnable {
             // store layout + the just-written files; ACCEPTED-only). ROOTLESS →
             // the historical flat `.agent/memory/...` vpaths over ALL `planned`
             // (preserves the in-memory-committer test contract). §3.8 note 19(a/f).
-            let files: Vec<CommitFile> = if let Some(root) = &self.fs_root {
-                let dir = root.join(crate::persistence::slug(&agent));
+            let files: Vec<CommitFile> = if let Some(dir) = &target_dir {
                 let mut v: Vec<CommitFile> = Vec::new();
                 let kj = dir.join("knowledge.jsonl");
                 if kj.exists() {

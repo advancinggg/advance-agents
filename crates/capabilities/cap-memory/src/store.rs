@@ -445,10 +445,19 @@ impl MemoryStore {
         dir: impl Into<PathBuf>,
         max_active_per_agent: usize,
     ) -> Result<Self, PersistError> {
-        let (jsonl, buckets) = KnowledgeJsonlStore::open(dir)?;
-        // The marks rollback-memory left on disk: the process stopped before a sync wrote
-        // the rows — of an agent the rollback left with no entry too.
-        let rows_reset = memory_rows_marks(jsonl.root());
+        Self::open_with_layout(
+            Arc::new(crate::layout_move::MemoryLayout::workspace_rooted(dir)),
+            max_active_per_agent,
+        )
+    }
+
+    /// Open a persistent store backed by an explicit per-agent [`crate::layout_move::MemoryLayout`].
+    pub fn open_with_layout(
+        layout: Arc<crate::layout_move::MemoryLayout>,
+        max_active_per_agent: usize,
+    ) -> Result<Self, PersistError> {
+        let (jsonl, buckets) = KnowledgeJsonlStore::open_with_layout(Arc::clone(&layout))?;
+        let rows_reset = memory_rows_marks_for_layout(&layout);
         Ok(Self {
             inner: Mutex::new(buckets),
             journal: Mutex::new(HashMap::new()),
@@ -461,6 +470,47 @@ impl MemoryStore {
             persistence: Some(Arc::new(jsonl)),
             handed_over_gate: RwLock::new(None),
         })
+    }
+
+    /// Register `agent_id`'s workspace `.agent/memory/` folder on this store's layout and
+    /// lazily hydrate any on-disk entries or rows-reset marks from that folder.
+    pub fn register_agent_folder(&self, agent_id: &str, folder: PathBuf) {
+        let Some(p) = &self.persistence else {
+            return;
+        };
+        p.layout().register_agent_folder(agent_id, folder.clone());
+        if let Ok(loaded) = p.hydrate_folder(&folder) {
+            if !loaded.is_empty() {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (owner, entries) in loaded {
+                    let bucket = guard.entry(owner).or_default();
+                    for entry in entries {
+                        if !bucket.iter().any(|existing| existing.id == entry.id) {
+                            bucket.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        let extra_marks = read_marks_in_folder(&folder, p.layout());
+        if !extra_marks.is_empty() {
+            self.memory_rows_reset
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(extra_marks);
+        }
+    }
+
+    /// Clear `agent_id`'s rows-reset mark and explicit workspace folder mapping after termination
+    /// hand-over and L6 cleanup have finished.
+    pub fn forget_agent_folder(&self, agent_id: &str) {
+        self.unmark_memory_rows(agent_id);
+        if let Some(p) = &self.persistence {
+            p.layout().forget_agent(agent_id);
+        }
     }
 
     /// Install the live route-privacy gate consulted before recalling or sending handed-over
@@ -656,7 +706,37 @@ impl MemoryStore {
         let Some(p) = &self.persistence else {
             return Ok(()); // in-memory: compaction already applied to the bucket
         };
-        match p.rewrite_lines(agent_id, &lines) {
+        let target_dir = p.layout().folder_of(agent_id);
+        let mut all_lines = lines;
+        let mut co_located: Vec<String> = guard
+            .keys()
+            .filter(|k| k.as_str() != agent_id && p.layout().folder_of(k) == target_dir)
+            .cloned()
+            .collect();
+        co_located.sort();
+        for other_id in &co_located {
+            let ser_err = if let Some(other_bucket) = guard.get(other_id) {
+                let mut found_err = None;
+                for e in other_bucket {
+                    match serde_json::to_string(e) {
+                        Ok(s) => all_lines.push(s),
+                        Err(err) => {
+                            found_err =
+                                Some(PersistError::Io(format!("serialize entry {}: {err}", e.id)));
+                            break;
+                        }
+                    }
+                }
+                found_err
+            } else {
+                None
+            };
+            if let Some(err) = ser_err {
+                restore(guard);
+                return Err(err);
+            }
+        }
+        match p.rewrite_lines(agent_id, &all_lines) {
             Ok(()) => Ok(()),
             Err(e) => {
                 restore(guard);
@@ -1359,7 +1439,7 @@ impl MemoryStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !marks.contains(agent_id) {
-            self.remove_memory_rows_file(agent_id);
+            self.sync_memory_rows_file_locked(agent_id, &marks);
         }
     }
 
@@ -1374,18 +1454,7 @@ impl MemoryStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         marks.insert(agent_id.to_string());
-        let Some(folder) = self.agent_dir(agent_id) else {
-            return;
-        };
-        if !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
-            return;
-        }
-        if let Err(e) = crate::persistence::atomic_write(
-            &folder.join(MEMORY_ROWS_RESET_FILENAME),
-            agent_id.as_bytes(),
-        ) {
-            eprintln!("cap-memory: the memory rows mark of {agent_id} was not written: {e}");
-        }
+        self.sync_memory_rows_file_locked(agent_id, &marks);
     }
 
     /// Undo the mark [`Self::reset_memory_rows`] set for a rollback that did not happen.
@@ -1395,7 +1464,7 @@ impl MemoryStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         marks.remove(agent_id);
-        self.remove_memory_rows_file(agent_id);
+        self.sync_memory_rows_file_locked(agent_id, &marks);
     }
 
     /// Whether the agent's memory rows are marked, in memory or on disk.
@@ -1404,22 +1473,45 @@ impl MemoryStore {
             .memory_rows_reset
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        marks.contains(agent_id)
-            || self.agent_dir(agent_id).is_some_and(|folder| {
-                std::fs::symlink_metadata(folder.join(MEMORY_ROWS_RESET_FILENAME)).is_ok()
-            })
+        if marks.contains(agent_id) {
+            return true;
+        }
+        let Some(p) = &self.persistence else {
+            return false;
+        };
+        let folder = p.layout().folder_of(agent_id);
+        read_marks_in_folder(&folder, p.layout()).contains(agent_id)
     }
 
-    /// Remove the agent's mark on disk, if any (a failure is logged).
-    fn remove_memory_rows_file(&self, agent_id: &str) {
-        let Some(folder) = self.agent_dir(agent_id) else {
+    fn sync_memory_rows_file_locked(&self, agent_id: &str, marks: &HashSet<String>) {
+        let Some(p) = &self.persistence else {
             return;
         };
-        match std::fs::remove_file(folder.join(MEMORY_ROWS_RESET_FILENAME)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                eprintln!("cap-memory: the memory rows mark of {agent_id} was not removed: {e}");
+        let folder = p.layout().folder_of(agent_id);
+        if !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        let mut in_folder: Vec<&str> = marks
+            .iter()
+            .map(String::as_str)
+            .filter(|m| p.layout().folder_of(m) == folder)
+            .collect();
+        in_folder.sort_unstable();
+        let path = folder.join(MEMORY_ROWS_RESET_FILENAME);
+        if in_folder.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "cap-memory: the memory rows mark of {agent_id} was not removed: {e}"
+                    );
+                }
+            }
+        } else {
+            let body = format!("{}\n", in_folder.join("\n"));
+            if let Err(e) = crate::persistence::atomic_write(&path, body.as_bytes()) {
+                eprintln!("cap-memory: the memory rows mark of {agent_id} was not written: {e}");
             }
         }
     }
@@ -1886,15 +1978,28 @@ impl MemoryStore {
             .copied()
     }
 
-    /// The folder an agent's memory files are in (`<root>/<agent slug>/`: `knowledge.jsonl`,
-    /// `_knowledge_map.yaml`, `syntheses/`), for a store kept on disk.
+    /// The folder an agent's memory files are in (`<agent-workspace>/.agent/memory/`:
+    /// `knowledge.jsonl`, `_knowledge_map.yaml`, `syntheses/`), for a store kept on disk.
     pub fn agent_dir(&self, agent_id: &str) -> Option<PathBuf> {
         self.persistence
             .as_ref()
-            .map(|p| p.root().join(crate::persistence::slug(agent_id)))
+            .map(|p| p.layout().folder_of(agent_id))
     }
 
-    /// The directory the per-agent folders are in, for a store kept on disk.
+    /// The pre-migration legacy folder `<home>/.agent/memory/<slug(agent_id)>/`, consulted by
+    /// `rollback-memory` when inspecting commits from before workspace layout migration.
+    pub fn legacy_agent_dir(&self, agent_id: &str) -> Option<PathBuf> {
+        self.persistence
+            .as_ref()
+            .map(|p| p.layout().legacy_folder_of(agent_id))
+    }
+
+    /// The shared [`crate::layout_move::MemoryLayout`] when this store is kept on disk.
+    pub fn layout(&self) -> Option<Arc<crate::layout_move::MemoryLayout>> {
+        self.persistence.as_ref().map(|p| Arc::clone(p.layout()))
+    }
+
+    /// The home / default `.agent/memory` directory, for a store kept on disk.
     pub fn memory_root(&self) -> Option<PathBuf> {
         self.persistence.as_ref().map(|p| p.root().to_path_buf())
     }
@@ -2136,34 +2241,33 @@ fn reactivate_superseded(rows: &mut [MemoryEntry], gone: impl Fn(&str) -> bool) 
     reactivated
 }
 
-/// The agents whose memory rows mark ([`MEMORY_ROWS_RESET_FILENAME`]) is in their folder
-/// under the store's `root`: the file names the agent, and counts only in the folder of
-/// that agent. A link, a file larger than a mark is or one that cannot be read is passed
-/// over.
-fn memory_rows_marks(root: &std::path::Path) -> HashSet<String> {
+fn read_marks_in_folder(
+    folder: &std::path::Path,
+    layout: &crate::layout_move::MemoryLayout,
+) -> HashSet<String> {
     let mut marks = HashSet::new();
-    let Ok(listing) = std::fs::read_dir(root) else {
+    let path = folder.join(MEMORY_ROWS_RESET_FILENAME);
+    let plain =
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= 4096);
+    if !plain {
+        return marks;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
         return marks;
     };
-    for dirent in listing.flatten() {
-        if !dirent.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let path = dirent.path().join(MEMORY_ROWS_RESET_FILENAME);
-        let plain =
-            std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= 4096);
-        if !plain {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let agent = text.trim();
-        let its_folder =
-            dirent.file_name().to_str() == Some(crate::persistence::slug(agent).as_str());
-        if !agent.is_empty() && its_folder {
+    for line in text.lines() {
+        let agent = line.trim();
+        if !agent.is_empty() && layout.folder_of(agent) == folder {
             marks.insert(agent.to_string());
         }
+    }
+    marks
+}
+
+fn memory_rows_marks_for_layout(layout: &crate::layout_move::MemoryLayout) -> HashSet<String> {
+    let mut marks = HashSet::new();
+    for folder in layout.all_known_folders() {
+        marks.extend(read_marks_in_folder(&folder, layout));
     }
     marks
 }
@@ -2654,10 +2758,10 @@ mod tests {
         entries.iter().map(|e| e.id.clone()).collect()
     }
 
-    /// Plant a directory where `agent`'s file is written through (its `.tmp`): every
+    /// Plant a directory where `folder`'s file is written through (its `.tmp`): every
     /// rewrite of that file fails until it is removed. Returns its path.
-    fn block_rewrites_of(root: &std::path::Path, agent: &str) -> std::path::PathBuf {
-        let tmp = root.join(crate::persistence::slug(agent)).join(format!(
+    fn block_rewrites_in(folder: &std::path::Path) -> std::path::PathBuf {
+        let tmp = folder.join(format!(
             "{}.tmp",
             crate::persistence::KNOWLEDGE_JSONL_FILENAME
         ));
@@ -2764,7 +2868,14 @@ mod tests {
     #[test]
     fn hand_over_that_cannot_write_the_heir_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let store = MemoryStore::open(dir.path(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap();
+        let root_mem = dir.path().join(".agent/memory");
+        let kid_mem = dir.path().join("kid/.agent/memory");
+        let layout = Arc::new(crate::layout_move::MemoryLayout::with_agent_folders(
+            root_mem.clone(),
+            [("kid", kid_mem)],
+        ));
+        let store =
+            MemoryStore::open_with_layout(layout.clone(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap();
         store
             .insert(
                 "root",
@@ -2777,7 +2888,7 @@ mod tests {
                 fact("k1", "kid", "the child's", "2026-01-02T00:00:00Z"),
             )
             .unwrap();
-        block_rewrites_of(dir.path(), "root");
+        block_rewrites_in(&root_mem);
         assert!(store.hand_over("kid", "root").is_err());
         let check = |store: &MemoryStore| {
             assert_eq!(ids(&store.list("kid")), ["k1"]);
@@ -2786,7 +2897,7 @@ mod tests {
         };
         check(&store);
         drop(store);
-        check(&MemoryStore::open(dir.path(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+        check(&MemoryStore::open_with_layout(layout, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
     }
 
     /// A hand-over that cannot empty the agent's file leaves the entries with the heir and
@@ -2794,21 +2905,28 @@ mod tests {
     #[test]
     fn hand_over_that_cannot_empty_the_agent_is_finished_by_a_rerun() {
         let dir = tempfile::tempdir().unwrap();
-        let store = MemoryStore::open(dir.path(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap();
+        let root_mem = dir.path().join(".agent/memory");
+        let kid_mem = dir.path().join("kid/.agent/memory");
+        let layout = Arc::new(crate::layout_move::MemoryLayout::with_agent_folders(
+            root_mem,
+            [("kid", kid_mem.clone())],
+        ));
+        let store =
+            MemoryStore::open_with_layout(layout.clone(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap();
         store
             .insert(
                 "kid",
                 fact("k1", "kid", "the child's", "2026-01-02T00:00:00Z"),
             )
             .unwrap();
-        let blocked = block_rewrites_of(dir.path(), "kid");
+        let blocked = block_rewrites_in(&kid_mem);
         assert!(store.hand_over("kid", "root").is_err());
         let both = |store: &MemoryStore| {
             assert_eq!(ids(&store.list("kid")), ["k1"]);
             assert_eq!(ids(&store.list("root")), ["k1"]);
         };
         both(&store);
-        both(&MemoryStore::open(dir.path(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+        both(&MemoryStore::open_with_layout(layout.clone(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
         std::fs::remove_dir(&blocked).unwrap();
         assert_eq!(store.hand_over("kid", "root").unwrap().gained, 0);
         let done = |store: &MemoryStore| {
@@ -2818,7 +2936,7 @@ mod tests {
         };
         done(&store);
         drop(store);
-        done(&MemoryStore::open(dir.path(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
+        done(&MemoryStore::open_with_layout(layout, DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap());
     }
 
     /// An agent with no entries hands nothing over and writes nothing; and an agent cannot be
@@ -2828,8 +2946,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = MemoryStore::open(dir.path(), DEFAULT_MAX_ACTIVE_PER_AGENT).unwrap();
         assert_eq!(store.hand_over("nobody", "root").unwrap().gained, 0);
-        assert!(!dir.path().join(crate::persistence::slug("nobody")).exists());
-        assert!(!dir.path().join(crate::persistence::slug("root")).exists());
+        assert!(!dir.path().join("knowledge.jsonl").exists());
         store
             .insert("kid", fact("k1", "kid", "mine", "2026-01-01T00:00:00Z"))
             .unwrap();

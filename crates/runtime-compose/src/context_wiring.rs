@@ -1715,8 +1715,10 @@ impl DiskL5SynthesisReader {
     }
 
     fn agent_dir(&self) -> PathBuf {
-        self.memory_root
-            .join(cap_memory::agent_dir_slug(&self.write_agent_id))
+        self.store
+            .as_ref()
+            .and_then(|store| store.agent_dir(&self.write_agent_id))
+            .unwrap_or_else(|| self.memory_root.clone())
     }
 
     /// The agent's map, in the PRD's layout; `None` without one (no file, a map of earlier
@@ -2881,9 +2883,9 @@ struct AgentKnowledgeReader {
     /// The agent's memory folder; `None` for a store kept in memory (no map).
     map_dir: Option<PathBuf>,
     /// The memory folder as the agent's `fs_read` opens it (relative to its workspace): the
-    /// prefix of the synthesis paths ⑨ shows. `None` when the folder is outside the agent's
-    /// workspace (a child's notes are kept in its home's folder): then no path is shown, and
-    /// the agent recalls a topic by its slug.
+    /// prefix of the synthesis paths ⑨ shows (`.agent/memory`). `None` only when the folder is
+    /// outside the agent's workspace: then no path is shown, and the agent recalls a topic by
+    /// its slug.
     dir_for_agent: Option<String>,
     event_bus: Option<Arc<dyn EventBusEmit>>,
     cache: std::sync::Mutex<MapCache>,
@@ -3572,13 +3574,17 @@ pub fn build_context_assembler_for_agent_production(
         None => assembler,
     };
     let assembler = match memory_root {
-        Some(root) => assembler.with_l5_synthesis(Arc::new(
-            DiskL5SynthesisReader::new(
-                store_memory_root.unwrap_or_else(|| root.to_path_buf()),
-                write_agent_id,
-            )
-            .with_memory_store_opt(store_for_l5),
-        )),
+        Some(root) => {
+            let l5_dir = store_for_l5
+                .as_ref()
+                .and_then(|store| store.agent_dir(write_agent_id))
+                .or(store_memory_root)
+                .unwrap_or_else(|| root.to_path_buf());
+            assembler.with_l5_synthesis(Arc::new(
+                DiskL5SynthesisReader::new(l5_dir, write_agent_id)
+                    .with_memory_store_opt(store_for_l5),
+            ))
+        }
         None => assembler,
     };
     let assembler = match light_llm {
@@ -4491,10 +4497,9 @@ mod tests {
         vec!["root".to_string(), "agent:root".to_string()]
     }
 
-    /// The memory folder of `root` in the home's store kept in `<ws>/.agent/memory`.
+    /// The memory folder of `root` in `<ws>/.agent/memory`.
     fn root_folder(ws: &Path) -> std::path::PathBuf {
         ws.join(".agent/memory")
-            .join(cap_memory::agent_dir_slug("root"))
     }
 
     /// Put `text` in as the map of `root` the way L6 does: a new file renamed in.
@@ -4552,11 +4557,8 @@ mod tests {
         let km = reader.read_knowledge_map("agent:root").await.unwrap();
         assert_eq!(slugs(&km), vec!["pricing", "vendors"]);
         assert!(km.recent_facts.is_empty(), "the map shows something");
-        let shown = format!(
-            ".agent/memory/{}/syntheses/pricing.md",
-            cap_memory::agent_dir_slug("root")
-        );
-        assert_eq!(km.topics[0].path.as_deref(), Some(shown.as_str()));
+        let shown = ".agent/memory/syntheses/pricing.md";
+        assert_eq!(km.topics[0].path.as_deref(), Some(shown));
         assert_eq!(km.topics[0].freshness, Some(Freshness::Fresh));
         assert_eq!(km.topics[0].issues, None);
         assert_eq!(km.topics[1].freshness, Some(Freshness::Aging));
@@ -5178,7 +5180,7 @@ mod tests {
     async fn disk_l5_reads_related_syntheses_and_skips_current_task() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
-        let dir = root.join(cap_memory::agent_dir_slug("root"));
+        let dir = root.clone();
         std::fs::create_dir_all(dir.join("syntheses")).unwrap();
         let yaml = "\
 generated_at: \"2026-11-14T22:13:20Z\"

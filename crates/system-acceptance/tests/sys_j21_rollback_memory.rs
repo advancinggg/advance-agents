@@ -118,23 +118,15 @@ async fn recall_contents(sut: &SystemUnderTest, query: &str) -> Vec<String> {
         .collect()
 }
 
-/// The on-disk `knowledge.jsonl` the store persists for the harness agent
-/// (`<memory_dir>/<slug>/knowledge.jsonl` — slug located by glob, the layout
-/// is store-private).
+/// The on-disk `knowledge.jsonl` the store persists in `<memory_dir>/knowledge.jsonl`.
 fn knowledge_file(sut: &SystemUnderTest) -> std::path::PathBuf {
-    let dir = sut.memory_dir();
-    let mut hits: Vec<_> = std::fs::read_dir(dir)
-        .expect("memory dir exists")
-        .flatten()
-        .map(|e| e.path().join("knowledge.jsonl"))
-        .filter(|p| p.is_file())
-        .collect();
-    assert_eq!(
-        hits.len(),
-        1,
-        "exactly one agent bucket persisted: {hits:?}"
+    let file = sut.memory_dir().join("knowledge.jsonl");
+    assert!(
+        file.is_file(),
+        "agent knowledge.jsonl persisted at {}",
+        file.display()
     );
-    hits.remove(0)
+    file
 }
 
 fn now_rfc3339_z() -> String {
@@ -361,4 +353,55 @@ async fn rollback_before_history_takes_nothing_from_a_later_commit() {
     );
     let post = recall_contents(&sut, "gamma").await;
     assert!(post.is_empty(), "post-T0 entry dropped: {post:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_across_pre_move_commit_restores_legacy_slug_bucket_into_workspace_folder() {
+    let sut = SystemUnderTest::builder()
+        .caps(&[Cap::Fs, Cap::Memory])
+        .build(J01_SKELETON)
+        .await;
+    let ws = sut.workspace_root().to_path_buf();
+    let legacy_slug = cap_memory::agent_dir_slug(AGENT_ID);
+    let legacy_kj = format!(".agent/memory/{legacy_slug}/knowledge.jsonl");
+    let legacy_map = format!(".agent/memory/{legacy_slug}/_knowledge_map.yaml");
+    let v1_line = format!(
+        "{{\"id\":\"pre-1\",\"agent_id\":\"{AGENT_ID}\",\"type\":\"fact\",\"content\":\"pre-move legacy fact\",\"tags\":[],\"created_at\":\"2026-10-01T00:00:00Z\",\"task_origin\":null,\"is_active\":true,\"superseded_by\":null,\"status\":\"active\",\"supersession_reason\":null,\"cluster_id\":null,\"sources\":[]}}\n"
+    );
+
+    // Pre-move commit has BOTH a 0-byte spawn placeholder at `.agent/memory/knowledge.jsonl`
+    // AND the real bucket under `.agent/memory/<slug>/`.
+    seed_commit(
+        &ws,
+        &[
+            (".agent/memory/knowledge.jsonl", ""),
+            (legacy_kj.as_str(), v1_line.as_str()),
+            (legacy_map.as_str(), "topics: []\n"),
+        ],
+        "pre-move memory commit",
+    );
+    std::fs::remove_dir_all(ws.join(".agent/memory").join(&legacy_slug)).unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let t_pre = now_rfc3339_z();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    remember(&sut, "post-move newer fact").await;
+    seed_commit(
+        &ws,
+        &[(
+            ".agent/memory/knowledge.jsonl",
+            &std::fs::read_to_string(ws.join(".agent/memory/knowledge.jsonl")).unwrap(),
+        )],
+        "post-move memory commit",
+    );
+
+    rollback_memory(&sut, &t_pre).await;
+
+    let recalled = recall_contents(&sut, "pre-move").await;
+    assert_eq!(recalled, vec!["pre-move legacy fact".to_string()]);
+    assert!(
+        ws.join(".agent/memory/_knowledge_map.yaml").is_file(),
+        "legacy map restored into workspace .agent/memory"
+    );
 }

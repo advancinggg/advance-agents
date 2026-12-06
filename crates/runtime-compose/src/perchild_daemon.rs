@@ -513,6 +513,9 @@ impl AgentRecords {
         ids.extend(self.colon_ids());
         self.stores.context_store.forget_reports(&ids);
         self.forget_written();
+        if let Some(knowledge) = self.stores.knowledge.as_ref() {
+            knowledge.forget_agent_folder(&self.bare_id);
+        }
     }
 
     /// Forget what the agent's loop wrote under its bare id — its index rows and the entry
@@ -1393,6 +1396,11 @@ impl PerChildLoopManager {
         let Some(ReservedPass { earlier, done }) = pass else {
             // No loop and no L6 run to wait for: the hold keeps every run of the agent from
             // starting, so the first pass forgot all there is.
+            if let Some(records) = records.as_ref() {
+                if let Some(knowledge) = records.stores.knowledge.as_ref() {
+                    knowledge.forget_agent_folder(&records.bare_id);
+                }
+            }
             return;
         };
         self.handle.spawn(async move {
