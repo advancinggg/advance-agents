@@ -427,6 +427,12 @@ pub mod extensions {
     /// `fs.mkdir` — ADR 2026-10-24 A3 host fn. NOT in PRD §15.3 (canonical
     /// `fs.*` stays the 6 events in `taxonomy::fs`).
     pub const FS_MKDIR: &str = "fs.mkdir";
+
+    /// `llm.turn_fit` — per-call context-window fitting observability when
+    /// `turn_fit` drops Tier 3 seed history or truncates tool results, or when
+    /// an overflow refusal triggers a shrink-and-retry. Payload carries numeric
+    /// counts/tokens only, never message text.
+    pub const LLM_TURN_FIT: &str = "llm.turn_fit";
 }
 
 /// Layer 3 callable dispatcher (ADR 2026-10-24). **NOT in PRD §15.3** —
@@ -702,6 +708,8 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     ui::REFUSED,
     // `fs.mkdir` host fn (ADR 2026-10-24 A3). Documented EXTENSION; canonical fs.* stays 6.
     extensions::FS_MKDIR,
+    // Per-call context-window fit / overflow-refit telemetry. Documented EXTENSION; never a trigger.
+    extensions::LLM_TURN_FIT,
     // NOTE: extensions::RUNTIME_DEGRADED_PREFIX is intentionally NOT enumerated —
     // concrete strings are dynamic (`runtime.degraded.{reason}`); T72 prefix-exempts.
 ];

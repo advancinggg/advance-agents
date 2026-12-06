@@ -1724,3 +1724,503 @@ async fn a_failed_result_for_no_pending_call_says_it_failed() {
         last.content
     );
 }
+
+#[tokio::test]
+async fn agent_cli_callable_emulation_drives_multi_turn_tool_loop_and_flattens_history() {
+    use advance_runtime::config::{
+        AgentCliSpec, AgentCliVendor, InferenceBackendClass, ProviderAuthSource, ProviderBackend,
+    };
+    use advance_shared_types::inference::{
+        InferenceBackendError, InferenceBackendPort, InferenceBackendRegistry,
+        InferenceChatRequest, InferenceChatResponse, InferenceEmbedRequest, InferenceEmbedResponse,
+        InferenceStream, InferenceStreamHead,
+    };
+
+    struct MockCliPort {
+        seen: Mutex<Vec<InferenceChatRequest>>,
+        replies: Mutex<std::collections::VecDeque<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl InferenceBackendPort for MockCliPort {
+        async fn chat(
+            &self,
+            req: InferenceChatRequest,
+        ) -> Result<InferenceChatResponse, InferenceBackendError> {
+            self.seen.lock().unwrap().push(req.clone());
+            let text = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted reply available");
+            Ok(InferenceChatResponse {
+                text,
+                model: req.model,
+                input_tokens: 18,
+                output_tokens: 9,
+                finish_reason: "stop".into(),
+            })
+        }
+        async fn embed(
+            &self,
+            _req: InferenceEmbedRequest,
+        ) -> Result<InferenceEmbedResponse, InferenceBackendError> {
+            Err(InferenceBackendError::Unwired)
+        }
+        async fn start_stream(
+            &self,
+            _req: InferenceChatRequest,
+        ) -> Result<(InferenceStreamHead, Box<dyn InferenceStream>), InferenceBackendError>
+        {
+            Err(InferenceBackendError::Unwired)
+        }
+        fn is_wired(&self) -> bool {
+            true
+        }
+    }
+
+    let port = Arc::new(MockCliPort {
+        seen: Mutex::new(Vec::new()),
+        replies: Mutex::new(std::collections::VecDeque::from([
+            "Inspecting file.\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"notes.md\"}}</tool_call>".to_string(),
+            "Summary: all clear.".to_string(),
+        ])),
+    });
+    let mut backends = InferenceBackendRegistry::new();
+    backends.insert(
+        "claude-cli",
+        Arc::clone(&port) as Arc<dyn InferenceBackendPort>,
+    );
+
+    let mut cfg = fixture_runtime_config();
+    let mut aliases = std::collections::HashMap::new();
+    aliases.insert("sonnet".into(), "sonnet".into());
+    cfg.llm_providers = vec![advance_runtime::config::LlmProviderConfig {
+        id: "claude-cli".into(),
+        endpoint: String::new(),
+        api_key_secret: "unused".into(),
+        model_aliases: aliases,
+        cost_per_mtoken_in: 0.0,
+        cost_per_mtoken_out: 0.0,
+        cost_per_mtoken_cache_read: None,
+        cost_per_mtoken_cache_write: None,
+        cost_per_mtoken_cache_write_1h: None,
+        rate_limit: None,
+        retry_default: None,
+        backend: Some(ProviderBackend::OpenAiChat),
+        auth_scheme: None,
+        backend_class: InferenceBackendClass::AgentCli,
+        embedding_model: None,
+        sidecar: None,
+        profile_id: None,
+        device_id: None,
+        agent_cli: Some(AgentCliSpec {
+            vendor: AgentCliVendor::Claude,
+            command: "/usr/bin/true".into(),
+            args: vec![],
+        }),
+        auth_source: ProviderAuthSource::ApiKey,
+        generate_timeout_secs: None,
+        reasoning_effort: None,
+        system_messages: None,
+        model_context_windows: Default::default(),
+        private_inference: None,
+    }];
+
+    let cli_chain = Arc::new(MockHttpSecurityChain::default());
+    let gw = crate::gateway::LlmGateway::new(
+        Arc::new(crate::test_support::MockRuntimeConfigProvider::new(cfg)),
+        Arc::clone(&cli_chain)
+            as Arc<dyn advance_shared_types::security_validator::HttpSecurityChain>,
+        Arc::new(crate::test_support::MockRunBudget::default()),
+        Arc::new(MockEventBusEmit::default()),
+        crate::test_support::no_op_repetition_guard(),
+        "test-agent".into(),
+    )
+    .with_inference_backends(backends)
+    .with_live_streaming(
+        cli_chain as Arc<dyn advance_shared_types::traits::HttpStreamingChain>,
+        Arc::new(cap_http::DefaultLeakDetector::default()),
+    );
+    let gw = Arc::new(gw);
+    gw.set_callable_catalog(Arc::new(OneTool));
+    publish_seed(&gw, 0);
+
+    let handler = generate_handler(&gw);
+    let ctx = turn_ctx();
+    let first = handler
+        .call(ctx.clone(), vec![callables_val("check notes.md")], 1)
+        .await
+        .unwrap();
+    let envelope_bytes = parsed_output(&first).expect("emulated tool call envelope");
+    let envelope: Value = serde_json::from_slice(&envelope_bytes).unwrap();
+    assert_eq!(
+        envelope,
+        serde_json::json!({
+            "tool_calls": [{
+                "id": "emul_call_1",
+                "name": "read",
+                "arguments": "{\"path\":\"notes.md\"}"
+            }]
+        })
+    );
+    let [Val::Result(Ok(Some(first_rec)))] = first.as_slice() else {
+        panic!("expected Ok record");
+    };
+    let Val::Record(first_fields) = first_rec.as_ref() else {
+        panic!("expected record");
+    };
+    assert!(first_fields
+        .iter()
+        .any(|(k, v)| k == "text" && matches!(v, Val::String(s) if s == "Inspecting file.")));
+    assert!(first_fields
+        .iter()
+        .any(|(k, v)| k == "finish-reason" && matches!(v, Val::String(s) if s == "tool_calls")));
+
+    gw.record_tool_result(AGENT, TURN, "emul_call_1", "read", "Note contents: green");
+
+    // Follow-up turn omits `callables` (`prompt_val("")`), verifying prior tool history still flattens.
+    let second = handler.call(ctx, vec![prompt_val("")], 1).await.unwrap();
+    assert!(parsed_output(&second).is_none());
+    let [Val::Result(Ok(Some(second_rec)))] = second.as_slice() else {
+        panic!("expected Ok record");
+    };
+    let Val::Record(second_fields) = second_rec.as_ref() else {
+        panic!("expected record");
+    };
+    assert!(second_fields
+        .iter()
+        .any(|(k, v)| k == "text" && matches!(v, Val::String(s) if s == "Summary: all clear.")));
+
+    let seen = port.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[0].tools.is_none(),
+        "emulated request strips wire tools"
+    );
+    assert!(seen[0]
+        .messages
+        .iter()
+        .any(|m| m.role == "system" && m.content.contains("# Tool Calling Protocol")));
+    assert!(seen[1]
+        .messages
+        .iter()
+        .any(|m| m.role == "assistant" && m.content.contains("<tool_call>")));
+    assert!(seen[1].messages.iter().any(|m| m.role == "user"
+        && m.content
+            .contains("[tool_result id=emul_call_1]\nNote contents: green")));
+}
+
+#[tokio::test]
+async fn live_stream_surfaces_emulated_and_native_anthropic_tool_calls_at_terminal() {
+    use crate::capability::{CapabilityDescriptor, ToolCallingLevel};
+    use crate::catalog::{
+        CatalogTier, ModelProfile, ModelProfileCatalog, ProfileKey, ProfileQuirks,
+    };
+
+    // Case A: Non-native catalog profile over live SSE stream withholds `<tool_call>` from deltas
+    // and surfaces `parsed-output` on the terminal chunk.
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    let sse_chunks = vec![
+        Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Checking. <tool_\"}}]}\n\n".to_vec()),
+        Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"call>{\\\"name\\\":\\\"read\\\",\\\"arguments\\\":{\\\"path\\\":\\\"live.md\\\"}}</tool_call>\"}}]}\n\n".to_vec()),
+        Ok(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":9}}\n\n".to_vec()),
+        Ok(b"data: [DONE]\n\n".to_vec()),
+    ];
+    chain.push_stream(COMPLETIONS, 200, sse_chunks);
+
+    let mut catalog = ModelProfileCatalog::default();
+    catalog
+        .insert(
+            "disabled-tools-profile".to_string(),
+            ModelProfile {
+                key: ProfileKey {
+                    model_version: "v1".into(),
+                    quantization: "fp16".into(),
+                    backend: "cloud".into(),
+                    chat_template: "chatml".into(),
+                    tool_parser: "none".into(),
+                },
+                tier: CatalogTier::Stable,
+                licence: "Apache-2.0".into(),
+                benchmark_provenance: None,
+                quirks: ProfileQuirks::default(),
+                capabilities: CapabilityDescriptor {
+                    tool_calling: ToolCallingLevel::Disabled,
+                    ..CapabilityDescriptor::unbound_cloud_http()
+                },
+            },
+        )
+        .unwrap();
+    let mut cfg = fixture_runtime_config();
+    cfg.llm_providers.truncate(1);
+    cfg.llm_providers[0].profile_id = Some("disabled-tools-profile".into());
+
+    let gw = crate::gateway::LlmGateway::new(
+        Arc::new(crate::test_support::MockRuntimeConfigProvider::new(cfg)),
+        Arc::clone(&chain) as Arc<dyn advance_shared_types::security_validator::HttpSecurityChain>,
+        Arc::new(crate::test_support::MockRunBudget::default()),
+        Arc::new(MockEventBusEmit::default()),
+        crate::test_support::no_op_repetition_guard(),
+        "test-agent".into(),
+    )
+    .with_catalog(catalog)
+    .with_live_streaming(
+        Arc::clone(&chain) as Arc<dyn advance_shared_types::traits::HttpStreamingChain>,
+        Arc::new(cap_http::DefaultLeakDetector::default()),
+    );
+    let gw = Arc::new(gw);
+    gw.set_callable_catalog(Arc::new(OneTool));
+    publish_seed(&gw, 0);
+
+    let registry = Arc::new(StreamRegistry::new());
+    let stream = AgentLlmStreamHandler {
+        gateway: Arc::clone(&gw),
+        registry: Arc::clone(&registry),
+        turn_cost: None,
+    };
+    let poll = AgentLlmPollStreamHandler {
+        gateway: Arc::clone(&gw),
+        registry: Arc::clone(&registry),
+    };
+    let begun = stream
+        .call(turn_ctx(), vec![callables_val("read live.md")], 1)
+        .await
+        .unwrap();
+    let handle = match begun.as_slice() {
+        [Val::Result(Ok(Some(b)))] => match b.as_ref() {
+            Val::U64(h) => *h,
+            other => panic!("expected u64 handle, got {other:?}"),
+        },
+        other => panic!("expected Ok handle, got {other:?}"),
+    };
+
+    let mut streamed_deltas = String::new();
+    let mut terminal_response: Option<Val> = None;
+    for _ in 0..200 {
+        let out = poll
+            .call(turn_ctx(), vec![Val::U64(handle)], 1)
+            .await
+            .unwrap();
+        let [Val::Result(Ok(Some(rec)))] = out.as_slice() else {
+            panic!("expected stream chunk, got {out:?}");
+        };
+        let Val::Record(fields) = rec.as_ref() else {
+            panic!("expected record");
+        };
+        if let Some((_, Val::Option(Some(d)))) = fields.iter().find(|(k, _)| k == "delta") {
+            if let Val::String(s) = d.as_ref() {
+                streamed_deltas.push_str(s);
+            }
+        }
+        let is_done = fields
+            .iter()
+            .any(|(k, v)| k == "done" && matches!(v, Val::Bool(true)));
+        if is_done {
+            if let Some((_, Val::Option(Some(resp)))) = fields.iter().find(|(k, _)| k == "response")
+            {
+                terminal_response = Some((**resp).clone());
+            }
+            break;
+        }
+    }
+    assert_eq!(streamed_deltas, "Checking. ");
+    assert!(!streamed_deltas.contains("<tool_call>"));
+    let term = terminal_response.expect("terminal response present");
+    let wrapped = [Val::Result(Ok(Some(Box::new(term))))];
+    let emul_bytes = parsed_output(&wrapped).expect("emulated live tool call");
+    let emul_json: Value = serde_json::from_slice(&emul_bytes).unwrap();
+    assert_eq!(
+        emul_json,
+        serde_json::json!({
+            "tool_calls": [{
+                "id": "emul_call_1",
+                "name": "read",
+                "arguments": "{\"path\":\"live.md\"}"
+            }]
+        })
+    );
+
+    // Case B: Native Anthropic SSE `tool_use` + `input_json_delta` folds into terminal `parsed-output`.
+    let anth_chain = Arc::new(MockHttpSecurityChain::default());
+    let anth_sse = vec![
+        Ok(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":18}}}\n\n".to_vec()),
+        Ok(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_live_1\",\"name\":\"read\",\"input\":{}}}\n\n".to_vec()),
+        Ok(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"anth.md\\\"}\"}}\n\n".to_vec()),
+        Ok(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":11}}\n\n".to_vec()),
+        Ok(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec()),
+    ];
+    anth_chain.push_stream("/v1/messages", 200, anth_sse);
+    let mut anth_cfg = fixture_runtime_config();
+    anth_cfg.llm_providers.remove(0); // leave anthropic as head
+    anth_cfg.llm_providers[0].backend =
+        Some(advance_runtime::config::ProviderBackend::AnthropicMessages);
+    let anth_gw = test_gateway_with_config(
+        Arc::new(MockEventBusEmit::default()),
+        Arc::clone(&anth_chain),
+        anth_cfg,
+    );
+    anth_gw.set_callable_catalog(Arc::new(OneTool));
+    publish_seed(&anth_gw, 0);
+
+    let anth_reg = Arc::new(StreamRegistry::new());
+    let anth_stream = AgentLlmStreamHandler {
+        gateway: Arc::clone(&anth_gw),
+        registry: Arc::clone(&anth_reg),
+        turn_cost: None,
+    };
+    let anth_poll = AgentLlmPollStreamHandler {
+        gateway: Arc::clone(&anth_gw),
+        registry: Arc::clone(&anth_reg),
+    };
+    let anth_begun = anth_stream
+        .call(
+            HostCallContext {
+                turn_id: Some("turn-anth".into()),
+                transcript_scope: Some("turn-anth".into()),
+                ..turn_ctx()
+            },
+            vec![callables_val("read anth.md")],
+            1,
+        )
+        .await
+        .unwrap();
+    let anth_handle = match anth_begun.as_slice() {
+        [Val::Result(Ok(Some(b)))] => match b.as_ref() {
+            Val::U64(h) => *h,
+            other => panic!("expected u64 handle, got {other:?}"),
+        },
+        other => panic!("expected Ok handle, got {other:?}"),
+    };
+    let mut anth_term: Option<Val> = None;
+    for _ in 0..200 {
+        let out = anth_poll
+            .call(
+                HostCallContext {
+                    turn_id: Some("turn-anth".into()),
+                    transcript_scope: Some("turn-anth".into()),
+                    ..turn_ctx()
+                },
+                vec![Val::U64(anth_handle)],
+                1,
+            )
+            .await
+            .unwrap();
+        let [Val::Result(Ok(Some(rec)))] = out.as_slice() else {
+            panic!("expected stream chunk, got {out:?}");
+        };
+        let Val::Record(fields) = rec.as_ref() else {
+            panic!("expected record");
+        };
+        if fields
+            .iter()
+            .any(|(k, v)| k == "done" && matches!(v, Val::Bool(true)))
+        {
+            if let Some((_, Val::Option(Some(resp)))) = fields.iter().find(|(k, _)| k == "response")
+            {
+                anth_term = Some((**resp).clone());
+            }
+            break;
+        }
+    }
+    let anth_wrapped = [Val::Result(Ok(Some(Box::new(
+        anth_term.expect("anthropic terminal response"),
+    ))))];
+    let anth_bytes = parsed_output(&anth_wrapped).expect("anthropic streamed tool call");
+    let anth_json: Value = serde_json::from_slice(&anth_bytes).unwrap();
+    assert_eq!(
+        anth_json,
+        serde_json::json!({
+            "tool_calls": [{
+                "id": "toolu_live_1",
+                "name": "read",
+                "arguments": "{\"path\":\"anth.md\"}"
+            }]
+        })
+    );
+}
+
+#[tokio::test]
+async fn turn_fit_emits_numeric_telemetry_on_preflight_trim_and_overflow_refit() {
+    // Preflight trim: small declared window drops Tier 3 seed history and emits `llm.turn_fit`.
+    let bus_pre = Arc::new(MockEventBusEmit::default());
+    let chain_pre = Arc::new(MockHttpSecurityChain::default());
+    chain_pre.push_response(COMPLETIONS, Ok(ok_text("trimmed-ok", 20, 4)));
+    let mut cfg = fixture_runtime_config();
+    cfg.llm_providers[0]
+        .model_context_windows
+        .insert(DEFAULT_MODEL.into(), 2_000);
+    let gw_pre = test_gateway_with_config(Arc::clone(&bus_pre), Arc::clone(&chain_pre), cfg);
+    gw_pre.test_agent_chats_on(AGENT, "openai");
+    publish_seed(&gw_pre, 8_000);
+    expect_ok(
+        &generate_handler(&gw_pre)
+            .call(
+                HostCallContext {
+                    iteration: Some(3),
+                    ..turn_ctx()
+                },
+                vec![prompt_val("secret-user-prompt-do-not-leak")],
+                1,
+            )
+            .await
+            .unwrap(),
+    );
+    let pre_events: Vec<_> = bus_pre
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == crate::events::LLM_TURN_FIT)
+        .cloned()
+        .collect();
+    assert_eq!(pre_events.len(), 1);
+    assert_eq!(pre_events[0].payload["phase"], "preflight");
+    assert_eq!(pre_events[0].payload["history_dropped"], 1);
+    assert_eq!(pre_events[0].payload["results_cut"], 0);
+    assert_eq!(pre_events[0].payload["iteration"], 3);
+    assert!(
+        pre_events[0].payload["tokens_before"].as_u64().unwrap()
+            > pre_events[0].payload["tokens_after"].as_u64().unwrap()
+    );
+    assert!(
+        !pre_events[0]
+            .payload
+            .to_string()
+            .contains("secret-user-prompt-do-not-leak"),
+        "turn_fit payload must never leak prompt content"
+    );
+
+    // Overflow retry: upstream refuses as too long; refit shrinks to 80% and emits `overflow_retry`.
+    let bus_ovf = Arc::new(MockEventBusEmit::default());
+    let chain_ovf = Arc::new(MockHttpSecurityChain::default());
+    chain_ovf.push_response(COMPLETIONS, Ok(too_long()));
+    chain_ovf.push_response(COMPLETIONS, Ok(ok_text("recovered", 20, 4)));
+    let gw_ovf = test_gateway_with(Arc::clone(&bus_ovf), Arc::clone(&chain_ovf));
+    publish_seed(&gw_ovf, 8_000);
+    expect_ok(
+        &generate_handler(&gw_ovf)
+            .call(turn_ctx(), vec![prompt_val("secret-overflow-prompt")], 1)
+            .await
+            .unwrap(),
+    );
+    let ovf_events: Vec<_> = bus_ovf
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type == crate::events::LLM_TURN_FIT)
+        .cloned()
+        .collect();
+    assert_eq!(ovf_events.len(), 1);
+    assert_eq!(ovf_events[0].payload["phase"], "overflow_retry");
+    assert_eq!(ovf_events[0].payload["history_dropped"], 1);
+    assert!(
+        !ovf_events[0]
+            .payload
+            .to_string()
+            .contains("secret-overflow-prompt"),
+        "overflow turn_fit payload must never leak prompt content"
+    );
+}

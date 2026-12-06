@@ -318,12 +318,26 @@ impl Contract219EventProjector {
             .sources
             .read()
             .map_err(|_| "C219 source table lock is poisoned".to_owned())?;
-        let source = sources
-            .get(exact_id)
-            .ok_or_else(|| UNKNOWN_C219_SOURCE.to_owned())?;
-        self.provider
-            .mint_live_identity(source.handle())
-            .map_err(|error| format!("mint C218 live identity: {error:?}"))
+        if let Some(source) = sources.get(exact_id) {
+            return self
+                .provider
+                .mint_live_identity(source.handle())
+                .map_err(|error| format!("mint C218 live identity: {error:?}"));
+        }
+        if let Some(bare) = exact_id.strip_prefix("agent:") {
+            if let Some(source) = sources.get(bare) {
+                let identity = self
+                    .provider
+                    .mint_live_identity(source.handle())
+                    .map_err(|error| format!("mint C218 live identity: {error:?}"))?;
+                if identity.claims_for_persistence().expected_class
+                    == ObservationIdentityClass::Agent
+                {
+                    return Ok(identity);
+                }
+            }
+        }
+        Err(UNKNOWN_C219_SOURCE.to_owned())
     }
 
     fn project_bound(&self, event: &Event) -> Result<Event, String> {
@@ -789,5 +803,38 @@ mod tests {
             .register_root_agent("root-agent")
             .await
             .expect("the live root agent's registration is reused");
+
+        // Events emitted under colon-prefixed routing IDs (`agent:<bare>`) — such as
+        // `context.assembled`, `task.created`, and `task.routed` — resolve to the live
+        // bare agent identity and project cleanly, while `agent:<component>` fails closed.
+        for event_type in ["context.assembled", "task.created", "task.routed"] {
+            let ev = Event::observability(
+                event_type,
+                "agent:root-agent",
+                serde_json::json!({ "task_id": "t-1", "tokens": 42 }),
+                None,
+            );
+            match projector.project(&ev) {
+                ObservationProjection::Unchanged => {}
+                ObservationProjection::Redacted(projected) => {
+                    assert_eq!(projected.agent_id, "agent:root-agent");
+                    assert_eq!(projected.event_type, event_type);
+                }
+                ObservationProjection::Blocked => {
+                    panic!("expected {event_type} under agent:root-agent to project cleanly")
+                }
+            }
+        }
+
+        let spoofed = Event::observability(
+            "context.assembled",
+            "agent:held-by-a-component",
+            serde_json::json!({}),
+            None,
+        );
+        assert!(
+            matches!(projector.project(&spoofed), ObservationProjection::Blocked),
+            "colon-prefixed lookup must reject non-Agent C218 sources"
+        );
     }
 }

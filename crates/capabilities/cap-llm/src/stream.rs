@@ -489,6 +489,7 @@ pub(crate) enum LivePhase {
         finish_reason: String,
         parsed_output: Option<Vec<u8>>,
         schema_validation: Option<&'static str>,
+        tool_calls: Vec<crate::gateway::ToolCall>,
     },
     Failed(crate::LlmError),
 }
@@ -2066,6 +2067,7 @@ impl StreamRegistry {
                     finish_reason,
                     parsed_output,
                     schema_validation,
+                    tool_calls,
                 } => Some((
                     model.clone(),
                     *input_tokens,
@@ -2073,15 +2075,19 @@ impl StreamRegistry {
                     finish_reason.clone(),
                     parsed_output.clone(),
                     *schema_validation,
+                    tool_calls.clone(),
                     st.visible.clone(),
                 )),
                 _ => None,
             }
         };
-        let (model, in_t, out_t, finish, parsed, schema_tag, text) = match payload {
+        let (model, in_t, out_t, finish, mut parsed, schema_tag, tool_calls, text) = match payload {
             Some(p) => p,
             None => return PollOutcome::Unknown,
         };
+        if parsed.is_none() {
+            parsed = crate::gateway::tool_calls_parsed_output(&tool_calls);
+        }
         let cost = live
             .settlement
             .submitted_bill()
@@ -2115,7 +2121,7 @@ impl StreamRegistry {
                 output_tokens: out_t,
                 finish_reason: finish,
                 parsed_output: parsed,
-                tool_calls: Vec::new(),
+                tool_calls,
             },
             cost_usd: cost,
             latency_ms,
@@ -3747,6 +3753,7 @@ mod tests {
                         finish_reason: "stop".into(),
                         parsed_output: None,
                         schema_validation: None,
+                        tool_calls: Vec::new(),
                     },
                 );
                 assert!(matches!(
@@ -4164,6 +4171,7 @@ mod tests {
                 finish_reason: "stop".into(),
                 parsed_output: None,
                 schema_validation: None,
+                tool_calls: Vec::new(),
             },
         );
         let visible = state.lock().unwrap().visible.len() as u64;
@@ -4420,6 +4428,7 @@ mod tests {
                 finish_reason: "stop".into(),
                 parsed_output: None,
                 schema_validation: None,
+                tool_calls: Vec::new(),
             },
         );
         let (committed_total, _) = budget.last.lock().unwrap().unwrap();
@@ -4446,6 +4455,7 @@ mod tests {
                 finish_reason: "stop".into(),
                 parsed_output: None,
                 schema_validation: None,
+                tool_calls: Vec::new(),
             },
         );
         let (total_after, _) = budget2.last.lock().unwrap().unwrap();

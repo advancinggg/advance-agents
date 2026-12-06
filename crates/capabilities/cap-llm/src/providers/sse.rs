@@ -167,6 +167,12 @@ impl ToolCallFold {
         self.slots
             .into_iter()
             .filter(|c| !c.name.is_empty())
+            .map(|mut c| {
+                if c.arguments.trim().is_empty() {
+                    c.arguments = "{}".to_string();
+                }
+                c
+            })
             .collect()
     }
 }

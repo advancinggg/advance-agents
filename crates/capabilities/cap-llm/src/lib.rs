@@ -34,6 +34,7 @@
 pub mod backend_cli;
 pub mod backend_local;
 pub mod backend_mesh;
+pub(crate) mod callable_emulation;
 pub mod callables;
 pub mod capability;
 pub mod catalog;

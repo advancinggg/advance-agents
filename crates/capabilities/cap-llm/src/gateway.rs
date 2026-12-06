@@ -2472,7 +2472,8 @@ impl LlmGateway {
         // Lane agent-llm-policy: same pre-placement policy application as `generate`.
         let providers = self.providers_for(&mut ctx, &cfg_now.llm_providers)?;
         let need = crate::capability::CapabilityNeed {
-            tools: ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty()),
+            tools: !ctx.callables_selected
+                && ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty()),
             output_schema: ctx.output_schema.is_some(),
             image: false,
             prompt_tokens_est: estimate_prompt_tokens(&ctx.messages),
@@ -2495,6 +2496,15 @@ impl LlmGateway {
         let resolved = crate::provider::make_resolved(&provider_cfg, rec.model_revision.clone());
         ctx.placement = Some(rec);
         let (caller, served_by) = (ctx.caller, resolved.id.clone());
+        let pre_emul_record_ctx = ctx.clone();
+
+        let emulate_active =
+            !crate::callable_emulation::supports_native_callables(&provider_cfg, &self.catalog)
+                && crate::callable_emulation::prepare_non_native_request(
+                    ctx.callables_selected,
+                    &mut ctx.messages,
+                    &mut ctx.params,
+                );
 
         // Stream path: absent max-tokens resolves to DEFAULT_STREAM_OUTPUT_TOKENS and
         // the RESOLVED value is serialized upstream — the reserved output ceiling is
@@ -2610,7 +2620,7 @@ impl LlmGateway {
         let agent_owner = agent_id.clone();
         let model_owner = resolved.model.clone();
         let schema_owner = ctx.output_schema.clone();
-        let record_ctx = ctx.clone();
+        let record_ctx = pre_emul_record_ctx;
         // Carried into the owner so it can type a refused head of a ChatGPT sign-in entry
         // and report a rejected sign-in after the gateway borrow has ended.
         let plan_entry = resolved.uses_chatgpt_sign_in();
@@ -2846,6 +2856,9 @@ impl LlmGateway {
 
             // --- Consume loop (plan §5) ---
             let mut fold = SseUsageFold::default();
+            let mut tool_fold = ToolCallFold::default();
+            let mut emul_filter =
+                emulate_active.then(crate::callable_emulation::EmulatedStreamFilter::new);
             let mut pipeline = crate::stream::DecodedPipeline::new();
             let mut saw_terminal = false;
             let mut finish_reason: Option<String> = None;
@@ -2940,7 +2953,13 @@ impl LlmGateway {
                                     crate::stream::DecodedVerdict::Ok => {}
                                 }
                                 if !released.is_empty() {
-                                    append_released(&state_arc, &notify_arc, &released);
+                                    let visible_chunk = match emul_filter.as_mut() {
+                                        Some(f) => f.push(&released),
+                                        None => released,
+                                    };
+                                    if !visible_chunk.is_empty() {
+                                        append_released(&state_arc, &notify_arc, &visible_chunk);
+                                    }
                                 }
                             }
                         }
@@ -3016,6 +3035,7 @@ impl LlmGateway {
                             };
                             let mut progressed = false;
                             fold.apply(&ev);
+                            tool_fold.apply(&ev);
                             if ev.usage.is_some() {
                                 progressed = true;
                                 settlement_owner.set_folded(fold.input_tokens, fold.output_tokens);
@@ -3104,7 +3124,17 @@ impl LlmGateway {
                                             crate::stream::DecodedVerdict::Ok => {}
                                         }
                                         if !released.is_empty() {
-                                            append_released(&state_arc, &notify_arc, &released);
+                                            let visible_chunk = match emul_filter.as_mut() {
+                                                Some(f) => f.push(&released),
+                                                None => released,
+                                            };
+                                            if !visible_chunk.is_empty() {
+                                                append_released(
+                                                    &state_arc,
+                                                    &notify_arc,
+                                                    &visible_chunk,
+                                                );
+                                            }
                                         }
                                     }
 
@@ -3145,6 +3175,7 @@ impl LlmGateway {
 
             // --- Terminal resolution (plan §5.4): hold flush → repetition →
             //     schema → zero-usage floor → finalize (settle → emit → phase). ---
+            let mut tool_calls = tool_fold.finish();
             if failed.is_none() {
                 let (final_rel, verdict) = pipeline.finish(detector_owner.as_ref());
                 match verdict {
@@ -3152,14 +3183,26 @@ impl LlmGateway {
                         failed = Some(crate::LlmError::ProviderError(reason.to_string()));
                     }
                     crate::stream::DecodedVerdict::Ok => {
-                        if !final_rel.is_empty() {
+                        let final_visible = match emul_filter.take() {
+                            Some(mut f) => {
+                                let mut chunk = f.push(&final_rel);
+                                let (tail, emul_calls) = f.finish();
+                                chunk.push_str(&tail);
+                                if tool_calls.is_empty() {
+                                    tool_calls = emul_calls;
+                                }
+                                chunk
+                            }
+                            None => final_rel,
+                        };
+                        if !final_visible.is_empty() {
                             let visible_full = {
                                 let st = state_arc.lock().unwrap();
                                 st.capped
                                     || st.visible.len() >= crate::host_fn::MAX_ENCODED_TEXT_BYTES
                             };
                             if !visible_full {
-                                append_released(&state_arc, &notify_arc, &final_rel);
+                                append_released(&state_arc, &notify_arc, &final_visible);
                             }
                         }
                     }
@@ -3188,9 +3231,12 @@ impl LlmGateway {
             }
 
             if failed.is_none() {
-                // Zero-usage floor (ADR D2.5): success with zero decoded output AND
-                // no output usage is a static accounting error.
-                if settlement_owner.decoded_output_bytes() == 0 && fold.output_tokens.is_none() {
+                // Zero-usage floor: success with zero decoded output, no tool calls,
+                // AND no output usage is a static accounting error.
+                if settlement_owner.decoded_output_bytes() == 0
+                    && tool_calls.is_empty()
+                    && fold.output_tokens.is_none()
+                {
                     failed = Some(crate::LlmError::ProviderError(
                         "stream zero output with missing usage".into(),
                     ));
@@ -3241,13 +3287,22 @@ impl LlmGateway {
                     // before the terminal phase is published, so whatever the end of the
                     // turn sends on the agent's behalf finds it.
                     served_owner.note(caller, &agent_owner, &served_by);
+                    let final_reason = if !tool_calls.is_empty()
+                        && finish_reason.as_deref() != Some("length")
+                        && emulate_active
+                    {
+                        "tool_calls".to_string()
+                    } else {
+                        finish_reason.unwrap_or_else(|| "stop".to_string())
+                    };
                     crate::stream::LivePhase::Done {
                         model: model_owner.clone(),
                         input_tokens: bill_in,
                         output_tokens: bill_out,
-                        finish_reason: finish_reason.unwrap_or_else(|| "stop".to_string()),
+                        finish_reason: final_reason,
                         parsed_output,
                         schema_validation: schema_tag,
+                        tool_calls,
                     }
                 }
             };
@@ -3404,23 +3459,38 @@ impl LlmGateway {
         Some(request_budget(window))
     }
 
-    /// MODULE-010 S6 — fit a guest request into the agent's budget ([`crate::turn_fit`]):
-    /// the seed's history goes first, then the turn's oldest results. `None` when the budget is
-    /// not known ([`Self::chat_budget_for`]).
-    pub(crate) fn fit_guest_request(
+    /// Fit a guest request into the agent's context budget ([`crate::turn_fit`]):
+    /// Tier 3 seed history goes first, then the turn's oldest tool results. `None` when the
+    /// budget is not known ([`Self::chat_budget_for`]). Emits `llm.turn_fit` when anything shrinks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fit_guest_request_observed(
         &self,
         agent_id: &str,
+        task_id: Option<&str>,
+        run_id: Option<&str>,
+        iteration: Option<u32>,
+        trace_id: Option<&str>,
         guest: &mut GuestMessages,
         params: &ChatParams,
     ) -> Option<crate::turn_fit::Fit> {
         let budget = self.chat_budget_for(agent_id)?;
         let tools = params.tools.as_deref().unwrap_or(&[]);
-        Some(crate::turn_fit::fit_request(
-            &mut guest.messages,
-            &mut guest.seed_len,
-            tools,
-            budget,
-        ))
+        let fit =
+            crate::turn_fit::fit_request(&mut guest.messages, &mut guest.seed_len, tools, budget);
+        if fit.history_dropped > 0 || fit.results_cut > 0 {
+            crate::events::emit_llm_turn_fit(
+                self.event_bus.as_ref(),
+                agent_id,
+                task_id,
+                run_id,
+                iteration,
+                trace_id,
+                "preflight",
+                budget,
+                &fit,
+            );
+        }
+        Some(fit)
     }
 
     /// MODULE-010 S6 — the one retry of a guest request a provider refused as too long:
@@ -3437,7 +3507,22 @@ impl LlmGateway {
         let budget =
             crate::turn_fit::retry_budget(sent_tokens, self.chat_budget_for(&sent.agent_id));
         let fit = crate::turn_fit::fit_request(&mut sent.messages, &mut seed_len, tools, budget);
-        (fit.tokens_after < fit.tokens_before).then_some(sent)
+        if fit.tokens_after < fit.tokens_before {
+            crate::events::emit_llm_turn_fit(
+                self.event_bus.as_ref(),
+                &sent.agent_id,
+                sent.task_id.as_deref(),
+                sent.run_id.as_deref(),
+                sent.iteration,
+                sent.trace_id.as_deref(),
+                "overflow_retry",
+                budget,
+                &fit,
+            );
+            Some(sent)
+        } else {
+            None
+        }
     }
 
     /// Append the guest prompt (if any) and the assistant reply to the turn
@@ -3675,8 +3760,7 @@ impl LlmGateway {
             None => cfg.llm_providers.first(),
         };
         candidate
-            .and_then(|p| crate::capability::descriptor_for(p, &self.catalog).ok())
-            .map(|d| d.tool_calling == crate::capability::ToolCallingLevel::Native)
+            .map(|p| crate::callable_emulation::supports_native_callables(p, &self.catalog))
             .unwrap_or(false)
     }
 
@@ -3852,15 +3936,14 @@ impl LlmGateway {
     ) -> Result<DispatchOutcome, DispatchError> {
         let messages_snapshot = ctx.messages.clone();
         let tools_snapshot = ctx.params.tools.clone();
-        if ctx.callables_selected {
-            let native = crate::capability::descriptor_for(provider_cfg, &self.catalog)
-                .map(|d| d.tool_calling == crate::capability::ToolCallingLevel::Native)
-                .unwrap_or(false);
-            if !native {
-                ctx.params.tools = None;
-            }
-        }
-        let result = if resolved.backend_class.uses_inference_port() {
+        let emulate_active =
+            !crate::callable_emulation::supports_native_callables(provider_cfg, &self.catalog)
+                && crate::callable_emulation::prepare_non_native_request(
+                    ctx.callables_selected,
+                    &mut ctx.messages,
+                    &mut ctx.params,
+                );
+        let mut result = if resolved.backend_class.uses_inference_port() {
             self.dispatch_port(ctx, resolved, deadline, tee, tee_armed)
                 .await
         } else {
@@ -3880,6 +3963,22 @@ impl LlmGateway {
             }
             result
         };
+        if emulate_active {
+            if let Ok(outcome) = &mut result {
+                if outcome.response.tool_calls.is_empty() {
+                    let (cleaned, calls) = crate::callable_emulation::extract_emulated_tool_calls(
+                        &outcome.response.text,
+                    );
+                    if !calls.is_empty() {
+                        outcome.response.text = cleaned;
+                        outcome.response.tool_calls = calls;
+                        if outcome.response.finish_reason != "length" {
+                            outcome.response.finish_reason = "tool_calls".to_string();
+                        }
+                    }
+                }
+            }
+        }
         ctx.messages = messages_snapshot;
         ctx.params.tools = tools_snapshot;
         result
@@ -3924,7 +4023,8 @@ impl LlmGateway {
             }
         };
         let need = crate::capability::CapabilityNeed {
-            tools: ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty()),
+            tools: !ctx.callables_selected
+                && ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty()),
             output_schema: ctx.output_schema.is_some(),
             image: false,
             prompt_tokens_est: estimate_prompt_tokens(&ctx.messages),
@@ -5336,7 +5436,8 @@ impl LlmGateway {
         // Lane agent-llm-policy: same pre-placement policy application as `generate`.
         let providers = self.providers_for(&mut ctx, &cfg.llm_providers)?;
         let need = crate::capability::CapabilityNeed {
-            tools: ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty()),
+            tools: !ctx.callables_selected
+                && ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty()),
             output_schema: ctx.output_schema.is_some(),
             image: false,
             prompt_tokens_est: estimate_prompt_tokens(&ctx.messages),
@@ -5349,6 +5450,13 @@ impl LlmGateway {
             &ctx.user_constraints,
         )?;
         ctx.placement = Some(rec);
+        let emulate_active =
+            !crate::callable_emulation::supports_native_callables(&provider_cfg, &self.catalog)
+                && crate::callable_emulation::prepare_non_native_request(
+                    ctx.callables_selected,
+                    &mut ctx.messages,
+                    &mut ctx.params,
+                );
         let retry_cfg = resolve_retry_config(&provider_cfg, self.retry_overrides.as_ref(), None);
 
         // Budget preflight (run_id-gated) — "checked once before the stream
@@ -5422,6 +5530,7 @@ impl LlmGateway {
                     finish_reason: resp.finish_reason,
                     tool_calls: Vec::new(),
                 },
+                emulate_active,
                 1,
                 start,
             );
@@ -5544,17 +5653,36 @@ impl LlmGateway {
             }
         };
 
-        self.finish_buffered_stream(ctx, resolved, outcome, total_attempts, start)
+        self.finish_buffered_stream(
+            ctx,
+            resolved,
+            outcome,
+            emulate_active,
+            total_attempts,
+            start,
+        )
     }
 
     fn finish_buffered_stream(
         &self,
         ctx: LlmRequestContext,
         resolved: ResolvedProvider,
-        outcome: ExecutionOutcome,
+        mut outcome: ExecutionOutcome,
+        emulate_active: bool,
         total_attempts: u32,
         start: Instant,
     ) -> Result<ReadyStream, LlmError> {
+        if emulate_active && outcome.tool_calls.is_empty() {
+            let (cleaned, calls) =
+                crate::callable_emulation::extract_emulated_tool_calls(&outcome.text);
+            if !calls.is_empty() {
+                outcome.text = cleaned;
+                outcome.tool_calls = calls;
+                if outcome.finish_reason != "length" {
+                    outcome.finish_reason = "tool_calls".to_string();
+                }
+            }
+        }
         // Terminal block: cap text → validate-once (no retry) → clamp → cost →
         // record_output → commit. All BEFORE returning the handle (content-gated).
         let clamped_in = outcome.input_tokens.min(MAX_TOKENS_PER_ATTEMPT);

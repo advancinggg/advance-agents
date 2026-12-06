@@ -247,6 +247,8 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "ui.refused",
     // `fs.mkdir` host fn (ADR 2026-10-24 A3). Canonical fs.* stays 6.
     "fs.mkdir",
+    // Per-call context-window fit / overflow-refit telemetry (`taxonomy::extensions::LLM_TURN_FIT`).
+    "llm.turn_fit",
 ];
 
 /// Events whose concrete strings are formed at the call site (not enumerated in

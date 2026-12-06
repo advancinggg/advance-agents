@@ -23,10 +23,10 @@ use serde_json::{json, Value};
 use crate::cost::CacheUsage;
 use crate::error::LlmError;
 use crate::executor::ExecutionOutcome;
-use crate::gateway::{ChatMessage, ChatParams, ChatRole};
+use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall};
 use crate::provider::ResolvedProvider;
 use crate::providers::openai::{OpenAiAdapter, OPENAI_EMBED_MODEL};
-use crate::providers::sse::{SseEvent, SseFrame, SseUsage};
+use crate::providers::sse::{SseEvent, SseFrame, SseToolCallDelta, SseUsage};
 use crate::providers::{auth_header_for, ProviderAdapter};
 
 pub struct OpenAiResponsesAdapter;
@@ -250,6 +250,17 @@ impl OpenAiResponsesAdapter {
             if let Some(effort) = provider.reasoning_effort {
                 body["reasoning"] = json!({ "effort": effort.as_str() });
             }
+            if let Some(tools) = params.tools.as_ref().filter(|t| !t.is_empty()) {
+                body["tools"] = json!(tools
+                    .iter()
+                    .map(|t| json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }))
+                    .collect::<Vec<_>>());
+            }
         }
         Ok(body)
     }
@@ -316,27 +327,48 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
                 .as_array()
                 .ok_or_else(|| LlmError::ProviderError("invalid response shape".into()))?;
             let mut parts: Vec<&str> = Vec::new();
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
             let mut reasoned = false;
             for item in output {
-                if item["type"].as_str() == Some("reasoning") {
-                    reasoned = true;
-                }
-                if item["type"].as_str() != Some("message") {
-                    continue;
-                }
-                if let Some(content) = item["content"].as_array() {
-                    for c in content {
-                        if c["type"].as_str() == Some("output_text") {
-                            if let Some(s) = c["text"].as_str() {
-                                parts.push(s);
+                match item["type"].as_str() {
+                    Some("reasoning") => reasoned = true,
+                    Some("function_call") => {
+                        let name = item["name"].as_str().unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            let arguments = match &item["arguments"] {
+                                Value::String(s) if !s.is_empty() => s.clone(),
+                                Value::Null | Value::String(_) => "{}".to_string(),
+                                other => other.to_string(),
+                            };
+                            let id = item["call_id"]
+                                .as_str()
+                                .or_else(|| item["id"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            tool_calls.push(ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            });
+                        }
+                    }
+                    Some("message") => {
+                        if let Some(content) = item["content"].as_array() {
+                            for c in content {
+                                if c["type"].as_str() == Some("output_text") {
+                                    if let Some(s) = c["text"].as_str() {
+                                        parts.push(s);
+                                    }
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
             }
             // A reasoning model that spent its whole budget reasoning returns only reasoning
-            // items: an answer with empty text. No text and no reasoning is malformed.
-            if parts.is_empty() && !reasoned {
+            // items: an answer with empty text. Tool-only answers also carry no message text.
+            if parts.is_empty() && tool_calls.is_empty() && !reasoned {
                 return Err(LlmError::ProviderError("invalid response shape".into()));
             }
             let text = parts.concat();
@@ -369,7 +401,7 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
                 output_tokens,
                 cache,
                 finish_reason,
-                tool_calls: Vec::new(),
+                tool_calls,
             });
         }
         Err(map_status_static(status, body))
@@ -468,6 +500,53 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
                 }
                 Ok(SseEvent {
                     delta: Some(delta.to_string()),
+                    ..SseEvent::IGNORE
+                })
+            }
+            "response.output_item.added"
+                if value["item"]["type"].as_str() == Some("function_call") =>
+            {
+                let index = value["output_index"].as_u64().unwrap_or(0) as usize;
+                let item = &value["item"];
+                let id = item["call_id"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let name = item["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let arguments = item["arguments"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if id.is_some() || name.is_some() || arguments.is_some() {
+                    return Ok(SseEvent {
+                        tool_call_deltas: Some(vec![SseToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        }]),
+                        ..SseEvent::IGNORE
+                    });
+                }
+                Ok(SseEvent::IGNORE)
+            }
+            "response.function_call_arguments.delta" => {
+                let delta = value["delta"].as_str().unwrap_or("");
+                if delta.is_empty() {
+                    return Ok(SseEvent::IGNORE);
+                }
+                let index = value["output_index"].as_u64().unwrap_or(0) as usize;
+                Ok(SseEvent {
+                    tool_call_deltas: Some(vec![SseToolCallDelta {
+                        index,
+                        id: None,
+                        name: None,
+                        arguments: Some(delta.to_string()),
+                    }]),
                     ..SseEvent::IGNORE
                 })
             }
@@ -1601,5 +1680,66 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         assert_eq!(body["instructions"], json!("Tier 1\n\nTier 2"));
+    }
+
+    #[test]
+    fn responses_adapter_serializes_tools_and_parses_buffered_and_streamed_function_calls() {
+        use crate::gateway::ToolDefinition;
+        use crate::providers::sse::ToolCallFold;
+
+        let adapter = OpenAiResponsesAdapter;
+        let params = ChatParams {
+            tools: Some(vec![ToolDefinition {
+                name: "fs__read".into(),
+                description: "Read file".into(),
+                parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            }]),
+            ..Default::default()
+        };
+        let req = adapter
+            .build_chat_request(&provider(), &shaping_messages(), &params)
+            .unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "type": "function",
+                "name": "fs__read",
+                "description": "Read file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }])
+        );
+
+        let resp = br#"{"status":"completed","model":"gpt-5.2","output":[{"type":"function_call","call_id":"call_1","name":"fs__read","arguments":"{\"path\":\"x.txt\"}"}],"usage":{"input_tokens":15,"output_tokens":9}}"#;
+        let outcome = adapter.parse_chat_response(200, resp).unwrap();
+        assert_eq!(outcome.text, "");
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert_eq!(outcome.tool_calls[0].id, "call_1");
+        assert_eq!(outcome.tool_calls[0].name, "fs__read");
+        assert_eq!(outcome.tool_calls[0].arguments, r#"{"path":"x.txt"}"#);
+
+        let mut fold = ToolCallFold::default();
+        for (ev, data) in [
+            (
+                Some("response.output_item.added"),
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_2","name":"fs__read","arguments":""}}"#,
+            ),
+            (
+                Some("response.function_call_arguments.delta"),
+                r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":"}"#,
+            ),
+            (
+                Some("response.function_call_arguments.delta"),
+                r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"\"y.txt\"}"}"#,
+            ),
+        ] {
+            let parsed = adapter.parse_sse_frame(&frame(ev, data)).unwrap();
+            fold.apply(&parsed);
+        }
+        let calls = fold.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_2");
+        assert_eq!(calls[0].name, "fs__read");
+        assert_eq!(calls[0].arguments, r#"{"path":"y.txt"}"#);
     }
 }

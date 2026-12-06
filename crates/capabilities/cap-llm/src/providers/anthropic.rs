@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 use crate::cost::CacheUsage;
 use crate::error::LlmError;
 use crate::executor::ExecutionOutcome;
-use crate::gateway::{ChatMessage, ChatParams, ChatRole};
+use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall};
 use crate::provider::ResolvedProvider;
-use crate::providers::sse::{SseEvent, SseFrame, SseUsage};
+use crate::providers::sse::{SseEvent, SseFrame, SseToolCallDelta, SseUsage};
 use crate::providers::{auth_header_for, ProviderAdapter};
 
 pub struct AnthropicAdapter;
@@ -139,6 +139,23 @@ impl AnthropicAdapter {
         if let Some(stop) = &params.stop_sequences {
             body["stop_sequences"] = json!(stop);
         }
+        if let Some(tools) = params.tools.as_ref().filter(|t| !t.is_empty()) {
+            body["tools"] = json!(tools
+                .iter()
+                .map(|t| {
+                    let schema = if t.parameters.is_object() {
+                        t.parameters.clone()
+                    } else {
+                        json!({ "type": "object", "properties": {} })
+                    };
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": schema,
+                    })
+                })
+                .collect::<Vec<_>>());
+        }
         body
     }
 
@@ -213,20 +230,67 @@ impl ProviderAdapter for AnthropicAdapter {
                 usage: anthropic_input_usage(&value["message"]["usage"]),
                 ..SseEvent::IGNORE
             }),
-            Some("content_block_delta") => {
-                if value["delta"]["type"].as_str() == Some("text_delta") {
+            Some("content_block_start") => {
+                let block = &value["content_block"];
+                if block["type"].as_str() == Some("tool_use") {
+                    let index = value["index"].as_u64().unwrap_or(0) as usize;
+                    let id = block["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let name = block["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let arguments = block
+                        .get("input")
+                        .and_then(Value::as_object)
+                        .filter(|m| !m.is_empty())
+                        .map(|m| Value::Object(m.clone()).to_string());
+                    if id.is_some() || name.is_some() || arguments.is_some() {
+                        return Ok(SseEvent {
+                            tool_call_deltas: Some(vec![SseToolCallDelta {
+                                index,
+                                id,
+                                name,
+                                arguments,
+                            }]),
+                            ..SseEvent::IGNORE
+                        });
+                    }
+                }
+                Ok(SseEvent::IGNORE)
+            }
+            Some("content_block_delta") => match value["delta"]["type"].as_str() {
+                Some("text_delta") => {
                     let text = value["delta"]["text"].as_str().unwrap_or("");
                     if text.is_empty() {
                         return Ok(SseEvent::IGNORE);
                     }
-                    return Ok(SseEvent {
+                    Ok(SseEvent {
                         delta: Some(text.to_string()),
                         ..SseEvent::IGNORE
-                    });
+                    })
                 }
-                // input_json_delta / thinking_delta etc. carry no chat text.
-                Ok(SseEvent::IGNORE)
-            }
+                Some("input_json_delta") => {
+                    let partial = value["delta"]["partial_json"].as_str().unwrap_or("");
+                    if partial.is_empty() {
+                        return Ok(SseEvent::IGNORE);
+                    }
+                    let index = value["index"].as_u64().unwrap_or(0) as usize;
+                    Ok(SseEvent {
+                        tool_call_deltas: Some(vec![SseToolCallDelta {
+                            index,
+                            id: None,
+                            name: None,
+                            arguments: Some(partial.to_string()),
+                        }]),
+                        ..SseEvent::IGNORE
+                    })
+                }
+                Some("thinking_delta") => Ok(SseEvent::REASONING),
+                _ => Ok(SseEvent::IGNORE),
+            },
             Some("message_delta") => {
                 // CUMULATIVE snapshot (MODULE-009-AC-21): output_tokens is
                 // the running total, folded last-write-wins by the caller —
@@ -273,14 +337,32 @@ impl ProviderAdapter for AnthropicAdapter {
                 .as_array()
                 .ok_or_else(|| LlmError::ProviderError("invalid response shape".into()))?;
             let mut parts: Vec<&str> = Vec::new();
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
             for item in arr {
-                if item["type"].as_str() == Some("text") {
-                    if let Some(s) = item["text"].as_str() {
-                        parts.push(s);
+                match item["type"].as_str() {
+                    Some("text") => {
+                        if let Some(s) = item["text"].as_str() {
+                            parts.push(s);
+                        }
                     }
+                    Some("tool_use") => {
+                        let name = item["name"].as_str().unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            let arguments = match item.get("input") {
+                                Some(v) if !v.is_null() => v.to_string(),
+                                _ => "{}".to_string(),
+                            };
+                            tool_calls.push(ToolCall {
+                                id: item["id"].as_str().unwrap_or("").to_string(),
+                                name,
+                                arguments,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
-            if parts.is_empty() {
+            if parts.is_empty() && tool_calls.is_empty() {
                 return Err(LlmError::ProviderError("invalid response shape".into()));
             }
             let text = parts.join("\n");
@@ -309,7 +391,7 @@ impl ProviderAdapter for AnthropicAdapter {
                 output_tokens,
                 cache,
                 finish_reason,
-                tool_calls: Vec::new(),
+                tool_calls,
             });
         }
         Err(map_anthropic_status(status, body))
@@ -1332,5 +1414,74 @@ mod stream_tests {
                 }
             ])
         );
+    }
+
+    #[test]
+    fn anthropic_serializes_native_tools_and_parses_buffered_and_streamed_tool_use() {
+        use crate::gateway::ToolDefinition;
+        use crate::providers::sse::ToolCallFold;
+
+        let adapter = AnthropicAdapter;
+        let p = provider();
+        let params = ChatParams {
+            max_tokens: Some(256),
+            tools: Some(vec![ToolDefinition {
+                name: "fs__read".into(),
+                description: "Read file".into(),
+                parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            }]),
+            ..Default::default()
+        };
+        let messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "read a.rs".into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+        let req = adapter.build_chat_request(&p, &messages, &params).unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "name": "fs__read",
+                "description": "Read file",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }])
+        );
+
+        // Buffered tool-only reply (`parts` empty, `tool_calls` non-empty).
+        let resp = br#"{"content":[{"type":"tool_use","id":"toolu_01","name":"fs__read","input":{"path":"a.rs"}}],"usage":{"input_tokens":20,"output_tokens":12},"stop_reason":"tool_use","model":"claude-sonnet-4-5"}"#;
+        let outcome = adapter.parse_chat_response(200, resp).unwrap();
+        assert_eq!(outcome.text, "");
+        assert_eq!(outcome.finish_reason, "tool_use");
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert_eq!(outcome.tool_calls[0].id, "toolu_01");
+        assert_eq!(outcome.tool_calls[0].name, "fs__read");
+        assert_eq!(outcome.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
+
+        // Streamed `content_block_start` + `input_json_delta`.
+        let mut fold = ToolCallFold::default();
+        for (ev_name, data) in [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_02","name":"fs__read","input":{}}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"b.rs\"}"}}"#,
+            ),
+        ] {
+            let ev = adapter.parse_sse_frame(&ev_frame(ev_name, data)).unwrap();
+            fold.apply(&ev);
+        }
+        let calls = fold.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "toolu_02");
+        assert_eq!(calls[0].name, "fs__read");
+        assert_eq!(calls[0].arguments, r#"{"path":"b.rs"}"#);
     }
 }

@@ -47,6 +47,8 @@ pub const LLM_RESPONSE: &str = "llm.response";
 pub const LLM_RETRY: &str = "llm.retry";
 /// `llm.error` event_type constant.
 pub const LLM_ERROR: &str = "llm.error";
+/// `llm.turn_fit` event_type constant (context-window fitting / overflow-refit telemetry).
+pub const LLM_TURN_FIT: &str = "llm.turn_fit";
 
 /// Resolve the event-envelope `trace_id` per the §3.5.1 fallback chain:
 /// `ctx.trace_id` (always Some on WIT path) → `ctx.task_id` → `"none"`.
@@ -197,6 +199,49 @@ pub(crate) fn emit_llm_error(
         event.payload["submitted_cost_usd"] = json!(v);
     }
     emit.emit(event);
+}
+
+/// Emit an `llm.turn_fit` operational event when preflight window-fitting drops Tier 3
+/// history or truncates tool results, or when a `ContextTooLong` refusal triggers a
+/// shrink-and-retry. Payload carries numeric counts/tokens only — never message text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_llm_turn_fit(
+    emit: &dyn EventBusEmit,
+    agent_id: &str,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    iteration: Option<u32>,
+    trace_id: Option<&str>,
+    phase: &'static str,
+    budget_tokens: usize,
+    fit: &crate::turn_fit::Fit,
+) {
+    let trace = trace_id.or(task_id).unwrap_or("none").to_string();
+    let mut payload = json!({
+        "phase": phase,
+        "budget_tokens": budget_tokens,
+        "tokens_before": fit.tokens_before,
+        "tokens_after": fit.tokens_after,
+        "history_dropped": fit.history_dropped,
+        "results_cut": fit.results_cut,
+    });
+    if let Some(iter) = iteration {
+        payload["iteration"] = json!(iter);
+    }
+    emit.emit(Event {
+        id: Uuid::new_v4().to_string(),
+        timestamp: Utc::now(),
+        agent_id: agent_id.to_string(),
+        task_id: task_id.map(str::to_string),
+        run_id: run_id.map(str::to_string),
+        execution_id: None,
+        trace_id: trace,
+        span_id: Uuid::new_v4().to_string(),
+        parent_span_id: None,
+        event_type: LLM_TURN_FIT.into(),
+        payload,
+        duration_ms: None,
+    });
 }
 
 #[cfg(test)]

@@ -671,7 +671,15 @@ impl HostFunctionHandler for AgentLlmGenerateHandler {
                 guest.messages.push(ChatMessage::new(ChatRole::User, note));
             }
             // MODULE-010 S6: the request fits the model's window before it is sent.
-            gateway.fit_guest_request(&ctx.agent_id, &mut guest, &params);
+            gateway.fit_guest_request_observed(
+                &ctx.agent_id,
+                attribution.task_id.as_deref(),
+                attribution.run_id.as_deref(),
+                ctx.iteration,
+                Some(ctx.trace_id.as_str()),
+                &mut guest,
+                &params,
+            );
             let seed_len = guest.seed_len;
             let llm_ctx = LlmRequestContext {
                 agent_id: ctx.agent_id.clone(),
@@ -774,7 +782,15 @@ impl HostFunctionHandler for AgentLlmStreamHandler {
                 guest.messages.push(ChatMessage::new(ChatRole::User, note));
             }
             // MODULE-010 S6: the request fits the model's window before it is sent.
-            gateway.fit_guest_request(&ctx.agent_id, &mut guest, &params);
+            gateway.fit_guest_request_observed(
+                &ctx.agent_id,
+                attribution.task_id.as_deref(),
+                attribution.run_id.as_deref(),
+                ctx.iteration,
+                Some(ctx.trace_id.as_str()),
+                &mut guest,
+                &params,
+            );
             let seed_len = guest.seed_len;
             let llm_ctx = LlmRequestContext {
                 agent_id: ctx.agent_id.clone(),
