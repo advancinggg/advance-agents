@@ -68,8 +68,9 @@ pub use epoch::{
 pub use events::{
     l6_completed_event, l6_consolidation_due_event, memory_forget_event, memory_recall_at_event,
     memory_recall_event, memory_remember_event, memory_rollback_event, noop_bus, preview,
-    NoopEventBus, MEMORY_FORGET, MEMORY_L6_COMPLETED, MEMORY_L6_CONSOLIDATION_DUE, MEMORY_RECALL,
-    MEMORY_RECALL_AT, MEMORY_REMEMBER, MEMORY_ROLLBACK,
+    task_completed_event, NoopEventBus, MEMORY_FORGET, MEMORY_L6_COMPLETED,
+    MEMORY_L6_CONSOLIDATION_DUE, MEMORY_RECALL, MEMORY_RECALL_AT, MEMORY_REMEMBER, MEMORY_ROLLBACK,
+    TASK_COMPLETED,
 };
 pub use extractor::{
     BatchExtractor, BatchExtractorError, DescriptionUpdate, Extraction, ExtractionContext,
@@ -85,18 +86,21 @@ pub use knowledge::{
     SupersessionReason, MANUAL_SOURCE_TASK,
 };
 pub use l6::{
-    compute_health_snapshot, list_contested, list_orphaned, list_partial_stale, should_synthesize,
-    BatchIdSource, ClusterAssignment, ClusterClassification, ComponentFinished, EventBusL6Emitter,
-    FailingCommitter, FileBlobResolver, FixedBatchIdSource, InMemoryCommitter, InMemoryEmitter,
-    InMemoryLeaseStore, InMemoryStalenessProbe, KnowledgeMapDoc, L6ClassificationInput,
-    L6ClassificationOutput, L6Classifier, L6ClusterBuilder, L6CommitError, L6Committer,
-    L6CompletedPayload, L6CursorError, L6CursorStore, L6Delta, L6EmitError, L6Emitter, L6Runnable,
-    L6TriggerEvaluator, L6TriggerThresholds, LeaseDecision, LeaseState, LeaseStore,
+    compute_health_snapshot, list_contested, list_orphaned, list_partial_stale,
+    render_task_synthesis_markdown, render_topic_synthesis_markdown, should_synthesize,
+    task_synthesis_path, BatchIdSource, ClusterAssignment, ClusterClassification,
+    CompletedTaskRecord, ComponentFinished, EventBusL6Emitter, FailingCommitter, FileBlobResolver,
+    FixedBatchIdSource, InMemoryCommitter, InMemoryEmitter, InMemoryLeaseStore,
+    InMemoryStalenessProbe, KnowledgeMapDoc, L6ClassificationInput, L6ClassificationOutput,
+    L6Classifier, L6ClusterBuilder, L6CommitError, L6Committer, L6CompletedPayload, L6CursorError,
+    L6CursorStore, L6Delta, L6EmitError, L6Emitter, L6Runnable, L6TriggerEvaluator,
+    L6TriggerThresholds, LeaseDecision, LeaseState, LeaseStore, PendingTaskCompletion,
     ResolverStalenessProbe, SkillHealthFile, SkillHealthWriteError, SkillHealthWriter,
     SkillHealthYamlEntry, StaleDetectionReport, StaleStateSnapshot, StalenessJudgment,
     StalenessProbe, StubL6Classifier, StubSynthesisGenerator, Synthesis, SynthesisGate,
-    SynthesisGateResult, SynthesisGenerator, SynthesisInput, TaskRef, TriggerCond, TriggerOutcome,
-    UuidBatchIdSource, L6_CANONICAL_STEPS, SKILL_HEALTH_FILENAME,
+    SynthesisGateResult, SynthesisGenerator, SynthesisInput, TaskRef, TaskSynthesisInput,
+    TaskSynthesisOutput, TriggerCond, TriggerOutcome, UuidBatchIdSource, COMPLETED_TASKS_FILENAME,
+    KNOWLEDGE_CURSOR_FILENAME, L6_CANONICAL_STEPS, SKILL_HEALTH_FILENAME,
 };
 pub use persistence::{
     slug as agent_dir_slug, KnowledgeJsonlStore, PersistError,

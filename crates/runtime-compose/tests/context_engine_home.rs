@@ -142,6 +142,8 @@ struct Peer {
     /// `(prompt, what its turn remembers)`: the turn calls `remember` in its first round and
     /// answers once the result is back.
     remembers: Vec<(&'static str, &'static str)>,
+    /// Prompts whose turn calls `complete-task` with `{}` in its first round.
+    completes: Vec<&'static str>,
     /// `(prompt, the path its turn reads, the conclusion it answers with)`.
     reads: Vec<(&'static str, &'static str, &'static str)>,
     /// `(prompt, the paths its turn reads one after the other, the conclusion it answers
@@ -221,6 +223,7 @@ impl Peer {
             facts: facts.to_vec(),
             judged: Vec::new(),
             remembers: Vec::new(),
+            completes: Vec::new(),
             reads: reads.to_vec(),
             loops: Vec::new(),
             refuse_once: Mutex::new(Vec::new()),
@@ -335,6 +338,7 @@ impl Peer {
             facts: Vec::new(),
             judged: Vec::new(),
             remembers: Vec::new(),
+            completes: Vec::new(),
             reads: reads.to_vec(),
             loops: loops.to_vec(),
             refuse_once: Mutex::new(refuse_once.to_vec()),
@@ -507,6 +511,14 @@ impl HttpExecutor for Peer {
                 self.epoch_asks.lock().unwrap().push(sent);
                 json_response(200, text_completion(&answer))
             }
+            "v1/chat/completions"
+                if contents(&sent.body).contains("memory-synthesis assistant") =>
+            {
+                json_response(
+                    200,
+                    text_completion("# Synthesized Topic\n\n- Consolidated fact.\n"),
+                )
+            }
             "v1/chat/completions" if is_l6_classification(&sent.body) => {
                 // Every cluster it lists is consistent.
                 let decisions: serde_json::Map<String, Value> = last_user(&sent.body)
@@ -547,6 +559,19 @@ impl HttpExecutor for Peer {
                 if let Some(response) = self.read_loop_step(&sent) {
                     self.chats.lock().unwrap().push(sent);
                     return Ok(response);
+                }
+                if self
+                    .completes
+                    .iter()
+                    .filter(|_| !is_extraction(&sent.body))
+                    .any(|prompt| last_user(&sent.body).contains(prompt))
+                    && !answered_since_last_user(&sent.body)
+                {
+                    self.chats.lock().unwrap().push(sent);
+                    return Ok(json_response(
+                        200,
+                        tool_call("call_complete_scripted", "complete-task", &json!({})),
+                    ));
                 }
                 let remember = self
                     .remembers
@@ -3939,4 +3964,68 @@ async fn handed_over_knowledge_is_withheld_on_non_private_route_and_deepseek_jud
             .any(|e| e.content.contains(HELPER_FACT) && cap_memory::handed_over_from(e).is_some()),
         "handed-over fact is still preserved on disk under root's bucket"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complete_task_callable_closes_task_and_l6_synthesizes_topic_in_composed_home() {
+    let home = context_home::memory_home(
+        true,
+        &[],
+        &[(
+            MAIN,
+            entry(MAIN, MAIN_HOST, &["embedding-model: main-embed"]),
+            "test-key".to_string(),
+        )],
+        &["provider: main"],
+    );
+    std::fs::create_dir_all(home.home().join("notes")).expect("notes");
+    std::fs::write(
+        home.home().join("notes/battery.md"),
+        "Nominal voltage: 48V\n",
+    )
+    .expect("write battery.md");
+
+    let mut peer = Peer::with_reads(
+        &[
+            ("check battery voltage", "Checked battery voltage."),
+            ("finish battery check", "Closed battery check."),
+        ],
+        &[(
+            "check battery voltage",
+            "notes/battery.md",
+            "Voltage is 48V.",
+        )],
+    );
+    Arc::get_mut(&mut peer)
+        .expect("unique")
+        .completes
+        .push("finish battery check");
+
+    let named = Arc::new(Mutex::new(String::new()));
+    let naming = named.clone();
+    serve(&home, &peer, |client| async move {
+        let root = client.listed_id(Agent::Root).await.expect("root");
+        client.turn(ROOT_MAILBOX, "check battery voltage").await;
+        client.context_with_turns(Agent::Root, 1).await;
+        client.turn(ROOT_MAILBOX, "finish battery check").await;
+        client.context_with_turns(Agent::Root, 2).await;
+        *naming.lock().unwrap() = root;
+    })
+    .await;
+
+    let root_id = named.lock().unwrap().clone();
+    let folder = home
+        .home()
+        .join(".agent/memory")
+        .join(cap_memory::agent_dir_slug(&root_id));
+    assert!(
+        folder.join("_completed_tasks.jsonl").is_file(),
+        "complete-task callable must persist _completed_tasks.jsonl"
+    );
+    let task_dir = root_task_dir(&home);
+    let summary: Value = serde_yml::from_str(
+        &std::fs::read_to_string(task_dir.join("summary.yaml")).expect("summary"),
+    )
+    .expect("parse summary");
+    assert_eq!(summary["_meta"]["status"], json!("completed"));
 }

@@ -813,3 +813,148 @@ impl HostFunctionHandler for RollbackMemoryHandler {
         })
     }
 }
+
+/// `agent-memory.complete-task` host-function handler.
+///
+/// With `task_id = None`, marks the task this turn runs in for completion at turn end (Step 7).
+/// With `task_id = Some(id)`, validates `id` against the caller's tasks directory immediately
+/// (refusing unknown ids, another agent's task, unsafe segments, `_agent-*` default partitions,
+/// and `auto:*` partitions as `not-found`) and schedules the completion for Step 7.
+pub struct CompleteTaskHandler {
+    cursor_store: Arc<L6CursorStore>,
+}
+
+impl CompleteTaskHandler {
+    pub fn new(cursor_store: Arc<L6CursorStore>) -> Self {
+        Self { cursor_store }
+    }
+}
+
+const MAX_TASK_ID_BYTES: usize = 256;
+
+fn validate_named_task_for_caller(
+    tasks_root: Option<&std::path::Path>,
+    caller: &str,
+    raw: &str,
+) -> Result<String, WitMemoryError> {
+    if raw.len() > MAX_TASK_ID_BYTES {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    }
+    let Some(clean) = crate::post_processor::sanitize_task_segment(raw) else {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    };
+    if crate::post_processor::is_default_task_partition(&clean) || clean.starts_with("auto:") {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    }
+    let Some(root) = tasks_root else {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    };
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    };
+    if !root_meta.file_type().is_dir() {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    }
+    let dir = root.join(&clean);
+    let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    };
+    if !dir_meta.file_type().is_dir() {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    }
+    let (Ok(canon_root), Ok(canon_dir)) = (root.canonicalize(), dir.canonicalize()) else {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    };
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    };
+    let summary_path = dir.join(crate::task_storage::TASK_SUMMARY_FILENAME);
+    let Some(summary) = crate::post_processor::read_existing_summary_for_check(&summary_path)
+    else {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    };
+    if !summary.meta.agent_id.is_empty() && summary.meta.agent_id != caller {
+        return Err(WitMemoryError::NotFound(
+            "complete-task: task not found".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+impl HostFunctionHandler for CompleteTaskHandler {
+    fn call(
+        &self,
+        ctx: HostCallContext,
+        params: Vec<Val>,
+        results_len: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Val>, HostCallError>> + Send + 'static>> {
+        let cursor_store = Arc::clone(&self.cursor_store);
+        Box::pin(async move {
+            if results_len != 1 {
+                return Err(HostCallError::HandlerError(format!(
+                    "expected results_len == 1 for agent-memory.complete-task, got {results_len}"
+                )));
+            }
+            let requested = match params.as_slice() {
+                [Val::Option(None)] => None,
+                [Val::Option(Some(inner))] => match inner.as_ref() {
+                    Val::String(s) => Some(s.clone()),
+                    _ => {
+                        return Ok(err_variant(&WitMemoryError::StorageError(
+                            "complete-task: expected option<string> param".into(),
+                        )));
+                    }
+                },
+                _ => {
+                    return Ok(err_variant(&WitMemoryError::StorageError(
+                        "complete-task: expected (option<string>) param".into(),
+                    )));
+                }
+            };
+            let validated = match requested {
+                None => None,
+                Some(raw) => {
+                    let root = cursor_store.tasks_root_of(&ctx.agent_id);
+                    match validate_named_task_for_caller(root.as_deref(), &ctx.agent_id, &raw) {
+                        Ok(clean) => Some(clean),
+                        Err(e) => return Ok(err_variant(&e)),
+                    }
+                }
+            };
+            let label = validated
+                .clone()
+                .unwrap_or_else(|| "current-task".to_string());
+            cursor_store.queue_pending_completion(
+                &ctx.agent_id,
+                crate::l6::cursor::PendingTaskCompletion {
+                    task_id: validated,
+                    trace_id: ctx.trace_id.clone(),
+                    run_id: ctx.run_id.clone(),
+                },
+            );
+            Ok(ok_payload(Val::String(label)))
+        })
+    }
+}

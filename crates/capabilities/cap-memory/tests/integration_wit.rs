@@ -59,7 +59,7 @@ fn spec_named<'a>(
 fn agent_memory_wit_registers_under_capability_memory() {
     let (reg, _store) = registry_with_store();
     let specs = reg.lookup(CAPABILITY);
-    assert_eq!(specs.len(), 5, "5 host fns registered");
+    assert_eq!(specs.len(), 6, "6 host fns registered");
     for s in &specs {
         assert_eq!(s.capability, CAPABILITY);
         assert_eq!(s.namespace, NAMESPACE);
@@ -71,6 +71,7 @@ fn agent_memory_wit_registers_under_capability_memory() {
         "forget",
         "recall-at",
         "rollback-memory",
+        "complete-task",
     ] {
         assert!(names.contains(n), "missing {}", n);
     }
@@ -622,5 +623,191 @@ async fn recall_finds_the_entries_handed_over_to_the_agent() {
         matches!(&r[0], Val::Result(Err(_))),
         "a look-alike provenance tag is refused: {:?}",
         r[0]
+    );
+}
+
+#[tokio::test]
+async fn complete_task_marks_summary_emits_event_reopens_and_triggers_l6_condition_3() {
+    use advance_shared_types::event::Event;
+    use advance_shared_types::mailbox::{ActionResult, Message, MessageContext, MessageKind};
+    use advance_shared_types::traits::{EventBusEmit, PostProcessorHook};
+    use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
+
+    struct CaptureBus(Mutex<Vec<Event>>);
+    impl EventBusEmit for CaptureBus {
+        fn emit(&self, event: Event) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tasks_root = tmp.path().join("tasks");
+    let mem_root = tmp.path().join("mem");
+    let bus = Arc::new(CaptureBus(Mutex::new(Vec::new())));
+    let bus_ss: Arc<dyn EventBusEmit + Send + Sync> = bus.clone();
+    let reg = InMemoryHostRegistry::new();
+    let store = Arc::new(MemoryStore::new());
+    let cursors = Arc::new(L6CursorStore::with_root(mem_root));
+    register_agent_memory(&reg, store.clone(), bus_ss.clone(), cursors.clone());
+    let specs = reg.lookup(CAPABILITY);
+    let complete = spec_named(&specs, "complete-task");
+
+    let mut comp = cap_memory::Components::wired(
+        Arc::new(cap_memory::StubBatchExtractor::with_extraction(
+            Default::default(),
+        )),
+        cap_memory::Reconciler::from_concrete(
+            Arc::new(cap_memory::InMemorySimilarityIndex::new()),
+            cap_memory::DEFAULT_THRESHOLD,
+        ),
+        store,
+        Arc::new(cap_memory::FailureCooldown::new(600)),
+        Arc::new(cap_memory::SystemClock),
+        bus_ss,
+    )
+    .with_tasks_root(&tasks_root)
+    .with_write_agent_id("a");
+    comp.cursor_store = cursors.clone();
+    let sqlite = comp.sqlite_index();
+    let pp = cap_memory::PostProcessor::with_components(comp);
+
+    let msg_in = |task: Option<&str>| Message {
+        id: "m".into(),
+        kind: MessageKind::User,
+        from: "user:u".into(),
+        to: "agent:a".into(),
+        payload: b"hello".to_vec(),
+        context: task.map(|t| MessageContext {
+            task_id: Some(t.into()),
+            run_id: None,
+            execution_id: None,
+            trace_id: None,
+            in_reply_to: None,
+            correlation_id: None,
+        }),
+        timestamp: SystemTime::now(),
+        origin: None,
+    };
+    let empty_res = ActionResult {
+        new_state: vec![],
+        actions: vec![],
+    };
+
+    // Unknown / unsafe / default / auto task ids are refused at call time with not-found.
+    for bad in ["unknown", "../escape", ".hidden", "_agent-a", "auto:a"] {
+        let out = complete
+            .handler
+            .call(
+                ctx_for("a"),
+                vec![Val::Option(Some(Box::new(Val::String(bad.into()))))],
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(&out[0], Val::Result(Err(_))),
+            "expected refusal for {bad}: {out:?}"
+        );
+    }
+
+    // Param-less call in default partition produces no event and no count.
+    complete
+        .handler
+        .call(ctx_for("a"), vec![Val::Option(None)], 1)
+        .await
+        .unwrap();
+    pp.run("a", &msg_in(None), &empty_res).await.unwrap();
+    assert_eq!(cursors.completed_task_count("a"), 0);
+
+    // Complete task-1 via param-less call; repeating it is a no-op; a later turn re-opens it;
+    // completing task-1 again + task-2 (= 3 completions since initial cursor) fires L6 condition 3!
+    complete
+        .handler
+        .call(ctx_for("a"), vec![Val::Option(None)], 1)
+        .await
+        .unwrap();
+    pp.run("a", &msg_in(Some("task-1")), &empty_res)
+        .await
+        .unwrap();
+    assert_eq!(cursors.completed_task_count("a"), 1);
+    assert_eq!(sqlite.get_task("a", "task-1").unwrap().status, "completed");
+
+    // Repeat completion on already-completed task-1: no extra count, no extra task.completed.
+    complete
+        .handler
+        .call(
+            ctx_for("a"),
+            vec![Val::Option(Some(Box::new(Val::String("task-1".into()))))],
+            1,
+        )
+        .await
+        .unwrap();
+    pp.run("a", &msg_in(None), &empty_res).await.unwrap();
+    assert_eq!(cursors.completed_task_count("a"), 1);
+
+    // Another agent cannot complete `a`'s task.
+    let other_out = complete
+        .handler
+        .call(
+            ctx_for("b"),
+            vec![Val::Option(Some(Box::new(Val::String("task-1".into()))))],
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&other_out[0], Val::Result(Err(_))));
+
+    // Turn routed back into task-1 without complete-task re-opens it to active.
+    pp.run("a", &msg_in(Some("task-1")), &empty_res)
+        .await
+        .unwrap();
+    assert_eq!(sqlite.get_task("a", "task-1").unwrap().status, "active");
+    assert_eq!(cursors.completed_task_count("a"), 1);
+
+    // Complete reopened task-1 (= 2) and then task-2 (= 3) -> L6 consolidation_due fires!
+    complete
+        .handler
+        .call(ctx_for("a"), vec![Val::Option(None)], 1)
+        .await
+        .unwrap();
+    pp.run("a", &msg_in(Some("task-1")), &empty_res)
+        .await
+        .unwrap();
+    assert_eq!(cursors.completed_task_count("a"), 2);
+    assert!(
+        !bus.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "memory.l6_consolidation_due"),
+        "2 completions since cursor start must not fire L6"
+    );
+
+    complete
+        .handler
+        .call(ctx_for("a"), vec![Val::Option(None)], 1)
+        .await
+        .unwrap();
+    pp.run("a", &msg_in(Some("task-2")), &empty_res)
+        .await
+        .unwrap();
+    assert_eq!(cursors.completed_task_count("a"), 3);
+    let events = bus.0.lock().unwrap();
+    let completed_evs: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "task.completed")
+        .collect();
+    assert_eq!(completed_evs.len(), 3);
+    assert_eq!(completed_evs[0].payload["task_id"], "task-1");
+    assert_eq!(completed_evs[0].payload["total_turns"], 1);
+    assert_eq!(completed_evs[1].payload["task_id"], "task-1");
+    assert_eq!(completed_evs[1].payload["total_turns"], 3);
+    assert_eq!(completed_evs[2].payload["task_id"], "task-2");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "memory.l6_consolidation_due"),
+        "3rd completion must trigger L6 consolidation_due"
     );
 }

@@ -54,9 +54,11 @@ pub const MEMORY_ROLLBACK: &str = "memory.rollback";
 pub const MEMORY_L6_CONSOLIDATION_DUE: &str = "memory.l6_consolidation_due";
 /// `memory.l6_completed` event_type (PRD §15.3.22).
 pub const MEMORY_L6_COMPLETED: &str = "memory.l6_completed";
-/// `skill.candidate_generated` event_type (slice wave6-laneB; event-bus taxonomy
+/// `skill.candidate_generated` event_type (event-bus taxonomy
 /// `skill.candidate_generated`). The L6 Step-5c skill-candidate generation event.
 pub const SKILL_CANDIDATE_GENERATED: &str = "skill.candidate_generated";
+/// `task.completed` event_type (PRD §15 events table).
+pub const TASK_COMPLETED: &str = "task.completed";
 
 /// `content_preview` cap (bytes-as-chars; see §3.8 note 6).
 pub const MAX_CONTENT_PREVIEW_CHARS: usize = 64;
@@ -210,6 +212,39 @@ pub fn memory_rollback_event(
         "entries_deactivated": entries_deactivated,
     });
     envelope(ctx, MEMORY_ROLLBACK, payload)
+}
+
+/// `task.completed` — PRD §15 `{agent_id, task_id, total_turns}`.
+pub fn task_completed_event(
+    agent_id: &str,
+    task_id: &str,
+    total_turns: u32,
+    trace_id: &str,
+    run_id: Option<String>,
+) -> Event {
+    let trace = if trace_id.is_empty() {
+        "none".to_string()
+    } else {
+        trace_id.to_string()
+    };
+    Event {
+        id: Uuid::new_v4().to_string(),
+        timestamp: Utc::now(),
+        agent_id: agent_id.to_string(),
+        task_id: Some(task_id.to_string()),
+        run_id,
+        execution_id: None,
+        trace_id: trace,
+        span_id: Uuid::new_v4().to_string(),
+        parent_span_id: None,
+        event_type: TASK_COMPLETED.to_string(),
+        payload: json!({
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "total_turns": total_turns,
+        }),
+        duration_ms: None,
+    }
 }
 
 /// Non-secret, deterministic digest of the L6 lease bearer token for the

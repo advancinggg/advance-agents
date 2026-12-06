@@ -115,6 +115,7 @@ fn test_summary(task_id: &str, agent_id: &str, brief: &str, turns_total: u32) ->
             last_brief_update: 0,
             last_decisions_update: 0,
             last_state_update: 0,
+            completed_at: None,
         },
         brief: brief.into(),
         key_decisions: vec![],

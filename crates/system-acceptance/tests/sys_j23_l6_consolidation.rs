@@ -907,10 +907,10 @@ async fn drive_real_probe_l6(seed_content: &[u8], disk_content: &[u8]) -> RealPr
     }
 }
 
-/// SYS-AC-069 — the background runnable clusters knowledge, the real `LlmL6Classifier` dials the
-/// LLM, and — with the real `ResolverStalenessProbe` judging `e1`'s seeded blob Valid — the
-/// cluster's topic is listed in the committed map with its 3 entries and no issue (no synthesis
-/// is written: production wires no synthesis generator).
+/// SYS-AC-069 — the background runnable clusters knowledge, the real `LlmL6Classifier` and
+/// `LlmSynthesisGenerator` dial the LLM, and — with the real `ResolverStalenessProbe` judging
+/// `e1`'s seeded blob Valid — the cluster's topic is listed in the committed map with its 3
+/// entries, no issue, and a committed `syntheses/pricing.md` synthesis file.
 #[tokio::test(flavor = "multi_thread")]
 async fn sys_ac_069_real_probe_keeps_the_topic_clean_and_commits_the_map() {
     let content: &[u8] = b"col_a,col_b\n1,2\n";
@@ -927,10 +927,13 @@ async fn sys_ac_069_real_probe_keeps_the_topic_clean_and_commits_the_map() {
         "e1 judged Valid (seeded blob == on-disk blob) → the topic has no issue"
     );
     assert_eq!(
-        run.syntheses_generated, 0,
-        "no synthesis generator is wired"
+        run.syntheses_generated, 1,
+        "production synthesis generator writes one topic synthesis"
     );
-    assert!(!run.synthesis_committed);
+    assert!(
+        run.synthesis_committed,
+        "syntheses/pricing.md committed in [l6]"
+    );
 }
 
 /// SYS-AC-069 DISCRIMINATOR (anti-fake-green) — the SAME `.with_real_l6_probe()` + recording axis,

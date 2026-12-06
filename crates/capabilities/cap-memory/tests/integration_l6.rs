@@ -1025,3 +1025,179 @@ async fn dsp_07_rooted_runnable_serializes_map_and_syntheses_to_disk() {
         );
     }
 }
+
+#[tokio::test]
+async fn l6_invalidates_existing_topic_synthesis_when_cluster_becomes_contested_and_advances_completed_tasks(
+) {
+    use cap_memory::l6::{
+        CompletedTaskRecord, Synthesis, SynthesisGenerator, SynthesisInput, TaskSynthesisInput,
+        TaskSynthesisOutput,
+    };
+    use cap_memory::summary::{Confidence, Finding, Summary, SummaryMeta};
+
+    struct TaskAndTopicGen;
+    #[async_trait::async_trait]
+    impl SynthesisGenerator for TaskAndTopicGen {
+        async fn generate(&self, input: &SynthesisInput) -> Result<Synthesis, String> {
+            Ok(Synthesis {
+                path: format!("syntheses/{}.md", input.topic_slug),
+                content: format!("# {}\n\nBody.\n", input.topic_slug),
+            })
+        }
+        async fn generate_task(
+            &self,
+            input: &TaskSynthesisInput,
+        ) -> Result<Option<TaskSynthesisOutput>, String> {
+            Ok(Some(TaskSynthesisOutput {
+                task_id: input.task_id.clone(),
+                path: cap_memory::l6::task_synthesis_path(&input.task_id, &input.title),
+                summary: "Task synthesis summary".into(),
+                content: "# Task Synthesis\n\nFindings.\n".into(),
+                generated_at: input.generated_at.clone(),
+                derived_topics: input.derived_topics.clone(),
+                has_handed_over: input.has_handed_over,
+            }))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fs_root = tmp.path().join("mem");
+    let tasks_root = tmp.path().join("tasks");
+    std::fs::create_dir_all(tasks_root.join("task-alpha")).unwrap();
+    let eligible_summary = Summary {
+        meta: SummaryMeta {
+            task_id: "task-alpha".into(),
+            agent_id: "agent:r".into(),
+            title: "Alpha Review".into(),
+            status: "completed".into(),
+            profile: "default".into(),
+            turns_total: 4,
+            last_updated: "2026-12-06T00:00:00Z".into(),
+            last_turn_at: "2026-12-06T00:00:00Z".into(),
+            last_brief_update: 1,
+            last_decisions_update: 1,
+            last_state_update: 0,
+            completed_at: Some("2026-12-06T00:00:00Z".into()),
+        },
+        brief: "Comprehensive review of system latency and throughput under load. ".repeat(8),
+        key_decisions: vec![],
+        findings: vec![
+            Finding {
+                content: "f1".into(),
+                confidence: Confidence::High,
+                turn: 1,
+            },
+            Finding {
+                content: "f2".into(),
+                confidence: Confidence::High,
+                turn: 2,
+            },
+            Finding {
+                content: "f3".into(),
+                confidence: Confidence::High,
+                turn: 3,
+            },
+        ],
+        open_questions: vec![],
+        current_state: String::new(),
+        errors_and_corrections: vec![],
+        workflow: String::new(),
+    };
+    std::fs::write(
+        tasks_root.join("task-alpha/summary.yaml"),
+        serde_yml::to_string(&eligible_summary).unwrap(),
+    )
+    .unwrap();
+
+    let store = seeded_store();
+    let cursors = Arc::new(L6CursorStore::with_root(fs_root.clone()));
+    for i in 1..=7 {
+        let tid = if i == 1 {
+            "task-alpha".to_string()
+        } else {
+            format!("task-extra-{i}")
+        };
+        cursors.record_task_completed(
+            "agent:r",
+            CompletedTaskRecord {
+                task_id: tid,
+                total_turns: 4,
+                completed_at: "2026-12-06T00:00:00Z".into(),
+            },
+        );
+    }
+
+    // Run 1: Consistent -> writes syntheses/pricing.md AND syntheses/task-alpha-alpha-review.md,
+    // and advances last_l6_completed_tasks from 0 -> 5 (MAX_TASK_EXTRACTS).
+    let lease = Arc::new(InMemoryLeaseStore::new());
+    let committer = Arc::new(InMemoryCommitter::new());
+    let emitter = Arc::new(InMemoryEmitter::new());
+    let runnable1 = L6Runnable::new(
+        "memory.l6",
+        Arc::new(MutableClock::new(t0())),
+        Arc::new(FixedBatchIdSource("b0c1d2e3".into())),
+        Arc::clone(&store),
+        Arc::clone(&lease) as Arc<dyn LeaseStore + Send + Sync>,
+        Arc::new(InMemoryStalenessProbe::new().with_present("agent:r", "data/e1.csv", "blob-e1")),
+        Arc::new(L6ClusterBuilder::new()),
+        Arc::new(StubL6Classifier::new()),
+        Arc::clone(&committer) as Arc<InMemoryCommitter> as Arc<_>,
+        Arc::clone(&emitter) as Arc<InMemoryEmitter> as Arc<_>,
+        Arc::clone(&cursors),
+    )
+    .with_fs_root(&fs_root)
+    .with_tasks_root(&tasks_root)
+    .with_synthesis(Arc::new(TaskAndTopicGen));
+
+    let tok1 = lease_token(&lease);
+    let out1 = runnable1.handle(ctx(&tok1)).await.unwrap();
+    assert_eq!(out1.syntheses_written, 2);
+    assert_eq!(cursors.read("agent:r").unwrap().last_l6_completed_tasks, 5);
+    let agent_dir = fs_root.join(cap_memory::agent_dir_slug("agent:r"));
+    assert!(agent_dir.join("syntheses/pricing.md").is_file());
+    assert!(agent_dir
+        .join("syntheses/task-alpha-alpha-review.md")
+        .is_file());
+    runnable1.on_component_finished(
+        "agent:r",
+        &ComponentFinished {
+            component_id: "memory.l6".into(),
+            lease_id: tok1,
+        },
+    );
+
+    // Run 2: Classifier marks `cl-pricing-b0c1d2e3` Contested -> entries marked Contested,
+    // syntheses/pricing.md deleted from disk and staged for removal, and watermark moves 5 -> 7!
+    let runnable2 = L6Runnable::new(
+        "memory.l6",
+        Arc::new(MutableClock::new(t0())),
+        Arc::new(FixedBatchIdSource("b0c1d2e3".into())),
+        Arc::clone(&store),
+        Arc::clone(&lease) as Arc<dyn LeaseStore + Send + Sync>,
+        Arc::new(InMemoryStalenessProbe::new().with_present("agent:r", "data/e1.csv", "blob-e1")),
+        Arc::new(L6ClusterBuilder::new()),
+        Arc::new(StubL6Classifier::new().with_contested("cl-pricing-b0c1d2e3")),
+        Arc::clone(&committer) as Arc<InMemoryCommitter> as Arc<_>,
+        Arc::clone(&emitter) as Arc<InMemoryEmitter> as Arc<_>,
+        Arc::clone(&cursors),
+    )
+    .with_fs_root(&fs_root)
+    .with_tasks_root(&tasks_root)
+    .with_synthesis(Arc::new(TaskAndTopicGen));
+
+    let tok2 = lease_token(&lease);
+    let out2 = runnable2.handle(ctx(&tok2)).await.unwrap();
+    assert_eq!(out2.syntheses_written, 0);
+    assert_eq!(cursors.read("agent:r").unwrap().last_l6_completed_tasks, 7);
+    assert!(
+        !agent_dir.join("syntheses/pricing.md").exists(),
+        "stale topic synthesis must be deleted when cluster becomes contested"
+    );
+    assert!(
+        store
+            .list("agent:r")
+            .iter()
+            .all(|e| e.status == MemoryStatus::Contested),
+        "contested cluster members must be marked Contested in store"
+    );
+}

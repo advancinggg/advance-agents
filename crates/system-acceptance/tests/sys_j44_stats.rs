@@ -15,13 +15,11 @@
 //!
 //! **Fidelity disclosures (per plan + MODULE-019 §3.6 item 29 + MODULE-005
 //! §3.8)**:
-//! - `active_tasks`/`completed_tasks` are fed by TEST-EMITTED
-//!   `task.created`/`task.completed` events through the real bus, because NO
-//!   production emitter for these two event types exists on main (the merged
-//!   decomp work emits `task.decomposed`/`task.subtask_updated` — different
-//!   events). `llm_tokens_24h` has a REAL producer (the gateway). The producer
-//!   is out-of-journey for SYS-J-44 (the chain starts at the M005 query side);
-//!   the aggregation/read/lowering legs are 100% real.
+//! - `active_tasks` receives two `task.created` events on the real bus, and
+//!   `completed_tasks` is fed by the REAL `agent-memory::complete-task` +
+//!   `PostProcessor::run` Step 7 production emitter (`task.completed`).
+//!   `llm_tokens_24h` has a REAL producer (the gateway). The aggregation/read/
+//!   lowering legs are 100% real.
 //! - Caller identity is host-supplied via a test-built `HostCallContext` —
 //!   exactly what production's host-authoritative stamping supplies. What
 //!   these tests prove is the BELOW-handler-boundary behavior (real tree
@@ -464,8 +462,7 @@ async fn sys_ac_140_141_142_232_stats_via_agent_lifecycle_over_real_agent_stats(
             .expect("real gateway call emits llm.response");
     }
 
-    // ── task.* counter feed (TEST-EMITTED; disclosed in the module header —
-    //    no production task.created/task.completed emitter exists on main) ───
+    // ── task.* counter feed: task.created + real complete-task → Step 7 task.completed ─
     bus_dyn.emit(Event::observability(
         "task.created",
         PARENT,
@@ -478,12 +475,86 @@ async fn sys_ac_140_141_142_232_stats_via_agent_lifecycle_over_real_agent_stats(
         serde_json::json!({}),
         None,
     ));
-    bus_dyn.emit(Event::observability(
-        "task.completed",
-        PARENT,
-        serde_json::json!({}),
-        None,
-    ));
+    {
+        use advance_shared_types::mailbox::{ActionResult, Message, MessageContext, MessageKind};
+        use advance_shared_types::traits::PostProcessorHook;
+        let mem_reg = InMemoryHostRegistry::new();
+        let mem_store = Arc::new(cap_memory::MemoryStore::new());
+        let cursor_store = Arc::new(cap_memory::L6CursorStore::new());
+        cap_memory::register_agent_memory(
+            &mem_reg,
+            mem_store.clone(),
+            bus_dyn.clone(),
+            cursor_store.clone(),
+        );
+        let mut comp = cap_memory::Components::wired(
+            Arc::new(cap_memory::StubBatchExtractor::with_extraction(
+                Default::default(),
+            )),
+            cap_memory::Reconciler::from_concrete(
+                Arc::new(cap_memory::InMemorySimilarityIndex::new()),
+                cap_memory::DEFAULT_THRESHOLD,
+            ),
+            mem_store,
+            Arc::new(cap_memory::FailureCooldown::new(600)),
+            Arc::new(cap_memory::SystemClock),
+            bus_dyn.clone(),
+        )
+        .with_tasks_root(base.join("tasks"))
+        .with_write_agent_id(PARENT);
+        comp.cursor_store = cursor_store;
+        let pp = cap_memory::PostProcessor::with_components(comp);
+        let complete = mem_reg
+            .lookup(cap_memory::CAPABILITY)
+            .into_iter()
+            .find(|s| s.name == "complete-task")
+            .expect("complete-task spec");
+        complete
+            .handler
+            .call(
+                HostCallContext {
+                    agent_id: PARENT.into(),
+                    trace_id: "trace-stats".into(),
+                    turn_id: None,
+                    transcript_scope: None,
+                    capability: cap_memory::CAPABILITY.into(),
+                    function: format!("{}::complete-task", cap_memory::NAMESPACE),
+                    run_id: None,
+                    iteration: None,
+                },
+                vec![Val::Option(None)],
+                1,
+            )
+            .await
+            .expect("complete-task call");
+        let turn_msg = Message {
+            id: "m-complete-1".into(),
+            kind: MessageKind::User,
+            from: "user:local".into(),
+            to: format!("agent:{PARENT}"),
+            payload: b"done".to_vec(),
+            context: Some(MessageContext {
+                task_id: Some("task-stats-1".into()),
+                run_id: None,
+                execution_id: None,
+                trace_id: None,
+                in_reply_to: None,
+                correlation_id: None,
+            }),
+            timestamp: SystemTime::now(),
+            origin: None,
+        };
+        pp.run(
+            PARENT,
+            &turn_msg,
+            &ActionResult {
+                new_state: Vec::new(),
+                actions: Vec::new(),
+            },
+        )
+        .await
+        .expect("post-processor emits task.completed");
+    }
 
     // ── wait for the REAL stats_aggregator 1s-tick flush ────────────────────
     // The predicates demand the COMPLETE final state per agent (conjunction

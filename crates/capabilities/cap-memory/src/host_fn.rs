@@ -17,7 +17,8 @@ use crate::l6::cursor::L6CursorStore;
 use crate::rollback::{MemoryGitRestore, RollbackPorts};
 use crate::store::MemoryStore;
 use crate::wit_impl::{
-    ForgetHandler, RecallAtHandler, RecallHandler, RememberHandler, RollbackMemoryHandler,
+    CompleteTaskHandler, ForgetHandler, RecallAtHandler, RecallHandler, RememberHandler,
+    RollbackMemoryHandler,
 };
 
 pub const CAPABILITY: &str = "memory";
@@ -132,16 +133,23 @@ pub fn register_agent_memory_with_rollback(
         handler: Arc::new(RecallAtHandler::new(store.clone(), event_bus.clone())),
     });
     registry.register(HostFunctionSpec {
-        capability: cap,
-        namespace: ns,
+        capability: cap.clone(),
+        namespace: ns.clone(),
         name: "rollback-memory".into(),
         idempotent: false,
         handler: Arc::new(RollbackMemoryHandler::with_ports(
             store,
             event_bus,
-            cursor_store,
+            cursor_store.clone(),
             rollback,
         )),
+    });
+    registry.register(HostFunctionSpec {
+        capability: cap,
+        namespace: ns,
+        name: "complete-task".into(),
+        idempotent: true,
+        handler: Arc::new(CompleteTaskHandler::new(cursor_store)),
     });
 }
 
@@ -152,7 +160,7 @@ mod tests {
     use advance_runtime::host_registry::InMemoryHostRegistry;
 
     #[test]
-    fn register_5_specs() {
+    fn register_6_specs() {
         let reg = InMemoryHostRegistry::new();
         let store = Arc::new(MemoryStore::new());
         register_agent_memory(
@@ -162,13 +170,14 @@ mod tests {
             Arc::new(L6CursorStore::new()),
         );
         let specs = reg.lookup(CAPABILITY);
-        assert_eq!(specs.len(), 5);
+        assert_eq!(specs.len(), 6);
         let names: std::collections::HashSet<_> = specs.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains("remember"));
         assert!(names.contains("recall"));
         assert!(names.contains("forget"));
         assert!(names.contains("recall-at"));
         assert!(names.contains("rollback-memory"));
+        assert!(names.contains("complete-task"));
         for s in &specs {
             assert_eq!(s.capability, CAPABILITY);
             assert_eq!(s.namespace, NAMESPACE);
@@ -187,7 +196,7 @@ mod tests {
         );
         let specs = reg.lookup(CAPABILITY);
         for s in specs {
-            let expected = matches!(s.name.as_str(), "recall" | "recall-at");
+            let expected = matches!(s.name.as_str(), "recall" | "recall-at" | "complete-task");
             assert_eq!(s.idempotent, expected, "idempotent for {}", s.name);
         }
     }

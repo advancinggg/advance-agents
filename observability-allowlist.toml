@@ -326,3 +326,11 @@ crate = "advance-reply-tracker"
 struct = "AwaitRepliesHandler"
 reason = "AwaitRepliesHandler is a pure Val encode/decode wrapper delegating to AwaitSessionManagerImpl::start_with_run; it emits no event from its own handler body. Wave-15 Lane A (2026-06-24): deadlock_rejected (SYS-AC-169) + await_idle_timeout (SYS-AC-252) ARE now emitted in-boundary — NOT from this handler, but from the manager admission path + the idle monitor (ManagerOptions.event_emitter; session-stable envelope, empty trace_id — MODULE-007 §3.8). await_progress is emitted by the sibling HeartbeatHandler. Wave-20 (2026-06-27): the other 4 orchestration.* events (await_started, await_satisfied, await_session_closed, reply_late) are now ALSO emitted from the MANAGER (admission / Completed-terminal / close / on_reply orphan paths) — NOT from this handler — so all 7 events emit in-boundary and AC-17 flips at SUMMARY. (This allowlist row remains correct: the handler itself does not emit; the observability-lint scans only cap-*/src HostFunctionHandler bodies, so the non-handler manager/idle emit sites are outside its scope.)"
 pending_wiring_slice = "docs/modules/MODULE-007-await-orchestration.md — permanent no-emit row by design: all 7 orchestration.* events emit from the manager; this handler stays a pure encode/decode wrapper"
+
+# ─── cap-memory ──────────────────────────────────────────────────────────────
+
+[[handler]]
+crate = "cap-memory"
+struct = "CompleteTaskHandler"
+reason = "complete-task queues the validated completion request on L6CursorStore so PostProcessor::step_7_update_summary_and_turn_index (the single writer of summary.yaml) atomically flips summary.yaml status to completed, appends _completed_tasks.jsonl, and emits task.completed only on an actual active->completed transition (never on repeat calls, failed turns, or default/auto partitions)."
+delegated_to = "cap_memory::post_processor::PostProcessor::step_7_update_summary_and_turn_index"

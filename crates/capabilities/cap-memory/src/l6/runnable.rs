@@ -34,12 +34,14 @@ use super::commit::{CommitFile, ContentKind, L6Committer};
 use super::cursor::L6CursorStore;
 use super::emit::{L6CompletedPayload, L6Delta, L6Emitter};
 use super::knowledge_map::{
-    build_map, render_map, topic_slug_of, MapCluster, KNOWLEDGE_MAP_FILENAME,
+    build_map_with_tasks, parse_map, render_map, topic_slug_of, MapCluster, MapRead,
+    MapTaskSynthesis, KNOWLEDGE_MAP_FILENAME,
 };
 use super::lease::LeaseStore;
 use super::stale::{run_stale_detection, StaleStateSnapshot, StalenessProbe};
 use super::synthesis::{
-    should_synthesize, SynthesisGateResult, SynthesisGenerator, SynthesisInput, MAX_SYNTHESES,
+    should_synthesize, SynthesisGateResult, SynthesisGenerator, SynthesisInput, TaskSynthesisInput,
+    TaskSynthesisOutput, MAX_SYNTHESES,
 };
 
 /// Canonical 6-step label list (AC-14 doc anchor — MODULE-011 §2.7
@@ -99,6 +101,10 @@ pub struct L6Runnable {
     /// per `skill_health` stale/unhealthy entry (deterministic id ⇒ idempotent) and
     /// Step-5c emit `skill.candidate_generated`. See §3.8 note 21.
     skill_candidate_store: Option<Arc<SkillCandidateStore>>,
+    /// Optional vector index used for semantic clustering and task-topic derivation.
+    sqlite_index: Option<Arc<dyn crate::sqlite_index::SqliteIndex + Send + Sync>>,
+    /// Optional active tasks directory used to read completed task summaries for synthesis.
+    tasks_root: Option<PathBuf>,
 }
 
 impl L6Runnable {
@@ -137,6 +143,8 @@ impl L6Runnable {
             fs_root: None,
             // No candidate production unless set with `with_skill_candidate_store`.
             skill_candidate_store: None,
+            sqlite_index: None,
+            tasks_root: None,
         }
     }
 
@@ -160,6 +168,21 @@ impl L6Runnable {
     /// (mirrors `with_fs_root`).
     pub fn with_skill_candidate_store(mut self, store: Arc<SkillCandidateStore>) -> Self {
         self.skill_candidate_store = Some(store);
+        self
+    }
+
+    /// Attach the durable SQLite index so Step 2 clusters by stored embedding vectors.
+    pub fn with_sqlite_index(
+        mut self,
+        index: Arc<dyn crate::sqlite_index::SqliteIndex + Send + Sync>,
+    ) -> Self {
+        self.sqlite_index = Some(index);
+        self
+    }
+
+    /// Attach the active tasks directory so Step 4 synthesizes eligible completed tasks.
+    pub fn with_tasks_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.tasks_root = Some(root.into());
         self
     }
 
@@ -375,9 +398,15 @@ impl L6Handler for L6Runnable {
         let stale_ids: std::collections::HashSet<String> =
             report.stale_ids.iter().cloned().collect();
 
-        // Step 2 — semantic clustering (pure compute, no SimilarityIndex).
+        // Step 2 — semantic clustering (uses stored vectors when an index is wired, with
+        // CJK-aware token-Jaccard fallback).
         self.push(L6_CANONICAL_STEPS[1]);
-        let assignments = self.cluster_builder.build_clusters(&active, &batch_id);
+        let entry_vectors = self.load_agent_vectors(&agent, &active);
+        let assignments = self.cluster_builder.build_clusters_with_vectors(
+            &active,
+            &batch_id,
+            entry_vectors.as_ref(),
+        );
 
         // Step 3 — batch LLM classification (clamped to §2.10 caps; pure).
         self.push(L6_CANONICAL_STEPS[2]);
@@ -401,10 +430,22 @@ impl L6Handler for L6Runnable {
             .take(MAX_STALE_ENTRIES)
             .cloned()
             .collect();
-        // Nothing marks a task complete yet (PRD §15: the agent marks it; no host function
-        // does), so Step 3a extracts from no task (at most MAX_TASK_EXTRACTS once one can).
-        let completed_tasks: Vec<TaskRef> = Vec::new();
-        let _ = MAX_TASK_EXTRACTS;
+        let prev_completed = self
+            .cursor_store
+            .read(&agent)
+            .or_else(|| ctx.cursor.clone())
+            .map(|c| c.last_l6_completed_tasks)
+            .unwrap_or(0);
+        let completed_records =
+            self.cursor_store
+                .completed_tasks_since(&agent, prev_completed, MAX_TASK_EXTRACTS);
+        let completed_tasks: Vec<TaskRef> = completed_records
+            .iter()
+            .map(|r| TaskRef {
+                task_id: r.task_id.clone(),
+                turns: r.total_turns,
+            })
+            .collect();
         let cls_input = L6ClassificationInput {
             agent_id: agent.clone(),
             batch_id: batch_id.clone(),
@@ -428,11 +469,12 @@ impl L6Handler for L6Runnable {
             }
         };
 
-        // Step 4 — synthesis generation (5-gate per cluster, max 3; pure —
-        // collect planned (assignment, synthesis), written in 5b). With no generator set,
-        // none is planned.
+        // Step 4 — synthesis generation (5-gate per cluster + completed-task syntheses,
+        // sharing max 3 per run; pure — collect planned syntheses, written in 5b).
+        // A per-synthesis LLM failure skips that synthesis and preserves the 3a writes.
         self.push(L6_CANONICAL_STEPS[3]);
         let mut planned: Vec<(String /*cluster_id*/, super::synthesis::Synthesis)> = Vec::new();
+        let mut planned_tasks: Vec<TaskSynthesisOutput> = Vec::new();
         for (assignment, entries) in &clusters_with_entries {
             let Some(generator) = self.synthesis_gen.as_ref() else {
                 break;
@@ -460,14 +502,84 @@ impl L6Handler for L6Runnable {
                 .copied()
                 .unwrap_or(ClusterClassification::Consistent);
             if let SynthesisGateResult::Pass = should_synthesize(&view, classification) {
-                let synth = generator.generate(&SynthesisInput {
-                    cluster_id: assignment.cluster_id.clone(),
-                    topic_slug: topic_slug_of(&assignment.cluster_id),
-                    entries: view,
+                match generator
+                    .generate(&SynthesisInput {
+                        cluster_id: assignment.cluster_id.clone(),
+                        topic_slug: topic_slug_of(&assignment.cluster_id),
+                        entries: view,
+                    })
+                    .await
+                {
+                    Ok(synth) => {
+                        if is_synthesis_path(&synth.path) {
+                            planned.push((assignment.cluster_id.clone(), synth));
+                        }
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "cap-memory: L6 topic synthesis for {} skipped: {reason}",
+                            assignment.cluster_id
+                        );
+                    }
+                }
+            }
+        }
+        if let (Some(generator), Some(tasks_root)) = (&self.synthesis_gen, &self.tasks_root) {
+            let generated_at_str = crate::clock::rfc3339_z(now);
+            for rec in &completed_records {
+                if planned.len() + planned_tasks.len() >= MAX_SYNTHESES {
+                    break;
+                }
+                let summary_path = tasks_root
+                    .join(&rec.task_id)
+                    .join(crate::task_storage::TASK_SUMMARY_FILENAME);
+                let Some(summary) =
+                    crate::post_processor::read_existing_summary_for_check(&summary_path)
+                else {
+                    continue;
+                };
+                if summary.findings.len() < 3
+                    || advance_shared_types::token_estimate::estimate_text_tokens(&summary.brief)
+                        < 100
+                {
+                    continue;
+                }
+                let derived_topics = self.derive_task_topics(
+                    &agent,
+                    &rec.task_id,
+                    &summary,
+                    &clusters_with_entries,
+                    entry_vectors.as_ref(),
+                );
+                let has_handed_over = active.iter().any(|e| {
+                    e.task_origin.as_deref() == Some(rec.task_id.as_str())
+                        && crate::store::handed_over_from(e).is_some()
                 });
-                // Only `syntheses/<name>.md` is written: a path that leaves the folder is not.
-                if is_synthesis_path(&synth.path) {
-                    planned.push((assignment.cluster_id.clone(), synth));
+                let input = TaskSynthesisInput {
+                    task_id: rec.task_id.clone(),
+                    title: summary.meta.title.clone(),
+                    brief: summary.brief.clone(),
+                    key_decisions: summary
+                        .key_decisions
+                        .iter()
+                        .map(|d| d.content.clone())
+                        .collect(),
+                    findings: summary.findings.iter().map(|f| f.content.clone()).collect(),
+                    generated_at: generated_at_str.clone(),
+                    derived_topics,
+                    has_handed_over,
+                };
+                match generator.generate_task(&input).await {
+                    Ok(Some(tsynth)) if is_synthesis_path(&tsynth.path) => {
+                        planned_tasks.push(tsynth);
+                    }
+                    Ok(_) => {}
+                    Err(reason) => {
+                        eprintln!(
+                            "cap-memory: L6 task synthesis for {} skipped: {reason}",
+                            rec.task_id
+                        );
+                    }
                 }
             }
         }
@@ -504,13 +616,16 @@ impl L6Handler for L6Runnable {
             .read(&agent)
             .or_else(|| ctx.cursor.clone())
             .unwrap_or_else(L6Cursor::initial);
+        let next_completed = previous
+            .last_l6_completed_tasks
+            .saturating_add(completed_records.len() as u64);
         self.cursor_store
             .flush(
                 &agent,
                 L6Cursor {
                     last_l6_at: l6_commit_ts,
                     last_l6_knowledge_offset: rows_at_start,
-                    last_l6_completed_tasks: previous.last_l6_completed_tasks,
+                    last_l6_completed_tasks: next_completed,
                     consecutive_failures: previous.consecutive_failures,
                     next_attempt_at: None,
                     pending_batch_id: Some(batch_id.clone()),
@@ -591,13 +706,23 @@ impl L6Handler for L6Runnable {
             // NOT the raw `assignments` — so cluster_deltas counts exactly the
             // clusters that received a classification decision (no asymmetric
             // take-cap; clusters 11+ are neither classified nor written).
+            let contested_ids: HashSet<&str> = cls_out
+                .cluster_decisions
+                .iter()
+                .filter(|(_, c)| **c == ClusterClassification::Contested)
+                .map(|(id, _)| id.as_str())
+                .collect();
             let mut cluster_deltas = 0u32;
             for (a, _) in &clusters_with_entries {
                 cluster_deltas = cluster_deltas.saturating_add(1);
+                let is_contested = contested_ids.contains(a.cluster_id.as_str());
                 for eid in &a.entry_ids {
                     self.store
                         .write_cluster_id(&agent, eid, &a.cluster_id, l6_commit_ts)
                         .map_err(|e| L6Error::StorageError(format!("{e:?}")))?;
+                    if is_contested && !stale_ids.contains(eid) {
+                        let _ = self.store.mark_contested(&agent, eid);
+                    }
                 }
             }
             // (iii) consolidated_preferences append (tagged l6_batch:{id}). A retry of a
@@ -631,7 +756,8 @@ impl L6Handler for L6Runnable {
             // (iv) the syntheses and the map. The map lists the clusters this run
             //     classified as they stand after (i)–(iii) (PRD §11.3.3 4b); it is written,
             //     with the syntheses, beside the agent's knowledge.jsonl when rooted.
-            let syntheses_written = u32::try_from(planned.len()).unwrap_or(u32::MAX);
+            let syntheses_written =
+                u32::try_from(planned.len() + planned_tasks.len()).unwrap_or(u32::MAX);
             let current: HashMap<String, MemoryEntry> = self
                 .store
                 .list(&agent)
@@ -658,17 +784,74 @@ impl L6Handler for L6Runnable {
                         .iter()
                         .find(|(cid, _)| *cid == a.cluster_id)
                         .map(|(_, synth)| synth.path.clone()),
+                    summary_override: cls_out.topic_summaries.get(&a.cluster_id).cloned(),
                 })
                 .collect();
-            let map = build_map(now, map_clusters, |e| self.store.last_access(&agent, &e.id));
+            let mut task_syntheses_for_map: Vec<(MapTaskSynthesis, Option<std::time::SystemTime>)> =
+                Vec::new();
+            let new_task_ids: HashSet<&str> =
+                planned_tasks.iter().map(|t| t.task_id.as_str()).collect();
+            if let Some(root) = &self.fs_root {
+                let dir = root.join(crate::persistence::slug(&agent));
+                if let Ok(existing_text) = std::fs::read_to_string(dir.join(KNOWLEDGE_MAP_FILENAME))
+                {
+                    if let MapRead::Map(prev_doc) = parse_map(&existing_text) {
+                        for prev_ts in prev_doc.task_syntheses {
+                            if new_task_ids.contains(prev_ts.task_id.as_str()) {
+                                continue;
+                            }
+                            let still_on_disk = prev_ts.path.as_deref().is_some_and(|p| {
+                                is_synthesis_path(p)
+                                    && std::fs::symlink_metadata(dir.join(p))
+                                        .is_ok_and(|m| m.file_type().is_file())
+                            });
+                            if still_on_disk {
+                                task_syntheses_for_map.push((prev_ts, None));
+                            }
+                        }
+                    }
+                }
+            }
+            for tsynth in &planned_tasks {
+                task_syntheses_for_map.push((
+                    MapTaskSynthesis {
+                        task_id: tsynth.task_id.clone(),
+                        path: Some(tsynth.path.clone()),
+                        summary: tsynth.summary.clone(),
+                        freshness: None,
+                        derived_topics: tsynth.derived_topics.clone(),
+                        has_handed_over: tsynth.has_handed_over,
+                    },
+                    crate::clock::parse_rfc3339(&tsynth.generated_at).or(Some(now)),
+                ));
+            }
+            let map = build_map_with_tasks(now, map_clusters, task_syntheses_for_map, |e| {
+                self.store.last_access(&agent, &e.id)
+            });
             let mut map_written = false;
+            let mut invalidated_paths: Vec<(PathBuf, String)> = Vec::new();
             if let Some(root) = &self.fs_root {
                 let dir = root.join(crate::persistence::slug(&agent));
                 // A symlinked agent folder (or `syntheses/`) is refused: a write through it
                 // would land outside the memory root.
                 reject_symlinked_dir(&dir)?;
-                if !planned.is_empty() {
-                    reject_symlinked_dir(&dir.join("syntheses"))?;
+                reject_symlinked_dir(&dir.join("syntheses"))?;
+                // PRD §11.3.3 invalidation: when a topic has contested or orphaned entries,
+                // delete any existing topic synthesis file so stale prose cannot linger on disk.
+                for topic in &map.topics {
+                    if topic.issues.is_none() {
+                        continue;
+                    }
+                    let rel = format!("syntheses/{}.md", topic.slug);
+                    if !is_synthesis_path(&rel) {
+                        continue;
+                    }
+                    let full = dir.join(&rel);
+                    if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_file())
+                        && std::fs::remove_file(&full).is_ok()
+                    {
+                        invalidated_paths.push((full, rel));
+                    }
                 }
                 let yaml = render_map(&map).map_err(|e| {
                     L6Error::StorageError(format!("{KNOWLEDGE_MAP_FILENAME} serialize: {e}"))
@@ -690,6 +873,15 @@ impl L6Handler for L6Runnable {
                         L6Error::StorageError(format!("synthesis write {}: {e:?}", synth.path))
                     })?;
                 }
+                for tsynth in &planned_tasks {
+                    crate::persistence::atomic_write(
+                        &dir.join(&tsynth.path),
+                        tsynth.content.as_bytes(),
+                    )
+                    .map_err(|e| {
+                        L6Error::StorageError(format!("synthesis write {}: {e:?}", tsynth.path))
+                    })?;
+                }
             }
             // (v) commit. ROOTED → absolute on-disk paths (matching the per-slug
             // store layout + the just-written files; ACCEPTED-only). ROOTLESS →
@@ -697,13 +889,6 @@ impl L6Handler for L6Runnable {
             // (preserves the in-memory-committer test contract). §3.8 note 19(a/f).
             let files: Vec<CommitFile> = if let Some(root) = &self.fs_root {
                 let dir = root.join(crate::persistence::slug(&agent));
-                // Only commit files that ACTUALLY EXIST on disk (audit r1 W1):
-                // the store writes knowledge.jsonl lazily (absent until the
-                // agent's first knowledge write), and the git queue would treat
-                // a missing affected path as a DELETION-staging request. The
-                // _knowledge_map.yaml + the accepted syntheses were just written
-                // in (iv.b) above, so they exist; knowledge.jsonl is gated on
-                // its on-disk presence.
                 let mut v: Vec<CommitFile> = Vec::new();
                 let kj = dir.join("knowledge.jsonl");
                 if kj.exists() {
@@ -730,6 +915,23 @@ impl L6Handler for L6Runnable {
                         });
                     }
                 }
+                for tsynth in &planned_tasks {
+                    let p = dir.join(&tsynth.path);
+                    if p.exists() {
+                        v.push(CommitFile {
+                            vpath: p.to_string_lossy().into_owned(),
+                            content_kind: ContentKind::Synthesis {
+                                path: tsynth.path.clone(),
+                            },
+                        });
+                    }
+                }
+                for (full, rel) in invalidated_paths {
+                    v.push(CommitFile {
+                        vpath: full.to_string_lossy().into_owned(),
+                        content_kind: ContentKind::Synthesis { path: rel },
+                    });
+                }
                 v
             } else {
                 let mut v = vec![
@@ -747,6 +949,14 @@ impl L6Handler for L6Runnable {
                         vpath: format!(".agent/memory/{}", synth.path),
                         content_kind: ContentKind::Synthesis {
                             path: synth.path.clone(),
+                        },
+                    });
+                }
+                for tsynth in &planned_tasks {
+                    v.push(CommitFile {
+                        vpath: format!(".agent/memory/{}", tsynth.path),
+                        content_kind: ContentKind::Synthesis {
+                            path: tsynth.path.clone(),
                         },
                     });
                 }
@@ -833,6 +1043,120 @@ impl L6Handler for L6Runnable {
             cluster_deltas,
             health_snapshot: snapshot,
         })
+    }
+}
+
+impl L6Runnable {
+    /// Load active entries' stored vectors sharing the agent's newest/dominant embedding model.
+    fn load_agent_vectors(
+        &self,
+        agent: &str,
+        active: &[MemoryEntry],
+    ) -> Option<HashMap<String, Vec<f32>>> {
+        let index = self.sqlite_index.as_ref()?;
+        let active_ids: HashSet<&str> = active.iter().map(|e| e.id.as_str()).collect();
+        let rows = index.list_memory_for_agent(agent);
+        let mut model_counts: HashMap<&str, (usize, &str)> = HashMap::new();
+        for row in &rows {
+            if !active_ids.contains(row.memory_id.as_str()) {
+                continue;
+            }
+            let Some(emb) = row.embedding.as_ref().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let _ = emb;
+            let model = row.embedding_model.as_deref().unwrap_or("");
+            let entry = model_counts
+                .entry(model)
+                .or_insert((0, row.updated_at.as_str()));
+            entry.0 += 1;
+            if row.updated_at.as_str() > entry.1 {
+                entry.1 = row.updated_at.as_str();
+            }
+        }
+        let chosen_model = model_counts
+            .into_iter()
+            .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.1 .1.cmp(b.1 .1)))
+            .map(|(m, _)| m.to_string())?;
+        let mut map = HashMap::new();
+        for row in rows {
+            if !active_ids.contains(row.memory_id.as_str()) {
+                continue;
+            }
+            if row.embedding_model.as_deref().unwrap_or("") != chosen_model {
+                continue;
+            }
+            if let Some(emb) = row.embedding.filter(|v| !v.is_empty()) {
+                map.insert(row.memory_id, emb);
+            }
+        }
+        (!map.is_empty()).then_some(map)
+    }
+
+    /// Derive topic slugs related to a completed task via centroid cosine (`>= 0.70`) or tag match.
+    fn derive_task_topics(
+        &self,
+        agent: &str,
+        task_id: &str,
+        summary: &crate::summary::Summary,
+        clusters: &[(super::cluster::ClusterAssignment, Vec<MemoryEntry>)],
+        entry_vectors: Option<&HashMap<String, Vec<f32>>>,
+    ) -> Vec<String> {
+        let task_vec = self
+            .sqlite_index
+            .as_ref()
+            .and_then(|ix| ix.get_task(agent, task_id))
+            .and_then(|row| row.brief_embedding)
+            .filter(|v| !v.is_empty());
+        let text_lower = format!(
+            "{} {}",
+            summary.brief.to_lowercase(),
+            summary
+                .findings
+                .iter()
+                .map(|f| f.content.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let mut out = Vec::new();
+        for (assignment, entries) in clusters {
+            let slug = topic_slug_of(&assignment.cluster_id);
+            let mut matched = false;
+            if let (Some(tv), Some(vmap)) = (&task_vec, entry_vectors) {
+                let member_vecs: Vec<&Vec<f32>> = entries
+                    .iter()
+                    .filter_map(|e| vmap.get(&e.id))
+                    .filter(|v| v.len() == tv.len())
+                    .collect();
+                if !member_vecs.is_empty() {
+                    let dim = tv.len();
+                    let mut centroid = vec![0.0_f32; dim];
+                    for mv in &member_vecs {
+                        for (c, &x) in centroid.iter_mut().zip(mv.iter()) {
+                            *c += x;
+                        }
+                    }
+                    let denom = member_vecs.len() as f32;
+                    for c in &mut centroid {
+                        *c /= denom;
+                    }
+                    if crate::reconcile::cosine(tv, &centroid) >= 0.70 {
+                        matched = true;
+                    }
+                }
+            }
+            if !matched {
+                matched = entries.iter().flat_map(|e| e.tags.iter()).any(|tag| {
+                    !tag.starts_with(crate::store::FROM_AGENT_TAG_PREFIX)
+                        && !tag.is_empty()
+                        && text_lower.contains(&tag.to_lowercase())
+                });
+            }
+            if matched && !out.contains(&slug) {
+                out.push(slug);
+            }
+        }
+        out
     }
 }
 

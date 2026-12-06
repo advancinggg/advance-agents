@@ -137,6 +137,8 @@ pub struct MapCluster {
     pub contested: bool,
     /// The synthesis file the run wrote for it (relative to the agent's memory folder).
     pub synthesis_path: Option<String>,
+    /// Optional classifier-supplied concise topic summary.
+    pub summary_override: Option<String>,
 }
 
 /// The map of a run at `now` over the clusters it classified. `last_access` tells when an
@@ -155,6 +157,18 @@ pub struct MapCluster {
 pub fn build_map(
     now: SystemTime,
     clusters: Vec<MapCluster>,
+    last_access: impl Fn(&MemoryEntry) -> Option<SystemTime>,
+) -> KnowledgeMapDoc {
+    build_map_with_tasks(now, clusters, Vec::new(), last_access)
+}
+
+/// Build the knowledge map including eligible completed-task syntheses (`task_syntheses`),
+/// hiding any task synthesis whose `derived_topics` names a topic with an issue or a topic
+/// that already has its own synthesis (`PRD §11.3.3`).
+pub fn build_map_with_tasks(
+    now: SystemTime,
+    clusters: Vec<MapCluster>,
+    task_syntheses: Vec<(MapTaskSynthesis, Option<SystemTime>)>,
     last_access: impl Fn(&MemoryEntry) -> Option<SystemTime>,
 ) -> KnowledgeMapDoc {
     let mut used: HashSet<String> = HashSet::new();
@@ -187,10 +201,16 @@ pub fn build_map(
             .iter()
             .filter_map(|e| parse_rfc3339(&e.created_at).max(last_access(e)))
             .max();
+        let summary = cluster
+            .summary_override
+            .as_deref()
+            .map(|s| one_line(s, MAP_SUMMARY_MAX_CHARS))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| one_line(&summary_source.content, MAP_SUMMARY_MAX_CHARS));
         topics.push(MapTopic {
             slug: unique_slug(topic_slug_of(&cluster.cluster_id), &mut used),
             path: cluster.synthesis_path.filter(|_| issues.is_none()),
-            summary: one_line(&summary_source.content, MAP_SUMMARY_MAX_CHARS),
+            summary,
             entries: u32::try_from(active.len()).unwrap_or(u32::MAX),
             freshness: latest.map(|t| MapFreshness::at(now, t).as_str().to_string()),
             issues: issues.map(str::to_string),
@@ -205,10 +225,38 @@ pub fn build_map(
             .then_with(|| a.slug.cmp(&b.slug))
     });
     topics.truncate(MAX_MAP_TOPICS);
+
+    let suppressed_topics: HashSet<&str> = topics
+        .iter()
+        .filter(|t| t.issues.is_some() || t.path.is_some())
+        .map(|t| t.slug.as_str())
+        .collect();
+    let mut visible_tasks: Vec<(Option<SystemTime>, MapTaskSynthesis)> = task_syntheses
+        .into_iter()
+        .filter(|(ts, _)| {
+            !ts.derived_topics
+                .iter()
+                .any(|dt| suppressed_topics.contains(dt.as_str()))
+        })
+        .map(|(mut ts, generated_time)| {
+            ts.summary = one_line(&ts.summary, MAP_SUMMARY_MAX_CHARS);
+            if let Some(gt) = generated_time {
+                ts.freshness = Some(MapFreshness::at(now, gt).as_str().to_string());
+            }
+            (generated_time, ts)
+        })
+        .collect();
+    visible_tasks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.task_id.cmp(&b.1.task_id)));
+    let task_syntheses: Vec<MapTaskSynthesis> = visible_tasks
+        .into_iter()
+        .take(MAX_MAP_TASK_SYNTHESES)
+        .map(|(_, ts)| ts)
+        .collect();
+
     KnowledgeMapDoc {
         generated_at: Some(rfc3339_z(now)),
         topics,
-        task_syntheses: Vec::new(),
+        task_syntheses,
     }
 }
 
@@ -285,6 +333,7 @@ mod tests {
             entries,
             contested: false,
             synthesis_path: None,
+            summary_override: None,
         }
     }
 

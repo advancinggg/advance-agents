@@ -89,6 +89,7 @@ fn summary(agent_id: &str, task_id: &str, brief: &str) -> Summary {
             last_brief_update: 0,
             last_decisions_update: 0,
             last_state_update: 0,
+            completed_at: None,
         },
         brief: brief.into(),
         key_decisions: vec![],

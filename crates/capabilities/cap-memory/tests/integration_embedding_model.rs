@@ -376,6 +376,7 @@ impl Rig {
         self.index.upsert_task(TaskIndexRow {
             task_id: task.into(),
             agent_id: agent.into(),
+            status: "active".into(),
             last_turn_at: now.clone(),
             turns_total: 7,
             updated_at: now,
@@ -460,6 +461,7 @@ fn summary_of(agent: &str, task: &str, brief: &str, turns_total: u32) -> Summary
             last_brief_update: 0,
             last_decisions_update: 0,
             last_state_update: 0,
+            completed_at: None,
         },
         brief: brief.into(),
         key_decisions: vec![],
