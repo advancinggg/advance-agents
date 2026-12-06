@@ -119,7 +119,7 @@ fn assembler_has_no_session_id_shaped_fields() {
     let expected_size = 22 * fat
         + 3 * size_of::<Option<Arc<dyn CallableInventoryReader>>>()
         + size_of::<Option<usize>>()
-        + thin
+        + 2 * thin
         + size_of::<Vec<String>>();
 
     assert_eq!(
@@ -133,9 +133,8 @@ fn assembler_has_no_session_id_shaped_fields() {
          Lane C DecompositionReader, the RuntimeInfoReader, NativeToolsPort and \
          RecentTurnsReader) + 1 optional AssemblyReportSink + 1 optional \
          GitBlobReader + 1 optional chat-model source + 1 Option<usize> model-window \
-         override + 1 Arc<WarningQueue> + 1 Vec<String> agent-id alias config \
-         (immutable construction config — not session/provider state); no \
-         session map, \
-         connection pool, or provider handle."
+         override + 1 Arc<WarningQueue> + 1 Arc<ContextLoadingConfig> + 1 Vec<String> \
+         agent-id alias config (immutable construction config — not session/provider state); \
+         no session map, connection pool, or provider handle."
     );
 }

@@ -20,7 +20,7 @@
 //! goes back to the guest.
 
 use advance_shared_types::context::is_tier3_history;
-use advance_shared_types::token_estimate::tokens_from_bytes;
+use advance_shared_types::token_estimate::{text_token_eighths, tokens_from_eighths};
 
 use crate::gateway::{chat_role_name, ChatMessage, ChatRole, ToolDefinition};
 
@@ -47,35 +47,42 @@ pub(crate) struct Fit {
 }
 
 /// The request's size in tokens: every message's role, content, tool calls and tool-call id,
-/// and the tools it offers, by the workspace's one `bytes / 4` estimate (the context engine's).
+/// and the tools it offers, by the workspace's character-aware token estimate.
 pub(crate) fn request_tokens(messages: &[ChatMessage], tools: &[ToolDefinition]) -> usize {
-    tokens_from_bytes(request_bytes(messages).saturating_add(tools_bytes(tools)))
+    tokens_from_eighths(request_eighths(messages).saturating_add(tools_eighths(tools)))
 }
 
-fn message_bytes(m: &ChatMessage) -> usize {
+fn message_eighths(m: &ChatMessage) -> usize {
     let calls = m
         .tool_calls
         .iter()
-        .map(|c| c.id.len() + c.name.len() + c.arguments.len())
+        .map(|c| {
+            text_token_eighths(&c.id)
+                .saturating_add(text_token_eighths(&c.name))
+                .saturating_add(text_token_eighths(&c.arguments))
+        })
         .fold(0usize, usize::saturating_add);
-    chat_role_name(m.role)
-        .len()
-        .saturating_add(m.content.len())
+    text_token_eighths(chat_role_name(m.role))
+        .saturating_add(text_token_eighths(&m.content))
         .saturating_add(calls)
-        .saturating_add(m.tool_call_id.as_ref().map_or(0, String::len))
+        .saturating_add(m.tool_call_id.as_deref().map_or(0, text_token_eighths))
 }
 
-fn request_bytes(messages: &[ChatMessage]) -> usize {
+fn request_eighths(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
-        .map(message_bytes)
+        .map(message_eighths)
         .fold(0usize, usize::saturating_add)
 }
 
-fn tools_bytes(tools: &[ToolDefinition]) -> usize {
+fn tools_eighths(tools: &[ToolDefinition]) -> usize {
     tools
         .iter()
-        .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len())
+        .map(|t| {
+            text_token_eighths(&t.name)
+                .saturating_add(text_token_eighths(&t.description))
+                .saturating_add(text_token_eighths(&t.parameters.to_string()))
+        })
         .fold(0usize, usize::saturating_add)
 }
 
@@ -95,12 +102,12 @@ pub(crate) fn fit_request(
     tools: &[ToolDefinition],
     budget: usize,
 ) -> Fit {
-    let tool_bytes = tools_bytes(tools);
-    let tokens = |bytes: usize| tokens_from_bytes(bytes.saturating_add(tool_bytes));
-    let mut bytes = request_bytes(messages);
+    let tool_eighths = tools_eighths(tools);
+    let tokens = |eighths: usize| tokens_from_eighths(eighths.saturating_add(tool_eighths));
+    let mut eighths = request_eighths(messages);
     let mut fit = Fit {
-        tokens_before: tokens(bytes),
-        tokens_after: tokens(bytes),
+        tokens_before: tokens(eighths),
+        tokens_after: tokens(eighths),
         ..Fit::default()
     };
     if fit.tokens_before <= budget {
@@ -116,14 +123,14 @@ pub(crate) fn fit_request(
         index += 1;
         let drop = in_seed && m.role == ChatRole::System && is_tier3_history(&m.content);
         if drop {
-            bytes = bytes.saturating_sub(message_bytes(m));
+            eighths = eighths.saturating_sub(message_eighths(m));
             dropped += 1;
         }
         !drop
     });
     fit.history_dropped = dropped;
     *seed_len = seed - dropped;
-    fit.tokens_after = tokens(bytes);
+    fit.tokens_after = tokens(eighths);
 
     // 2. The turn's oldest tool results, all but the last KEEP_LAST_RESULTS.
     let results: Vec<usize> = (*seed_len..messages.len())
@@ -135,15 +142,15 @@ pub(crate) fn fit_request(
             break;
         }
         let line = cut_line(messages, i);
-        if line.len() >= messages[i].content.len() {
+        let old_w = text_token_eighths(&messages[i].content);
+        let new_w = text_token_eighths(&line);
+        if new_w >= old_w {
             continue;
         }
-        bytes = bytes
-            .saturating_sub(messages[i].content.len())
-            .saturating_add(line.len());
+        eighths = eighths.saturating_sub(old_w).saturating_add(new_w);
         messages[i].content = line;
         fit.results_cut += 1;
-        fit.tokens_after = tokens(bytes);
+        fit.tokens_after = tokens(eighths);
     }
     fit
 }

@@ -174,6 +174,26 @@ pub fn active_capabilities_with(
         .collect()
 }
 
+/// Read the top-level `preset` or `grant-preset` string from `<workspace>/.agent/config.yaml`,
+/// when present and non-empty.
+pub fn yaml_capability_preset(yaml: Option<&[u8]>) -> Option<String> {
+    let bytes = yaml?;
+    let v: serde_yml::Value = serde_yml::from_slice(bytes).ok()?;
+    let map = v.as_mapping()?;
+    for key in ["preset", "grant-preset"] {
+        if let Some(val) = map
+            .get(serde_yml::Value::String(key.into()))
+            .and_then(|v| v.as_str())
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// The per-value rule of [`yaml_declares_active_capability`]: first matching
 /// key; `false` inactive, `true` / any mapping active, other inactive.
 fn declares_active_in(caps: &serde_yml::Mapping, cap: &str) -> bool {

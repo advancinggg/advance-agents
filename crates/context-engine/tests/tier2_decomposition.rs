@@ -19,6 +19,7 @@ fn view(id: &str, title: &str, status: &str) -> SubtaskView {
         subtask_id: id.into(),
         title: title.into(),
         status: status.into(),
+        assignee: None,
     }
 }
 
@@ -72,4 +73,58 @@ async fn decomposition_section_lists_subtasks_through_real_assembler() {
         .filter(|m| m.content.starts_with("# Active Task Decomposition"))
         .count();
     assert_eq!(count, 1, "exactly one # Active Task Decomposition section");
+}
+
+#[tokio::test]
+async fn decomposition_prioritizes_active_subtasks_renders_assignee_and_caps_at_twenty() {
+    let mut items = vec![
+        SubtaskView {
+            subtask_id: "done-1".into(),
+            title: "Completed earlier".into(),
+            status: "completed".into(),
+            assignee: Some("research".into()),
+        },
+        SubtaskView {
+            subtask_id: "act-1".into(),
+            title: "Delegate search".into(),
+            status: "in-progress".into(),
+            assignee: Some("research".into()),
+        },
+        SubtaskView {
+            subtask_id: "pend-1".into(),
+            title: "Draft report".into(),
+            status: "pending".into(),
+            assignee: None,
+        },
+    ];
+    for idx in 0..25 {
+        items.push(SubtaskView {
+            subtask_id: format!("done-extra-{idx}"),
+            title: format!("Extra {idx}"),
+            status: "completed".into(),
+            assignee: None,
+        });
+    }
+    let asm = build_assembler_with_decomposition(Arc::new(FixtureDecomposition(items)));
+    let result = asm.assemble(stub_ctx()).await.expect("assemble ok");
+    let section = result
+        .messages
+        .iter()
+        .find(|m| m.content.starts_with("# Active Task Decomposition"))
+        .expect("decomposition section present");
+    let lines: Vec<&str> = section
+        .content
+        .lines()
+        .filter(|l| l.starts_with("- "))
+        .collect();
+    assert_eq!(lines.len(), 20, "capped at 20 subtasks");
+    assert_eq!(
+        lines[0],
+        "- act-1 — Delegate search [in-progress] (assignee: research)"
+    );
+    assert_eq!(lines[1], "- pend-1 — Draft report [pending]");
+    assert_eq!(
+        lines[2],
+        "- done-1 — Completed earlier [completed] (assignee: research)"
+    );
 }

@@ -275,7 +275,10 @@ pub fn render_prompt(
     let mut turns: Vec<(&str, &str)> = Vec::new();
     for m in messages {
         match m.role.as_str() {
-            "system" => system_parts.push(m.content.as_str()),
+            "system" if !advance_shared_types::context::is_cache_breakpoint_marker(&m.content) => {
+                system_parts.push(m.content.as_str());
+            }
+            "system" => {}
             role => turns.push((role, m.content.as_str())),
         }
     }
@@ -3264,5 +3267,36 @@ mod module_001_ac32_tests {
         assert!(!marker.ran());
         let delta = spawn_counter::snapshot().since(&before);
         assert_eq!(delta.refused(SpawnSite::AgentCli), 4);
+    }
+
+    #[test]
+    fn cli_render_prompt_strips_cache_breakpoint_markers() {
+        use advance_shared_types::context::{TIER1B_TIER2_BREAKPOINT, TIER2_TIER3_BREAKPOINT};
+        let messages = vec![
+            InferenceMessage {
+                role: "system".into(),
+                content: "System A".into(),
+            },
+            InferenceMessage {
+                role: "system".into(),
+                content: TIER1B_TIER2_BREAKPOINT.into(),
+            },
+            InferenceMessage {
+                role: "system".into(),
+                content: "System B".into(),
+            },
+            InferenceMessage {
+                role: "system".into(),
+                content: TIER2_TIER3_BREAKPOINT.into(),
+            },
+            InferenceMessage {
+                role: "user".into(),
+                content: "Hello".into(),
+            },
+        ];
+        let rendered = render_prompt(&messages);
+        assert_eq!(rendered.system.as_deref(), Some("System A\n\nSystem B"));
+        assert_eq!(rendered.user, "Hello");
+        assert!(!rendered.user.contains("ctx-cache-breakpoint"));
     }
 }

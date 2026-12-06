@@ -58,6 +58,9 @@ pub struct ChildContextDeps {
     pub assembler_model: String,
     pub llm_provider: Option<String>,
     pub runtime_version: String,
+    pub context_loading: advance_runtime::config::ContextLoadingConfig,
+    pub run_budget: advance_runtime::config::RunBudgetConfig,
+    pub secret_dependencies: std::collections::HashMap<String, Vec<String>>,
     pub log: LogHandle,
 }
 
@@ -155,6 +158,7 @@ pub fn attach_child_context(
     // resolved per call — not the root's posture at daemon start.
     let embedding = AgentEmbedding::over_gateway(deps.gateway.clone(), cap_agent_id);
 
+    let child_yaml = crate::agent_config::read_agent_yaml(workspace);
     let runtime_info = advance_context_engine::RuntimeInfoView {
         runtime_version: deps.runtime_version.clone(),
         agent_kind: Some("child".to_string()),
@@ -170,6 +174,18 @@ pub fn attach_child_context(
         skills_enabled: child_skills_root.is_some(),
         // Re-read per assembly by the builder's live runtime-info reader.
         embedding_enabled: (embedding.live_model)().is_some(),
+        mcp_enabled: has_cap(declared_caps, "mcp"),
+        capability_preset: crate::agent_config::yaml_capability_preset(child_yaml.as_deref()),
+        active_grants: Vec::new(),
+        execution_mode: Some("normal".to_string()),
+        auto_safety_limits: crate::context_wiring::format_run_safety_limits(&deps.run_budget),
+        message_targets: Vec::new(),
+        timezone: crate::context_wiring::runtime_timezone(),
+        secret_placeholders: deps
+            .secret_dependencies
+            .get(cap_agent_id)
+            .cloned()
+            .unwrap_or_default(),
     };
 
     let sqlite_index = child_index.or_else(|| deps.memory_index.clone());
@@ -211,6 +227,7 @@ pub fn attach_child_context(
                 deps.gateway.clone(),
                 cap_agent_id,
             )),
+            context_loading: Some(deps.context_loading.clone()),
         },
     );
 

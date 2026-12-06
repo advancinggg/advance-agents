@@ -16,10 +16,12 @@
 //! [`layer2_wrap`] (`TrustLevel::Untrusted`).
 
 use advance_shared_types::security_validator::{PromptInjectionHelpers, TrustLevel};
+use advance_shared_types::token_estimate::estimate_pair_tokens_u32;
 
 use crate::boundary_marker::layer2_wrap;
-use crate::ports::{TaskHit, TurnHit, UnifiedSearchResult};
+use crate::ports::{MemoryHit, TaskHit, TurnHit, UnifiedSearchResult};
 use crate::tier2::{neutralize_cache_breakpoint_markers, sanitize_description};
+use crate::tier3::ProgressiveMode;
 
 /// Per-field byte cap before sanitization (defense-in-depth; mirrors
 /// `tier2_decomposition::MAX_FIELD_LEN`, which is module-private and so
@@ -43,6 +45,10 @@ pub const RELATED_TASK_MIN_THRESHOLD: f32 = 0.3;
 
 /// PRD §11.3.1 L5: at most this many related task briefs.
 pub const MAX_RELATED_TASK_BRIEFS: usize = 3;
+
+/// PRD §11.3.5: in `Compact` mode, `# Recalled Context` keeps at most this many
+/// items per source (`contents` and `memories`); in `Extreme` mode, none.
+pub const COMPACT_MAX_RECALL_PER_SOURCE: usize = 2;
 
 /// The heading of the ⑭ related task briefs section.
 pub(crate) const RELATED_TASK_BRIEFS_HEADER: &str =
@@ -83,10 +89,18 @@ pub(crate) fn format_recall_section(
 /// drops it), the up to [`MAX_RELATED_TASK_BRIEFS`] whose similarity to the message
 /// is at least [`RELATED_TASK_MIN_THRESHOLD`], in the order recall ranked them. A task
 /// with no brief has nothing to show and takes no place.
+#[cfg(test)]
 pub(crate) fn related_task_briefs(tasks: &[TaskHit]) -> Vec<&TaskHit> {
+    related_task_briefs_with_threshold(tasks, RELATED_TASK_MIN_THRESHOLD)
+}
+
+pub(crate) fn related_task_briefs_with_threshold(
+    tasks: &[TaskHit],
+    min_similarity: f32,
+) -> Vec<&TaskHit> {
     tasks
         .iter()
-        .filter(|t| t.similarity.is_finite() && t.similarity >= RELATED_TASK_MIN_THRESHOLD)
+        .filter(|t| t.similarity.is_finite() && t.similarity >= min_similarity)
         .filter(|t| {
             t.snippet
                 .as_deref()
@@ -94,6 +108,132 @@ pub(crate) fn related_task_briefs(tasks: &[TaskHit]) -> Vec<&TaskHit> {
         })
         .take(MAX_RELATED_TASK_BRIEFS)
         .collect()
+}
+
+/// Preliminary token demand of `memories` within its initial `memory_base` share under
+/// `mode`, reserved when fitting `contents` so `contents` can claim unused `memory_base`
+/// surplus without starving `memories` of its 25% base share (PRD §11.3.5).
+pub(crate) fn preliminary_memory_demand(
+    result: &UnifiedSearchResult,
+    mode: ProgressiveMode,
+    memory_base: usize,
+    helpers: &dyn PromptInjectionHelpers,
+) -> usize {
+    let max_items = match mode {
+        ProgressiveMode::Wide | ProgressiveMode::Medium => usize::MAX,
+        ProgressiveMode::Compact => COMPACT_MAX_RECALL_PER_SOURCE,
+        ProgressiveMode::Extreme => return 0,
+    };
+    greedy_memory_tokens(&result.memories, max_items, memory_base, helpers)
+}
+
+fn greedy_memory_tokens(
+    memories: &[MemoryHit],
+    max_items: usize,
+    budget_tokens: usize,
+    helpers: &dyn PromptInjectionHelpers,
+) -> usize {
+    let cap = memories.len().min(max_items);
+    let mut used = 0usize;
+    for k in 1..=cap {
+        let probe = UnifiedSearchResult {
+            memories: memories[..k].to_vec(),
+            ..UnifiedSearchResult::default()
+        };
+        let Some(sec) = format_recall_section(&probe, helpers) else {
+            break;
+        };
+        let tok = estimate_pair_tokens_u32("system", &sec) as usize;
+        if tok <= budget_tokens {
+            used = tok;
+        } else {
+            break;
+        }
+    }
+    used
+}
+
+/// Result of fitting Tier 2 ⑮ (`# Recalled Context`) into the post-reflow pool
+/// (`content > memory` priority, while reserving `reserved_memory_tokens` so
+/// `memories` never loses its in-base share to `contents`).
+#[derive(Default)]
+pub(crate) struct BudgetedRecall {
+    pub section: Option<String>,
+}
+
+pub(crate) fn format_budgeted_recall_section(
+    result: &UnifiedSearchResult,
+    mode: ProgressiveMode,
+    pool_tokens: usize,
+    reserved_memory_tokens: usize,
+    helpers: &dyn PromptInjectionHelpers,
+) -> BudgetedRecall {
+    let max_items = match mode {
+        ProgressiveMode::Wide | ProgressiveMode::Medium => usize::MAX,
+        ProgressiveMode::Compact => COMPACT_MAX_RECALL_PER_SOURCE,
+        ProgressiveMode::Extreme => return BudgetedRecall::default(),
+    };
+    if pool_tokens == 0 || (result.contents.is_empty() && result.memories.is_empty()) {
+        return BudgetedRecall::default();
+    }
+
+    let content_limit = pool_tokens.saturating_sub(reserved_memory_tokens);
+    let mut kept_contents = 0usize;
+    for k in 1..=result.contents.len().min(max_items) {
+        let probe = UnifiedSearchResult {
+            contents: result.contents[..k].to_vec(),
+            ..UnifiedSearchResult::default()
+        };
+        if let Some(sec) = format_recall_section(&probe, helpers) {
+            if (estimate_pair_tokens_u32("system", &sec) as usize) <= content_limit {
+                kept_contents = k;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let mut kept_memories = 0usize;
+    for k in 1..=result.memories.len().min(max_items) {
+        let probe = UnifiedSearchResult {
+            contents: result.contents[..kept_contents].to_vec(),
+            memories: result.memories[..k].to_vec(),
+            ..UnifiedSearchResult::default()
+        };
+        if let Some(sec) = format_recall_section(&probe, helpers) {
+            if (estimate_pair_tokens_u32("system", &sec) as usize) <= pool_tokens {
+                kept_memories = k;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Second chance for `contents` if `memories` ended up smaller than
+    // `reserved_memory_tokens` (e.g. combined wrapper overhead shared once).
+    for k in (kept_contents + 1)..=result.contents.len().min(max_items) {
+        let probe = UnifiedSearchResult {
+            contents: result.contents[..k].to_vec(),
+            memories: result.memories[..kept_memories].to_vec(),
+            ..UnifiedSearchResult::default()
+        };
+        if let Some(sec) = format_recall_section(&probe, helpers) {
+            if (estimate_pair_tokens_u32("system", &sec) as usize) <= pool_tokens {
+                kept_contents = k;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let final_result = UnifiedSearchResult {
+        contents: result.contents[..kept_contents].to_vec(),
+        memories: result.memories[..kept_memories].to_vec(),
+        ..UnifiedSearchResult::default()
+    };
+    BudgetedRecall {
+        section: format_recall_section(&final_result, helpers),
+    }
 }
 
 /// ⑭ L5: the `# Related Task Briefs` section of `briefs` ([`related_task_briefs`]), or

@@ -428,6 +428,9 @@ pub(crate) async fn compose_graph(
             assembler_model,
             llm_provider,
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
+            context_loading: host.config().context_loading.clone(),
+            run_budget: host.config().run_budget.clone(),
+            secret_dependencies: host.config().secrets.dependencies.clone(),
             log: log.clone(),
         }));
     }
@@ -1014,10 +1017,9 @@ async fn try_spawn_agent_loop(
     // registered host fns line up exactly (via the shared `agent_config`
     // helper). No config (or none active) → empty set, consistent with wiring
     // registering no host fns in that case.
-    let caps = crate::agent_config::active_capabilities_with(
-        crate::agent_config::read_agent_yaml(workspace).as_deref(),
-        &extras.capabilities,
-    );
+    let agent_yaml = crate::agent_config::read_agent_yaml(workspace);
+    let caps =
+        crate::agent_config::active_capabilities_with(agent_yaml.as_deref(), &extras.capabilities);
     // Backbone Step 2 (adversarial r9 W2): snapshot the agent's DECLARED cap names
     // here, BEFORE `caps` is moved into `WasmMessageHandler::new`, so the
     // context-assembler host-fn probe can scope `# Available Tools` to this agent's
@@ -1367,6 +1369,22 @@ async fn try_spawn_agent_loop(
             skills_enabled: skills_root.is_some(),
             // Re-read per assembly by the builder's live runtime-info reader.
             embedding_enabled: (embedding.live_model)().is_some(),
+            mcp_enabled: mcp.is_some(),
+            capability_preset: crate::agent_config::yaml_capability_preset(agent_yaml.as_deref()),
+            active_grants: Vec::new(),
+            execution_mode: Some("normal".to_string()),
+            auto_safety_limits: crate::context_wiring::format_run_safety_limits(
+                &host.config().run_budget,
+            ),
+            message_targets: Vec::new(),
+            timezone: crate::context_wiring::runtime_timezone(),
+            secret_placeholders: host
+                .config()
+                .secrets
+                .dependencies
+                .get(&cap_agent_id)
+                .cloned()
+                .unwrap_or_default(),
         };
         // The inspector answers for the root AND every child from one adapter:
         // each agent's posture is its own route, asked at request time.
@@ -1422,6 +1440,7 @@ async fn try_spawn_agent_loop(
                     gateway.clone(),
                     &cap_agent_id,
                 )),
+                context_loading: Some(host.config().context_loading.clone()),
             },
         );
         // Wave-12 (SYS-AC-122): LATE-BIND THIS per-agent assembler into the
@@ -1810,6 +1829,9 @@ pub async fn spawn_test_agent_loop(
             assembler_model,
             llm_provider,
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
+            context_loading: host.config().context_loading.clone(),
+            run_budget: host.config().run_budget.clone(),
+            secret_dependencies: host.config().secrets.dependencies.clone(),
             log: LogHandle::null(),
         }));
     }

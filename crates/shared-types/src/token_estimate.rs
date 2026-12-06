@@ -59,6 +59,98 @@ pub fn bytes_from_tokens_offset(tokens: usize, offset: u8) -> Option<usize> {
         .checked_sub(3)
 }
 
+/// Whether `c` belongs to a CJK ideographic, kana, Hangul, CJK punctuation, or
+/// fullwidth block where BPE tokenizers spend roughly 1.5 tokens per character
+/// rather than 0.25 tokens per UTF-8 byte.
+pub fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF
+            | 0x3000..=0x303F
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3130..=0x318F
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2EBEF
+    )
+}
+
+/// Eighth-token weight of `text`: CJK characters weigh 12 eighths (1.5 tokens
+/// per character); every other character weighs `2 * len_utf8()` eighths (0.25
+/// tokens per UTF-8 byte, so non-CJK strings match [`tokens_from_bytes`]
+/// identically: `floor((2 * b + 7) / 8) == floor((b + 3) / 4)`).
+pub fn text_token_eighths(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len().saturating_mul(2);
+    }
+    text.chars().fold(0usize, |acc, c| {
+        let w = if is_cjk_char(c) { 12 } else { c.len_utf8() * 2 };
+        acc.saturating_add(w)
+    })
+}
+
+/// Ceil token count from accumulated eighth-token units.
+pub fn tokens_from_eighths(eighths: usize) -> usize {
+    eighths.saturating_add(7) / 8
+}
+
+/// [`tokens_from_eighths`] saturating at `u32::MAX`.
+pub fn tokens_from_eighths_u32(eighths: usize) -> u32 {
+    tokens_from_eighths(eighths).min(u32::MAX as usize) as u32
+}
+
+/// Character-aware token estimate for `text`: matches [`tokens_from_bytes`]
+/// identically on ASCII and non-CJK text while weighting CJK characters at 1.5
+/// tokens per character so CJK-heavy prompts and histories stay inside model
+/// context windows.
+pub fn estimate_text_tokens(text: &str) -> usize {
+    if text.is_ascii() {
+        return tokens_from_bytes(text.len());
+    }
+    tokens_from_eighths(text_token_eighths(text))
+}
+
+/// [`estimate_text_tokens`] saturating at `u32::MAX`.
+pub fn estimate_text_tokens_u32(text: &str) -> u32 {
+    estimate_text_tokens(text).min(u32::MAX as usize) as u32
+}
+
+/// Character-aware token estimate for a `(role, content)` pair, summing their
+/// eighth-token weights before ceiling division so non-CJK pairs match
+/// `tokens_from_bytes_u32(role.len() + content.len())` identically.
+pub fn estimate_pair_tokens_u32(role: &str, content: &str) -> u32 {
+    tokens_from_eighths_u32(text_token_eighths(role).saturating_add(text_token_eighths(content)))
+}
+
+/// Longest UTF-8 prefix of `text` whose [`estimate_text_tokens`] is at most
+/// `max_tokens`.
+pub fn truncate_text_to_tokens(text: &str, max_tokens: usize) -> &str {
+    if max_tokens == 0 {
+        return "";
+    }
+    if estimate_text_tokens(text) <= max_tokens {
+        return text;
+    }
+    let max_eighths = max_tokens.saturating_mul(8);
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, c) in text.char_indices() {
+        let w = if is_cjk_char(c) { 12 } else { c.len_utf8() * 2 };
+        let next = used.saturating_add(w);
+        if tokens_from_eighths(next) > max_tokens || next > max_eighths {
+            break;
+        }
+        used = next;
+        end = idx + c.len_utf8();
+    }
+    &text[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +232,41 @@ mod tests {
         let bytes = 4 * (u32::MAX as usize) + 1;
         assert_eq!(tokens_from_bytes(bytes), u32::MAX as usize + 1);
         assert_eq!(tokens_from_bytes_u32(bytes), u32::MAX);
+    }
+
+    #[test]
+    fn cjk_text_estimates_at_one_and_a_half_tokens_per_char_while_non_cjk_matches_bytes() {
+        assert_eq!(estimate_text_tokens(""), 0);
+        // 4 CJK chars = 4 * 12 = 48 eighths = 6 tokens (bytes/4 would say 3).
+        assert_eq!(estimate_text_tokens("你好世界"), 6);
+        // Mixed CJK + ASCII: 2 CJK (24 eighths) + 4 ASCII (8 eighths) = 32 eighths = 4 tokens.
+        assert_eq!(estimate_text_tokens("你好test"), 4);
+
+        for sample in [
+            "hello world",
+            "- st-1 — Design schema [in-progress]",
+            "path/to/file.rs… (truncated)",
+            "café · naïve – dash",
+        ] {
+            assert_eq!(
+                estimate_text_tokens(sample),
+                tokens_from_bytes(sample.len()),
+                "non-CJK sample must match tokens_from_bytes: {sample:?}"
+            );
+            assert_eq!(
+                estimate_pair_tokens_u32("system", sample),
+                tokens_from_bytes_u32("system".len() + sample.len())
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_text_to_tokens_respects_cjk_and_utf8_boundaries() {
+        let cjk = "上下文组装引擎测试文本"; // 11 CJK chars -> 17 tokens
+        let cut = truncate_text_to_tokens(cjk, 6);
+        assert_eq!(cut, "上下文组"); // 4 CJK chars = 6 tokens
+        assert!(estimate_text_tokens(cut) <= 6);
+        assert_eq!(truncate_text_to_tokens(cjk, 0), "");
+        assert_eq!(truncate_text_to_tokens("short", 10), "short");
     }
 }

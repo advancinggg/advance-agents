@@ -42,7 +42,17 @@ pub(crate) enum Granularity {
 }
 
 /// How a turn scored `retention` loads in `mode`; `None`: it does not load.
+#[cfg(test)]
 pub(crate) fn granularity(retention: Option<f32>, mode: ProgressiveMode) -> Option<Granularity> {
+    granularity_with_thresholds(retention, mode, HIGH_SCORE_THRESHOLD, LOW_SCORE_THRESHOLD)
+}
+
+pub(crate) fn granularity_with_thresholds(
+    retention: Option<f32>,
+    mode: ProgressiveMode,
+    high_threshold: f32,
+    low_threshold: f32,
+) -> Option<Granularity> {
     if matches!(mode, ProgressiveMode::Extreme) {
         return None;
     }
@@ -50,8 +60,8 @@ pub(crate) fn granularity(retention: Option<f32>, mode: ProgressiveMode) -> Opti
     match retention {
         None => Some(Granularity::Digest),
         Some(score) if !score.is_finite() => None,
-        Some(score) if score >= HIGH_SCORE_THRESHOLD && whole_mode => Some(Granularity::Whole),
-        Some(score) if score >= LOW_SCORE_THRESHOLD => Some(Granularity::Digest),
+        Some(score) if score >= high_threshold && whole_mode => Some(Granularity::Whole),
+        Some(score) if score >= low_threshold => Some(Granularity::Digest),
         Some(_) => None,
     }
 }
@@ -68,10 +78,21 @@ pub(crate) struct Selected {
 /// the task that load anyway (the recent window): they are left out. A turn is one
 /// `(task_id, turn)` — or, when its producer gave no number, one id — and a candidate whose
 /// turn came before keeps its first place (PRD §11.3.5 "按 (task_id, turn) 去重作为兜底").
+#[cfg(test)]
 pub(crate) fn select(
     hits: &[TurnHit],
     skip: &HashSet<u64>,
     mode: ProgressiveMode,
+) -> Vec<Selected> {
+    select_with_thresholds(hits, skip, mode, HIGH_SCORE_THRESHOLD, LOW_SCORE_THRESHOLD)
+}
+
+pub(crate) fn select_with_thresholds(
+    hits: &[TurnHit],
+    skip: &HashSet<u64>,
+    mode: ProgressiveMode,
+    high_threshold: f32,
+    low_threshold: f32,
 ) -> Vec<Selected> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut kept: Vec<Selected> = hits
@@ -84,10 +105,12 @@ pub(crate) fn select(
             seen.insert((hit.task_id.clone(), turn))
         })
         .filter_map(|hit| {
-            granularity(hit.retention, mode).map(|granularity| Selected {
-                hit: hit.clone(),
-                granularity,
-            })
+            granularity_with_thresholds(hit.retention, mode, high_threshold, low_threshold).map(
+                |granularity| Selected {
+                    hit: hit.clone(),
+                    granularity,
+                },
+            )
         })
         .collect();
     kept.sort_by(|a, b| match (a.hit.retention, b.hit.retention) {

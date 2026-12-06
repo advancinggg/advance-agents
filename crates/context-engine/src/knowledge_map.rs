@@ -48,13 +48,15 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use crate::assembler::chars_to_tokens;
 use crate::ports::{
     Freshness, KnowledgeFact, KnowledgeMap, KnowledgeTopic, TaskSynthesis, TopicIssue,
 };
 use crate::tier2::{
     is_unsafe_for_tier2_line, neutralize_cache_breakpoint_markers, sanitize_description,
     CACHE_BREAKPOINT_SENTINEL,
+};
+use advance_shared_types::token_estimate::{
+    estimate_text_tokens, is_cjk_char, text_token_eighths, tokens_from_eighths,
 };
 
 /// PRD §11.3.2 ⑨: the hard token ceiling of the section.
@@ -141,20 +143,29 @@ fn fill(
     out.push_str(guidance);
     let head_len = out.len();
     // Room for the marker is kept, so the section with it stays within the cap.
-    let content_cap = cap.saturating_sub(chars_to_tokens(TRUNCATION_MARKER.len()) as usize);
+    let content_cap = cap.saturating_sub(estimate_text_tokens(TRUNCATION_MARKER));
     let mut left_out = count_left_out;
     for (i, line) in lines.iter().enumerate() {
         let full = line.render(&line.text);
-        if fits(out.len() + full.len(), content_cap) {
+        if fits(
+            text_token_eighths(&out).saturating_add(text_token_eighths(&full)),
+            content_cap,
+        ) {
             out.push_str(&full);
             continue;
         }
         left_out = true;
         if i == 0 {
-            // `chars_to_tokens(n) <= cap` holds exactly when `n <= 4 * cap`.
-            let room = content_cap.saturating_mul(4).saturating_sub(out.len());
-            if let Some(short) = line.shortened(room) {
-                out.push_str(&short);
+            let room_eighths = content_cap
+                .saturating_mul(8)
+                .saturating_sub(text_token_eighths(&out));
+            if let Some(short) = line.shortened(room_eighths) {
+                if fits(
+                    text_token_eighths(&out).saturating_add(text_token_eighths(&short)),
+                    content_cap,
+                ) {
+                    out.push_str(&short);
+                }
             }
         }
         break;
@@ -162,14 +173,19 @@ fn fill(
     if out.len() == head_len {
         return (String::new(), !lines.is_empty());
     }
-    if left_out && fits(out.len() + TRUNCATION_MARKER.len(), cap) {
+    if left_out
+        && fits(
+            text_token_eighths(&out).saturating_add(text_token_eighths(TRUNCATION_MARKER)),
+            cap,
+        )
+    {
         out.push_str(TRUNCATION_MARKER);
     }
     (out, left_out)
 }
 
-fn fits(bytes: usize, cap_tokens: usize) -> bool {
-    chars_to_tokens(bytes) as usize <= cap_tokens
+fn fits(eighths: usize, cap_tokens: usize) -> bool {
+    tokens_from_eighths(eighths) <= cap_tokens
 }
 
 /// One line of the section: `head`, then `sep` and `text` when the text is not empty, then
@@ -195,13 +211,15 @@ impl Line {
         line
     }
 
-    /// The line within `room` bytes, its text shortened as needed; `None` when it does not fit
-    /// even so.
+    /// The line within `room` eighth-token units, its text shortened as needed; `None` when it
+    /// does not fit even so.
     fn shortened(&self, room: usize) -> Option<String> {
-        let fixed = self.head.len() + self.tail.len() + 1;
+        let fixed = text_token_eighths(&self.head)
+            .saturating_add(text_token_eighths(&self.tail))
+            .saturating_add(2);
         let text_room = room.checked_sub(fixed)?;
-        let text = match text_room.checked_sub(self.sep.len()) {
-            Some(bytes) => shorten_to_bytes(&self.text, bytes),
+        let text = match text_room.checked_sub(text_token_eighths(self.sep)) {
+            Some(eighths) => shorten_to_eighths(&self.text, eighths),
             None => String::new(),
         };
         if text.is_empty() && self.text_required {
@@ -499,17 +517,24 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// `text` cut to at most `max` bytes on a character boundary, `…` (counted) marking the cut;
-/// empty when nothing of it fits.
-fn shorten_to_bytes(text: &str, max: usize) -> String {
-    if text.len() <= max {
+/// `text` cut to at most `max_eighths` eighth-token units on a character boundary, `…`
+/// (counted) marking the cut; empty when nothing of it fits.
+fn shorten_to_eighths(text: &str, max_eighths: usize) -> String {
+    if text_token_eighths(text) <= max_eighths {
         return text.to_string();
     }
-    let Some(mut end) = max.checked_sub(ELLIPSIS.len()) else {
+    let Some(budget) = max_eighths.checked_sub(text_token_eighths(ELLIPSIS)) else {
         return String::new();
     };
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, c) in text.char_indices() {
+        let w = if is_cjk_char(c) { 12 } else { c.len_utf8() * 2 };
+        if used.saturating_add(w) > budget {
+            break;
+        }
+        used = used.saturating_add(w);
+        end = idx + c.len_utf8();
     }
     let keep = text[..end].trim_end();
     if keep.is_empty() {
@@ -569,7 +594,7 @@ mod tests {
     }
 
     fn tokens(s: &str) -> usize {
-        chars_to_tokens(s.len()) as usize
+        estimate_text_tokens(s)
     }
 
     #[test]

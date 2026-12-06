@@ -18,7 +18,7 @@
 //! Pure, no I/O, deterministic. All thresholds/consts exported so tests
 //! assert exact boundaries without any production test-only model entry.
 
-use advance_shared_types::context::LlmMessage;
+use advance_shared_types::context::{LlmMessage, SameTaskLoadingConfig};
 
 /// §1.3.5 progressive-loading budget mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,10 +82,15 @@ pub fn select_progressive_mode(remaining_tokens: usize) -> ProgressiveMode {
 /// Recent-L0-turn cap for `mode` (§2.10 `recent_l0_turns_wide/medium/compact`
 /// = 5/3/1; Extreme = "none" per the §1.3.5 matrix row 4).
 pub fn recent_l0_turns(mode: ProgressiveMode) -> usize {
+    recent_l0_turns_with_config(mode, &SameTaskLoadingConfig::default())
+}
+
+/// Recent-L0-turn cap for `mode` using `cfg` (`context_loading.same_task`).
+pub fn recent_l0_turns_with_config(mode: ProgressiveMode, cfg: &SameTaskLoadingConfig) -> usize {
     match mode {
-        ProgressiveMode::Wide => 5,
-        ProgressiveMode::Medium => 3,
-        ProgressiveMode::Compact => 1,
+        ProgressiveMode::Wide => cfg.recent_l0_turns,
+        ProgressiveMode::Medium => cfg.recent_l0_turns_medium,
+        ProgressiveMode::Compact => cfg.recent_l0_turns_compact,
         ProgressiveMode::Extreme => 0,
     }
 }
@@ -95,9 +100,11 @@ pub fn recent_l0_turns(mode: ProgressiveMode) -> usize {
 /// the only droppable Tier-3 history; warnings + prompt are appended by the
 /// assembler AFTER this bounded slice (Slice-A ordering invariant preserved).
 pub fn bound_tier3_turns(turn_buffer: &[LlmMessage], mode: ProgressiveMode) -> Vec<LlmMessage> {
-    let cap = recent_l0_turns(mode);
-    // `len.saturating_sub(cap)` is `len` when cap == 0 ⇒ empty slice (Extreme),
-    // and the start index of the most-recent `cap` entries otherwise.
+    bound_tier3_turns_with_cap(turn_buffer, recent_l0_turns(mode))
+}
+
+/// Bound `turn_buffer` to the most-recent `cap` entries (tail).
+pub fn bound_tier3_turns_with_cap(turn_buffer: &[LlmMessage], cap: usize) -> Vec<LlmMessage> {
     let start = turn_buffer.len().saturating_sub(cap);
     turn_buffer[start..].to_vec()
 }

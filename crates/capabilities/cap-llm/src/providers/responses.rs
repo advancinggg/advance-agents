@@ -189,7 +189,12 @@ impl OpenAiResponsesAdapter {
         let mut input: Vec<Value> = Vec::new();
         for m in messages {
             match m.role {
-                ChatRole::System => instructions.push(&m.content),
+                ChatRole::System
+                    if !advance_shared_types::context::is_cache_breakpoint_marker(&m.content) =>
+                {
+                    instructions.push(&m.content);
+                }
+                ChatRole::System => {}
                 ChatRole::User => {
                     input.push(json!({ "role": "user", "content": m.content }));
                 }
@@ -1554,5 +1559,47 @@ mod tests {
                 other => panic!("expected the static reason for {data}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn responses_adapter_strips_cache_breakpoint_markers_from_instructions() {
+        use advance_shared_types::context::{TIER1B_TIER2_BREAKPOINT, TIER2_TIER3_BREAKPOINT};
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: "Tier 1".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: TIER1B_TIER2_BREAKPOINT.into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: "Tier 2".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: TIER2_TIER3_BREAKPOINT.into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        let req = OpenAiResponsesAdapter
+            .build_chat_request(&provider(), &messages, &ChatParams::default())
+            .unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["instructions"], json!("Tier 1\n\nTier 2"));
     }
 }

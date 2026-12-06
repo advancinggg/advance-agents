@@ -90,6 +90,7 @@ async fn folds_l2_l4_digest_into_tier3_before_prompt() {
     let l4 = Arc::new(FakeL4(Some(TaskSummaryView {
         task_id: "task-1".into(),
         summary: "overall task summary".into(),
+        full_summary: None,
     })));
     let asm = assembler_with_l2_l4(l2, l4);
 
@@ -178,6 +179,7 @@ async fn budget_overflow_returns_degraded_ok_not_err() {
     let l4 = Arc::new(FakeL4(Some(TaskSummaryView {
         task_id: "t".into(),
         summary: "s".into(),
+        full_summary: None,
     })));
     let asm = assembler_with_l2_l4(l2, l4);
 

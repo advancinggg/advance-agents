@@ -70,11 +70,233 @@ pub const TIER3_HISTORY_HEADINGS: [&str; 5] = [
     RELATED_TURNS_HEADING,
 ];
 
+/// Prefix of internal cache-breakpoint markers emitted in [`AssemblyResult::messages`]
+/// (`<!-- ctx-cache-breakpoint:1b->2 -->` and `<!-- ctx-cache-breakpoint:2->3 -->`).
+pub const CACHE_BREAKPOINT_PREFIX: &str = "<!-- ctx-cache-breakpoint:";
+/// Cache-breakpoint marker between Tier 1b and Tier 2.
+pub const TIER1B_TIER2_BREAKPOINT: &str = "<!-- ctx-cache-breakpoint:1b->2 -->";
+/// Cache-breakpoint marker between Tier 2 and Tier 3.
+pub const TIER2_TIER3_BREAKPOINT: &str = "<!-- ctx-cache-breakpoint:2->3 -->";
+
+/// Whether `content` is a standalone context-assembly cache-breakpoint marker.
+///
+/// Provider adapters that translate cache boundaries (such as Anthropic
+/// `cache_control`) convert these markers into native cache directives; all
+/// other outbound provider adapters strip standalone marker messages before
+/// serializing requests so raw HTML marker comments never reach models.
+pub fn is_cache_breakpoint_marker(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with(CACHE_BREAKPOINT_PREFIX) && trimmed.ends_with("-->")
+}
+
 /// Whether `content` is one of the Tier 3 history sections ([`TIER3_HISTORY_HEADINGS`]).
 pub fn is_tier3_history(content: &str) -> bool {
     TIER3_HISTORY_HEADINGS
         .iter()
         .any(|heading| content.starts_with(heading))
+}
+
+/// Same-task history loading thresholds (`context_loading.same_task` in PRD §11.3.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SameTaskLoadingConfig {
+    #[serde(
+        default = "default_recent_l0_turns_wide",
+        alias = "recent-l0-turns",
+        alias = "recent_l0_turns_wide",
+        alias = "recent-l0-turns-wide"
+    )]
+    pub recent_l0_turns: usize,
+    #[serde(
+        default = "default_recent_l0_turns_medium",
+        alias = "recent-l0-turns-medium"
+    )]
+    pub recent_l0_turns_medium: usize,
+    #[serde(
+        default = "default_recent_l0_turns_compact",
+        alias = "recent-l0-turns-compact"
+    )]
+    pub recent_l0_turns_compact: usize,
+    #[serde(
+        default = "default_high_score_threshold",
+        alias = "high-score-threshold"
+    )]
+    pub high_score_threshold: f32,
+    #[serde(default = "default_low_score_threshold", alias = "low-score-threshold")]
+    pub low_score_threshold: f32,
+}
+
+fn default_recent_l0_turns_wide() -> usize {
+    5
+}
+fn default_recent_l0_turns_medium() -> usize {
+    3
+}
+fn default_recent_l0_turns_compact() -> usize {
+    1
+}
+fn default_high_score_threshold() -> f32 {
+    0.5
+}
+fn default_low_score_threshold() -> f32 {
+    0.2
+}
+
+impl Default for SameTaskLoadingConfig {
+    fn default() -> Self {
+        Self {
+            recent_l0_turns: default_recent_l0_turns_wide(),
+            recent_l0_turns_medium: default_recent_l0_turns_medium(),
+            recent_l0_turns_compact: default_recent_l0_turns_compact(),
+            high_score_threshold: default_high_score_threshold(),
+            low_score_threshold: default_low_score_threshold(),
+        }
+    }
+}
+
+/// Progressive context-loading and remaining-budget partition configuration
+/// (PRD §11.3.5 / MODULE-010 §2.10).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextLoadingConfig {
+    #[serde(default, alias = "same-task")]
+    pub same_task: SameTaskLoadingConfig,
+    #[serde(
+        default = "default_task_match_threshold",
+        alias = "task-match-threshold"
+    )]
+    pub task_match_threshold: f32,
+    #[serde(
+        default = "default_related_task_min_threshold",
+        alias = "related-task-min-threshold"
+    )]
+    pub related_task_min_threshold: f32,
+    #[serde(default = "default_turn_budget_ratio", alias = "turn-budget-ratio")]
+    pub turn_budget_ratio: f64,
+    #[serde(
+        default = "default_content_budget_ratio",
+        alias = "content-budget-ratio"
+    )]
+    pub content_budget_ratio: f64,
+    #[serde(default = "default_memory_budget_ratio", alias = "memory-budget-ratio")]
+    pub memory_budget_ratio: f64,
+    #[serde(
+        default = "default_knowledge_map_max_tokens",
+        alias = "knowledge-map-max-tokens"
+    )]
+    pub knowledge_map_max_tokens: u32,
+    #[serde(default = "default_skill_budget_tokens", alias = "skill-budget-tokens")]
+    pub skill_budget_tokens: u32,
+}
+
+fn default_task_match_threshold() -> f32 {
+    0.5
+}
+fn default_related_task_min_threshold() -> f32 {
+    0.3
+}
+fn default_turn_budget_ratio() -> f64 {
+    0.40
+}
+fn default_content_budget_ratio() -> f64 {
+    0.35
+}
+fn default_memory_budget_ratio() -> f64 {
+    0.25
+}
+fn default_knowledge_map_max_tokens() -> u32 {
+    500
+}
+fn default_skill_budget_tokens() -> u32 {
+    2000
+}
+
+impl Default for ContextLoadingConfig {
+    fn default() -> Self {
+        Self {
+            same_task: SameTaskLoadingConfig::default(),
+            task_match_threshold: default_task_match_threshold(),
+            related_task_min_threshold: default_related_task_min_threshold(),
+            turn_budget_ratio: default_turn_budget_ratio(),
+            content_budget_ratio: default_content_budget_ratio(),
+            memory_budget_ratio: default_memory_budget_ratio(),
+            knowledge_map_max_tokens: default_knowledge_map_max_tokens(),
+            skill_budget_tokens: default_skill_budget_tokens(),
+        }
+    }
+}
+
+impl ContextLoadingConfig {
+    /// Validate ratios, similarity/retention thresholds, and token caps.
+    pub fn validate(&self) -> Result<(), String> {
+        const MAX_RECENT_TURNS: usize = 256;
+        if self.same_task.recent_l0_turns > MAX_RECENT_TURNS
+            || self.same_task.recent_l0_turns_medium > MAX_RECENT_TURNS
+            || self.same_task.recent_l0_turns_compact > MAX_RECENT_TURNS
+        {
+            return Err(format!(
+                "context-loading.same-task recent turn counts must be <= {MAX_RECENT_TURNS}"
+            ));
+        }
+        for (name, v) in [
+            (
+                "context-loading.same-task.high-score-threshold",
+                self.same_task.high_score_threshold,
+            ),
+            (
+                "context-loading.same-task.low-score-threshold",
+                self.same_task.low_score_threshold,
+            ),
+            (
+                "context-loading.task-match-threshold",
+                self.task_match_threshold,
+            ),
+            (
+                "context-loading.related-task-min-threshold",
+                self.related_task_min_threshold,
+            ),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!("{name} must be finite and in [0.0, 1.0]"));
+            }
+        }
+        if self.same_task.low_score_threshold > self.same_task.high_score_threshold {
+            return Err(
+                "context-loading.same-task.low-score-threshold must be <= high-score-threshold"
+                    .into(),
+            );
+        }
+        for (name, r) in [
+            ("context-loading.turn-budget-ratio", self.turn_budget_ratio),
+            (
+                "context-loading.content-budget-ratio",
+                self.content_budget_ratio,
+            ),
+            (
+                "context-loading.memory-budget-ratio",
+                self.memory_budget_ratio,
+            ),
+        ] {
+            if !r.is_finite() || !(0.0..=1.0).contains(&r) {
+                return Err(format!("{name} must be finite and in [0.0, 1.0]"));
+            }
+        }
+        let ratio_sum =
+            self.turn_budget_ratio + self.content_budget_ratio + self.memory_budget_ratio;
+        if !ratio_sum.is_finite() || ratio_sum <= 0.0 || ratio_sum > 1.0 + 1e-6 {
+            return Err(
+                "context-loading budget ratios (turn + content + memory) must sum to (0.0, 1.0]"
+                    .into(),
+            );
+        }
+        if self.knowledge_map_max_tokens == 0 || self.knowledge_map_max_tokens > 100_000 {
+            return Err("context-loading.knowledge-map-max-tokens must be in [1, 100000]".into());
+        }
+        if self.skill_budget_tokens == 0 || self.skill_budget_tokens > 100_000 {
+            return Err("context-loading.skill-budget-tokens must be in [1, 100000]".into());
+        }
+        Ok(())
+    }
 }
 
 /// MODULE-010 §2.3:385-394 — per-tier token accounting. Four fields mirror
@@ -128,6 +350,11 @@ pub struct AssemblyContext {
 /// MODULE-010 §2.3:334-340 — assembly output. Delivered to MODULE-014
 /// AgentLoopDriver, which forwards `messages` to MODULE-009 `llm.generate`
 /// and consumes `tier_token_counts` for budget telemetry.
+///
+/// **Cache-breakpoint markers**: `messages` carries standalone `system` records
+/// whose content satisfies [`is_cache_breakpoint_marker`] at the Tier 1b→2 and
+/// Tier 2→3 boundaries. Outbound provider adapters translate them to native
+/// cache directives (Anthropic `cache_control`) or strip them before sending.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssemblyResult {
@@ -168,4 +395,42 @@ pub struct AssemblyResult {
 pub trait ContextAssembler: Send + Sync {
     async fn assemble(&self, ctx: AssemblyContext) -> Result<AssemblyResult, AssemblyError>;
     fn inject_tier3_warning(&self, agent_id: &str, msg: &str);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_breakpoint_marker_recognition() {
+        assert!(is_cache_breakpoint_marker(TIER1B_TIER2_BREAKPOINT));
+        assert!(is_cache_breakpoint_marker(TIER2_TIER3_BREAKPOINT));
+        assert!(is_cache_breakpoint_marker(
+            "  <!-- ctx-cache-breakpoint:custom -->\n"
+        ));
+        assert!(!is_cache_breakpoint_marker("regular system instructions"));
+        assert!(!is_cache_breakpoint_marker(
+            "prefix <!-- ctx-cache-breakpoint:1b-2 -->"
+        ));
+    }
+
+    #[test]
+    fn context_loading_config_defaults_and_validation() {
+        let def = ContextLoadingConfig::default();
+        assert!(def.validate().is_ok());
+        assert!(
+            (def.turn_budget_ratio + def.content_budget_ratio + def.memory_budget_ratio - 1.0)
+                .abs()
+                < 1e-9
+        );
+
+        let mut bad_sum = def.clone();
+        bad_sum.turn_budget_ratio = 0.60;
+        assert!(bad_sum.validate().is_err());
+
+        let mut bad_order = def;
+        bad_order.same_task.high_score_threshold = 0.2;
+        bad_order.same_task.low_score_threshold = 0.5;
+        assert!(bad_order.validate().is_err());
+    }
 }

@@ -21,9 +21,11 @@
 
 use std::collections::HashSet;
 
-use crate::assembler::chars_to_tokens;
 use crate::ports::UserPreference;
 use crate::tier2::sanitize_description;
+use advance_shared_types::token_estimate::{
+    estimate_text_tokens_u32, text_token_eighths, tokens_from_eighths,
+};
 
 /// The most tokens (`chars/4`) the ⑧ section takes.
 pub const USER_PREFERENCES_MAX_TOKENS: usize = 300;
@@ -56,7 +58,7 @@ pub fn build_user_preferences_section(
             .then_with(|| a.content.cmp(&b.content))
     });
     // Room for the marker is kept, so the section with it stays within the cap.
-    let content_cap = cap.saturating_sub(chars_to_tokens(TRUNCATION_MARKER.len()) as usize);
+    let content_cap = cap.saturating_sub(estimate_text_tokens_u32(TRUNCATION_MARKER) as usize);
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = String::from(HEADER);
     let mut listed = 0usize;
@@ -79,7 +81,9 @@ pub fn build_user_preferences_section(
             format!("- {text}\n")
         };
         if listed == USER_PREFERENCES_MAX_LINES
-            || chars_to_tokens(out.len() + line.len()) as usize > content_cap
+            || tokens_from_eighths(
+                text_token_eighths(&out).saturating_add(text_token_eighths(&line)),
+            ) > content_cap
         {
             left_out = true;
             break;
@@ -176,7 +180,7 @@ mod tests {
         let preferences = numbered(100, " is a preference about how the reports are written.");
         let section = build_user_preferences_section(&preferences, USER_PREFERENCES_MAX_TOKENS)
             .expect("a section");
-        assert!(chars_to_tokens(section.len()) as usize <= USER_PREFERENCES_MAX_TOKENS);
+        assert!(estimate_text_tokens_u32(&section) as usize <= USER_PREFERENCES_MAX_TOKENS);
         assert!(
             section.lines().filter(|l| l.starts_with("- ")).count() < USER_PREFERENCES_MAX_LINES
         );
@@ -185,7 +189,7 @@ mod tests {
         assert!(section.ends_with(TRUNCATION_MARKER));
         let tight = build_user_preferences_section(&preferences, 60).expect("a section");
         assert!(
-            chars_to_tokens(tight.len()) as usize <= 60,
+            estimate_text_tokens_u32(&tight) as usize <= 60,
             "a tighter budget wins"
         );
     }

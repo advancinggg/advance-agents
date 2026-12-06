@@ -94,6 +94,7 @@ impl L4TaskSummaryReader for FakeL4 {
         Ok(Some(TaskSummaryView {
             task_id: "task-1".into(),
             summary: "task summary".into(),
+            full_summary: None,
         }))
     }
 }

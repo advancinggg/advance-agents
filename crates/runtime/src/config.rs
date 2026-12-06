@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 // `notify::Event` owns the bare `Event` name in this file; the shared-types
 // event is aliased to `BusEvent` (hotreload pre-build, 2026-06-10).
+pub use advance_shared_types::context::{ContextLoadingConfig, SameTaskLoadingConfig};
 use advance_shared_types::event::Event as BusEvent;
 use advance_shared_types::traits::EventBusEmit;
 use notify::event::{DataChange, ModifyKind};
@@ -213,6 +214,10 @@ pub struct RuntimeConfig {
     /// starts; a home that does not declare `mcp` never reads it.
     #[serde(default)]
     pub mcp: McpConfig,
+    /// Progressive context-loading and remaining-budget partition configuration
+    /// (`context_loading:` or `context-loading:`; PRD §11.3.5 / MODULE-010 §2.10).
+    #[serde(default, alias = "context-loading")]
+    pub context_loading: ContextLoadingConfig,
 }
 
 /// /dev Phase-3 kickoff (2026-06-06) — per-run budget caps seeded into the live
@@ -2124,6 +2129,7 @@ pub fn config_sections_changed(old: &RuntimeConfig, new: &RuntimeConfig) -> Vec<
         genui,
         pack,
         mcp,
+        context_loading,
     } = old;
     let mut changed = Vec::new();
     if wasm != &new.wasm {
@@ -2179,6 +2185,9 @@ pub fn config_sections_changed(old: &RuntimeConfig, new: &RuntimeConfig) -> Vec<
     }
     if mcp != &new.mcp {
         changed.push("mcp");
+    }
+    if context_loading != &new.context_loading {
+        changed.push("context-loading");
     }
     changed
 }
@@ -3377,6 +3386,11 @@ fn validate_config(path: &Path, cfg: &RuntimeConfig) -> Result<(), ConfigError> 
 
     // mcp — the shape rules live on `McpConfig`, as for `pack`.
     if let Err(msg) = cfg.mcp.validate_message() {
+        return invalid(&msg);
+    }
+
+    // context_loading — ratios, similarity/retention thresholds, and token caps.
+    if let Err(msg) = cfg.context_loading.validate() {
         return invalid(&msg);
     }
 

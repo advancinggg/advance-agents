@@ -84,6 +84,7 @@ pub struct TaskRouter {
     embedding: Arc<dyn EmbeddingPort>,
     task_index: Arc<dyn TaskIndexPort>,
     light_llm: Arc<dyn LightLlmFallbackPort>,
+    match_threshold: f32,
 }
 
 impl TaskRouter {
@@ -96,7 +97,16 @@ impl TaskRouter {
             embedding,
             task_index,
             light_llm,
+            match_threshold: TASK_MATCH_THRESHOLD,
         }
+    }
+
+    /// Override the semantic-similarity match threshold (`context_loading.task_match_threshold`).
+    pub fn with_match_threshold(mut self, threshold: f32) -> Self {
+        if threshold.is_finite() && (0.0..=1.0).contains(&threshold) {
+            self.match_threshold = threshold;
+        }
+        self
     }
 
     /// Route `query` for `agent_id`. See module docs for the finite-value
@@ -175,7 +185,7 @@ impl TaskRouter {
             return Ok(TaskRoutingOutcome::new_task(0.0));
         }
         let top = hits[0].similarity;
-        if top < TASK_MATCH_THRESHOLD {
+        if top < self.match_threshold {
             return Ok(TaskRoutingOutcome::new_task(top));
         }
 

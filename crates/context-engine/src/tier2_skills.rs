@@ -13,9 +13,11 @@
 //! in-ceiling soft target. When the aggregate would exceed the cap, the
 //! lowest-`score` entries are dropped (AC-27 "truncate lowest-scoring first").
 
-use crate::assembler::chars_to_tokens;
 use crate::ports::SkillSummaryEntry;
 use crate::tier2::sanitize_description;
+use advance_shared_types::token_estimate::{
+    estimate_text_tokens_u32, text_token_eighths, tokens_from_eighths_u32, truncate_text_to_tokens,
+};
 
 /// MODULE-010 §2.10 `context.skill_budget_tokens` default — the in-ceiling soft
 /// target for the aggregate L0 skill-summary section (AC-27). The effective cap
@@ -81,8 +83,10 @@ pub fn format_available_skills_section(
         // this candidate line). Counting the header is intentionally
         // conservative — the section never exceeds the assembler's allocated
         // skill budget.
-        let candidate_len = HEADER.len() + body.len() + line.len();
-        if chars_to_tokens(candidate_len) > cap_tokens {
+        let candidate_eighths = text_token_eighths(HEADER)
+            .saturating_add(text_token_eighths(&body))
+            .saturating_add(text_token_eighths(&line));
+        if tokens_from_eighths_u32(candidate_eighths) > cap_tokens {
             break; // drop this + every lower-scoring entry (AC-27)
         }
         body.push_str(&line);
@@ -112,16 +116,11 @@ fn finite_key(score: f32) -> f32 {
 /// budget exact). Mirrors cap-skills `extract_skill_summary`'s truncation —
 /// kept crate-local because context-engine cannot depend on cap-skills.
 fn truncate_to_tokens(s: &str, max_tokens: u32) -> String {
-    if chars_to_tokens(s.len()) <= max_tokens {
+    if estimate_text_tokens_u32(s) <= max_tokens {
         return s.to_string();
     }
-    // Largest byte budget whose estimate stays ≤ max_tokens: (n+3)/4 ≤ T → n ≤ 4T-3.
-    let max_bytes = (max_tokens as usize).saturating_mul(4).saturating_sub(3);
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cut = &s[..end];
+    let cut = truncate_text_to_tokens(s, max_tokens as usize);
+    let end = cut.len();
     let trimmed = match cut.rfind(char::is_whitespace) {
         Some(ws) if ws >= end / 2 => &cut[..ws],
         _ => cut,

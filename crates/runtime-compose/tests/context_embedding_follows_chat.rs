@@ -270,6 +270,7 @@ impl Rig {
             light_llm: None,
             native_tools: None,
             chat_model: None,
+            context_loading: None,
             tasks_root: None,
             workspace_root: None,
         })

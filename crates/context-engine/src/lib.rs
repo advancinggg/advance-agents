@@ -103,6 +103,7 @@ pub mod user_preferences;
 pub mod vector_search;
 pub mod warning_queue;
 
+pub use advance_shared_types::context::{ContextLoadingConfig, SameTaskLoadingConfig};
 pub use assembler::{mint_task_id, ContextAssemblerImpl, INPUT_VALIDATION_PREFIX};
 pub use history_select::{HIGH_SCORE_THRESHOLD, LOW_SCORE_THRESHOLD, TASK_TURN_CANDIDATES};
 pub use inventory::{
@@ -120,7 +121,9 @@ pub use ports::{
     SkillSummaryEntry, SkillSummaryReader, SubtaskView, TaskHit, TaskIndexPort, TaskSynthesis,
     TopicIssue, TurnHit, UnifiedSearchPort, UnifiedSearchResult, UserPreference,
 };
-pub use recall_section::{MAX_RELATED_TASK_BRIEFS, RELATED_TASK_MIN_THRESHOLD};
+pub use recall_section::{
+    COMPACT_MAX_RECALL_PER_SOURCE, MAX_RELATED_TASK_BRIEFS, RELATED_TASK_MIN_THRESHOLD,
+};
 // Runtime-info sections + the per-turn assembly report (Client API inspector).
 pub use ports::{
     AssemblyHistoryReport, AssemblyRecallReport, AssemblyReport, AssemblyReportSink,
@@ -153,6 +156,7 @@ pub use task_router::{
 pub use tier1::{build_tier1a, build_tier1b};
 pub use tier1_children::{
     format_available_children_section, format_available_children_section_with_aliases,
+    format_available_children_section_with_stats, CHILD_AGENTS_MD_MAX_TOKENS,
 };
 pub use tier1_runtime::{
     format_runtime_architecture_section, format_runtime_state_section,
@@ -163,15 +167,16 @@ pub use tier2::{
     format_available_tools_section_compact, format_available_tools_section_compact_with_not_shown,
     format_available_tools_section_with_not_shown, UnifiedToolRecord,
 };
-pub use tier2_decomposition::format_active_decomposition_section;
+pub use tier2_decomposition::{format_active_decomposition_section, MAX_RENDERED_SUBTASKS};
 pub use tier2_delegates::{
     format_available_delegates_section, format_available_delegates_section_with_aliases,
 };
 pub use tier2_skills::{format_available_skills_section, SKILL_BUDGET_TOKENS_DEFAULT};
 pub use tier3::{
-    bound_tier3_turns, model_context_window, normalize_model_id, recent_l0_turns, response_reserve,
-    select_progressive_mode, ProgressiveMode, COMPACT_MIN, MEDIUM_MIN, RETENTION_HIGH_THRESHOLD,
-    RETENTION_LOW_THRESHOLD, SMALL_MODEL_WINDOW, WIDE_MIN,
+    bound_tier3_turns, bound_tier3_turns_with_cap, model_context_window, normalize_model_id,
+    recent_l0_turns, recent_l0_turns_with_config, response_reserve, select_progressive_mode,
+    ProgressiveMode, COMPACT_MIN, MEDIUM_MIN, RETENTION_HIGH_THRESHOLD, RETENTION_LOW_THRESHOLD,
+    SMALL_MODEL_WINDOW, WIDE_MIN,
 };
 pub use turn_embed::{
     index_turn_end, MAX_EMBED_SOURCE_BYTES, OVERSIZE_PREFIX, SQLITE_WRITER_PREFIX,

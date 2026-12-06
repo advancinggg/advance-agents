@@ -128,6 +128,7 @@ fn runtime_view() -> RuntimeInfoView {
         memory_enabled: true,
         skills_enabled: false,
         embedding_enabled: true,
+        ..RuntimeInfoView::default()
     }
 }
 
@@ -244,6 +245,7 @@ async fn l4_summary_and_l5_briefs_render_in_tier2() {
         Arc::new(FixtureL4(Some(TaskSummaryView {
             task_id: "t".into(),
             summary: "the task brief".into(),
+            full_summary: None,
         }))),
         Arc::new(FixtureL5(vec![
             SynthesisView {
@@ -541,5 +543,171 @@ async fn the_budget_is_the_window_of_the_model_the_agent_chats_on() {
     assert_eq!(
         (r.model_context_window, r.model_window_source.as_str()),
         (32_000, "override")
+    );
+}
+
+#[tokio::test]
+async fn runtime_sections_render_extended_architecture_and_state_fields() {
+    let mut view = runtime_view();
+    view.skills_enabled = true;
+    view.mcp_enabled = true;
+    view.capabilities.push("messaging".into());
+    view.capability_preset = Some("supervised".into());
+    view.active_grants = vec!["fs:workspace".into(), "mcp:github".into()];
+    view.execution_mode = Some("normal".into());
+    view.auto_safety_limits = Some("max_rounds=15, max_cost_usd=2.50".into());
+    view.message_targets = vec!["agent:research".into()];
+    view.timezone = Some("UTC".into());
+    view.secret_placeholders = vec!["openai-api-key".into(), "{github-token}".into()];
+
+    let asm = assembler(
+        Arc::new(NullEmbedding),
+        Arc::new(NullTaskIndex),
+        Arc::new(NullUnifiedSearch),
+        Arc::new(NullL4TaskSummary),
+        Arc::new(NullL5Synthesis),
+    )
+    .with_runtime_info(Arc::new(FixtureRuntimeInfo(view)));
+
+    let res = asm.assemble(stub_ctx()).await.unwrap();
+    let arch = &res.messages[idx_of(&res.messages, "# Runtime Architecture")].content;
+    assert!(arch.contains("- skill loading: progressive"), "{arch}");
+    assert!(arch.contains("- mcp: enabled"), "{arch}");
+    assert!(arch.contains("- messaging: capability-gated"), "{arch}");
+
+    let state = &res.messages[idx_of(&res.messages, "# Runtime State")].content;
+    assert!(state.contains("- execution mode: normal"), "{state}");
+    assert!(
+        state.contains("- auto safety limits: max_rounds=15, max_cost_usd=2.50"),
+        "{state}"
+    );
+    assert!(state.contains("- timezone: UTC"), "{state}");
+    assert!(state.contains("- capability preset: supervised"), "{state}");
+    assert!(
+        state.contains("- active grants: fs:workspace, mcp:github"),
+        "{state}"
+    );
+    assert!(
+        state.contains("- message targets: agent:research"),
+        "{state}"
+    );
+    assert!(
+        state.contains("- secret placeholders: {github-token}, {openai-api-key}"),
+        "{state}"
+    );
+}
+
+#[tokio::test]
+async fn l4_task_summary_switches_between_full_and_brief_by_remaining_budget() {
+    let l4 = Arc::new(FixtureL4(Some(TaskSummaryView {
+        task_id: "t-mode".into(),
+        summary: "Compact brief only.".into(),
+        full_summary: Some(
+            "Compact brief only.\n\nCurrent state: implementing partition\n\nKey decisions:\n- [turn 2] Use 40/35/25 split"
+                .into(),
+        ),
+    })));
+    let make = |window: usize| {
+        assembler(
+            Arc::new(NullEmbedding),
+            Arc::new(NullTaskIndex),
+            Arc::new(NullUnifiedSearch),
+            l4.clone(),
+            Arc::new(NullL5Synthesis),
+        )
+        .with_model_context_window(Some(window))
+    };
+    let mut ctx = stub_ctx();
+    ctx.task_id = Some("t-mode".into());
+
+    // Wide/Medium window -> full_summary rendered.
+    let wide = make(100_000).assemble(ctx.clone()).await.unwrap();
+    let wide_sec = &wide.messages[idx_of(&wide.messages, "# Task Summary")].content;
+    assert!(
+        wide_sec.contains("Current state: implementing partition"),
+        "{wide_sec}"
+    );
+    assert!(wide_sec.contains("Use 40/35/25 split"), "{wide_sec}");
+
+    // Compact window (9_000 -> remaining ~7_600, in 5_000..10_000) -> brief only.
+    let compact = make(9_000).assemble(ctx).await.unwrap();
+    let compact_sec = &compact.messages[idx_of(&compact.messages, "# Task Summary")].content;
+    assert!(compact_sec.contains("Compact brief only."), "{compact_sec}");
+    assert!(
+        !compact_sec.contains("Current state: implementing partition"),
+        "{compact_sec}"
+    );
+}
+
+#[tokio::test]
+async fn recall_bounds_cap_compact_to_two_per_source_and_omit_in_extreme() {
+    use advance_context_engine::{ContentHit, MemoryHit};
+    struct RichRecallSearch;
+    #[async_trait]
+    impl UnifiedSearchPort for RichRecallSearch {
+        async fn search(
+            &self,
+            _agent_id: &str,
+            _query: &str,
+            _q: &[f32],
+        ) -> Result<UnifiedSearchResult, PortError> {
+            Ok(UnifiedSearchResult {
+                contents: (1..=4)
+                    .map(|i| ContentHit {
+                        id: format!("src/mod_{i}.rs"),
+                        adjusted_score: 0.95 - (i as f32 * 0.02),
+                        snippet: Some(format!("pub fn item_{i}() {{}}")),
+                    })
+                    .collect(),
+                memories: (1..=4)
+                    .map(|i| MemoryHit {
+                        id: format!("mem-{i}"),
+                        adjusted_score: 0.94 - (i as f32 * 0.02),
+                        snippet: Some(format!("remembered fact {i}")),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let make = |window: usize| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        assembler(
+            Arc::new(CountingEmbedding(calls)),
+            Arc::new(NullTaskIndex),
+            Arc::new(RichRecallSearch),
+            Arc::new(NullL4TaskSummary),
+            Arc::new(NullL5Synthesis),
+        )
+        .with_model_context_window(Some(window))
+    };
+
+    // Compact mode (9_000 window -> remaining ~7_600, in 5_000..10_000): at most 2 per source.
+    let mut ctx = stub_ctx();
+    ctx.prompt = "check modules".into();
+    let compact = make(9_000).assemble(ctx.clone()).await.unwrap();
+    let recalled = &compact.messages[idx_of(&compact.messages, "# Recalled Context")].content;
+    assert!(recalled.contains("src/mod_1.rs"), "{recalled}");
+    assert!(recalled.contains("src/mod_2.rs"), "{recalled}");
+    assert!(
+        !recalled.contains("src/mod_3.rs"),
+        "Compact mode caps content hits at 2: {recalled}"
+    );
+    assert!(recalled.contains("mem-1"), "{recalled}");
+    assert!(recalled.contains("mem-2"), "{recalled}");
+    assert!(
+        !recalled.contains("mem-3"),
+        "Compact mode caps memory hits at 2: {recalled}"
+    );
+
+    // Extreme mode (4_096 window -> remaining < 5_000): ⑮ Recalled Context omitted entirely.
+    let extreme = make(4_096).assemble(ctx).await.unwrap();
+    assert!(
+        !extreme
+            .messages
+            .iter()
+            .any(|m| m.content.starts_with("# Recalled Context")),
+        "Extreme mode must omit # Recalled Context"
     );
 }

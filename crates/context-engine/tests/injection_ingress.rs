@@ -98,6 +98,7 @@ fn l4(summary: &str) -> Option<TaskSummaryView> {
     Some(TaskSummaryView {
         task_id: "task-1".into(),
         summary: summary.into(),
+        full_summary: None,
     })
 }
 

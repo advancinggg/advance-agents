@@ -19,24 +19,77 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 impl AnthropicAdapter {
+    /// Build Anthropic `system` field from `messages`:
+    /// - Without internal cache-breakpoint markers, concatenates system messages
+    ///   with `"\n\n"` as a single string (preserving byte-compatibility).
+    /// - When cache-breakpoint markers (`<!-- ctx-cache-breakpoint:... -->`) are
+    ///   present, splits consecutive system messages at each marker into structured
+    ///   content blocks, attaching `cache_control: {"type": "ephemeral"}` to each
+    ///   non-empty segment immediately preceding a breakpoint marker and emitting
+    ///   any trailing Tier 3 system segment without `cache_control`.
+    fn build_system_field(messages: &[ChatMessage]) -> Option<Value> {
+        use advance_shared_types::context::is_cache_breakpoint_marker;
+
+        let has_breakpoint = messages
+            .iter()
+            .any(|m| m.role == ChatRole::System && is_cache_breakpoint_marker(&m.content));
+        if !has_breakpoint {
+            let parts: Vec<&str> = messages
+                .iter()
+                .filter(|m| m.role == ChatRole::System)
+                .map(|m| m.content.as_str())
+                .collect();
+            return (!parts.is_empty()).then(|| Value::String(parts.join("\n\n")));
+        }
+
+        let mut blocks: Vec<Value> = Vec::new();
+        let mut segment: Vec<&str> = Vec::new();
+        for m in messages.iter().filter(|m| m.role == ChatRole::System) {
+            if is_cache_breakpoint_marker(&m.content) {
+                if !segment.is_empty() {
+                    let text = segment.join("\n\n");
+                    segment.clear();
+                    if !text.is_empty() {
+                        blocks.push(json!({
+                            "type": "text",
+                            "text": text,
+                            "cache_control": { "type": "ephemeral" },
+                        }));
+                    }
+                }
+            } else {
+                segment.push(&m.content);
+            }
+        }
+        if !segment.is_empty() {
+            let text = segment.join("\n\n");
+            if !text.is_empty() {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": text,
+                }));
+            }
+        }
+        (!blocks.is_empty()).then_some(Value::Array(blocks))
+    }
+
     /// Shared chat body for the buffered and streaming builders.
     ///
     /// Round-AUDIT-2 W1: Anthropic's Messages API rejects role=system
     /// entries inside the `messages` array (HTTP 400 invalid_request_error).
     /// System prompts MUST go via the top-level `system` field, so incoming
-    /// ChatMessages are partitioned — System messages concatenate (joined
-    /// with double newlines) into `system`; User/Assistant stay in
+    /// ChatMessages are partitioned — System messages go into `system` (as a
+    /// string or structured `cache_control` blocks); User/Assistant stay in
     /// `messages`.
     fn chat_body(
         provider: &ResolvedProvider,
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Value {
-        let mut system_parts: Vec<&str> = Vec::new();
         let mut convo: Vec<Value> = Vec::new();
         for m in messages {
             match m.role {
-                ChatRole::System => system_parts.push(&m.content),
+                ChatRole::System => {}
                 ChatRole::User => {
                     convo.push(json!({ "role": "user", "content": m.content }));
                 }
@@ -77,8 +130,8 @@ impl AnthropicAdapter {
             "messages": convo,
             "max_tokens": params.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         });
-        if !system_parts.is_empty() {
-            body["system"] = Value::String(system_parts.join("\n\n"));
+        if let Some(system) = Self::build_system_field(messages) {
+            body["system"] = system;
         }
         if let Some(t) = params.temperature {
             body["temperature"] = json!(t);
@@ -1140,5 +1193,144 @@ mod stream_tests {
             Err(LlmError::ProviderError(msg)) => assert_eq!(msg, "invalid stream frame"),
             other => panic!("expected static invalid-frame error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cache_breakpoints_translate_to_ephemeral_system_blocks() {
+        use advance_shared_types::context::{TIER1B_TIER2_BREAKPOINT, TIER2_TIER3_BREAKPOINT};
+        let adapter = AnthropicAdapter;
+        let p = provider();
+        let params = ChatParams {
+            max_tokens: Some(128),
+            ..Default::default()
+        };
+
+        // 1. No breakpoint markers -> plain string `system` field preserved.
+        let plain = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: "You are helpful.".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "hi".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        let req = adapter.build_chat_request(&p, &plain, &params).unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["system"], json!("You are helpful."));
+
+        // 2. Tier 1a/1b -> 1b-2 breakpoint -> Tier 2 -> 2-3 breakpoint -> Tier 3 system note.
+        let tiered = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: "# Agent Identity\n\nRoot".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: "# Runtime State\n\n- mode: serve".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: TIER1B_TIER2_BREAKPOINT.into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: "# Available Tools\n\n- fs_read".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: TIER2_TIER3_BREAKPOINT.into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: "[runtime warning] check loop".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "go".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        let req = adapter.build_chat_request(&p, &tiered, &params).unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            body["system"],
+            json!([
+                {
+                    "type": "text",
+                    "text": "# Agent Identity\n\nRoot\n\n# Runtime State\n\n- mode: serve",
+                    "cache_control": { "type": "ephemeral" }
+                },
+                {
+                    "type": "text",
+                    "text": "# Available Tools\n\n- fs_read",
+                    "cache_control": { "type": "ephemeral" }
+                },
+                {
+                    "type": "text",
+                    "text": "[runtime warning] check loop"
+                }
+            ])
+        );
+
+        // 3. Empty Tier 1a/1b before first breakpoint emits no empty leading block.
+        let empty_tier1 = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: TIER1B_TIER2_BREAKPOINT.into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: "# Available Delegates\n\nNone".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::System,
+                content: TIER2_TIER3_BREAKPOINT.into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "go".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        let req = adapter
+            .build_chat_request(&p, &empty_tier1, &params)
+            .unwrap();
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            body["system"],
+            json!([
+                {
+                    "type": "text",
+                    "text": "# Available Delegates\n\nNone",
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ])
+        );
     }
 }

@@ -19,42 +19,83 @@ use crate::gateway::{ChatMessage, ChatParams, ChatRole};
 use crate::provider::ResolvedProvider;
 use crate::providers::sse::{SseEvent, SseFrame};
 
-/// The messages a request of `provider` sends: `messages` as they stand, unless the entry
-/// merges its system messages (`system-messages: merge`). Then the text of every system
-/// message, in order and joined by a blank line, is one system message at index 0 and the
-/// other messages keep their relative order; a request without system messages is unchanged.
+/// Strip standalone internal cache-breakpoint markers (`<!-- ctx-cache-breakpoint:... -->`)
+/// from `messages` for providers that do not translate them into native cache blocks.
+/// Borrows `messages` unchanged when no marker is present.
+pub(crate) fn strip_cache_breakpoint_messages<'a>(
+    messages: &'a [ChatMessage],
+) -> Cow<'a, [ChatMessage]> {
+    use advance_shared_types::context::is_cache_breakpoint_marker;
+
+    if !messages
+        .iter()
+        .any(|m| m.role == ChatRole::System && is_cache_breakpoint_marker(&m.content))
+    {
+        return Cow::Borrowed(messages);
+    }
+    Cow::Owned(
+        messages
+            .iter()
+            .filter(|m| !(m.role == ChatRole::System && is_cache_breakpoint_marker(&m.content)))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// The messages a request of `provider` sends: standalone cache-breakpoint markers are stripped,
+/// then `messages` stand as they are unless the entry merges its system messages
+/// (`system-messages: merge`). Then the text of every remaining system message, in order and
+/// joined by a blank line, is one system message at index 0 and the other messages keep their
+/// relative order; a request without system messages is unchanged.
 /// Every chat-completions body of a `cloud-http` entry (chat, stream, image, preflight) and the
 /// request of a `local` entry, built before its sidecar IR, go through here.
 pub(crate) fn outgoing_messages<'a>(
     provider: &ResolvedProvider,
     messages: &'a [ChatMessage],
 ) -> Cow<'a, [ChatMessage]> {
+    let stripped = strip_cache_breakpoint_messages(messages);
     if !provider.merges_system_messages() {
-        return Cow::Borrowed(messages);
+        return stripped;
     }
-    merge_system_messages(messages)
+    match stripped {
+        Cow::Borrowed(msgs) => merge_system_messages(msgs),
+        Cow::Owned(owned) => Cow::Owned(merge_system_messages(&owned).into_owned()),
+    }
 }
 
-/// [`outgoing_messages`] of an entry that merges its system messages.
+/// [`outgoing_messages`] of an entry that merges its system messages (after stripping any
+/// standalone cache-breakpoint marker).
 pub(crate) fn merge_system_messages(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
+    use advance_shared_types::context::is_cache_breakpoint_marker;
+
+    let has_marker = messages
+        .iter()
+        .any(|m| m.role == ChatRole::System && is_cache_breakpoint_marker(&m.content));
     let systems: Vec<&str> = messages
         .iter()
-        .filter(|m| m.role == ChatRole::System)
+        .filter(|m| m.role == ChatRole::System && !is_cache_breakpoint_marker(&m.content))
         .map(|m| m.content.as_str())
         .collect();
-    let already_one =
-        systems.len() == 1 && messages.first().map(|m| m.role) == Some(ChatRole::System);
-    if systems.is_empty() || already_one {
+    let already_one = !has_marker
+        && systems.len() == 1
+        && messages.first().map(|m| m.role) == Some(ChatRole::System);
+    if systems.is_empty() && !has_marker {
         return Cow::Borrowed(messages);
     }
-    let mut merged = Vec::with_capacity(messages.len() - systems.len() + 1);
+    if already_one {
+        return Cow::Borrowed(messages);
+    }
+    let non_systems: Vec<ChatMessage> = messages
+        .iter()
+        .filter(|m| m.role != ChatRole::System)
+        .cloned()
+        .collect();
+    if systems.is_empty() {
+        return Cow::Owned(non_systems);
+    }
+    let mut merged = Vec::with_capacity(non_systems.len() + 1);
     merged.push(ChatMessage::new(ChatRole::System, systems.join("\n\n")));
-    merged.extend(
-        messages
-            .iter()
-            .filter(|m| m.role != ChatRole::System)
-            .cloned(),
-    );
+    merged.extend(non_systems);
     Cow::Owned(merged)
 }
 

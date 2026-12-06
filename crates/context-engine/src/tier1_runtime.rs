@@ -100,6 +100,24 @@ pub fn format_runtime_architecture_section(info: &RuntimeInfoView) -> Option<Str
         }
     ));
     s.push_str(&format!("- skills: {}\n", on_off(info.skills_enabled)));
+    if info.skills_enabled {
+        s.push_str(
+            "- skill loading: progressive — L0 summaries in `# Available Skills`; load full \
+             instructions on demand via `fs_read` on `.agent/skills/<name>/SKILL.md`\n",
+        );
+    }
+    if info.mcp_enabled {
+        s.push_str("- mcp: enabled (tools listed in `# Available Tools` as `<server>__<tool>`)\n");
+    }
+    if info
+        .capabilities
+        .iter()
+        .any(|c| c == "messaging" || c == "lifecycle")
+    {
+        s.push_str(
+            "- messaging: capability-gated inter-agent mailbox and delegation over the agent hierarchy\n",
+        );
+    }
     s.push_str(&format!(
         "- recall: {}\n",
         if info.embedding_enabled {
@@ -173,6 +191,21 @@ pub fn format_runtime_state_section(
             s.push_str(&format!("- mode: {}\n", clean(mode)));
         }
     }
+    if let Some(exec) = &info.execution_mode {
+        if !exec.trim().is_empty() {
+            s.push_str(&format!("- execution mode: {}\n", clean(exec)));
+        }
+    }
+    if let Some(limits) = &info.auto_safety_limits {
+        if !limits.trim().is_empty() {
+            s.push_str(&format!("- auto safety limits: {}\n", clean(limits)));
+        }
+    }
+    if let Some(tz) = &info.timezone {
+        if !tz.trim().is_empty() {
+            s.push_str(&format!("- timezone: {}\n", clean(tz)));
+        }
+    }
     match (&info.llm_provider, &info.llm_model) {
         (Some(p), Some(m)) => s.push_str(&format!("- llm: {} / {}\n", clean(p), clean(m))),
         (None, Some(m)) => s.push_str(&format!("- llm: {}\n", clean(m))),
@@ -182,6 +215,11 @@ pub fn format_runtime_state_section(
     s.push_str(&format!(
         "- context window: {model_context_window} tokens (prompt budget {budget_tokens})\n"
     ));
+    if let Some(preset) = &info.capability_preset {
+        if !preset.trim().is_empty() {
+            s.push_str(&format!("- capability preset: {}\n", clean(preset)));
+        }
+    }
     if info.capabilities.is_empty() {
         s.push_str("- capabilities: none\n");
     } else {
@@ -195,6 +233,49 @@ pub fn format_runtime_state_section(
         caps.sort();
         caps.dedup();
         s.push_str(&format!("- capabilities: {}\n", caps.join(", ")));
+    }
+    if !info.active_grants.is_empty() {
+        let mut grants: Vec<String> = info
+            .active_grants
+            .iter()
+            .take(MAX_CAPABILITIES)
+            .map(|g| clean(g))
+            .filter(|g| !g.trim().is_empty())
+            .collect();
+        grants.sort();
+        grants.dedup();
+        if !grants.is_empty() {
+            s.push_str(&format!("- active grants: {}\n", grants.join(", ")));
+        }
+    }
+    if !info.message_targets.is_empty() {
+        let mut targets: Vec<String> = info
+            .message_targets
+            .iter()
+            .take(MAX_CAPABILITIES)
+            .map(|t| clean(t))
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        targets.sort();
+        targets.dedup();
+        if !targets.is_empty() {
+            s.push_str(&format!("- message targets: {}\n", targets.join(", ")));
+        }
+    }
+    if !info.secret_placeholders.is_empty() {
+        let mut secrets: Vec<String> = info
+            .secret_placeholders
+            .iter()
+            .take(MAX_CAPABILITIES)
+            .map(|k| clean(k.trim_matches(|c| c == '{' || c == '}')))
+            .filter(|k| !k.trim().is_empty())
+            .map(|k| format!("{{{k}}}"))
+            .collect();
+        secrets.sort();
+        secrets.dedup();
+        if !secrets.is_empty() {
+            s.push_str(&format!("- secret placeholders: {}\n", secrets.join(", ")));
+        }
     }
     s.push_str(&format!(
         "- memory: {}; skills: {}; semantic recall: {}\n",
@@ -222,6 +303,7 @@ mod tests {
             memory_enabled: true,
             skills_enabled: false,
             embedding_enabled: true,
+            ..RuntimeInfoView::default()
         }
     }
 

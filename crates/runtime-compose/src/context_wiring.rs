@@ -923,6 +923,24 @@ impl TaskIndexPort for SqliteIndexRecall {
             .max()
             .map(|(_, task_id)| task_id))
     }
+
+    async fn active_tasks_count(&self, agent_id: &str) -> Option<u32> {
+        let target = if self.known(agent_id) {
+            self.write_agent_id.as_str()
+        } else {
+            agent_id
+        };
+        let count = self
+            .index
+            .list_tasks_for_agent(target)
+            .into_iter()
+            .filter(|t| {
+                !cap_memory::is_default_task_partition(&t.task_id)
+                    && !t.task_id.starts_with("auto:")
+            })
+            .count();
+        Some(u32::try_from(count).unwrap_or(u32::MAX))
+    }
 }
 
 #[async_trait]
@@ -999,6 +1017,82 @@ pub struct StaticRuntimeInfo(pub RuntimeInfoView);
 impl RuntimeInfoReader for StaticRuntimeInfo {
     async fn runtime_info(&self, _agent_id: &str) -> Option<RuntimeInfoView> {
         Some(self.0.clone())
+    }
+}
+
+/// Stable runtime timezone identifier for Tier 1b `# Runtime State` (reads `TZ` when set
+/// and non-empty, defaulting to `UTC`; never emits a per-second clock).
+pub fn runtime_timezone() -> Option<String> {
+    std::env::var("TZ")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some("UTC".to_string()))
+}
+
+/// Format configured run-budget safety limits for Tier 1b `# Runtime State` when at least
+/// one cap is present.
+pub fn format_run_safety_limits(
+    budget: &advance_runtime::config::RunBudgetConfig,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(rounds) = budget.default_rounds_limit {
+        parts.push(format!("max_rounds={rounds}"));
+    }
+    if let Some(cost) = budget.default_cost_limit_usd {
+        parts.push(format!("max_cost_usd={cost:.2}"));
+    }
+    if let Some(tokens) = budget.default_token_limit {
+        parts.push(format!("max_tokens={tokens}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn live_message_targets(tree: &dyn AgentTreeSnapshot, agent_id: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    if let Some(parent) = tree.parent_of(agent_id) {
+        let handle = tree.handle_of(&parent).unwrap_or(parent);
+        targets.push(format!("agent:{handle}"));
+    }
+    for child in tree.children_of(agent_id) {
+        if tree.agent_kind(&child) == Some(AgentKind::Child) {
+            let handle = tree.handle_of(&child).unwrap_or(child);
+            targets.push(format!("agent:{handle}"));
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+struct DynamicRuntimeInfo {
+    view: RuntimeInfoView,
+    embedding_model: Option<EmbeddingModelSource>,
+    agent_tree: Arc<dyn AgentTreeSnapshot>,
+    write_agent_id: String,
+}
+
+#[async_trait]
+impl RuntimeInfoReader for DynamicRuntimeInfo {
+    async fn runtime_info(&self, _agent_id: &str) -> Option<RuntimeInfoView> {
+        let mut view = self.view.clone();
+        if let Some(source) = &self.embedding_model {
+            view.embedding_enabled = source().is_some();
+        }
+        if view.message_targets.is_empty()
+            && view
+                .capabilities
+                .iter()
+                .any(|c| c == "messaging" || c == "lifecycle")
+        {
+            view.message_targets =
+                live_message_targets(self.agent_tree.as_ref(), &self.write_agent_id);
+        }
+        Some(view)
     }
 }
 
@@ -2176,6 +2270,95 @@ impl L3EpochReader for CapMemoryHistoryReader {
     }
 }
 
+fn confidence_label(c: cap_memory::summary::Confidence) -> &'static str {
+    match c {
+        cap_memory::summary::Confidence::High => "high",
+        cap_memory::summary::Confidence::Medium => "medium",
+        cap_memory::summary::Confidence::Low => "low",
+    }
+}
+
+/// Render the full L4 task summary from `summary.yaml` for Wide/Medium assembly modes
+/// (`brief`, `current_state`, `key_decisions`, `findings`, `open_questions`, and
+/// `errors_and_corrections`, intentionally omitting `workflow` per PRD §11.3.2).
+/// Returns `None` when none of the structured fields beyond `brief` are populated so
+/// callers fall back cleanly to `brief`.
+fn format_full_task_summary(summary: &Summary) -> Option<String> {
+    let has_extra = !summary.current_state.trim().is_empty()
+        || !summary.key_decisions.is_empty()
+        || !summary.findings.is_empty()
+        || !summary.open_questions.is_empty()
+        || !summary.errors_and_corrections.is_empty();
+    if !has_extra {
+        return None;
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    let brief = summary.brief.trim();
+    if !brief.is_empty() {
+        blocks.push(brief.to_string());
+    }
+    let state = summary.current_state.trim();
+    if !state.is_empty() {
+        blocks.push(format!("Current state: {state}"));
+    }
+    if !summary.key_decisions.is_empty() {
+        let items: Vec<String> = summary
+            .key_decisions
+            .iter()
+            .filter(|d| !d.content.trim().is_empty())
+            .map(|d| format!("- [turn {}] {}", d.turn, d.content.trim()))
+            .collect();
+        if !items.is_empty() {
+            blocks.push(format!("Key decisions:\n{}", items.join("\n")));
+        }
+    }
+    if !summary.findings.is_empty() {
+        let items: Vec<String> = summary
+            .findings
+            .iter()
+            .filter(|f| !f.content.trim().is_empty())
+            .map(|f| {
+                format!(
+                    "- [turn {}, {}] {}",
+                    f.turn,
+                    confidence_label(f.confidence),
+                    f.content.trim()
+                )
+            })
+            .collect();
+        if !items.is_empty() {
+            blocks.push(format!("Findings:\n{}", items.join("\n")));
+        }
+    }
+    if !summary.open_questions.is_empty() {
+        let items: Vec<String> = summary
+            .open_questions
+            .iter()
+            .filter(|q| !q.trim().is_empty())
+            .map(|q| format!("- {}", q.trim()))
+            .collect();
+        if !items.is_empty() {
+            blocks.push(format!("Open questions:\n{}", items.join("\n")));
+        }
+    }
+    if !summary.errors_and_corrections.is_empty() {
+        let items: Vec<String> = summary
+            .errors_and_corrections
+            .iter()
+            .filter(|c| !c.content.trim().is_empty())
+            .map(|c| format!("- [turn {}] {}", c.turn, c.content.trim()))
+            .collect();
+        if !items.is_empty() {
+            blocks.push(format!("Errors and corrections:\n{}", items.join("\n")));
+        }
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n\n"))
+    }
+}
+
 #[async_trait]
 impl L4TaskSummaryReader for CapMemoryHistoryReader {
     async fn read_task_summary(
@@ -2193,9 +2376,11 @@ impl L4TaskSummaryReader for CapMemoryHistoryReader {
         if summary.meta.task_id != task_id || !self.agent_matches(&summary.meta.agent_id) {
             return Ok(None);
         }
+        let full_summary = format_full_task_summary(&summary);
         Ok(Some(TaskSummaryView {
             task_id: summary.meta.task_id,
             summary: summary.brief,
+            full_summary,
         }))
     }
 }
@@ -2258,10 +2443,18 @@ impl DecompositionReader for CapDecompositionReader {
                         .subtasks
                         .into_iter()
                         .filter(|s| !s.orphaned)
-                        .map(|s| SubtaskView {
-                            subtask_id: s.subtask_id,
-                            title: s.title,
-                            status: status_tag(s.status).to_string(),
+                        .map(|s| {
+                            let assignee = {
+                                let trimmed = s.assignee.trim();
+                                (!trimmed.is_empty() && trimmed != "_self")
+                                    .then(|| trimmed.to_string())
+                            };
+                            SubtaskView {
+                                subtask_id: s.subtask_id,
+                                title: s.title,
+                                status: status_tag(s.status).to_string(),
+                                assignee,
+                            }
                         })
                         .collect();
                 }
@@ -3085,6 +3278,7 @@ pub fn build_context_assembler_for_agent_with_pack_skills(
         light_llm: None,
         native_tools: None,
         chat_model: None,
+        context_loading: None,
     })
 }
 
@@ -3143,6 +3337,9 @@ pub struct ProductionAssemblerParts<'a> {
     /// is the budget ([`gateway_chat_model_source`]). `None` → the assembly
     /// context's model and the family table.
     pub chat_model: Option<advance_context_engine::ChatModelSource>,
+    /// Progressive context-loading thresholds and remaining-budget partition ratios
+    /// (`runtime-config.yaml` `context_loading`). `None` → `ContextLoadingConfig::default()`.
+    pub context_loading: Option<advance_context_engine::ContextLoadingConfig>,
 }
 
 /// The production agent-level builder the daemon calls (every frozen
@@ -3172,7 +3369,10 @@ pub fn build_context_assembler_for_agent_production(
         light_llm,
         native_tools,
         chat_model,
+        context_loading,
     } = parts;
+    let tree_for_info = Arc::clone(&agent_tree);
+    let info_agent_id = write_agent_id.to_string();
     // The skill-summary reader is INDEPENDENT of the memory capability. `Some` →
     // the real DiskSkillSummaryReader over the agent's on-disk activated skills;
     // `None` → StubSkillSummary (byte-identical to pre-satellite, in BOTH arms).
@@ -3351,13 +3551,12 @@ pub fn build_context_assembler_for_agent_production(
         ),
     };
     let assembler = match runtime_info {
-        Some(view) => match live_model {
-            Some(source) => assembler.with_runtime_info(Arc::new(LiveRuntimeInfo {
-                view,
-                embedding_model: source,
-            })),
-            None => assembler.with_runtime_info(Arc::new(StaticRuntimeInfo(view))),
-        },
+        Some(view) => assembler.with_runtime_info(Arc::new(DynamicRuntimeInfo {
+            view,
+            embedding_model: live_model,
+            agent_tree: tree_for_info,
+            write_agent_id: info_agent_id,
+        })),
         None => assembler,
     };
     let assembler = match report_sink {
@@ -3390,6 +3589,10 @@ pub fn build_context_assembler_for_agent_production(
     };
     let assembler = match chat_model {
         Some(source) => assembler.with_chat_model_source(source),
+        None => assembler,
+    };
+    let assembler = match context_loading {
+        Some(cfg) => assembler.with_context_loading(cfg),
         None => assembler,
     };
     Arc::new(assembler)

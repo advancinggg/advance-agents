@@ -348,6 +348,14 @@ pub trait TaskIndexPort: Send + Sync {
         let _ = agent_id;
         Ok(None)
     }
+
+    /// Number of routable active tasks currently tracked for `agent_id` (excluding
+    /// default partitions and `auto:` tasks), when the index tracks task counts
+    /// (PRD §11.3.2 ⑥ `child-stats()`). Default: `None`.
+    async fn active_tasks_count(&self, agent_id: &str) -> Option<u32> {
+        let _ = agent_id;
+        None
+    }
 }
 
 /// Stands in for CONTRACT-081 `embed()` (MODULE-009 cap-llm).
@@ -489,7 +497,14 @@ pub struct EpochSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummaryView {
     pub task_id: String,
+    /// Brief summary (`summary.yaml.brief`), rendered in `Compact` and `Extreme` modes
+    /// (and as fallback when `full_summary` is `None`).
     pub summary: String,
+    /// Full summary (`brief` + `key_decisions` + `findings` + `open_questions` +
+    /// `current_state` + `errors_and_corrections`, excluding `workflow`) rendered in
+    /// `Wide` and `Medium` modes (PRD §11.3.2 ⑭, §11.3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_summary: Option<String>,
 }
 
 /// L5 cross-task synthesis carrier.
@@ -798,6 +813,9 @@ pub struct SubtaskView {
     /// Kebab status tag, already stringified at the cli boundary
     /// (`cap_lifecycle::events::status_tag`).
     pub status: String,
+    /// Optional assignee handle when delegated to another agent (`None` when `_self` or unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
 }
 
 /// The active task's non-orphaned subtasks for the Tier-2 ⑭ "Active Task
@@ -850,6 +868,30 @@ pub struct RuntimeInfoView {
     pub skills_enabled: bool,
     /// A real embedding provider backs semantic recall / task routing.
     pub embedding_enabled: bool,
+    /// MCP client is wired for this agent (`mcp` capability declared).
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// ④ Capability preset (`restrict` | `supervised` | `autonomous`), when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_preset: Option<String>,
+    /// ④ Active operator grants / dynamic policy scopes, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_grants: Vec<String>,
+    /// ⑤ Execution mode (`normal` | `auto`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    /// ⑤ Auto-loop safety valve limits when running in or configured for `auto` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_safety_limits: Option<String>,
+    /// ⑥ Allowed message targets / hierarchy visibility targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_targets: Vec<String>,
+    /// ⑦ Stable runtime timezone identifier (e.g. `UTC`), never a per-second wall clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// ⑦ Available secret placeholder names (names only, never secret values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_placeholders: Vec<String>,
 }
 
 /// Tier 1a/1b runtime-info source. Read-only; `None` ⇒ the three runtime

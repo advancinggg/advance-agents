@@ -16,13 +16,20 @@
 //! workspace), optional `template_ref`, capability ids, and the child's
 //! `AGENTS.md` when the identity port can read it.
 
+use std::collections::HashMap;
+
 use advance_shared_types::agent_tree::{AgentId, AgentKind, AgentStatus};
+use advance_shared_types::token_estimate::{estimate_text_tokens, truncate_text_to_tokens};
 use advance_shared_types::traits::AgentTreeSnapshot;
 
 use crate::ports::AgentIdentityReader;
 use crate::tier2::{sanitize_description, sanitize_identity_document};
 use crate::tier2_delegates::join_caps_capped;
 use crate::warning_queue::is_valid_agent_id;
+
+/// Maximum tokens rendered from a child's `AGENTS.md` role summary in Tier 1b ⑥
+/// (PRD §11.3.2: ~50–100 tokens per child).
+pub const CHILD_AGENTS_MD_MAX_TOKENS: usize = 100;
 
 fn status_label(status: &AgentStatus) -> &'static str {
     match status {
@@ -51,6 +58,19 @@ pub async fn format_available_children_section_with_aliases(
     identity: &dyn AgentIdentityReader,
     agent_id: &str,
     aliases: &[String],
+) -> Option<String> {
+    format_available_children_section_with_stats(snap, identity, agent_id, aliases, &HashMap::new())
+        .await
+}
+
+/// Alias-aware child roster that also renders each child's active task count when
+/// `active_tasks` carries an entry for the child's id (PRD §11.3.2 ⑥ `child-stats()`).
+pub async fn format_available_children_section_with_stats(
+    snap: &dyn AgentTreeSnapshot,
+    identity: &dyn AgentIdentityReader,
+    agent_id: &str,
+    aliases: &[String],
+    active_tasks: &HashMap<String, u32>,
 ) -> Option<String> {
     let mut keys: Vec<AgentId> = Vec::with_capacity(1 + aliases.len());
     if is_valid_agent_id(agent_id) {
@@ -96,6 +116,9 @@ pub async fn format_available_children_section_with_aliases(
         }
         blocks.push_str(&format!("## {name}\n"));
         blocks.push_str(&format!("- status: {}\n", status_label(&node.status)));
+        if let Some(count) = active_tasks.get(&node.id.0) {
+            blocks.push_str(&format!("- active tasks: {count}\n"));
+        }
         if let Some(workspace) = &workspace {
             blocks.push_str(&format!("- workspace: {workspace}\n"));
         }
@@ -107,7 +130,7 @@ pub async fn format_available_children_section_with_aliases(
         }
         blocks.push_str(&format!("- capabilities: {caps}\n"));
         if let Some(document) = identity.agents_md_for_workspace(&node.workspace_path).await {
-            let safe = sanitize_identity_document(&document);
+            let safe = summarize_child_identity(&sanitize_identity_document(&document));
             if !safe.trim().is_empty() {
                 blocks.push('\n');
                 blocks.push_str(&safe);
@@ -123,4 +146,33 @@ pub async fn format_available_children_section_with_aliases(
     let mut section = String::from("# Available Children\n\n");
     section.push_str(&blocks);
     Some(section)
+}
+
+/// Keep a short `AGENTS.md` whole; when longer than [`CHILD_AGENTS_MD_MAX_TOKENS`],
+/// extract the opening heading + first paragraph (capped at [`CHILD_AGENTS_MD_MAX_TOKENS`])
+/// per PRD §11.3.2 ⑥ (~50–100 tokens role summary).
+fn summarize_child_identity(safe: &str) -> String {
+    let trimmed = safe.trim();
+    if estimate_text_tokens(trimmed) <= CHILD_AGENTS_MD_MAX_TOKENS {
+        return trimmed.to_string();
+    }
+    let mut paragraphs = trimmed
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let first = paragraphs.next().unwrap_or("");
+    let opening = if first.starts_with('#') {
+        match paragraphs.next() {
+            Some(second) => format!("{first}\n\n{second}"),
+            None => first.to_string(),
+        }
+    } else {
+        first.to_string()
+    };
+    let capped = truncate_text_to_tokens(&opening, CHILD_AGENTS_MD_MAX_TOKENS).trim_end();
+    if capped.len() < trimmed.len() {
+        format!("{capped}…")
+    } else {
+        capped.to_string()
+    }
 }

@@ -317,3 +317,106 @@ async fn t7_history_builder_wires_real_readers_when_memory_root_present() {
         "without memory_root the history readers stay inert (no fold)"
     );
 }
+
+#[tokio::test]
+async fn l4_reader_projects_full_summary_excluding_workflow_and_uses_brief_in_compact_mode() {
+    use cap_memory::summary::{Confidence, Correction, Finding, KeyDecision};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut s = summary("agent:a", "task-full", "Short brief for compact mode.");
+    s.current_state = "Validating remaining budget split".into();
+    s.key_decisions = vec![KeyDecision {
+        turn: 3,
+        content: "Keep 40/35/25 partition".into(),
+    }];
+    s.findings = vec![Finding {
+        turn: 4,
+        confidence: Confidence::High,
+        content: "CJK needs 1.5 tokens per char".into(),
+    }];
+    s.open_questions = vec!["Should custom ratios validate to 100?".into()];
+    s.errors_and_corrections = vec![Correction {
+        turn: 5,
+        content: "Fixed off-by-one in truncation".into(),
+    }];
+    s.workflow = "INTERNAL_WORKFLOW_MUST_NOT_APPEAR".into();
+    write_summary(root, "task-full", s);
+
+    let (callable, hostfn, tree) = ports();
+    let store = Some(Arc::new(MemoryStore::new()));
+    let aliases = vec!["agent:a".to_string()];
+    let asm = build_context_assembler_for_agent_with_history(
+        Arc::new(NoBus),
+        callable,
+        hostfn,
+        tree,
+        store,
+        "agent:a",
+        &aliases,
+        Some(root),
+    );
+
+    // Wide model (`claude-3-5-sonnet-20241022` -> 200k) gets full summary without workflow.
+    let wide = asm.assemble(stub_ctx("task-full")).await.unwrap();
+    let sec = wide
+        .messages
+        .iter()
+        .find(|m| m.content.starts_with("# Task Summary"))
+        .expect("# Task Summary present");
+    assert!(
+        sec.content
+            .contains("Current state: Validating remaining budget split"),
+        "{}",
+        sec.content
+    );
+    assert!(
+        sec.content.contains("[turn 3] Keep 40/35/25 partition"),
+        "{}",
+        sec.content
+    );
+    assert!(
+        sec.content
+            .contains("[turn 4, high] CJK needs 1.5 tokens per char"),
+        "{}",
+        sec.content
+    );
+    assert!(
+        sec.content
+            .contains("Should custom ratios validate to 100?"),
+        "{}",
+        sec.content
+    );
+    assert!(
+        sec.content
+            .contains("[turn 5] Fixed off-by-one in truncation"),
+        "{}",
+        sec.content
+    );
+    assert!(
+        !sec.content.contains("INTERNAL_WORKFLOW_MUST_NOT_APPEAR"),
+        "workflow field must never be injected into # Task Summary: {}",
+        sec.content
+    );
+
+    // Unknown small-fallback model (`stub-model` -> 8,192 window -> Extreme/Compact) gets brief only.
+    let mut small_ctx = stub_ctx("task-full");
+    small_ctx.model = "stub-model".into();
+    let small = asm.assemble(small_ctx).await.unwrap();
+    let small_sec = small
+        .messages
+        .iter()
+        .find(|m| m.content.starts_with("# Task Summary"))
+        .expect("# Task Summary present in small mode");
+    assert!(
+        small_sec.content.contains("Short brief for compact mode."),
+        "{}",
+        small_sec.content
+    );
+    assert!(
+        !small_sec
+            .content
+            .contains("Validating remaining budget split"),
+        "small mode must use brief rather than full summary: {}",
+        small_sec.content
+    );
+}

@@ -1260,22 +1260,23 @@ fn ctx_with_system_messages(alias: &str) -> LlmRequestContext {
     }
 }
 
-/// The messages of [`ctx_with_system_messages`] as `merge` sends them.
+/// The messages of [`ctx_with_system_messages`] as `merge` sends them (standalone
+/// cache-breakpoint markers stripped before joining).
 fn merged_messages() -> Value {
     json!([
-        {"role": "system", "content": format!("You are the agent.\n\n{BREAKPOINT}\n\nAnswer briefly.")},
+        {"role": "system", "content": "You are the agent.\n\nAnswer briefly."},
         {"role": "user", "content": "earlier question"},
         {"role": "assistant", "content": "earlier answer"},
         {"role": "user", "content": "hi"},
     ])
 }
 
-/// The messages of [`ctx_with_system_messages`] as they stand.
+/// The messages of [`ctx_with_system_messages`] with `separate` (standalone
+/// cache-breakpoint markers stripped, remaining system messages kept in place).
 fn separate_messages() -> Value {
     json!([
         {"role": "system", "content": "You are the agent."},
         {"role": "user", "content": "earlier question"},
-        {"role": "system", "content": BREAKPOINT},
         {"role": "assistant", "content": "earlier answer"},
         {"role": "system", "content": "Answer briefly."},
         {"role": "user", "content": "hi"},
@@ -1470,7 +1471,7 @@ fn merging_keeps_every_system_text_and_the_order_of_the_rest() {
     assert_eq!(
         merge_system_messages(&spread).into_owned(),
         vec![
-            system(&format!("one\n\n{BREAKPOINT}\n\n")),
+            system("one\n\n"),
             user("a"),
             ChatMessage::assistant_with_calls("", vec![call]),
             ChatMessage::tool("call_1", "ok"),

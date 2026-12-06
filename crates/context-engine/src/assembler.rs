@@ -54,20 +54,24 @@ use std::sync::{Arc, Mutex};
 
 use advance_shared_types::chrono::{DateTime, Utc};
 use advance_shared_types::context::{
-    AssemblyContext, AssemblyError, AssemblyResult, ContextAssembler, LlmMessage, TierTokenCounts,
+    AssemblyContext, AssemblyError, AssemblyResult, ContextAssembler, ContextLoadingConfig,
+    LlmMessage, TierTokenCounts, EPOCH_SUMMARY_HEADING, RECENT_TURN_DIGESTS_HEADING,
 };
 use advance_shared_types::event::Event;
 use advance_shared_types::mailbox::MessageKind;
 use advance_shared_types::security_validator::{PromptInjectionHelpers, TrustLevel};
+use advance_shared_types::token_estimate::{
+    estimate_pair_tokens_u32, estimate_text_tokens, is_cjk_char, text_token_eighths,
+    tokens_from_bytes_u32, tokens_from_eighths_u32, truncate_text_to_tokens,
+};
 use advance_shared_types::traits::{AgentTreeSnapshot, CallableInventoryReader, EventBusEmit};
 use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::boundary_marker::layer2_wrap;
 use crate::follow_up::{head, is_plain_follow_up, previous_turn_excerpt, JUDGED_MESSAGE_CHARS};
-use crate::history_select::{select, Granularity, Selected, TASK_TURN_CANDIDATES};
+use crate::history_select::{select_with_thresholds, Granularity, Selected, TASK_TURN_CANDIDATES};
 use crate::inventory::{HostFnInventoryReader, NativeToolsPort, NeverNativeTools};
-use crate::knowledge_map::KNOWLEDGE_MAP_MAX_TOKENS;
 use crate::l0_bridge::compress_turn_buffer;
 use crate::ports::{
     AgentIdentityReader, AssemblyHistoryReport, AssemblyRecallReport, AssemblyReport,
@@ -80,7 +84,8 @@ use crate::ports::{
 };
 use crate::processing_pipeline::{coordinate_processing, MultiLevelReaders};
 use crate::recall_section::{
-    format_recall_section, format_related_task_briefs, related_task_briefs, related_turn_lines,
+    format_budgeted_recall_section, format_related_task_briefs, preliminary_memory_demand,
+    related_task_briefs_with_threshold, related_turn_lines,
 };
 use crate::staleness::check_and_demote;
 use crate::task_router::{
@@ -88,7 +93,7 @@ use crate::task_router::{
     ROUTING_METHOD_LLM, ROUTING_METHOD_SEARCH,
 };
 use crate::tier1::{build_tier1a, build_tier1b};
-use crate::tier1_children::format_available_children_section_with_aliases;
+use crate::tier1_children::format_available_children_section_with_stats;
 use crate::tier1_runtime::{
     format_runtime_architecture_section, format_runtime_state_section,
     format_security_model_section,
@@ -100,14 +105,14 @@ use crate::tier2::{
 };
 use crate::tier2_decomposition::format_active_decomposition_section;
 use crate::tier2_delegates::format_available_delegates_section_with_aliases;
-use crate::tier2_skills::{format_available_skills_section, SKILL_BUDGET_TOKENS_DEFAULT};
+use crate::tier2_skills::format_available_skills_section;
 use crate::tier3::{
-    bound_tier3_turns, family_context_window, model_context_window, recent_l0_turns,
-    response_reserve, select_progressive_mode, ProgressiveMode,
+    bound_tier3_turns_with_cap, family_context_window, model_context_window,
+    recent_l0_turns_with_config, response_reserve, select_progressive_mode, ProgressiveMode,
+    MEDIUM_MIN,
 };
 use crate::user_preferences::{build_user_preferences_section, USER_PREFERENCES_MAX_TOKENS};
 use crate::warning_queue::{is_valid_agent_id, WarningQueue};
-use advance_shared_types::context::{EPOCH_SUMMARY_HEADING, RECENT_TURN_DIGESTS_HEADING};
 
 /// MODULE-010 internal cache-breakpoint marker between Tier 1b and Tier 2.
 pub(crate) const TIER1B_TIER2_BREAKPOINT: &str = "<!-- ctx-cache-breakpoint:1b->2 -->";
@@ -194,6 +199,8 @@ pub struct ContextAssemblerImpl {
     // Internally constructed (NOT injected) — Slice-A inject_tier3_warning
     // buffer.
     warnings: Arc<WarningQueue>,
+    // Immutable progressive-loading & budget-partition configuration (`with_context_loading`).
+    context_loading: Arc<ContextLoadingConfig>,
     // Wave-12 — the agent-id alias set {bare cap-id, colon msg-id} used to
     // match the Tier-1b ⑥ child roster + Tier-2 ⑬ delegates `node.parent`
     // AND drain the Tier-3 `WarningQueue`, bridging the colon/bare keying
@@ -319,8 +326,16 @@ impl ContextAssemblerImpl {
             recent_turns: Arc::new(NoRecentTurns),
             git_blobs: None,
             warnings: Arc::new(WarningQueue::new()),
+            context_loading: Arc::new(ContextLoadingConfig::default()),
             agent_id_aliases: Vec::new(),
         }
+    }
+
+    /// Install progressive context-loading and budget-partition configuration
+    /// (`runtime-config.yaml` `context_loading` / `context-loading`).
+    pub fn with_context_loading(mut self, cfg: ContextLoadingConfig) -> Self {
+        self.context_loading = Arc::new(cfg);
+        self
     }
 
     /// Compact `# Available Tools` when the agent's placement supports native
@@ -545,7 +560,8 @@ impl ContextAssemblerImpl {
             memo.clone(),
             self.task_index.clone(),
             self.light_llm.clone(),
-        );
+        )
+        .with_match_threshold(self.context_loading.task_match_threshold);
         match router.route_task_detailed(&ctx.agent_id, &ctx.prompt).await {
             Ok(outcome) => {
                 let (task_id, is_new_task, method, confidence) = match outcome.decision {
@@ -715,7 +731,7 @@ impl ContextAssemblerImpl {
         mode: ProgressiveMode,
         budget_tokens: usize,
     ) -> RecentLoad {
-        let count = recent_l0_turns(mode);
+        let count = recent_l0_turns_with_config(mode, &self.context_loading.same_task);
         if count == 0 {
             return RecentLoad::default();
         }
@@ -731,7 +747,7 @@ impl ContextAssemblerImpl {
         for turn in turns.iter().rev() {
             if whole_mode && !turn.messages.is_empty() && self.is_fresh(turn).await {
                 let block = render_recent_turn(turn, self.prompt_injection.as_ref());
-                let cost = chars_to_tokens(block.len()) as usize;
+                let cost = estimate_text_tokens(&block);
                 if cost <= left {
                     left -= cost;
                     whole.push((turn.turn_id, block));
@@ -845,7 +861,7 @@ impl ContextAssemblerImpl {
                     } else {
                         render_related_turn(turn, &s.hit.task_id, helpers)
                     };
-                    let cost = chars_to_tokens(block.len()) as usize;
+                    let cost = estimate_text_tokens(&block);
                     if cost <= left {
                         left -= cost;
                         if own {
@@ -870,6 +886,7 @@ impl ContextAssemblerImpl {
                 out.related_digests.push(s.hit.clone());
             }
         }
+        out.tokens = budget_tokens - left;
         out.earlier_whole.sort_by_key(|(turn, _)| *turn);
         out.earlier_digests.sort_by_key(|(turn, _)| *turn);
         out
@@ -950,11 +967,28 @@ impl ContextAssembler for ContextAssemblerImpl {
                 tier1b.push(system(state));
             }
         }
-        if let Some(roster) = format_available_children_section_with_aliases(
+        let child_active_tasks: HashMap<String, u32> = {
+            let snap = self.agent_tree.snapshot();
+            let mut stats = HashMap::new();
+            for node in &snap.nodes {
+                if node.kind == advance_shared_types::agent_tree::AgentKind::Child
+                    && node.parent.as_ref().is_some_and(|p| {
+                        p.0 == ctx.agent_id || self.agent_id_aliases.iter().any(|a| a == &p.0)
+                    })
+                {
+                    if let Some(count) = self.task_index.active_tasks_count(&node.id.0).await {
+                        stats.insert(node.id.0.clone(), count);
+                    }
+                }
+            }
+            stats
+        };
+        if let Some(roster) = format_available_children_section_with_stats(
             self.agent_tree.as_ref(),
             self.agent_identity.as_ref(),
             &ctx.agent_id,
             &self.agent_id_aliases,
+            &child_active_tasks,
         )
         .await
         {
@@ -973,7 +1007,7 @@ impl ContextAssembler for ContextAssemblerImpl {
             build_tier1b(
                 self.knowledge_map_reader.as_ref(),
                 &ctx.agent_id,
-                KNOWLEDGE_MAP_MAX_TOKENS,
+                self.context_loading.knowledge_map_max_tokens as usize,
             )
             .await,
         );
@@ -1031,7 +1065,9 @@ impl ContextAssembler for ContextAssemblerImpl {
         // AC-27 default. Omitted entirely (no message) when there are no visible
         // skills.
         let skills = self.skill_summary.list_skill_summaries(&ctx.agent_id).await;
-        let skill_cap = SKILL_BUDGET_TOKENS_DEFAULT
+        let skill_cap = self
+            .context_loading
+            .skill_budget_tokens
             .min((budget / 20) as u32) // ⌊budget·0.05⌋
             .min(10_000);
         let tier2_skills = format_available_skills_section(&skills, skill_cap);
@@ -1082,6 +1118,9 @@ impl ContextAssembler for ContextAssemblerImpl {
         // (CONTRACT-114) + cache-marker-neutralized.
         let session_digest = render_session_digest(&digest, self.prompt_injection.as_ref());
         let syntheses_rendered = session_digest.l5_rendered;
+        let l4_at = session_digest.has_l4.then_some(tier2.len());
+        let full_l4_message = session_digest.full_l4_message;
+        let compact_l4_message = session_digest.compact_l4_message;
         tier2.extend(session_digest.messages);
 
         // What recall found for this prompt (PRD §11.3.1 `unified_search`), split
@@ -1101,14 +1140,12 @@ impl ContextAssembler for ContextAssemblerImpl {
         };
         // ── Tier 2 ⑭ L5 (PRD §11.3.1): the briefs of up to three other tasks the
         // message resembles, whether the turn's task is new or not.
-        let briefs = related_task_briefs(&recall.tasks);
+        let briefs = related_task_briefs_with_threshold(
+            &recall.tasks,
+            self.context_loading.related_task_min_threshold,
+        );
         let briefs_rendered = briefs.len();
         if let Some(content) = format_related_task_briefs(&briefs, self.prompt_injection.as_ref()) {
-            tier2.push(system(content));
-        }
-        // ── Tier 2 ⑮ (PRD §11.3.2): the contents and memories recall found — the
-        // last section before the 2→3 breakpoint.
-        if let Some(content) = format_recall_section(&recall, self.prompt_injection.as_ref()) {
             tier2.push(system(content));
         }
 
@@ -1126,7 +1163,11 @@ impl ContextAssembler for ContextAssemblerImpl {
                     task_id.as_deref().unwrap_or(""),
                     &ctx.prompt,
                     query_embedding.as_deref().unwrap_or(&[]),
-                    TASK_TURN_CANDIDATES + recent_l0_turns(ProgressiveMode::Wide),
+                    TASK_TURN_CANDIDATES
+                        + recent_l0_turns_with_config(
+                            ProgressiveMode::Wide,
+                            &self.context_loading.same_task,
+                        ),
                 )
                 .await
                 .unwrap_or(None)
@@ -1175,8 +1216,20 @@ impl ContextAssembler for ContextAssemblerImpl {
         // `MAX_L2_RENDERED` lines either way, but the real one may keep other
         // turns' lines than these (each line is byte-capped).
         let all_digests = RecalledHistory::digests_of(
-            select(earlier_hits, &HashSet::new(), ProgressiveMode::Wide),
-            select(&recall.turns, &HashSet::new(), ProgressiveMode::Wide),
+            select_with_thresholds(
+                earlier_hits,
+                &HashSet::new(),
+                ProgressiveMode::Wide,
+                self.context_loading.same_task.high_score_threshold,
+                self.context_loading.same_task.low_score_threshold,
+            ),
+            select_with_thresholds(
+                &recall.turns,
+                &HashSet::new(),
+                ProgressiveMode::Wide,
+                self.context_loading.same_task.high_score_threshold,
+                self.context_loading.same_task.low_score_threshold,
+            ),
         );
         let mut digest_sections =
             render_recent_digest_except(&digest, &RecentLoad::default(), &all_digests);
@@ -1206,13 +1259,21 @@ impl ContextAssembler for ContextAssemblerImpl {
         // takes the degraded branch below. A section without MCP entries is never
         // re-rendered.
         if (used as usize) > budget && mcp_entries > 0 {
-            let rest: usize = tier2
+            let rest_eighths: usize = tier2
                 .iter()
                 .enumerate()
-                .map(|(at, m)| m.role.len() + if at == tools_at { 0 } else { m.content.len() })
+                .map(|(at, m)| {
+                    text_token_eighths(&m.role).saturating_add(if at == tools_at {
+                        0
+                    } else {
+                        text_token_eighths(&m.content)
+                    })
+                })
                 .sum();
             let used_with = |section: &str| {
-                used_but_tier2.saturating_add(chars_to_tokens(rest.saturating_add(section.len())))
+                used_but_tier2.saturating_add(tokens_from_eighths_u32(
+                    rest_eighths.saturating_add(text_token_eighths(section)),
+                ))
             };
             if let Some(section) = fit_mcp_entries(&unified, mcp_entries, mcp.not_shown, |s| {
                 (used_with(s) as usize) <= budget
@@ -1272,19 +1333,53 @@ impl ContextAssembler for ContextAssemblerImpl {
             };
             (dmsgs, counts)
         } else {
-            let remaining = budget.saturating_sub(used as usize);
+            // Upgrade L4 `# Task Summary` from brief to full when remaining budget stays in
+            // Wide or Medium mode (`>= MEDIUM_MIN`, PRD §11.3.2 ⑭ & §11.3.5).
+            if let (Some(idx), Some(full_msg)) = (l4_at, full_l4_message) {
+                let mut candidate_tier2 = tier2.clone();
+                candidate_tier2[idx].content = full_msg;
+                let candidate_used = used_but_tier2.saturating_add(approx_tokens(&candidate_tier2));
+                if (candidate_used as usize) <= budget
+                    && budget.saturating_sub(candidate_used as usize) >= MEDIUM_MIN
+                {
+                    tier2 = candidate_tier2;
+                    used = candidate_used;
+                }
+            }
+            let mut remaining = budget.saturating_sub(used as usize);
             mode = select_progressive_mode(remaining);
+            if matches!(mode, ProgressiveMode::Compact | ProgressiveMode::Extreme) {
+                if let (Some(idx), Some(compact_msg)) = (l4_at, compact_l4_message) {
+                    tier2[idx].content = compact_msg;
+                    used = used_but_tier2.saturating_add(approx_tokens(&tier2));
+                    remaining = budget.saturating_sub(used as usize);
+                }
+            }
 
-            // Tier-3 order (PRD §11.3.2): ⑯ history — other tasks' turns the
-            // message recalls, the L2/L3 digests, the task's earlier turns loaded
-            // whole, then its recent turns — → ⑰ the L0-compressed, mode-bounded
-            // turn buffer → drained warnings → ⑱ the current prompt. The turns
-            // loaded whole share the history part of what is left (PRD §11.3.5
-            // `turn_budget = remaining * 0.40`): the recent window first, then the
-            // recalled turns, best score first. The Slice-A invariant (warning
-            // surfaces AFTER prior history but BEFORE the current prompt) is
-            // preserved.
-            let turn_budget = remaining.saturating_mul(2) / 5;
+            // PRD §11.3.5 Phase 6: partition `remaining` into `turn_budget` (40%),
+            // `content_budget` (35%), and `memory_budget` (25%); unused `turn_budget`
+            // surplus cascades into `content > memory`, and unused surplus between
+            // `content` and `memory` reflows with `content > memory` priority.
+            let turn_budget = ((remaining as f64) * self.context_loading.turn_budget_ratio)
+                .floor()
+                .max(0.0) as usize;
+            let content_base = ((remaining as f64) * self.context_loading.content_budget_ratio)
+                .floor()
+                .max(0.0) as usize;
+            let memory_base = ((remaining as f64) * self.context_loading.memory_budget_ratio)
+                .floor()
+                .max(0.0) as usize;
+            let total_partition = turn_budget
+                .saturating_add(content_base)
+                .saturating_add(memory_base)
+                .min(remaining);
+            let prelim_memory_used = preliminary_memory_demand(
+                &recall,
+                mode,
+                memory_base,
+                self.prompt_injection.as_ref(),
+            );
+
             recent = self
                 .load_recent_turns(&ctx, task_id.as_deref(), mode, turn_budget)
                 .await;
@@ -1294,11 +1389,6 @@ impl ContextAssembler for ContextAssemblerImpl {
                 .copied()
                 .chain(recent.digests.iter().map(|(turn, _)| *turn))
                 .collect();
-            // The L2 reader's pick of the task's digests by retention is the fallback
-            // for the task's earlier turns. An agent without recall (no search) keeps
-            // it. So does a turn without a usable query vector, whose search can only
-            // match keywords, and a turn whose search finds no turn beyond the recent
-            // window. Otherwise the turns the search finds take its place.
             if query_embedding.is_some()
                 && earlier_hits
                     .iter()
@@ -1306,11 +1396,6 @@ impl ContextAssembler for ContextAssemblerImpl {
             {
                 digest.l2.clear();
             }
-            // L3 (PRD §11.3.5): the task's epochs take their part of the turn budget after the
-            // recent window, before the recalled turns. In the wide and medium modes they share
-            // what the recent window leaves with the recalled turns, taking at most half of it.
-            // In compact mode they are the main history source: a turn a loaded epoch covers is
-            // not loaded again as its digest, but for the recent window's.
             let after_recent = turn_budget.saturating_sub(recent.tokens);
             epochs = load_epochs(
                 &digest.l3,
@@ -1328,9 +1413,6 @@ impl ContextAssembler for ContextAssemblerImpl {
                     .l2
                     .retain(|d| window.contains(&d.turn_id) || !epochs.covers(d.turn_id));
             }
-            // The digest section shows the newest `MAX_L2_RENDERED` lines: the
-            // window's digests and the L2 reader's come first, and the task's
-            // earlier turns the message recalls take the room left.
             let digest_room = MAX_L2_RENDERED.saturating_sub(
                 recent.digests.len()
                     + digest
@@ -1339,7 +1421,13 @@ impl ContextAssembler for ContextAssemblerImpl {
                         .filter(|d| !window.contains(&d.turn_id))
                         .count(),
             );
-            let mut earlier = select(earlier_hits, &window, mode);
+            let mut earlier = select_with_thresholds(
+                earlier_hits,
+                &window,
+                mode,
+                self.context_loading.same_task.high_score_threshold,
+                self.context_loading.same_task.low_score_threshold,
+            );
             if compact {
                 earlier.retain(|s| !s.hit.turn.is_some_and(|turn| epochs.covers(turn)));
             }
@@ -1348,11 +1436,36 @@ impl ContextAssembler for ContextAssemblerImpl {
                     &ctx,
                     task_id.as_deref(),
                     earlier,
-                    select(&recall.turns, &HashSet::new(), mode),
+                    select_with_thresholds(
+                        &recall.turns,
+                        &HashSet::new(),
+                        mode,
+                        self.context_loading.same_task.high_score_threshold,
+                        self.context_loading.same_task.low_score_threshold,
+                    ),
                     after_recent.saturating_sub(epochs.tokens),
                     digest_room,
                 )
                 .await;
+
+            // Surplus from `turn` flows to `content > memory` for Tier 2 ⑮ (`# Recalled Context`),
+            // placed as Tier 2's final section right before the 2→3 breakpoint.
+            let turn_used = recent
+                .tokens
+                .saturating_add(epochs.tokens)
+                .saturating_add(recalled.tokens);
+            let recall_pool = total_partition.saturating_sub(turn_used);
+            let budgeted_recall = format_budgeted_recall_section(
+                &recall,
+                mode,
+                recall_pool,
+                prelim_memory_used,
+                self.prompt_injection.as_ref(),
+            );
+            if let Some(content) = budgeted_recall.section {
+                tier2.push(system(content));
+            }
+
             let mut tier3: Vec<LlmMessage> = Vec::new();
             tier3.extend(
                 recalled
@@ -1363,7 +1476,10 @@ impl ContextAssembler for ContextAssemblerImpl {
             tier3.extend(render_recent_digest_except(&digest, &recent, &recalled));
             tier3.extend(recalled.earlier_section().map(system));
             tier3.extend(recent.messages.iter().cloned());
-            let bounded = bound_tier3_turns(&compressed_history, mode);
+            let bounded = bound_tier3_turns_with_cap(
+                &compressed_history,
+                recent_l0_turns_with_config(mode, &self.context_loading.same_task),
+            );
             history_kept = bounded.len();
             tier3.extend(bounded);
             for w in &drained_warnings {
@@ -1643,27 +1759,25 @@ fn fit_mcp_entries(
     Some(best)
 }
 
-/// Slice-A placeholder token estimator: chars/4 OpenAI-rule-of-thumb.
-/// MODULE-009 tokenizer wiring will replace this in a later slice (AC-12
-/// territory). Saturating math: `chars + 3` can only overflow on 32-bit at
-/// ~4 GiB strings, which the deserialize boundary's 64 KiB prompt cap
-/// prevents in practice.
+/// Character-aware token estimator over assembled [`LlmMessage`]s: matches
+/// `tokens_from_bytes` identically on ASCII and non-CJK text while weighting
+/// CJK characters at 1.5 tokens per character.
 fn approx_tokens(msgs: &[LlmMessage]) -> u32 {
-    let chars: usize = msgs.iter().map(|m| m.role.len() + m.content.len()).sum();
-    chars_to_tokens(chars)
+    let eighths: usize = msgs
+        .iter()
+        .map(|m| text_token_eighths(&m.role).saturating_add(text_token_eighths(&m.content)))
+        .fold(0usize, usize::saturating_add);
+    tokens_from_eighths_u32(eighths)
 }
 
 fn approx_tokens_str(role: &str, content: &str) -> u32 {
-    chars_to_tokens(role.len() + content.len())
+    estimate_pair_tokens_u32(role, content)
 }
 
-/// `pub(crate)` so `crate::knowledge_map` shares the single token-estimate
-/// rule (avoids a divergent `chars/4` copy that could desync the Tier-1b cap
-/// math from this Tier-token accounting). Body is the shared leaf
-/// (`advance_shared_types::token_estimate::tokens_from_bytes_u32`),
-/// byte-identical to Slice A.
+/// Kept for crate-internal callers that estimate pure byte capacities.
+#[allow(dead_code)]
 pub(crate) fn chars_to_tokens(chars: usize) -> u32 {
-    advance_shared_types::token_estimate::tokens_from_bytes_u32(chars)
+    tokens_from_bytes_u32(chars)
 }
 
 /// Stage-C SAT-E: the §1.4.3 ⑭ render bound for L5 "Related Task Briefs"
@@ -1684,42 +1798,69 @@ const MAX_L5_RELATED_TASKS: usize = 3;
 /// only bounds the pathological all-whitespace flood (CPU-DoS at the render site).
 const MAX_L5_SCANNED: usize = 16;
 
+/// Maximum tokens for a brief L4 `# Task Summary` in `Compact` / `Extreme` modes
+/// (PRD §11.3.2 ⑭ & §11.3.5: ~200 tokens).
+const L4_COMPACT_BRIEF_MAX_TOKENS: usize = 200;
+
 /// The Tier-2 ⑭ rendering of the L4 task summary + L5 related briefs.
 struct SessionDigest {
     messages: Vec<LlmMessage>,
+    /// Whether `messages[0]` is an L4 `# Task Summary` message.
+    has_l4: bool,
+    /// Full L4 `# Task Summary` message (`Wide`/`Medium` modes), when `full_summary` is present.
+    full_l4_message: Option<String>,
+    /// Brief L4 `# Task Summary` message capped to [`L4_COMPACT_BRIEF_MAX_TOKENS`] (`Compact`/`Extreme`).
+    compact_l4_message: Option<String>,
     /// Non-empty L5 syntheses actually rendered (≤ `MAX_L5_RELATED_TASKS`).
     l5_rendered: usize,
 }
 
-/// Render the task-stable levels of the [`MultiLevelContextDigest`] — L4
-/// `# Task Summary` and L5 `# Task Syntheses` (related task briefs) — for the
-/// Tier-2 ⑭ slot. Empty levels emit NOTHING.
-///
-/// Untrusted-content treatment (MODULE-010 §3.8 Stage-C SAT-E, AC-14 live
-/// producer path): each body is routed through the canonical CONTRACT-114
-/// [`layer2_wrap`] / `wrap_with_boundary` (`TrustLevel::Untrusted`) — the
-/// `<data source=".." trust="untrusted">…</data>` boundary envelope +
-/// Critical-always / High-when-Untrusted span neutralization — followed by
-/// [`neutralize_cache_breakpoint_markers`] to preserve the M009 gateway
-/// cache-marker defense `wrap_with_boundary` does not replicate. Each body is
-/// wrapped EXACTLY ONCE (CONTRACT-114 invariant 4); the skip-guard runs on the
-/// RAW body BEFORE wrapping so an empty body emits nothing.
+fn format_l4_summary_message(body: &str, helpers: &dyn PromptInjectionHelpers) -> String {
+    let wrapped = neutralize_cache_breakpoint_markers(&layer2_wrap(
+        body,
+        "memory:l4_task_summary",
+        TrustLevel::Untrusted,
+        helpers,
+    ));
+    format!("# Task Summary\n{wrapped}")
+}
+
 fn render_session_digest(
     digest: &MultiLevelContextDigest,
     helpers: &dyn PromptInjectionHelpers,
 ) -> SessionDigest {
     let mut out: Vec<LlmMessage> = Vec::new();
+    let mut has_l4 = false;
+    let mut full_l4_message = None;
+    let mut compact_l4_message = None;
 
     // L4 — task summary (optional; UNTRUSTED body).
     if let Some(task) = &digest.l4 {
-        if !task.summary.trim().is_empty() {
-            let wrapped = neutralize_cache_breakpoint_markers(&layer2_wrap(
-                &task.summary,
-                "memory:l4_task_summary",
-                TrustLevel::Untrusted,
-                helpers,
-            ));
-            out.push(system(format!("# Task Summary\n{wrapped}")));
+        let brief_raw = if !task.summary.trim().is_empty() {
+            Some(task.summary.as_str())
+        } else {
+            task.full_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(brief) = brief_raw {
+            has_l4 = true;
+            out.push(system(format_l4_summary_message(brief, helpers)));
+            if let Some(full) = task
+                .full_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && *s != brief)
+            {
+                full_l4_message = Some(format_l4_summary_message(full, helpers));
+            }
+            if estimate_text_tokens(brief) > L4_COMPACT_BRIEF_MAX_TOKENS {
+                let shortened =
+                    truncate_text_to_tokens(brief, L4_COMPACT_BRIEF_MAX_TOKENS).trim_end();
+                if !shortened.is_empty() {
+                    compact_l4_message =
+                        Some(format_l4_summary_message(&format!("{shortened}…"), helpers));
+                }
+            }
         }
     }
 
@@ -1752,6 +1893,9 @@ fn render_session_digest(
 
     SessionDigest {
         messages: out,
+        has_l4,
+        full_l4_message,
+        compact_l4_message,
         l5_rendered,
     }
 }
@@ -1880,10 +2024,16 @@ fn load_epochs(
     // Each line takes its bytes and a line break; the heading, the intro and the wrapper take
     // the rest.
     let mut bytes = "system".len() + render(&[]).len();
+    let mut eighths = text_token_eighths("system").saturating_add(text_token_eighths(&render(&[])));
     let mut kept: Vec<usize> = Vec::new();
     for at in order {
         bytes = bytes.saturating_add(lines[at].2.len() + 1);
-        if bytes > MAX_EPOCH_SECTION_BYTES || chars_to_tokens(bytes) as usize > budget_tokens {
+        eighths = eighths
+            .saturating_add(text_token_eighths(&lines[at].2))
+            .saturating_add(2);
+        if bytes > MAX_EPOCH_SECTION_BYTES
+            || tokens_from_eighths_u32(eighths) as usize > budget_tokens
+        {
             break;
         }
         kept.push(at);
@@ -1961,6 +2111,8 @@ struct RecalledHistory {
     related_whole: Vec<String>,
     /// Other tasks' turns loaded as their digest, best score first.
     related_digests: Vec<TurnHit>,
+    /// Tokens consumed by whole turns loaded here.
+    tokens: usize,
 }
 
 /// Whether a recalled turn has a digest to show (its producer's snippet, not blank).
@@ -2153,13 +2305,26 @@ fn render_recent_digest_except(
 /// `approx_tokens_str("user", s)` = `(s.len() + 7) / 4`, kept `<= max_tokens` by
 /// bounding `s.len() <= 4*max_tokens − 7`. `max_tokens == 0` (or ≤1) → empty.
 fn truncate_prompt_to_tokens(prompt: &str, max_tokens: u32) -> String {
-    let max_bytes = (max_tokens as usize).saturating_mul(4).saturating_sub(7);
-    if prompt.len() <= max_bytes {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    if approx_tokens_str("user", prompt) <= max_tokens {
         return prompt.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !prompt.is_char_boundary(end) {
-        end -= 1;
+    let role_w = text_token_eighths("user");
+    let max_eighths = (max_tokens as usize)
+        .saturating_mul(8)
+        .saturating_sub(role_w);
+    let mut used = role_w;
+    let mut end = 0usize;
+    for (idx, c) in prompt.char_indices() {
+        let w = if is_cjk_char(c) { 12 } else { c.len_utf8() * 2 };
+        let next = used.saturating_add(w);
+        if tokens_from_eighths_u32(next) > max_tokens || next.saturating_sub(role_w) > max_eighths {
+            break;
+        }
+        used = next;
+        end = idx + c.len_utf8();
     }
     prompt[..end].to_string()
 }
