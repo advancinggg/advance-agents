@@ -344,12 +344,16 @@ jobs:
       - name: Boot an iPhone simulator and run the turn inside it
         run: |
           set -euo pipefail
-          runtime="$(xcrun simctl list runtimes --json | jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable)] | last | .identifier // empty')" \
-            || { echo "simctl list runtimes failed"; exit 1; }
+          pair="$(xcrun simctl list runtimes --json | jq -r '
+            ([.runtimes[] | select(.platform == "iOS" and .isAvailable and ([.supportedDeviceTypes[]? | select(.productFamily == "iPhone")] | length > 0))] | last) as $rt
+            | if $rt == null then empty else
+                "\($rt.identifier)\t\([$rt.supportedDeviceTypes[] | select(.productFamily == "iPhone") | .identifier] | first // empty)"
+              end
+          ')" || { echo "simctl list runtimes failed"; exit 1; }
+          runtime="$(printf '%s' "$pair" | cut -f1)"
+          devtype="$(printf '%s' "$pair" | cut -f2)"
           [ -n "$runtime" ] || { echo "no available iOS simulator runtime"; exit 1; }
-          devtype="$(xcrun simctl list devicetypes --json | jq -r '[.devicetypes[] | select(.productFamily == "iPhone")] | last | .identifier // empty')" \
-            || { echo "simctl list devicetypes failed"; exit 1; }
-          [ -n "$devtype" ] || { echo "no iPhone device type"; exit 1; }
+          [ -n "$devtype" ] || { echo "no compatible iPhone device type for $runtime"; exit 1; }
           udid="$(xcrun simctl create t113-pulley "$devtype" "$runtime")" || { echo "simctl create failed"; exit 1; }
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b

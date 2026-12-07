@@ -9,10 +9,12 @@ use advance_shared_types::contract218_previsible::{
     AgentPublicationResult, PrevisibleProofIssuerRole,
 };
 use advance_shared_types::observation_identity::{
-    AgentObservationIdentityRegistrar, HostEmitterId, HostObservationIdentityRegistrar,
-    IssuedObservationSourceHandle, ObservationIdentityAuthority, ObservationIdentityClass,
-    ObservationIdentityPersistenceSealer, PersistedObservationBinding,
-    PersistedObservationIdentity, SensitiveParamCatalog, SourceBindingDigest,
+    AgentObservationIdentityRegistrar, AuthenticatedObservationSourceHandle, HostEmitterId,
+    HostObservationIdentityRegistrar, IssuedObservationSourceHandle, ObservationIdentityAuthority,
+    ObservationIdentityClaims, ObservationIdentityClass, ObservationIdentityPersistenceSealer,
+    PersistedObservationBinding, PersistedObservationIdentity, SensitiveParamCatalog,
+    SensitiveParamCatalogError, SensitiveParamSnapshot, SourceBindingDigest,
+    TrustedObservationIdentity,
 };
 use advance_shared_types::sensitive_observation::{
     BoundObservationDocument, CanonicalCapParam, CanonicalContainerDeclaration,
@@ -56,12 +58,90 @@ const PENDING_SINGLE_PARAM_KEYS: &[&str] = &[
 
 const PENDING_FS_PARAM_KEYS: &[&str] = &["read-paths", "write-paths"];
 const UNKNOWN_C219_SOURCE: &str = "unknown C219 observation source";
+const TRANSIENT_BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
+const TRANSIENT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const STALE_HYDRATION_RECEIPT_RETRIES: usize = 32;
+
+fn with_c218_io_gate<T>(
+    io_gate: &std::sync::Mutex<()>,
+    provider: &RegistrySensitiveParamProvider,
+    mut op: impl FnMut() -> Result<T, SensitiveParamCatalogError>,
+) -> Result<T, SensitiveParamCatalogError> {
+    let mut run = || {
+        let _guard = io_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match op() {
+            Err(SensitiveParamCatalogError::StorageUnavailable) if provider.is_ready() => {}
+            other => return other,
+        }
+        let deadline = std::time::Instant::now() + TRANSIENT_BUSY_TIMEOUT;
+        loop {
+            std::thread::sleep(TRANSIENT_BUSY_BACKOFF);
+            match op() {
+                Err(SensitiveParamCatalogError::StorageUnavailable)
+                    if provider.is_ready() && std::time::Instant::now() < deadline => {}
+                other => return other,
+            }
+        }
+    };
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(run)
+    } else {
+        run()
+    }
+}
+
+struct RetryingObservationAuthority {
+    provider: Arc<RegistrySensitiveParamProvider>,
+    io_gate: Arc<std::sync::Mutex<()>>,
+}
+
+impl ObservationIdentityAuthority for RetryingObservationAuthority {
+    fn mint_live_identity(
+        &self,
+        source: &AuthenticatedObservationSourceHandle,
+    ) -> Result<TrustedObservationIdentity, SensitiveParamCatalogError> {
+        self.provider.mint_live_identity(source)
+    }
+
+    fn rehydrate_persisted_identity(
+        &self,
+        persisted: &PersistedObservationIdentity,
+    ) -> Result<TrustedObservationIdentity, SensitiveParamCatalogError> {
+        with_c218_io_gate(&self.io_gate, &self.provider, || {
+            self.provider.rehydrate_persisted_identity(persisted)
+        })
+    }
+
+    fn verify_persisted_binding(
+        &self,
+        identity: &TrustedObservationIdentity,
+        persisted: &PersistedObservationIdentity,
+        observed: &PersistedObservationBinding,
+    ) -> Result<SensitiveParamSnapshot, SensitiveParamCatalogError> {
+        with_c218_io_gate(&self.io_gate, &self.provider, || {
+            self.provider
+                .verify_persisted_binding(identity, persisted, observed)
+        })
+    }
+
+    fn resolve_retained_source_binding(
+        &self,
+        digest: &SourceBindingDigest,
+    ) -> Result<ObservationIdentityClaims, SensitiveParamCatalogError> {
+        self.provider.resolve_retained_source_binding(digest)
+    }
+}
 
 /// Production C219 boundary. The non-clone issuer and sealed redactor stay in
 /// this object; callers can only refresh authenticated sources or request an
 /// EventBus projection.
 pub struct Contract219EventProjector {
     provider: Arc<RegistrySensitiveParamProvider>,
+    io_gate: Arc<std::sync::Mutex<()>>,
     ready_issuer: Arc<PrevisibleProofIssuerRole>,
     event_issuer: Arc<ObservationEventAssociationIssuer>,
     provider_issuer: Arc<ObservationProviderDtoAssociationIssuer>,
@@ -112,13 +192,19 @@ impl Contract219EventProjector {
             provider: association_provider,
         } = roles;
 
+        let io_gate = Arc::new(std::sync::Mutex::new(()));
         let catalog: Arc<dyn SensitiveParamCatalog> = provider.clone();
-        let authority: Arc<dyn ObservationIdentityAuthority> = provider.clone();
+        let authority: Arc<dyn ObservationIdentityAuthority> =
+            Arc::new(RetryingObservationAuthority {
+                provider: provider.clone(),
+                io_gate: Arc::clone(&io_gate),
+            });
         let redactor = DefaultSensitiveObservationRedactor::new(catalog, authority)
             .bind(association_provider, verifier)
             .map_err(|error| format!("bind CONTRACT-219 redactor: {error}"))?;
         let projector = Arc::new(Self {
             provider,
+            io_gate,
             ready_issuer,
             event_issuer: Arc::new(event_issuer),
             provider_issuer: Arc::new(provider_issuer),
@@ -132,10 +218,10 @@ impl Contract219EventProjector {
             HostEmitterId::RetentionSweeper,
             HostEmitterId::PackManager,
         ] {
-            projector
-                .provider
-                .register_host(emitter)
-                .map_err(|error| format!("register C219 host {emitter:?}: {error:?}"))?;
+            with_c218_io_gate(&projector.io_gate, &projector.provider, || {
+                projector.provider.register_host(emitter)
+            })
+            .map_err(|error| format!("register C219 host {emitter:?}: {error:?}"))?;
         }
         projector.refresh_sources().await?;
         Ok(projector)
@@ -253,13 +339,15 @@ impl Contract219EventProjector {
     /// provider's journal makes a repeated operation/id pair idempotent.
     pub async fn register_agent(&self, exact_agent_id: &str) -> Result<(), String> {
         let operation_id = format!("contract219-agent-{}", uuid::Uuid::new_v4().simple());
-        self.provider
-            .begin_agent_registration(&operation_id, exact_agent_id)
-            .map_err(|error| format!("begin C219 agent registration: {error:?}"))?;
-        let activation = self
-            .provider
-            .activate_agent_unpublished(&operation_id)
-            .map_err(|error| format!("activate C219 agent identity: {error:?}"))?;
+        with_c218_io_gate(&self.io_gate, &self.provider, || {
+            self.provider
+                .begin_agent_registration(&operation_id, exact_agent_id)
+        })
+        .map_err(|error| format!("begin C219 agent registration: {error:?}"))?;
+        let activation = with_c218_io_gate(&self.io_gate, &self.provider, || {
+            self.provider.activate_agent_unpublished(&operation_id)
+        })
+        .map_err(|error| format!("activate C219 agent identity: {error:?}"))?;
         let receipts = self
             .ready_issuer
             .issue_composition_ready_receipts(&activation)
@@ -268,31 +356,56 @@ impl Contract219EventProjector {
             .ready_issuer
             .issue_ready_proof(&activation, receipts)
             .map_err(|error| format!("issue C219 ready proof: {error:?}"))?;
-        let mut result = self.provider.publish_agent_activation(activation, ready);
-        loop {
-            result = match result {
-                AgentPublicationResult::Published(_) => break,
-                AgentPublicationResult::Rejected(_) => {
-                    return Err("C219 agent publication was rejected".to_owned())
-                }
-                AgentPublicationResult::OutcomeUnknown(recovery) => {
-                    self.provider.recover_agent_publication(recovery)
-                }
-            };
+        {
+            let _guard = self
+                .io_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut result = self.provider.publish_agent_activation(activation, ready);
+            loop {
+                result = match result {
+                    AgentPublicationResult::Published(_) => break,
+                    AgentPublicationResult::Rejected(_) => {
+                        return Err("C219 agent publication was rejected".to_owned())
+                    }
+                    AgentPublicationResult::OutcomeUnknown(recovery) => {
+                        self.provider.recover_agent_publication(recovery)
+                    }
+                };
+            }
         }
         self.refresh_sources().await
     }
 
     pub async fn refresh_sources(&self) -> Result<(), String> {
-        let receipt = self
-            .provider
-            .issue_completed_hydration_receipt()
-            .await
-            .map_err(|error| format!("issue C218 hydration receipt: {error}"))?;
-        let issued = self
-            .provider
-            .reissue_boot_sources(&receipt)
-            .map_err(|error| format!("reissue C218 observation sources: {error:?}"))?;
+        let mut issued_sources = None;
+        for attempt in 0..STALE_HYDRATION_RECEIPT_RETRIES {
+            let receipt = self
+                .provider
+                .issue_completed_hydration_receipt()
+                .await
+                .map_err(|error| format!("issue C218 hydration receipt: {error}"))?;
+            match with_c218_io_gate(&self.io_gate, &self.provider, || {
+                self.provider.reissue_boot_sources(&receipt)
+            }) {
+                Ok(issued) => {
+                    issued_sources = Some(issued);
+                    break;
+                }
+                Err(SensitiveParamCatalogError::StaleIdentity)
+                    if attempt + 1 < STALE_HYDRATION_RECEIPT_RETRIES
+                        && self.provider.is_ready() =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!("reissue C218 observation sources: {error:?}"));
+                }
+            }
+        }
+        let issued = issued_sources.ok_or_else(|| {
+            "reissue C218 observation sources: StaleIdentity after retry budget".to_owned()
+        })?;
         let mut next = HashMap::with_capacity(issued.len());
         for source in issued {
             if next
@@ -349,10 +462,11 @@ impl Contract219EventProjector {
         let persisted_binding =
             PersistedObservationBinding::new(event.id.clone(), event.id.clone(), safe_digest)
                 .map_err(|error| format!("construct C218 persisted binding: {error:?}"))?;
-        let persisted = self
-            .provider
-            .seal_persisted_identity(&identity, &persisted_binding)
-            .map_err(|error| format!("seal C218 persisted identity: {error:?}"))?;
+        let persisted = with_c218_io_gate(&self.io_gate, &self.provider, || {
+            self.provider
+                .seal_persisted_identity(&identity, &persisted_binding)
+        })
+        .map_err(|error| format!("seal C218 persisted identity: {error:?}"))?;
 
         let (schema, payload) = if let Some(payload) = legacy3_payload_node(&event.payload) {
             (LEGACY3_RESULT_SCHEMA, payload)
@@ -836,5 +950,137 @@ mod tests {
             matches!(projector.project(&spoofed), ObservationProjection::Blocked),
             "colon-prefixed lookup must reject non-Agent C218 sources"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_live_event_projection_and_history_verification_never_drop_events() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let registry = Arc::new(
+            ComponentRegistry::open_in(workspace.path(), "components.db")
+                .await
+                .expect("registry"),
+        );
+        let runtime = bootstrap_contract218(workspace.path(), registry)
+            .await
+            .expect("bootstrap");
+        let carriers =
+            Arc::new(ObservationCarrierStore::open(workspace.path()).expect("carrier store"));
+        let projector = Contract219EventProjector::build(
+            Arc::clone(&runtime.provider),
+            Arc::clone(&runtime.ready_issuer),
+            runtime.boot_id,
+            Arc::clone(&carriers),
+        )
+        .await
+        .expect("projector");
+        projector
+            .register_root_agent("root-agent")
+            .await
+            .expect("register root");
+
+        let mut seed =
+            Event::observability("run.created", "root-agent", serde_json::json!({}), None);
+        seed.run_id = Some("run-seed".to_owned());
+        assert!(matches!(
+            projector.project(&seed),
+            ObservationProjection::Unchanged | ObservationProjection::Redacted(_)
+        ));
+        let seed_carrier = carriers
+            .get(&seed.id)
+            .expect("read seed carrier")
+            .expect("seed carrier persisted");
+
+        let mut tasks = Vec::new();
+        for w in 0..4usize {
+            let writer_projector = Arc::clone(&projector);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..20usize {
+                    let mut ev = Event::observability(
+                        "run.round_completed",
+                        "root-agent",
+                        serde_json::json!({
+                            "iteration": (w * 20 + i + 1) as u32,
+                            "token_used": 0u64,
+                            "cost_usd": 0.0f64,
+                            "decision": "continue-allowed",
+                        }),
+                        None,
+                    );
+                    ev.run_id = Some(format!("run-{w}-{i}"));
+                    match writer_projector.project(&ev) {
+                        ObservationProjection::Unchanged | ObservationProjection::Redacted(_) => {}
+                        ObservationProjection::Blocked => {
+                            panic!(
+                                "concurrent live event {w}-{i} must not be blocked by lock contention"
+                            )
+                        }
+                    }
+                }
+            }));
+
+            let reader_projector = Arc::clone(&projector);
+            let redactor = reader_projector.redactor();
+            let carrier = seed_carrier.clone();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                for _ in 0..20usize {
+                    let payload = ObservationNode::Object(vec![
+                        (
+                            "event_id".to_owned(),
+                            ObservationNode::String("seed".to_owned()),
+                        ),
+                        (
+                            "kind".to_owned(),
+                            ObservationNode::String("run.created".to_owned()),
+                        ),
+                        (
+                            "occurred_at".to_owned(),
+                            ObservationNode::String("2026-12-06T00:00:00Z".to_owned()),
+                        ),
+                        (
+                            "params".to_owned(),
+                            ObservationNode::CanonicalCapParams(vec![
+                                CanonicalCapParam {
+                                    key: "api_key".to_owned(),
+                                    value: ObservationNode::String("[REDACTED]".to_owned()),
+                                },
+                                CanonicalCapParam {
+                                    key: "event_type".to_owned(),
+                                    value: ObservationNode::String("[REDACTED]".to_owned()),
+                                },
+                                CanonicalCapParam {
+                                    key: "id".to_owned(),
+                                    value: ObservationNode::String("[REDACTED]".to_owned()),
+                                },
+                                CanonicalCapParam {
+                                    key: "run_id".to_owned(),
+                                    value: ObservationNode::String("[REDACTED]".to_owned()),
+                                },
+                            ]),
+                        ),
+                        (
+                            "summary".to_owned(),
+                            ObservationNode::String("observability event".to_owned()),
+                        ),
+                    ]);
+                    let bound = reader_projector
+                        .bind_persisted_history(
+                            &carrier,
+                            ObservationNode::Object(Vec::new()),
+                            payload,
+                        )
+                        .expect("bind history");
+                    match redactor.redact_bound_observation(bound) {
+                        RedactionDisposition::Redacted(_) => {}
+                        RedactionDisposition::Blocked { reason } => {
+                            panic!("concurrent history verification blocked: {reason:?}")
+                        }
+                    }
+                }
+            }));
+        }
+
+        for t in tasks {
+            t.await.expect("task panicked");
+        }
     }
 }

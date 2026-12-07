@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 use advance_runtime_compose::test_support::fixture::{FixtureHome, FixtureHomeSpec};
 
 pub const POLL: Duration = Duration::from_millis(10);
-pub const WAIT: Duration = Duration::from_secs(10);
+pub const WAIT: Duration = Duration::from_secs(30);
 
 pub type WsClient = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 

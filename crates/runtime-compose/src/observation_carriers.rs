@@ -2,15 +2,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 const MAX_EVENT_ID_BYTES: usize = 256;
 const MAX_CARRIER_BYTES: usize = 1_024;
+const CARRIER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct ObservationCarrierStore {
     path: PathBuf,
+    io_lock: Mutex<()>,
 }
 
 impl ObservationCarrierStore {
@@ -29,11 +33,15 @@ impl ObservationCarrierStore {
         if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err("carrier database leaf is a symlink".to_owned());
         }
-        let store = Self { path };
+        let store = Self {
+            path,
+            io_lock: Mutex::new(()),
+        };
         let connection = store.connection()?;
         connection
             .execute_batch(
-                "CREATE TABLE IF NOT EXISTS observation_carriers (
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE IF NOT EXISTS observation_carriers (
                     event_id TEXT PRIMARY KEY NOT NULL,
                     carrier BLOB NOT NULL,
                     CHECK(length(event_id) BETWEEN 1 AND 256),
@@ -46,6 +54,10 @@ impl ObservationCarrierStore {
 
     pub fn put(&self, event_id: &str, carrier: &[u8]) -> Result<(), String> {
         validate(event_id, carrier)?;
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -81,6 +93,10 @@ impl ObservationCarrierStore {
         if event_id.is_empty() || event_id.len() > MAX_EVENT_ID_BYTES {
             return Err("invalid carrier event id".to_owned());
         }
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let value = self
             .connection()?
             .query_row(
@@ -100,7 +116,10 @@ impl ObservationCarrierStore {
         let connection = Connection::open(&self.path)
             .map_err(|error| format!("open observation carrier database: {error}"))?;
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .busy_timeout(CARRIER_BUSY_TIMEOUT)
+            .map_err(|error| format!("set observation carrier busy timeout: {error}"))?;
+        connection
+            .execute_batch("PRAGMA synchronous=FULL;")
             .map_err(|error| format!("configure observation carrier database: {error}"))?;
         Ok(connection)
     }
@@ -115,4 +134,62 @@ fn validate(event_id: &str, carrier: &[u8]) -> Result<(), String> {
         return Err("invalid observation carrier bounds".to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_put_and_get_across_shared_and_independent_handles_never_drop_carriers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary = Arc::new(ObservationCarrierStore::open(dir.path()).expect("open primary"));
+        let secondary =
+            Arc::new(ObservationCarrierStore::open(dir.path()).expect("open secondary"));
+        let workers = 8usize;
+        let per_worker = 25usize;
+        let barrier = Arc::new(Barrier::new(workers * 2));
+        let mut handles = Vec::new();
+
+        for w in 0..workers {
+            let store = if w % 2 == 0 {
+                Arc::clone(&primary)
+            } else {
+                Arc::clone(&secondary)
+            };
+            let writer_barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                writer_barrier.wait();
+                for i in 0..per_worker {
+                    let event_id = format!("evt-{w}-{i}");
+                    let payload = vec![(w as u8) ^ (i as u8) | 1; 64];
+                    store
+                        .put(&event_id, &payload)
+                        .expect("put must not busy-fail");
+                    let read_back = store
+                        .get(&event_id)
+                        .expect("get must not busy-fail")
+                        .expect("carrier persisted");
+                    assert_eq!(read_back, payload);
+                }
+            }));
+
+            let reader = Arc::clone(&primary);
+            let reader_barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                reader_barrier.wait();
+                for i in 0..per_worker {
+                    let probe_id = format!("evt-{w}-{i}");
+                    let _ = reader
+                        .get(&probe_id)
+                        .expect("concurrent get must not busy-fail");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+    }
 }
