@@ -32,20 +32,23 @@ pub enum SpawnSite {
     DaemonLauncher,
     /// `kill -0` / `ps -o lstart=` of the pid lock (advance-runtime `runtime_lock`).
     PidLockProbe,
+    /// CONTRACT-251 / CONTRACT-253 sandboxed contractor jobs, vendor sign-ins, probes & brokers.
+    Contractor,
 }
 
 impl SpawnSite {
-    /// The six, in declaration order; `ALL[i].index() == i` (pinned by the const assert below).
-    pub const ALL: [SpawnSite; 6] = [
+    /// The seven, in declaration order; `ALL[i].index() == i` (pinned by the const assert below).
+    pub const ALL: [SpawnSite; 7] = [
         SpawnSite::LocalSidecar,
         SpawnSite::AgentCli,
         SpawnSite::McpStdio,
         SpawnSite::PackGitSource,
         SpawnSite::DaemonLauncher,
         SpawnSite::PidLockProbe,
+        SpawnSite::Contractor,
     ];
 
-    /// "local sidecar" | "agent-cli" | "MCP stdio server" | "git pack source" | "daemon launcher" | "pid-lock probe"
+    /// "local sidecar" | "agent-cli" | "MCP stdio server" | "git pack source" | "daemon launcher" | "pid-lock probe" | "contractor"
     pub const fn name(self) -> &'static str {
         match self {
             SpawnSite::LocalSidecar => "local sidecar",
@@ -54,6 +57,7 @@ impl SpawnSite {
             SpawnSite::PackGitSource => "git pack source",
             SpawnSite::DaemonLauncher => "daemon launcher",
             SpawnSite::PidLockProbe => "pid-lock probe",
+            SpawnSite::Contractor => "contractor",
         }
     }
 
@@ -65,6 +69,7 @@ impl SpawnSite {
             SpawnSite::PackGitSource => 3,
             SpawnSite::DaemonLauncher => 4,
             SpawnSite::PidLockProbe => 5,
+            SpawnSite::Contractor => 6,
         }
     }
 }
@@ -129,13 +134,13 @@ pub mod spawn_counter {
     use super::SpawnSite;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static ADMITTED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-    static REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static ADMITTED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static REFUSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct SpawnCounts {
-        admitted: [u64; 6],
-        refused: [u64; 6],
+        admitted: [u64; 7],
+        refused: [u64; 7],
     }
 
     impl SpawnCounts {
@@ -157,9 +162,9 @@ pub mod spawn_counter {
 
         /// Per-site `self - earlier` (saturating).
         pub fn since(&self, earlier: &SpawnCounts) -> SpawnCounts {
-            let mut admitted = [0u64; 6];
-            let mut refused = [0u64; 6];
-            for i in 0..6 {
+            let mut admitted = [0u64; 7];
+            let mut refused = [0u64; 7];
+            for i in 0..7 {
                 admitted[i] = self.admitted[i].saturating_sub(earlier.admitted[i]);
                 refused[i] = self.refused[i].saturating_sub(earlier.refused[i]);
             }
@@ -169,17 +174,17 @@ pub mod spawn_counter {
         #[cfg(test)]
         pub(super) fn all_max() -> Self {
             Self {
-                admitted: [u64::MAX; 6],
-                refused: [u64::MAX; 6],
+                admitted: [u64::MAX; 7],
+                refused: [u64::MAX; 7],
             }
         }
     }
 
     /// A copy of the counters now (`Relaxed` loads). Monotonic; never reset.
     pub fn snapshot() -> SpawnCounts {
-        let mut admitted = [0u64; 6];
-        let mut refused = [0u64; 6];
-        for i in 0..6 {
+        let mut admitted = [0u64; 7];
+        let mut refused = [0u64; 7];
+        for i in 0..7 {
             admitted[i] = ADMITTED[i].load(Ordering::Relaxed);
             refused[i] = REFUSED[i].load(Ordering::Relaxed);
         }
@@ -202,7 +207,7 @@ mod module_001_ac32_tests {
 
     #[test]
     fn module_001_ac32_process_policy_check_admit_and_counter() {
-        assert_eq!(SpawnSite::ALL.len(), 6);
+        assert_eq!(SpawnSite::ALL.len(), 7);
         let mut names = std::collections::HashSet::new();
         for (i, site) in SpawnSite::ALL.iter().copied().enumerate() {
             assert_eq!(site.index(), i);

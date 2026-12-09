@@ -1,0 +1,294 @@
+//! CONTRACT-255 — `/client/contractors/*` Client API family (`MODULE-028 §2.3–2.4`).
+//!
+//! Registers all 14 contractor control-plane routes onto a [`ClientFamilyRegistrar`]:
+//! - `GET  /client/contractors/recipes`
+//! - `GET  /client/contractors/settings`
+//! - `POST /client/contractors/settings:update`
+//! - `POST /client/contractors/vendors/{vendor}:sign-in`
+//! - `GET  /client/contractors/vendors/{vendor}/status`
+//! - `POST /client/contractors/vendors/{vendor}:sign-out`
+//! - `GET  /client/contractors/approvals`
+//! - `POST /client/contractors/approvals/{approval_id}:decide`
+//! - `GET  /client/contractors/jobs`
+//! - `GET  /client/contractors/jobs/{job_id}`
+//! - `POST /client/contractors/jobs:commission`
+//! - `POST /client/contractors/jobs/{job_id}:follow-up`
+//! - `POST /client/contractors/jobs/{job_id}:cancel`
+//! - `POST /client/contractors/jobs/{job_id}:import`
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use crate::api::{HandlerCtx, HandlerSpec};
+use crate::envelope::{ClientError, ClientErrorCode};
+use crate::families::{ClientFamilyRegistrar, RouteRefusal};
+use crate::request::Method;
+use crate::session::Scope;
+
+pub const PATH_CONTRACTORS_RECIPES: &str = "/client/contractors/recipes";
+pub const PATH_CONTRACTORS_SETTINGS: &str = "/client/contractors/settings";
+pub const PATH_CONTRACTORS_SETTINGS_UPDATE: &str = "/client/contractors/settings:update";
+pub const TPL_CONTRACTORS_VENDOR_SIGN_IN: &str = "/client/contractors/vendors/{vendor}:sign-in";
+pub const TPL_CONTRACTORS_VENDOR_STATUS: &str = "/client/contractors/vendors/{vendor}/status";
+pub const TPL_CONTRACTORS_VENDOR_SIGN_OUT: &str = "/client/contractors/vendors/{vendor}:sign-out";
+pub const PATH_CONTRACTORS_APPROVALS: &str = "/client/contractors/approvals";
+pub const TPL_CONTRACTORS_APPROVAL_DECIDE: &str =
+    "/client/contractors/approvals/{approval_id}:decide";
+pub const PATH_CONTRACTORS_JOBS: &str = "/client/contractors/jobs";
+pub const TPL_CONTRACTORS_JOB_GET: &str = "/client/contractors/jobs/{job_id}";
+pub const PATH_CONTRACTORS_JOBS_COMMISSION: &str = "/client/contractors/jobs:commission";
+pub const TPL_CONTRACTORS_JOB_FOLLOW_UP: &str = "/client/contractors/jobs/{job_id}:follow-up";
+pub const TPL_CONTRACTORS_JOB_CANCEL: &str = "/client/contractors/jobs/{job_id}:cancel";
+pub const TPL_CONTRACTORS_JOB_IMPORT: &str = "/client/contractors/jobs/{job_id}:import";
+
+/// Sync client-api port over the host's `ContractorsManager` (`CONTRACT-255`).
+pub trait ContractorsProvider: Send + Sync + 'static {
+    fn list_recipes(&self) -> Result<Value, ClientError>;
+    fn get_settings(&self) -> Result<Value, ClientError>;
+    fn update_settings(&self, body: &Value) -> Result<Value, ClientError>;
+    fn start_vendor_sign_in(&self, vendor: &str) -> Result<Value, ClientError>;
+    fn check_vendor_status(&self, vendor: &str) -> Result<Value, ClientError>;
+    fn sign_out_vendor(&self, vendor: &str) -> Result<Value, ClientError>;
+    fn list_approvals(&self) -> Result<Value, ClientError>;
+    fn decide_approval(&self, approval_id: &str, body: &Value) -> Result<Value, ClientError>;
+    fn list_jobs(&self) -> Result<Value, ClientError>;
+    fn get_job(&self, job_id: &str) -> Result<Value, ClientError>;
+    fn commission_job(&self, body: &Value) -> Result<Value, ClientError>;
+    fn follow_up_job(&self, job_id: &str, body: &Value) -> Result<Value, ClientError>;
+    fn cancel_job(&self, job_id: &str) -> Result<Value, ClientError>;
+    fn import_deliverables(&self, job_id: &str, body: &Value) -> Result<Value, ClientError>;
+}
+
+/// Map a typed `cap-contractors` error string (`"<token>: <reason>"`) onto a safe [`ClientError`]
+/// carrying the stable snake_case detail token.
+pub fn map_contractor_error(err: &str) -> ClientError {
+    let raw_token = err.split(':').next().unwrap_or("").trim();
+    let token_valid = !raw_token.is_empty()
+        && raw_token.len() <= 64
+        && raw_token
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+
+    let code = match raw_token {
+        "job_not_found" | "approval_not_found" | "unknown_vendor_or_recipe" | "unknown_recipe" => {
+            ClientErrorCode::NotFound
+        }
+        "egress_leak_blocked" | "input_not_in_approved_roots" | "input_symlink_refused" => {
+            ClientErrorCode::Forbidden
+        }
+        "contractors_disabled"
+        | "consent_required"
+        | "relay_requires_pinned"
+        | "daily_limit_reached"
+        | "brief_hash_mismatch"
+        | "import_invalid_state"
+        | "import_no_staging"
+        | "import_integrity_mismatch"
+        | "import_staging_folder_swapped"
+        | "import_name_collision"
+        | "free_space_below_floor" => ClientErrorCode::InvalidState,
+        "unsupported_platform" | "process_forbidden" | "binary_not_found" => {
+            ClientErrorCode::ModuleUnavailable
+        }
+        _ => ClientErrorCode::InvalidRequest,
+    };
+
+    let msg = match code {
+        ClientErrorCode::NotFound => "resource not found",
+        ClientErrorCode::Forbidden => "forbidden by contractor security gate",
+        ClientErrorCode::InvalidState => "operation not valid for current contractor state",
+        ClientErrorCode::ModuleUnavailable => "contractor runtime unavailable",
+        _ => "invalid contractor request",
+    };
+
+    let ce = ClientError::new(code, msg);
+    if token_valid {
+        ce.with_details(vec![raw_token.to_owned()])
+    } else {
+        ce
+    }
+}
+
+/// Register the `/client/contractors/*` route family onto `reg` (`CONTRACT-255`).
+pub fn register_contractors_family(
+    reg: &mut ClientFamilyRegistrar<'_>,
+    provider: Arc<dyn ContractorsProvider>,
+) -> Result<(), RouteRefusal> {
+    let read_scopes = || vec![Scope::ReadInventory];
+    let write_scopes = || vec![Scope::ApproveGrants];
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Get,
+            PATH_CONTRACTORS_RECIPES,
+            HandlerSpec::read(true, move |_ctx| {
+                let recipes = p.list_recipes()?;
+                Ok(json!({ "recipes": recipes }))
+            })
+            .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Get,
+            PATH_CONTRACTORS_SETTINGS,
+            HandlerSpec::read(true, move |_ctx| p.get_settings()).with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Post,
+            PATH_CONTRACTORS_SETTINGS_UPDATE,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| p.update_settings(&ctx.body))
+                .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_VENDOR_SIGN_IN,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.start_vendor_sign_in(&vendor)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Get,
+            TPL_CONTRACTORS_VENDOR_STATUS,
+            HandlerSpec::read(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.check_vendor_status(&vendor)
+            })
+            .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_VENDOR_SIGN_OUT,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.sign_out_vendor(&vendor)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Get,
+            PATH_CONTRACTORS_APPROVALS,
+            HandlerSpec::read(true, move |_ctx| {
+                let approvals = p.list_approvals()?;
+                Ok(json!({ "approvals": approvals }))
+            })
+            .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_APPROVAL_DECIDE,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let approval_id = ctx.path_param("approval_id")?;
+                p.decide_approval(&approval_id, &ctx.body)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Get,
+            PATH_CONTRACTORS_JOBS,
+            HandlerSpec::read(true, move |_ctx| {
+                let jobs = p.list_jobs()?;
+                Ok(json!({ "jobs": jobs }))
+            })
+            .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Get,
+            TPL_CONTRACTORS_JOB_GET,
+            HandlerSpec::read(true, move |ctx: &HandlerCtx| {
+                let job_id = ctx.path_param("job_id")?;
+                p.get_job(&job_id)
+            })
+            .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Post,
+            PATH_CONTRACTORS_JOBS_COMMISSION,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| p.commission_job(&ctx.body))
+                .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_JOB_FOLLOW_UP,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let job_id = ctx.path_param("job_id")?;
+                p.follow_up_job(&job_id, &ctx.body)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_JOB_CANCEL,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let job_id = ctx.path_param("job_id")?;
+                p.cancel_job(&job_id)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_JOB_IMPORT,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let job_id = ctx.path_param("job_id")?;
+                p.import_deliverables(&job_id, &ctx.body)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    Ok(())
+}

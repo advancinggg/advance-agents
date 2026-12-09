@@ -14,6 +14,31 @@ pub fn discovery_path(home: &Path) -> std::path::PathBuf {
     home.join(".runtime").join("client-api")
 }
 
+/// CONTRACT-252: home-resident loopback login secret (`{home}/.runtime/client-api.secret`, `0600`).
+pub fn client_api_secret_path(home: &Path) -> std::path::PathBuf {
+    home.join(".runtime").join("client-api.secret")
+}
+
+pub fn write_client_api_secret(home: &Path, secret: &str) -> Result<(), std::io::Error> {
+    let dir = home.join(".runtime");
+    fs::create_dir_all(&dir)?;
+    let trimmed = secret.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x21 || b > 0x7e) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "client_api_secret must be a non-empty ASCII token",
+        ));
+    }
+    let body = format!("{trimmed}\n");
+    crate::scaffold::write_0600_nofollow(&client_api_secret_path(home), body.as_bytes())
+}
+
+pub fn read_client_api_secret(home: &Path) -> Option<String> {
+    let raw = crate::scaffold::read_small_regular(&client_api_secret_path(home), 256)?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 pub fn write_client_api_discovery(
     home: &Path,
     pid: u32,

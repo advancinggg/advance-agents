@@ -1,0 +1,38 @@
+[package]
+name = "cap-contractors"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CONTRACT-253 / CONTRACT-254 out-of-tree sandboxed agent contractors: vendor sign-in folders, ACP / Codex / Claude broker channels, pinned host-allowlist forward proxy, mandatory human-review confirmation gate, and descriptor-verified vault deliverable import."
+
+publish = false
+
+[lib]
+name = "cap_contractors"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+hex = { workspace = true }
+libc = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+advance-shared-types = { path = "../../shared-types" }
+advance-runtime = { path = "../../runtime" }
+advance-git = { path = "../../git" }
+cap-sandbox = { path = "../cap-sandbox" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+cap-http = { path = "../cap-http" }
+
+[lints]
+workspace = true

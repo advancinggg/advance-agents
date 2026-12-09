@@ -120,11 +120,15 @@ impl ClientIngress {
         self.set_endpoint(None);
         let api = st.api.take()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        Some(if let Some(server) = st.server.take() {
+        let res = if let Some(server) = st.server.take() {
             server.shutdown_ingress(remaining).await
         } else {
             ClientApiServer::shutdown_unbound(api, remaining).await
-        })
+        };
+        if self.admission == Admission::SameUserLoopbackWithSecret && self.write_discovery {
+            let _ = std::fs::remove_file(self.home.join(".runtime").join("client-api.secret"));
+        }
+        Some(res)
     }
 
     #[cfg(test)]

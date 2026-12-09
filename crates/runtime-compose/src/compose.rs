@@ -429,7 +429,7 @@ fn validate_on(options: &ComposeOptions, host: HostFacts) -> Result<Plan, Compos
 
     if matches!(options.profile, ComposeProfile::Embedded { .. }) {
         if let ClientApiOptions::Loopback {
-            admission: Admission::SameUserLoopback,
+            admission: Admission::SameUserLoopback | Admission::SameUserLoopbackWithSecret,
             ..
         } = options.client_api
         {

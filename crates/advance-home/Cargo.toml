@@ -16,6 +16,7 @@ path = "src/lib.rs"
 advance-runtime = { path = "../runtime" }
 advance-shared-types = { path = "../shared-types" }
 cap-secrets = { path = "../capabilities/cap-secrets" }
+cap-sandbox = { path = "../capabilities/cap-sandbox" }
 cap-llm = { path = "../capabilities/cap-llm" }
 cap-http = { path = "../capabilities/cap-http" }
 # Providers-family adapter (`provider_admin`, hoisted 2026-09-28 from advance-cli).

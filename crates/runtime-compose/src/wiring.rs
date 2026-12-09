@@ -2850,7 +2850,10 @@ pub(crate) async fn wire_capabilities_inner(
     // → degrade (no commits), identical to pre-Wave-10. Built AFTER the earlier
     // auto-notify error path (so only the `builder.build()` error path sees it
     // live + drops it).
-    let wants_git_queue = declares_fs || declares_skills || files_served;
+    let wants_git_queue = declares_fs
+        || declares_skills
+        || files_served
+        || declares(cap_contractors::CONTRACTORS_CAPABILITY);
     let git_config: Arc<dyn GitConfigProvider> = {
         let git = &builder.config().git;
         match StaticGitConfigProvider::new(git.gc_interval_hours, git.max_tracked_file_mb) {
@@ -4002,6 +4005,50 @@ pub(crate) async fn wire_capabilities_inner(
         probe_record!(probe, |record| record.ui_callables = Some(family.names()));
     }
 
+    // ADR 2026-11-22 (CONTRACT-253 / CONTRACT-254 / CONTRACT-255): out-of-tree sandboxed
+    // contractors manager, Layer 3 `contractors__*` callables, and `/client/contractors/*` family.
+    let contractors_provider: Option<Arc<dyn advance_client_api::ContractorsProvider>> = {
+        let default_contractor_root =
+            crate::client_api_contractors::platform_contractors_directory(workspace, state_root);
+        let real_user_home = if cfg!(feature = "test-support") {
+            None
+        } else {
+            std::env::var_os("HOME").map(PathBuf::from)
+        };
+        let git_dyn = git_queue_owner
+            .as_ref()
+            .map(|q| Arc::clone(q) as Arc<dyn advance_git::GitCommitQueue>);
+        match cap_contractors::ContractorsManager::open(cap_contractors::ContractorsManagerConfig {
+            vault_home: workspace.to_path_buf(),
+            along_homes: vec![workspace.to_path_buf()],
+            real_user_home,
+            default_contractor_root,
+            process_policy: processes,
+            leak_detector: Arc::clone(&public_leak_detector),
+            events: Some(event_bus_dyn.clone()),
+            git_queue: git_dyn,
+            relay_override: None,
+        }) {
+            Ok(mgr) => {
+                if declares(cap_contractors::CONTRACTORS_CAPABILITY) {
+                    let _family = cap_contractors::register_contractors_callables(
+                        &*host.callable_registry(),
+                        cap_contractors::ContractorsCallableDeps {
+                            manager: Arc::clone(&mgr),
+                            grant: Arc::clone(&cap_grant.grant_check) as Arc<dyn GrantCheck>,
+                            leak: Arc::clone(&public_leak_detector),
+                            injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
+                        },
+                    );
+                }
+                Some(Arc::new(
+                    crate::client_api_contractors::ClientApiContractorsAdapter::new(mgr),
+                ))
+            }
+            Err(_) => None,
+        }
+    };
+
     // MODULE-001 §1.4.7 (a): extension client families — after tools, before
     // bind_runtime and the Client API bind factory.
     let client_api_config_base = advance_client_api::ClientApiConfig::default();
@@ -4021,6 +4068,7 @@ pub(crate) async fn wire_capabilities_inner(
             cursor_codec: Arc::clone(&client_cursor_codec),
         },
         extensions.route_gate().clone(),
+        contractors_provider,
         &log,
     ) {
         Ok(families) => families,
@@ -4297,11 +4345,27 @@ pub(crate) async fn wire_capabilities_inner(
                 std::sync::Mutex<Vec<Arc<dyn crate::client_api_adapters::WorkerControl>>>,
             > = Arc::default();
             let run_control_workers_for_api = Arc::clone(&run_control_workers);
+            let loopback_secret_opt: Option<Arc<str>> =
+                if admission == Admission::SameUserLoopbackWithSecret {
+                    use rand::RngCore;
+                    let mut bytes = [0u8; 32];
+                    rand::thread_rng().fill_bytes(&mut bytes);
+                    let secret = hex::encode(bytes);
+                    let _ = advance_home::write_client_api_secret(workspace, &secret);
+                    Some(Arc::from(secret))
+                } else {
+                    None
+                };
+            let loopback_secret_for_api = loopback_secret_opt.clone();
             let factory = move |address: std::net::SocketAddr| {
                 let mut config = client_api_config_base;
                 match admission {
                     Admission::SameUserLoopback => {
                         config.allowed_origins = vec![format!("http://{address}")];
+                    }
+                    Admission::SameUserLoopbackWithSecret => {
+                        config.allowed_origins = vec![format!("http://{address}")];
+                        config.loopback_login_secret = loopback_secret_for_api.clone();
                     }
                     Admission::InProcessOnly => {
                         config.session_admission =
@@ -4376,7 +4440,7 @@ pub(crate) async fn wire_capabilities_inner(
                         record.listeners.push(("client_api", server.local_addr()));
                     });
                     match admission {
-                        Admission::SameUserLoopback => log.err(
+                        Admission::SameUserLoopback | Admission::SameUserLoopbackWithSecret => log.err(
                             log_keys::CLIENT_API_LISTENING,
                             format!(
                                 "advance: Client API and Web Console listening at http://{}",

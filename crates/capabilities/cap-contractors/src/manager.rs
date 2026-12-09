@@ -1,0 +1,1478 @@
+//! CONTRACT-253 / CONTRACT-254 — `ContractorsManager`: out-of-tree `<contractor_root>` storage,
+//! mandatory human-review approval queue (`policy = always`), 4-sign relay enforcement (`Q5`),
+//! sandboxed job lifecycle (`keeper` + forward proxy + Seatbelt start probe + channel driver +
+//! 4-part mark kill), post-exit `outbox/` staging, and descriptor-verified Vault import.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use advance_shared_types::event::Event;
+use advance_shared_types::process_policy::ProcessPolicy;
+use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult};
+use advance_shared_types::traits::EventBusEmit;
+use cap_sandbox::{
+    check_mounts_under_roots, count_marked_processes, detect_local_relay, generate_profile,
+    kill_marked_tree, run_start_probe, scan_homes_for_multi_hardlinks, spawn_keeper,
+    spawn_sandboxed, validate_root_disjoint_from_homes, ProbeSpec, RelayReport, SandboxKind,
+    SandboxMark, SandboxNetworkRule, StdioMode,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::channels::drive_channel_turn;
+use crate::intake::{
+    copy_inputs_into_workspace, import_staged_deliverables_to_vault, stage_outbox_deliverables,
+    validate_and_scan_inputs,
+};
+use crate::model::{
+    escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, ContractorJobDetail,
+    ContractorJobState, ContractorJobSummary, ContractorNetworkMode, ContractorRecipe,
+    ContractorRecipeView, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
+    ContractorVendor, DeliverableImportReceipt, JobEventView, PendingCommissionView,
+    VendorSignInSessionView, VendorSignInStatusView,
+};
+use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
+use crate::recipes::{
+    build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
+    prepare_job_home_and_symlinks, resolve_recipe_binary, start_sandboxed_vendor_sign_in,
+};
+
+const DEFAULT_DAILY_LIMIT_PER_VENDOR: u32 = 20;
+const DEFAULT_JOB_DEADLINE_SECS: u64 = 1800;
+const DEFAULT_FREE_SPACE_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+
+pub struct ContractorsManagerConfig {
+    pub vault_home: PathBuf,
+    pub along_homes: Vec<PathBuf>,
+    pub real_user_home: Option<PathBuf>,
+    pub default_contractor_root: PathBuf,
+    pub process_policy: ProcessPolicy,
+    pub leak_detector: Arc<dyn LeakDetector>,
+    pub events: Option<Arc<dyn EventBusEmit>>,
+    pub git_queue: Option<Arc<dyn advance_git::GitCommitQueue>>,
+    /// Deterministic test override for the 4-sign relay detector.
+    pub relay_override: Option<RelayReport>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommissionRequest {
+    pub commissioning_agent: String,
+    pub recipe_id: String,
+    pub brief: String,
+    pub requested_network: Option<ContractorNetworkMode>,
+    pub extra_allowed_hosts: Vec<String>,
+    pub input_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingApprovalEntry {
+    view: PendingCommissionView,
+    raw_brief: String,
+    input_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredJobRecord {
+    detail: ContractorJobDetail,
+    raw_final_answer: Option<String>,
+    mark_id: Option<String>,
+    staging_dev_ino: Option<(u64, u64)>,
+}
+
+struct ManagerState {
+    settings: ContractorSettings,
+    approvals: BTreeMap<String, PendingApprovalEntry>,
+    jobs: BTreeMap<String, StoredJobRecord>,
+    /// `(utc_ymd, vendor)` -> count of approved commissions today.
+    daily_counts: BTreeMap<(String, ContractorVendor), u32>,
+}
+
+pub struct ContractorsManager {
+    cfg: ContractorsManagerConfig,
+    state: Mutex<ManagerState>,
+    notify: Notify,
+    rt_handle: Option<tokio::runtime::Handle>,
+}
+
+impl ContractorsManager {
+    pub fn open(mut cfg: ContractorsManagerConfig) -> Result<Arc<Self>, String> {
+        if !cfg.along_homes.iter().any(|h| h == &cfg.vault_home) {
+            cfg.along_homes.push(cfg.vault_home.clone());
+        }
+
+        let initial_root = cfg.default_contractor_root.clone();
+        prepare_contractor_root_dirs(
+            &initial_root,
+            &cfg.along_homes,
+            cfg.real_user_home.as_deref(),
+        )?;
+
+        let settings = load_or_init_settings(&initial_root)?;
+        if settings.contractor_root != initial_root {
+            prepare_contractor_root_dirs(
+                &settings.contractor_root,
+                &cfg.along_homes,
+                cfg.real_user_home.as_deref(),
+            )?;
+        }
+
+        let mut jobs = load_stored_jobs(&settings.contractor_root);
+        sweep_orphans_on_boot(&settings.contractor_root, &mut jobs);
+
+        let mgr = Arc::new(Self {
+            cfg,
+            state: Mutex::new(ManagerState {
+                settings,
+                approvals: BTreeMap::new(),
+                jobs,
+                daily_counts: BTreeMap::new(),
+            }),
+            notify: Notify::new(),
+            rt_handle: tokio::runtime::Handle::try_current().ok(),
+        });
+        Ok(mgr)
+    }
+
+    pub fn default_macos_contractor_root(
+        real_user_home: Option<&Path>,
+        vault_home: &Path,
+    ) -> PathBuf {
+        if let Some(uh) = real_user_home {
+            return uh
+                .join("Library")
+                .join("Application Support")
+                .join("Along")
+                .join("Contractors");
+        }
+        vault_home
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .join(".along-contractors")
+    }
+
+    pub fn shutdown_all(&self) {
+        let running_marks: Vec<(String, Option<String>)> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut marks = Vec::new();
+            let root = guard.settings.contractor_root.clone();
+            for (job_id, rec) in guard.jobs.iter_mut() {
+                if rec.detail.summary.state == ContractorJobState::Running {
+                    rec.detail.summary.state = ContractorJobState::Interrupted;
+                    rec.detail.summary.finished_at_ms = Some(now_ms());
+                    rec.detail.summary.error =
+                        Some("interrupted by daemon shutdown".to_owned());
+                    marks.push((job_id.clone(), rec.mark_id.clone()));
+                    let _ = persist_job_record(&root, rec);
+                }
+            }
+            marks
+        };
+        for (_job_id, mark_opt) in running_marks {
+            if let Some(mark_id) = mark_opt {
+                let mark = SandboxMark::from_id(&mark_id);
+                let _ = kill_marked_tree(&mark, Duration::from_millis(100));
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn current_relay_report(&self, perform_dns_probe: bool) -> RelayReport {
+        if let Some(ov) = &self.cfg.relay_override {
+            return ov.clone();
+        }
+        detect_local_relay(perform_dns_probe)
+    }
+
+    pub fn settings_view(&self) -> ContractorSettingsView {
+        let relay = self.current_relay_report(false);
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        build_settings_view(&guard.settings, &relay)
+    }
+
+    pub fn update_settings(
+        &self,
+        patch: ContractorSettingsPatch,
+    ) -> Result<ContractorSettingsView, String> {
+        let relay = self.current_relay_report(false);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.settings.clone();
+
+        if let Some(consent) = patch.consent_accepted {
+            next.consent_accepted = consent;
+        }
+        if let Some(enabled) = patch.enabled {
+            if enabled && !next.consent_accepted {
+                return Err(
+                    "consent_required: first-use contractor sandbox disclosure must be accepted before enabling"
+                        .into(),
+                );
+            }
+            next.enabled = enabled;
+        }
+        if let Some(new_root) = patch.contractor_root {
+            prepare_contractor_root_dirs(
+                &new_root,
+                &self.cfg.along_homes,
+                self.cfg.real_user_home.as_deref(),
+            )?;
+            next.contractor_root = new_root;
+        }
+        if let Some(toolchains) = patch.approved_toolchain_roots {
+            let mut validated = Vec::with_capacity(toolchains.len());
+            for r in &toolchains {
+                let canon = validate_root_disjoint_from_homes(
+                    "approved_toolchain_root",
+                    r,
+                    &self.cfg.along_homes,
+                    self.cfg.real_user_home.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                validated.push(canon);
+            }
+            check_mounts_under_roots(&validated).map_err(|e| e.to_string())?;
+            next.approved_toolchain_roots = validated;
+        }
+        if let Some(inputs) = patch.approved_input_roots {
+            let mut validated = Vec::with_capacity(inputs.len());
+            for r in &inputs {
+                let canon = validate_root_disjoint_from_homes(
+                    "approved_input_root",
+                    r,
+                    &self.cfg.along_homes,
+                    self.cfg.real_user_home.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                validated.push(canon);
+            }
+            check_mounts_under_roots(&validated).map_err(|e| e.to_string())?;
+            next.approved_input_roots = validated;
+        }
+        if let Some(net) = patch.default_network {
+            next.default_network = net;
+        }
+        if let Some(limit) = patch.daily_limit_per_vendor {
+            next.daily_limit_per_vendor = limit.clamp(1, 500);
+        }
+        if let Some(deadline) = patch.job_deadline_secs {
+            next.job_deadline_secs = deadline.clamp(5, 7200);
+        }
+
+        save_settings(&next.contractor_root, &next)?;
+        guard.settings = next;
+        Ok(build_settings_view(&guard.settings, &relay))
+    }
+
+    pub fn register_custom_recipe(&self, recipe: ContractorRecipe) -> Result<(), String> {
+        if recipe.id.trim().is_empty() {
+            return Err("invalid_recipe_id: empty id".into());
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .settings
+            .custom_recipes
+            .retain(|r| r.id != recipe.id);
+        guard.settings.custom_recipes.push(recipe);
+        save_settings(&guard.settings.contractor_root, &guard.settings)
+    }
+
+    pub fn list_recipes(&self) -> Vec<ContractorRecipeView> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let today = today_utc_key();
+        let all = combined_recipes(&guard.settings);
+        all.into_iter()
+            .map(|r| {
+                let resolved = resolve_recipe_binary(
+                    &r,
+                    self.cfg.real_user_home.as_deref(),
+                    &guard.settings.approved_toolchain_roots,
+                )
+                .map(|p| p.to_string_lossy().into_owned());
+                let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
+                let jobs_today = guard
+                    .daily_counts
+                    .get(&(today.clone(), r.vendor))
+                    .copied()
+                    .unwrap_or(0);
+                ContractorRecipeView {
+                    id: r.id,
+                    display_name: r.display_name,
+                    vendor: r.vendor,
+                    channel: r.channel,
+                    resolved_binary: resolved,
+                    signed_in: status.signed_in,
+                    default_network: r.default_network,
+                    allowed_hosts: r.allowed_hosts,
+                    jobs_today,
+                    daily_limit: guard.settings.daily_limit_per_vendor,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn vendor_sign_in(
+        &self,
+        vendor_or_recipe: &str,
+    ) -> Result<VendorSignInSessionView, String> {
+        let (recipe, root, toolchains) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+            (
+                r,
+                guard.settings.contractor_root.clone(),
+                guard.settings.approved_toolchain_roots.clone(),
+            )
+        };
+        scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
+        let binary = resolve_recipe_binary(
+            &recipe,
+            self.cfg.real_user_home.as_deref(),
+            &toolchains,
+        )
+        .ok_or_else(|| {
+            format!(
+                "binary_not_found: could not locate executable for recipe {:?}",
+                recipe.id
+            )
+        })?;
+
+        start_sandboxed_vendor_sign_in(
+            self.cfg.process_policy,
+            &root,
+            &self.cfg.along_homes,
+            &recipe,
+            &binary,
+            &toolchains,
+        )
+        .await
+    }
+
+    pub fn vendor_status(&self, vendor_or_recipe: &str) -> Result<VendorSignInStatusView, String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let recipe = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+        Ok(check_vendor_sign_in_status(
+            &guard.settings.contractor_root,
+            &recipe,
+        ))
+    }
+
+    pub fn vendor_sign_out(
+        &self,
+        vendor_or_recipe: &str,
+    ) -> Result<VendorSignInStatusView, String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let recipe = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+        clear_vendor_sign_in(&guard.settings.contractor_root, recipe.vendor)
+            .map_err(|e| e.to_string())?;
+        Ok(check_vendor_sign_in_status(
+            &guard.settings.contractor_root,
+            &recipe,
+        ))
+    }
+
+    /// Queue a new commission behind the mandatory human-review confirmation gate (`policy = always`,
+    /// `Q1/Q2`, `D8 step 1–2`). Scans outbound brief and text inputs with `LeakDetector` first.
+    pub fn queue_commission(
+        &self,
+        req: CommissionRequest,
+    ) -> Result<PendingCommissionView, String> {
+        if req.brief.trim().is_empty() {
+            return Err("invalid_brief: brief must not be empty".into());
+        }
+        if matches!(
+            self.cfg
+                .leak_detector
+                .scan(&req.brief, ScanContext::HttpOutbound),
+            ScanResult::Blocked { .. } | ScanResult::Redacted { .. }
+        ) {
+            return Err(
+                "egress_leak_blocked: commission brief contains secret or credential material"
+                    .into(),
+            );
+        }
+
+        let relay = self.current_relay_report(true);
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.settings.enabled || !guard.settings.consent_accepted {
+            return Err(
+                "contractors_disabled: contractors feature is turned off in Settings › Contractors"
+                    .into(),
+            );
+        }
+
+        let recipe = find_recipe(&guard.settings, &req.recipe_id)?;
+        let today = today_utc_key();
+        let used_today = guard
+            .daily_counts
+            .get(&(today, recipe.vendor))
+            .copied()
+            .unwrap_or(0);
+        if used_today >= guard.settings.daily_limit_per_vendor {
+            return Err(format!(
+                "daily_limit_reached: vendor {:?} reached daily cap ({})",
+                recipe.vendor.as_str(),
+                guard.settings.daily_limit_per_vendor
+            ));
+        }
+
+        let effective_network = match req.requested_network {
+            Some(explicit) => {
+                if relay.detected && explicit != ContractorNetworkMode::Pinned {
+                    return Err(
+                        "relay_requires_pinned: local proxy, TUN, or Fake-IP relay detected; direct and proxied modes are refused (use pinned)"
+                            .into(),
+                    );
+                }
+                explicit
+            }
+            None => {
+                if relay.detected {
+                    ContractorNetworkMode::Pinned
+                } else {
+                    guard.settings.default_network
+                }
+            }
+        };
+
+        let input_previews = validate_and_scan_inputs(
+            &req.input_paths,
+            &guard.settings.approved_input_roots,
+            &self.cfg.along_homes,
+            self.cfg.real_user_home.as_deref(),
+            &*self.cfg.leak_detector,
+        )?;
+
+        let mut allowed_hosts = recipe.allowed_hosts.clone();
+        for h in &req.extra_allowed_hosts {
+            let norm = normalize_host(h);
+            if !norm.is_empty() && !allowed_hosts.contains(&norm) {
+                allowed_hosts.push(norm);
+            }
+        }
+
+        let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let approval_id = format!("appr_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let brief_sha256 = hex::encode(Sha256::digest(req.brief.as_bytes()));
+        let display_brief = escape_untrusted_display_text(&req.brief);
+        let created_at_ms = now_ms();
+
+        let view = PendingCommissionView {
+            approval_id: approval_id.clone(),
+            job_id: job_id.clone(),
+            kind: ApprovalKind::Commission,
+            commissioning_agent: req.commissioning_agent.clone(),
+            recipe_id: recipe.id.clone(),
+            display_brief: display_brief.clone(),
+            brief_sha256: brief_sha256.clone(),
+            network_mode: effective_network,
+            allowed_hosts: allowed_hosts.clone(),
+            input_files: input_previews,
+            created_at_ms,
+        };
+
+        let summary = ContractorJobSummary {
+            job_id: job_id.clone(),
+            recipe_id: recipe.id,
+            commissioning_agent: req.commissioning_agent,
+            state: ContractorJobState::PendingApproval,
+            network_mode: effective_network,
+            brief_sha256,
+            created_at_ms,
+            finished_at_ms: None,
+            staged_file_count: 0,
+            error: None,
+        };
+        let record = StoredJobRecord {
+            detail: ContractorJobDetail {
+                summary,
+                display_brief,
+                allowed_hosts,
+                events: vec![JobEventView {
+                    seq: 1,
+                    timestamp_ms: created_at_ms,
+                    kind: "pending_approval".into(),
+                    text: "awaiting mandatory operator review".into(),
+                }],
+                final_answer_plain: None,
+                staged_files: Vec::new(),
+                rule_set_sha256: None,
+            },
+            raw_final_answer: None,
+            mark_id: None,
+            staging_dev_ino: None,
+        };
+
+        persist_job_record(&guard.settings.contractor_root, &record)?;
+        guard.jobs.insert(job_id, record);
+        guard.approvals.insert(
+            approval_id,
+            PendingApprovalEntry {
+                view: view.clone(),
+                raw_brief: req.brief,
+                input_paths: req.input_paths,
+            },
+        );
+        drop(guard);
+
+        self.emit_event(
+            "contractors.approval_requested",
+            &view.commissioning_agent,
+            json!({
+                "approval_id": view.approval_id,
+                "job_id": view.job_id,
+                "recipe_id": view.recipe_id,
+                "network_mode": view.network_mode.as_str(),
+                "brief_sha256": view.brief_sha256,
+            }),
+        );
+        self.notify.notify_waiters();
+        Ok(view)
+    }
+
+    /// Queue a follow-up message behind the same mandatory human-review confirmation gate (`Q1`,
+    /// `D8 step 2`): follow-up prompts cross the wall and therefore require explicit review too.
+    pub fn queue_follow_up(
+        &self,
+        prior_job_id: &str,
+        commissioning_agent: &str,
+        message: &str,
+    ) -> Result<PendingCommissionView, String> {
+        if message.trim().is_empty() {
+            return Err("invalid_follow_up: message must not be empty".into());
+        }
+        if matches!(
+            self.cfg
+                .leak_detector
+                .scan(message, ScanContext::HttpOutbound),
+            ScanResult::Blocked { .. } | ScanResult::Redacted { .. }
+        ) {
+            return Err(
+                "egress_leak_blocked: follow-up message contains secret or credential material"
+                    .into(),
+            );
+        }
+
+        let (recipe_id, network_mode, allowed_hosts) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prior = guard
+                .jobs
+                .get(prior_job_id)
+                .ok_or_else(|| format!("job_not_found: {prior_job_id}"))?;
+            (
+                prior.detail.summary.recipe_id.clone(),
+                prior.detail.summary.network_mode,
+                prior.detail.allowed_hosts.clone(),
+            )
+        };
+
+        let mut view = self.queue_commission(CommissionRequest {
+            commissioning_agent: commissioning_agent.to_owned(),
+            recipe_id,
+            brief: message.to_owned(),
+            requested_network: Some(network_mode),
+            extra_allowed_hosts: allowed_hosts,
+            input_paths: Vec::new(),
+        })?;
+        view.kind = ApprovalKind::FollowUp;
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.approvals.get_mut(&view.approval_id) {
+            entry.view.kind = ApprovalKind::FollowUp;
+        }
+        Ok(view)
+    }
+
+    pub fn list_pending_approvals(&self) -> Vec<PendingCommissionView> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<PendingCommissionView> =
+            guard.approvals.values().map(|e| e.view.clone()).collect();
+        out.sort_by_key(|v| v.created_at_ms);
+        out
+    }
+
+    /// Operator decision on a pending approval (`POST /client/contractors/approvals/{id}:decide`).
+    /// Requires `expected_brief_sha256` to match the reviewed brief byte-for-byte (`AC-06`).
+    pub fn decide_approval(
+        self: &Arc<Self>,
+        approval_id: &str,
+        approved: bool,
+        expected_brief_sha256: &str,
+    ) -> Result<ApprovalDecisionView, String> {
+        let entry = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let existing = guard
+                .approvals
+                .get(approval_id)
+                .ok_or_else(|| format!("approval_not_found: {approval_id}"))?;
+            if !constant_time_eq(
+                existing.view.brief_sha256.as_bytes(),
+                expected_brief_sha256.trim().as_bytes(),
+            ) {
+                return Err(
+                    "brief_hash_mismatch: reviewed brief SHA-256 does not match pending commission"
+                        .into(),
+                );
+            }
+            let entry = guard.approvals.remove(approval_id).expect("checked above");
+            let job_id = entry.view.job_id.clone();
+            let root = guard.settings.contractor_root.clone();
+
+            if !approved {
+                if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                    rec.detail.summary.state = ContractorJobState::Cancelled;
+                    rec.detail.summary.finished_at_ms = Some(now_ms());
+                    rec.detail.summary.error = Some("rejected by operator".into());
+                    push_job_event(&mut rec.detail, "cancelled", "rejected by operator");
+                    let _ = persist_job_record(&root, rec);
+                }
+                drop(guard);
+                self.emit_event(
+                    "contractors.approval_decided",
+                    &entry.view.commissioning_agent,
+                    json!({
+                        "approval_id": approval_id,
+                        "job_id": job_id,
+                        "approved": false,
+                    }),
+                );
+                self.notify.notify_waiters();
+                return Ok(ApprovalDecisionView {
+                    approval_id: approval_id.to_owned(),
+                    job_id,
+                    approved: false,
+                    state: ContractorJobState::Cancelled,
+                });
+            }
+
+            let recipe = find_recipe(&guard.settings, &entry.view.recipe_id)?;
+            let today = today_utc_key();
+            let daily_limit = guard.settings.daily_limit_per_vendor;
+            let count = guard.daily_counts.entry((today, recipe.vendor)).or_insert(0);
+            if *count >= daily_limit {
+                return Err(format!(
+                    "daily_limit_reached: vendor {:?} reached daily cap",
+                    recipe.vendor.as_str()
+                ));
+            }
+            *count += 1;
+
+            if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                rec.detail.summary.state = ContractorJobState::Running;
+                push_job_event(&mut rec.detail, "approved", "approved by operator");
+                let _ = persist_job_record(&root, rec);
+            }
+            entry
+        };
+
+        let job_id = entry.view.job_id.clone();
+        self.emit_event(
+            "contractors.approval_decided",
+            &entry.view.commissioning_agent,
+            json!({
+                "approval_id": approval_id,
+                "job_id": job_id,
+                "approved": true,
+            }),
+        );
+        self.notify.notify_waiters();
+
+        let this = Arc::clone(self);
+        if let Some(handle) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.rt_handle.clone())
+        {
+            handle.spawn(async move {
+                this.run_approved_job(entry).await;
+            });
+        } else {
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(this.run_approved_job(entry));
+                }
+            });
+        }
+
+        Ok(ApprovalDecisionView {
+            approval_id: approval_id.to_owned(),
+            job_id,
+            approved: true,
+            state: ContractorJobState::Running,
+        })
+    }
+
+    pub fn list_jobs(&self) -> Vec<ContractorJobSummary> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<ContractorJobSummary> = guard
+            .jobs
+            .values()
+            .map(|r| r.detail.summary.clone())
+            .collect();
+        list.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        list
+    }
+
+    pub fn get_job(&self, job_id: &str) -> Option<ContractorJobDetail> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.jobs.get(job_id).map(|r| r.detail.clone())
+    }
+
+    pub fn get_job_raw_answer(&self, job_id: &str) -> Option<(ContractorJobSummary, Option<String>)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .jobs
+            .get(job_id)
+            .map(|r| (r.detail.summary.clone(), r.raw_final_answer.clone()))
+    }
+
+    pub async fn wait_for_terminal(
+        &self,
+        job_id: &str,
+        timeout: Duration,
+    ) -> Option<ContractorJobDetail> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.notify.notified();
+            if let Some(detail) = self.get_job(job_id) {
+                if matches!(
+                    detail.summary.state,
+                    ContractorJobState::Finished
+                        | ContractorJobState::Failed
+                        | ContractorJobState::Cancelled
+                        | ContractorJobState::Interrupted
+                ) {
+                    return Some(detail);
+                }
+            } else {
+                return None;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return self.get_job(job_id);
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> Result<ContractorJobSummary, String> {
+        let (summary, mark_opt) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.approvals.retain(|_, v| v.view.job_id != job_id);
+            let root = guard.settings.contractor_root.clone();
+            let rec = guard
+                .jobs
+                .get_mut(job_id)
+                .ok_or_else(|| format!("job_not_found: {job_id}"))?;
+            let mark_opt = rec.mark_id.clone();
+            if matches!(
+                rec.detail.summary.state,
+                ContractorJobState::PendingApproval | ContractorJobState::Running
+            ) {
+                rec.detail.summary.state = ContractorJobState::Cancelled;
+                rec.detail.summary.finished_at_ms = Some(now_ms());
+                rec.detail.summary.error = Some("cancelled by operator or caller".into());
+                push_job_event(&mut rec.detail, "cancelled", "job cancelled");
+                let _ = persist_job_record(&root, rec);
+            }
+            (rec.detail.summary.clone(), mark_opt)
+        };
+        if let Some(mark_id) = mark_opt {
+            let mark = SandboxMark::from_id(&mark_id);
+            let _ = kill_marked_tree(&mark, Duration::from_millis(120));
+        }
+        self.notify.notify_waiters();
+        Ok(summary)
+    }
+
+    pub async fn import_deliverables(
+        &self,
+        job_id: &str,
+        selected_names: Option<Vec<String>>,
+    ) -> Result<DeliverableImportReceipt, String> {
+        let (contractor_root, recipe_id, expected_staging_id, expected_files) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| format!("job_not_found: {job_id}"))?;
+            if rec.detail.summary.state != ContractorJobState::Finished {
+                return Err(format!(
+                    "import_invalid_state: job {job_id} is in state {:?}, expected Finished",
+                    rec.detail.summary.state
+                ));
+            }
+            let staging_id = rec
+                .staging_dev_ino
+                .ok_or_else(|| "import_no_staging: job has no staged deliverables".to_owned())?;
+            (
+                guard.settings.contractor_root.clone(),
+                rec.detail.summary.recipe_id.clone(),
+                staging_id,
+                rec.detail.staged_files.clone(),
+            )
+        };
+
+        let staging_dir = contractor_root.join("staging").join(job_id);
+        let receipt = import_staged_deliverables_to_vault(
+            &staging_dir,
+            expected_staging_id,
+            &expected_files,
+            selected_names.as_deref(),
+            &self.cfg.vault_home,
+            job_id,
+            &recipe_id,
+            self.cfg.git_queue.as_deref(),
+        )
+        .await?;
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = guard.settings.contractor_root.clone();
+            if let Some(rec) = guard.jobs.get_mut(job_id) {
+                for f in &mut rec.detail.staged_files {
+                    let rel = format!("contractors/{job_id}/{}", f.name);
+                    if receipt.imported_files.contains(&rel) {
+                        f.imported = true;
+                    }
+                }
+                push_job_event(
+                    &mut rec.detail,
+                    "imported",
+                    &format!("imported {} file(s) to vault", receipt.imported_files.len()),
+                );
+                let _ = persist_job_record(&root, rec);
+            }
+        }
+        self.notify.notify_waiters();
+        Ok(receipt)
+    }
+
+    async fn run_approved_job(self: Arc<Self>, entry: PendingApprovalEntry) {
+        let job_id = entry.view.job_id.clone();
+        let mark = SandboxMark::new_random();
+
+        let outcome = self.execute_job_inner(&entry, &mark).await;
+
+        // Unconditionally sweep the 4-part mark before reading `outbox/` (`D8 step 4`, `D10`).
+        let _ = kill_marked_tree(&mark, Duration::from_millis(120));
+
+        let contractor_root = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settings.contractor_root.clone()
+        };
+        let job_dir = contractor_root.join("jobs").join(&job_id);
+        let workspace = job_dir.join("workspace");
+        let job_home = job_dir.join("home");
+        let staging_dir = contractor_root.join("staging").join(&job_id);
+
+        // Clean `job_home` immediately after process exit so credential symlinks & scratch never linger.
+        let _ = fs::remove_dir_all(&job_home);
+
+        match outcome {
+            Ok(final_answer) => {
+                let staged_res = if count_marked_processes(&mark) == 0 {
+                    stage_outbox_deliverables(&workspace, &staging_dir)
+                } else {
+                    Err("lingering_marked_process: refused post-exit outbox intake".into())
+                };
+
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let root = guard.settings.contractor_root.clone();
+                if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                    if rec.detail.summary.state == ContractorJobState::Cancelled {
+                        // Keep cancelled state set by `cancel_job`.
+                    } else {
+                        match staged_res {
+                            Ok((staged_files, staging_id)) => {
+                                rec.detail.summary.state = ContractorJobState::Finished;
+                                rec.detail.summary.finished_at_ms = Some(now_ms());
+                                rec.detail.summary.staged_file_count = staged_files.len();
+                                rec.detail.final_answer_plain =
+                                    Some(escape_untrusted_display_text(&final_answer));
+                                rec.detail.staged_files = staged_files;
+                                rec.raw_final_answer = Some(final_answer);
+                                rec.staging_dev_ino = Some(staging_id);
+                            }
+                            Err(stage_err) => {
+                                rec.detail.summary.state = ContractorJobState::Failed;
+                                rec.detail.summary.finished_at_ms = Some(now_ms());
+                                rec.detail.summary.error =
+                                    Some(escape_untrusted_display_text(&stage_err));
+                                push_job_event(&mut rec.detail, "failed", &stage_err);
+                            }
+                        }
+                    }
+                    let _ = persist_job_record(&root, rec);
+                }
+            }
+            Err(err_msg) => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let root = guard.settings.contractor_root.clone();
+                if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                    if rec.detail.summary.state != ContractorJobState::Cancelled {
+                        rec.detail.summary.state = ContractorJobState::Failed;
+                        rec.detail.summary.finished_at_ms = Some(now_ms());
+                        rec.detail.summary.error = Some(escape_untrusted_display_text(&err_msg));
+                        push_job_event(&mut rec.detail, "failed", &err_msg);
+                    }
+                    let _ = persist_job_record(&root, rec);
+                }
+            }
+        }
+
+        self.emit_event(
+            "contractors.job_completed",
+            &entry.view.commissioning_agent,
+            json!({ "job_id": job_id }),
+        );
+        self.notify.notify_waiters();
+    }
+
+    async fn execute_job_inner(
+        &self,
+        entry: &PendingApprovalEntry,
+        mark: &SandboxMark,
+    ) -> Result<String, String> {
+        let job_id = &entry.view.job_id;
+        let relay = self.current_relay_report(true);
+        if relay.detected && entry.view.network_mode != ContractorNetworkMode::Pinned {
+            return Err(
+                "relay_requires_pinned: local relay detected at launch time; job refused".into(),
+            );
+        }
+
+        scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
+
+        let (recipe, contractor_root, toolchains, deadline_secs) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let r = find_recipe(&guard.settings, &entry.view.recipe_id)?;
+            (
+                r,
+                guard.settings.contractor_root.clone(),
+                guard.settings.approved_toolchain_roots.clone(),
+                guard.settings.job_deadline_secs,
+            )
+        };
+
+        let mut roots_to_check = vec![contractor_root.clone()];
+        roots_to_check.extend(toolchains.iter().cloned());
+        check_mounts_under_roots(&roots_to_check).map_err(|e| e.to_string())?;
+        check_volume_free_space(&contractor_root, DEFAULT_FREE_SPACE_FLOOR_BYTES)?;
+
+        let binary = resolve_recipe_binary(
+            &recipe,
+            self.cfg.real_user_home.as_deref(),
+            &toolchains,
+        )
+        .ok_or_else(|| {
+            format!(
+                "binary_not_found: executable for recipe {:?} is not installed",
+                recipe.id
+            )
+        })?;
+
+        let job_dir = contractor_root.join("jobs").join(job_id);
+        let workspace = job_dir.join("workspace");
+        let job_home = job_dir.join("home");
+        fs::create_dir_all(workspace.join("outbox")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&job_home).map_err(|e| e.to_string())?;
+
+        let sign_in_targets =
+            prepare_job_home_and_symlinks(&contractor_root, &job_home, &recipe)
+                .map_err(|e| e.to_string())?;
+        copy_inputs_into_workspace(&entry.input_paths, &workspace)?;
+
+        let mut proxy_guard = None;
+        let network_rule = match entry.view.network_mode {
+            ContractorNetworkMode::Direct => SandboxNetworkRule::Direct,
+            ContractorNetworkMode::Proxied => {
+                let local_ips = Arc::new(collect_local_interface_ips());
+                let proxy = start_forward_proxy(ProxyPolicy::Proxied { local_ips })
+                    .await
+                    .map_err(|e| format!("failed to bind proxied forwarder: {e}"))?;
+                let port = proxy.port;
+                proxy_guard = Some(proxy);
+                SandboxNetworkRule::LoopbackProxy {
+                    proxy_port: port,
+                    service_port: None,
+                }
+            }
+            ContractorNetworkMode::Pinned => {
+                let local_ips = Arc::new(collect_local_interface_ips());
+                let allowed: BTreeSet<String> = entry
+                    .view
+                    .allowed_hosts
+                    .iter()
+                    .map(|h| normalize_host(h))
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                let proxy = start_forward_proxy(ProxyPolicy::Pinned {
+                    allowed_hosts: Arc::new(allowed),
+                    local_ips,
+                })
+                .await
+                .map_err(|e| format!("failed to bind pinned forwarder: {e}"))?;
+                let port = proxy.port;
+                proxy_guard = Some(proxy);
+                SandboxNetworkRule::LoopbackProxy {
+                    proxy_port: port,
+                    service_port: None,
+                }
+            }
+        };
+
+        let proxy_port = proxy_guard.as_ref().map(|p| p.port);
+        let job_ports = allocate_ephemeral_port_pair();
+
+        let mut ro_roots = toolchains.clone();
+        if let Some(bin_parent) = binary.parent() {
+            let bp = bin_parent.to_path_buf();
+            if validate_root_disjoint_from_homes(
+                "recipe_binary_parent",
+                &bp,
+                &self.cfg.along_homes,
+                self.cfg.real_user_home.as_deref(),
+            )
+            .is_ok()
+                && !ro_roots.contains(&bp)
+            {
+                ro_roots.push(bp);
+            }
+        }
+
+        let profile = generate_profile(
+            &SandboxKind::Job {
+                workspace: workspace.clone(),
+                job_home: job_home.clone(),
+                read_only_roots: ro_roots,
+                sign_in_files: sign_in_targets.clone(),
+                network: network_rule,
+                job_ports,
+            },
+            &self.cfg.along_homes,
+            mark.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Persist `mark_id` and `rule_set_sha256` BEFORE starting any process (`D3`).
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = guard.settings.contractor_root.clone();
+            if let Some(rec) = guard.jobs.get_mut(job_id) {
+                rec.mark_id = Some(mark.id.clone());
+                rec.detail.rule_set_sha256 = Some(profile.sha256.clone());
+                let _ = persist_job_record(&root, rec);
+            }
+        }
+
+        // Pre-start sandbox probe (`D2`): refuses to launch contractor if any wall invariant fails.
+        let policy = self.cfg.process_policy;
+        let probe_homes = self.cfg.along_homes.clone();
+        let probe_workspace = workspace.clone();
+        let probe_signins = sign_in_targets.clone();
+        let probe_real_home = self.cfg.real_user_home.clone();
+        let probe_profile = profile.clone();
+        tokio::task::spawn_blocking(move || {
+            run_start_probe(
+                policy,
+                &probe_profile,
+                &ProbeSpec {
+                    along_homes: &probe_homes,
+                    writable_dir: &probe_workspace,
+                    readonly_signin_files: &probe_signins,
+                    real_user_home: probe_real_home.as_deref(),
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("start probe join error: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+        // Spawn out-of-wall `keeper` watchdog (`D10`).
+        let keeper = spawn_keeper(
+            self.cfg.process_policy,
+            mark,
+            Duration::from_secs(deadline_secs),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let env_map = build_contractor_env(&recipe, &job_home, &toolchains, proxy_port);
+        let mut child = spawn_sandboxed(
+            self.cfg.process_policy,
+            &profile,
+            &binary,
+            &recipe.job_args,
+            &env_map,
+            &workspace,
+            StdioMode::Piped,
+            StdioMode::Piped,
+            StdioMode::Piped,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let turn_res = tokio::time::timeout(
+            Duration::from_secs(deadline_secs),
+            drive_channel_turn(
+                recipe.channel,
+                &mut child,
+                &workspace,
+                &entry.raw_brief,
+                |kind, text| {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(rec) = guard.jobs.get_mut(job_id) {
+                        push_job_event(&mut rec.detail, kind, &text);
+                    }
+                    self.notify.notify_waiters();
+                },
+            ),
+        )
+        .await;
+
+        if let Some(mut proxy) = proxy_guard {
+            proxy.stop();
+        }
+        let _ = kill_marked_tree(mark, Duration::from_millis(120));
+        keeper.stop();
+
+        match turn_res {
+            Ok(Ok(turn)) => Ok(turn.final_answer),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(format!(
+                "job_timeout: exceeded {deadline_secs}s wall-clock deadline"
+            )),
+        }
+    }
+
+    fn emit_event(&self, event_type: &str, agent_id: &str, payload: serde_json::Value) {
+        let Some(bus) = &self.cfg.events else {
+            return;
+        };
+        bus.emit(Event {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            agent_id: agent_id.to_owned(),
+            task_id: None,
+            run_id: None,
+            execution_id: None,
+            trace_id: Uuid::new_v4().to_string(),
+            span_id: Uuid::new_v4().to_string(),
+            parent_span_id: None,
+            event_type: event_type.to_owned(),
+            payload,
+            duration_ms: None,
+        });
+    }
+}
+
+impl Drop for ContractorsManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+fn build_settings_view(
+    settings: &ContractorSettings,
+    relay: &RelayReport,
+) -> ContractorSettingsView {
+    let effective = if relay.detected {
+        ContractorNetworkMode::Pinned
+    } else {
+        settings.default_network
+    };
+    let signs = relay
+        .signs
+        .iter()
+        .map(|s| format!("{s:?}"))
+        .collect::<Vec<_>>();
+    ContractorSettingsView {
+        enabled: settings.enabled,
+        consent_accepted: settings.consent_accepted,
+        contractor_root: settings.contractor_root.to_string_lossy().into_owned(),
+        approved_toolchain_roots: settings
+            .approved_toolchain_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        approved_input_roots: settings
+            .approved_input_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        default_network: settings.default_network,
+        effective_network: effective,
+        relay_detected: relay.detected,
+        relay_signs: signs,
+        daily_limit_per_vendor: settings.daily_limit_per_vendor,
+        job_deadline_secs: settings.job_deadline_secs,
+    }
+}
+
+fn combined_recipes(settings: &ContractorSettings) -> Vec<ContractorRecipe> {
+    let mut list = builtin_recipes();
+    for custom in &settings.custom_recipes {
+        if let Some(pos) = list.iter().position(|r| r.id == custom.id) {
+            list[pos] = custom.clone();
+        } else {
+            list.push(custom.clone());
+        }
+    }
+    list
+}
+
+fn find_recipe(settings: &ContractorSettings, recipe_id: &str) -> Result<ContractorRecipe, String> {
+    combined_recipes(settings)
+        .into_iter()
+        .find(|r| r.id == recipe_id)
+        .ok_or_else(|| format!("unknown_recipe: {recipe_id:?}"))
+}
+
+fn find_recipe_by_id_or_vendor(
+    settings: &ContractorSettings,
+    token: &str,
+) -> Result<ContractorRecipe, String> {
+    let all = combined_recipes(settings);
+    if let Some(r) = all.iter().find(|r| r.id == token) {
+        return Ok(r.clone());
+    }
+    if let Some(v) = ContractorVendor::parse(token) {
+        if let Some(r) = all.into_iter().find(|r| r.vendor == v) {
+            return Ok(r);
+        }
+    }
+    Err(format!("unknown_vendor_or_recipe: {token:?}"))
+}
+
+fn prepare_contractor_root_dirs(
+    root: &Path,
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+) -> Result<(), String> {
+    fs::create_dir_all(root).map_err(|e| format!("create contractor_root {}: {e}", root.display()))?;
+    validate_root_disjoint_from_homes("contractor_root", root, along_homes, real_user_home)
+        .map_err(|e| e.to_string())?;
+    for sub in ["jobs", "staging", "records", "sign-ins"] {
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        set_mode_0700(&dir);
+    }
+    set_mode_0700(root);
+    let _ = fs::write(root.join(".metadata_never_index"), b"");
+    exclude_from_time_machine(root);
+    Ok(())
+}
+
+fn set_mode_0700(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn exclude_from_time_machine(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        // Standard macOS binary plist header/payload for `com.apple.backupd` exclusion (`D4`).
+        const BPLIST_BACKUPD: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+        if let (Ok(c_path), Ok(c_attr)) = (
+            CString::new(path.as_os_str().as_bytes()),
+            CString::new("com.apple.metadata:com_apple_backup_excludeItem"),
+        ) {
+            unsafe {
+                let _ = libc::setxattr(
+                    c_path.as_ptr(),
+                    c_attr.as_ptr(),
+                    BPLIST_BACKUPD.as_ptr().cast(),
+                    BPLIST_BACKUPD.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+fn load_or_init_settings(root: &Path) -> Result<ContractorSettings, String> {
+    let path = root.join("settings.json");
+    if path.exists() {
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        if let Ok(loaded) = serde_json::from_slice::<ContractorSettings>(&bytes) {
+            return Ok(loaded);
+        }
+    }
+    let defaults = ContractorSettings {
+        enabled: false,
+        consent_accepted: false,
+        contractor_root: root.to_path_buf(),
+        approved_toolchain_roots: Vec::new(),
+        approved_input_roots: Vec::new(),
+        default_network: ContractorNetworkMode::Pinned,
+        daily_limit_per_vendor: DEFAULT_DAILY_LIMIT_PER_VENDOR,
+        job_deadline_secs: DEFAULT_JOB_DEADLINE_SECS,
+        custom_recipes: Vec::new(),
+    };
+    save_settings(root, &defaults)?;
+    Ok(defaults)
+}
+
+fn save_settings(root: &Path, settings: &ContractorSettings) -> Result<(), String> {
+    let path = root.join("settings.json");
+    let tmp = root.join("settings.json.tmp");
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+fn persist_job_record(root: &Path, rec: &StoredJobRecord) -> Result<(), String> {
+    let dir = root.join("records");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let job_id = &rec.detail.summary.job_id;
+    let path = dir.join(format!("{job_id}.json"));
+    let tmp = dir.join(format!("{job_id}.json.tmp"));
+    let bytes = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+fn load_stored_jobs(root: &Path) -> BTreeMap<String, StoredJobRecord> {
+    let mut map = BTreeMap::new();
+    let dir = root.join("records");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&p) {
+            if let Ok(rec) = serde_json::from_slice::<StoredJobRecord>(&bytes) {
+                map.insert(rec.detail.summary.job_id.clone(), rec);
+            }
+        }
+    }
+    map
+}
+
+fn sweep_orphans_on_boot(root: &Path, jobs: &mut BTreeMap<String, StoredJobRecord>) {
+    for (job_id, rec) in jobs.iter_mut() {
+        if matches!(
+            rec.detail.summary.state,
+            ContractorJobState::Running | ContractorJobState::PendingApproval
+        ) {
+            if let Some(mark_id) = &rec.mark_id {
+                let mark = SandboxMark::from_id(mark_id);
+                let _ = kill_marked_tree(&mark, Duration::from_millis(100));
+            }
+            let _ = fs::remove_dir_all(root.join("jobs").join(job_id).join("home"));
+            rec.detail.summary.state = ContractorJobState::Interrupted;
+            rec.detail.summary.finished_at_ms = Some(now_ms());
+            rec.detail.summary.error = Some("interrupted by prior daemon exit".into());
+            push_job_event(&mut rec.detail, "interrupted", "swept on daemon startup");
+            let _ = persist_job_record(root, rec);
+        }
+    }
+}
+
+fn push_job_event(detail: &mut ContractorJobDetail, kind: &str, text: &str) {
+    let seq = detail.events.len() as u64 + 1;
+    detail.events.push(JobEventView {
+        seq,
+        timestamp_ms: now_ms(),
+        kind: kind.to_owned(),
+        text: escape_untrusted_display_text(text),
+    });
+}
+
+fn allocate_ephemeral_port_pair() -> Option<std::ops::RangeInclusive<u16>> {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // Allocate outside macOS's ephemeral `49152..=65535` range (`MODULE-028 §2.7`) so the job's
+    // own local dev-server port pair never collides with kernel-assigned ephemeral listeners
+    // (such as Client API or `run_start_probe`).
+    static CURSOR: AtomicU16 = AtomicU16::new(33_100);
+    for _ in 0..200 {
+        let base = CURSOR.fetch_add(2, Ordering::Relaxed);
+        let p = 33_100 + ((base.wrapping_sub(33_100)) % 11_000);
+        if TcpListener::bind(("127.0.0.1", p)).is_ok()
+            && TcpListener::bind(("127.0.0.1", p + 1)).is_ok()
+        {
+            return Some(p..=(p + 1));
+        }
+    }
+    None
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn today_utc_key() -> String {
+    Utc::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn check_volume_free_space(path: &Path, floor_bytes: u64) -> Result<u64, String> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(format!(
+                "free_space_stat_failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+        if avail < floor_bytes {
+            return Err(format!(
+                "free_space_below_floor: available {avail} bytes < required {floor_bytes} bytes"
+            ));
+        }
+        Ok(avail)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, floor_bytes);
+        Ok(u64::MAX)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

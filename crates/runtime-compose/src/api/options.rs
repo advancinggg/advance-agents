@@ -392,6 +392,16 @@ impl ClientApiOptions {
         }
     }
 
+    /// CONTRACT-252: what `along-runtime` binds — an OS-assigned loopback port, the discovery
+    /// file, and a daemon-minted home-resident loopback login secret (`.runtime/client-api.secret`).
+    pub const fn daemon_with_loopback_secret() -> Self {
+        ClientApiOptions::Loopback {
+            port: 0,
+            write_discovery: true,
+            admission: Admission::SameUserLoopbackWithSecret,
+        }
+    }
+
     pub const fn loopback(port: u16, write_discovery: bool, admission: Admission) -> Self {
         ClientApiOptions::Loopback {
             port,
@@ -407,6 +417,8 @@ impl ClientApiOptions {
 pub enum Admission {
     /// The loopback rule `advance start` applies.
     SameUserLoopback,
+    /// CONTRACT-252: loopback admission gated by `.runtime/client-api.secret` (`0600`).
+    SameUserLoopbackWithSecret,
     /// Only sessions minted inside the host process.
     InProcessOnly,
 }

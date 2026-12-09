@@ -71,6 +71,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
 pub const LAYER3_CAPABILITIES: &[&str] = &[
     advance_shared_types::ui::BROWSER_CAPABILITY,
     advance_shared_types::ui::SCREEN_CAPABILITY,
+    cap_contractors::CONTRACTORS_CAPABILITY,
 ];
 
 /// Defence-in-depth bound on `.agent/config.yaml` size (mirrors the read in

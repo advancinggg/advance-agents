@@ -1,0 +1,42 @@
+//! `cap-contractors` — CONTRACT-253 / CONTRACT-254 / CONTRACT-255 out-of-tree sandboxed external
+//! agent contractors (`claude`, `codex`, `grok`, `antigravity`, and custom ACP harnesses).
+
+pub mod callables;
+pub mod channels;
+pub mod intake;
+pub mod manager;
+pub mod model;
+pub mod proxy;
+pub mod recipes;
+
+pub use callables::{
+    register_contractors_callables, ContractorsCallableDeps, ContractorsFamily,
+    DELIVERABLE_BLOCKED_TEXT, VERBS,
+};
+pub use channels::{drive_channel_turn, ChannelTurnResult};
+pub use intake::{
+    copy_inputs_into_workspace, import_staged_deliverables_to_vault, stage_outbox_deliverables,
+    validate_and_scan_inputs, validate_deliverable_filename,
+};
+pub use manager::{
+    check_volume_free_space, CommissionRequest, ContractorsManager, ContractorsManagerConfig,
+};
+pub use model::{
+    context_holds_contractor_output, escape_untrusted_display_text, wrap_contractor_deliverable,
+    ApprovalDecisionView, ApprovalKind, ChannelKind, ContractorJobDetail, ContractorJobState,
+    ContractorJobSummary, ContractorNetworkMode, ContractorRecipe, ContractorRecipeView,
+    ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorVendor,
+    DeliverableImportReceipt, InputFilePreview, JobEventView, PendingCommissionView,
+    PersistedContractorRecord, StagedDeliverableFile, VendorSignInSessionView,
+    VendorSignInStatusView, CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN,
+    CONTRACTOR_OUTPUT_END,
+};
+pub use proxy::{
+    collect_local_interface_ips, host_matches_allowlist, is_forbidden_local_or_special_ip,
+    normalize_host, start_forward_proxy, ProxyPolicy, RunningForwardProxy,
+};
+pub use recipes::{
+    build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
+    extract_verified_https_url, prepare_job_home_and_symlinks, resolve_recipe_binary,
+    start_sandboxed_vendor_sign_in, vendor_sign_in_dir,
+};

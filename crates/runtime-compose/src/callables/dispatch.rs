@@ -112,6 +112,9 @@ pub struct CallableDispatcher {
     /// the composition has let go.
     gateway: RwLock<Option<std::sync::Weak<cap_llm::LlmGateway>>>,
     web: RwLock<Option<(Arc<WebFamilyDispatcher>, Arc<dyn GrantCheck>)>>,
+    /// Turn transcript scopes (`(agent_id, scope)`) that have ingested untrusted
+    /// `<contractor_output` in this turn (`MODULE-028 §1.4.5`, `D8 step 6`).
+    tainted_contractor_scopes: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl CallableDispatcher {
@@ -135,6 +138,7 @@ impl CallableDispatcher {
             mcp: RwLock::new(None),
             gateway: RwLock::new(None),
             web: RwLock::new(None),
+            tainted_contractor_scopes: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -243,6 +247,18 @@ impl CallableDispatcher {
                 ),
             ),
         };
+        if cap_contractors::context_holds_contractor_output(&content) {
+            if let Some(scope) = ctx.transcript_scope.as_deref().or(ctx.turn_id.as_deref()) {
+                let mut set = self
+                    .tainted_contractor_scopes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if set.len() >= 4096 {
+                    set.clear();
+                }
+                set.insert((ctx.agent_id.clone(), scope.to_owned()));
+            }
+        }
         // ADR 2026-10-24 D4: the result lands on the host-owned transcript of
         // this invocation's scope (the trusted turn, or the host-minted scope
         // of an invocation without one), so the next continue-generate sees it.
@@ -277,6 +293,18 @@ impl CallableDispatcher {
         let entry = entry.ok_or_else(|| CallableError::NotFound(name.to_string()))?;
         let args = parse_arguments(arguments)?;
         validate_schema(&entry.parameters, &args)?;
+        if let Some(scope) = ctx.transcript_scope.as_deref().or(ctx.turn_id.as_deref()) {
+            let tainted = self
+                .tainted_contractor_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(ctx.agent_id.clone(), scope.to_owned()));
+            if tainted && is_high_impact_tainted_call(&entry.name, entry.source, &args) {
+                return Err(CallableError::PermissionDenied(
+                    "contractor_tainted_turn: turn context holds untrusted <contractor_output>; high-impact side effects require a fresh operator action".into(),
+                ));
+            }
+        }
         match entry.source {
             CallableSource::HostFn => {
                 let spec = self
@@ -538,6 +566,47 @@ fn validate_schema(schema: &Value, args: &Value) -> Result<(), CallableError> {
         return Err(CallableError::InvalidArguments(detail));
     }
     Ok(())
+}
+
+fn is_high_impact_tainted_call(name: &str, source: CallableSource, args: &Value) -> bool {
+    if source == CallableSource::McpTool {
+        return true;
+    }
+    if name == "contractors__import"
+        || name.starts_with("lifecycle__")
+        || name.starts_with("grant__")
+    {
+        return true;
+    }
+    if (name.starts_with("browser__") || name.starts_with("screen__"))
+        && !matches!(
+            name,
+            "browser__tabs" | "browser__snapshot" | "browser__read" | "screen__snapshot"
+        )
+    {
+        return true;
+    }
+    if name.starts_with("fs__write") || name.starts_with("fs__delete") || name.starts_with("fs__move") {
+        if let Some(p) = args
+            .get("path")
+            .or_else(|| args.get("to"))
+            .and_then(Value::as_str)
+        {
+            let norm = p.trim_start_matches('/').to_ascii_lowercase();
+            if norm.starts_with(".agent/")
+                || norm == ".agent"
+                || norm.starts_with(".advance/")
+                || norm == ".advance"
+                || norm.starts_with(".git/")
+                || norm == ".git"
+                || norm.starts_with("skills/")
+                || norm.starts_with("hooks/")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn split_method_name(name: &str) -> (String, String) {

@@ -1,0 +1,588 @@
+//! CONTRACT-254 — External input copy (`D4`), post-exit `outbox/` staging (`D8 step 4`), and
+//! descriptor-verified (`O_NOFOLLOW`, `nlink == 1`, SHA-256, `0644` no-exec, `com.apple.quarantine`)
+//! Vault deliverable import (`D8 step 5`).
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult};
+use cap_sandbox::validate_root_disjoint_from_homes;
+use sha2::{Digest, Sha256};
+
+use crate::model::{DeliverableImportReceipt, InputFilePreview, StagedDeliverableFile};
+
+const MAX_TEXT_SCAN_BYTES: u64 = 512 * 1024;
+const MAX_OUTBOX_FILES: usize = 64;
+const MAX_SINGLE_OUTBOX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOTAL_OUTBOX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Validate and preview requested external input paths before queuing a commission (`D4`, `D8`).
+/// Refuses any path that overlaps an Along home, lies outside `approved_input_roots`, is a symlink,
+/// or is a regular file with `nlink > 1` (`O17`). Scans UTF-8 text files ≤ 512 KiB via `leak`.
+pub fn validate_and_scan_inputs(
+    requested_inputs: &[PathBuf],
+    approved_input_roots: &[PathBuf],
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+    leak: &dyn LeakDetector,
+) -> Result<Vec<InputFilePreview>, String> {
+    if requested_inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let canon_roots: Vec<PathBuf> = approved_input_roots
+        .iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .collect();
+
+    let mut previews = Vec::new();
+    for input in requested_inputs {
+        let meta = fs::symlink_metadata(input)
+            .map_err(|e| format!("input {} unreadable: {e}", input.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "input_symlink_refused: {} is a symbolic link",
+                input.display()
+            ));
+        }
+        let canon = validate_root_disjoint_from_homes("input", input, along_homes, real_user_home)
+            .map_err(|e| e.to_string())?;
+        if !canon_roots.iter().any(|root| canon.starts_with(root)) {
+            return Err(format!(
+                "input_not_in_approved_roots: {} is outside Settings approved input folders",
+                canon.display()
+            ));
+        }
+        collect_input_previews(&canon, leak, &mut previews, 0)?;
+    }
+    Ok(previews)
+}
+
+fn collect_input_previews(
+    path: &Path,
+    leak: &dyn LeakDetector,
+    out: &mut Vec<InputFilePreview>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 || out.len() >= 256 {
+        return Err("input_limit_exceeded: too many input files or nesting too deep".into());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            collect_input_previews(&entry.path(), leak, out, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "input_non_regular_refused: {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(format!(
+                "input_multi_hardlink_refused: {} has {} names (O17)",
+                path.display(),
+                meta.nlink()
+            ));
+        }
+    }
+    let size = meta.len();
+    let mut scanned = false;
+    if size <= MAX_TEXT_SCAN_BYTES {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                scanned = true;
+                if matches!(
+                    leak.scan(text, ScanContext::HttpOutbound),
+                    ScanResult::Blocked { .. } | ScanResult::Redacted { .. }
+                ) {
+                    return Err(format!(
+                        "egress_leak_blocked: input file {} contains secret material",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    out.push(InputFilePreview {
+        path: path.to_string_lossy().into_owned(),
+        size_bytes: size,
+        scanned_as_text: scanned,
+    });
+    Ok(())
+}
+
+/// Copy validated external inputs into `<workspace>/inputs/` as fresh regular files (`0644`, no
+/// symlinks, no xattrs copied, `D4`).
+pub fn copy_inputs_into_workspace(
+    requested_inputs: &[PathBuf],
+    workspace: &Path,
+) -> Result<(), String> {
+    if requested_inputs.is_empty() {
+        return Ok(());
+    }
+    let dest_root = workspace.join("inputs");
+    fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+    for src in requested_inputs {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        copy_clean_tree(src, &dest_root.join(name), 0)?;
+    }
+    Ok(())
+}
+
+fn copy_clean_tree(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_clean_tree(&entry.path(), &dst.join(entry.file_name()), depth + 1)?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(format!("multi-hardlink refused: {}", src.display()));
+        }
+    }
+    let mut in_f = open_regular_nofollow_ro(src)?;
+    let mut out_f = create_regular_nofollow_0644(dst, 0o644)?;
+    std::io::copy(&mut in_f, &mut out_f).map_err(|e| e.to_string())?;
+    out_f.flush().map_err(|e| e.to_string())
+}
+
+/// Stage regular files from `<workspace>/outbox/` into `<staging_dir>` AFTER all job processes
+/// have exited (`D8 step 4`, `W6`). Refuses/skips symlinks, hard links (`nlink > 1`), FIFOs,
+/// devices, hidden/dot files, invalid names, and oversized files.
+pub fn stage_outbox_deliverables(
+    workspace: &Path,
+    staging_dir: &Path,
+) -> Result<(Vec<StagedDeliverableFile>, (u64, u64)), String> {
+    if staging_dir.exists() {
+        fs::remove_dir_all(staging_dir).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(staging_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staging_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let staging_id = dir_dev_ino(staging_dir)?;
+
+    let outbox = workspace.join("outbox");
+    let Ok(ob_meta) = fs::symlink_metadata(&outbox) else {
+        return Ok((Vec::new(), staging_id));
+    };
+    if ob_meta.file_type().is_symlink() || !ob_meta.is_dir() {
+        return Err("outbox_not_regular_directory: outbox/ is a symlink or non-directory".into());
+    }
+
+    let mut staged = Vec::new();
+    let mut seen_folded = BTreeSet::new();
+    let mut total_bytes = 0u64;
+
+    for entry in fs::read_dir(&outbox).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if staged.len() >= MAX_OUTBOX_FILES {
+            return Err("outbox_count_exceeded: more than 64 files in outbox/".into());
+        }
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            return Err("outbox_invalid_name: non-UTF-8 filename in outbox/".into());
+        };
+        validate_deliverable_filename(name)?;
+        let folded = fold_filename(name);
+        if !seen_folded.insert(folded) {
+            return Err(format!(
+                "outbox_name_collision: case-folding collision on {name:?}"
+            ));
+        }
+
+        let src_path = entry.path();
+        let mut src_file = open_regular_nofollow_ro(&src_path)?;
+        let meta = src_file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("outbox_non_regular_file: {name:?}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(format!(
+                    "outbox_hardlink_refused: {name:?} has nlink={}",
+                    meta.nlink()
+                ));
+            }
+        }
+        let size = meta.len();
+        if size > MAX_SINGLE_OUTBOX_BYTES {
+            return Err(format!("outbox_file_too_large: {name:?} ({size} bytes)"));
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_TOTAL_OUTBOX_BYTES {
+            return Err("outbox_total_size_exceeded: exceeds 128 MiB".into());
+        }
+
+        let dst_path = staging_dir.join(name);
+        let mut dst_file = create_regular_nofollow_0644(&dst_path, 0o600)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = src_file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            copied += n as u64;
+            if copied > size {
+                return Err(format!("outbox_race_size_changed: {name:?}"));
+            }
+            hasher.update(&buf[..n]);
+            dst_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+        dst_file.flush().map_err(|e| e.to_string())?;
+
+        staged.push(StagedDeliverableFile {
+            name: name.to_owned(),
+            size_bytes: copied,
+            sha256: hex::encode(hasher.finalize()),
+            imported: false,
+        });
+    }
+
+    staged.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((staged, staging_id))
+}
+
+/// Descriptor-verified import of staged deliverables into `<vault>/contractors/<job_id>/`
+/// (`D8 step 5`, `W6`, `W8`):
+/// - Verifies `staging_dir` `(dev, ino)` equals `expected_staging_id` (no directory swap);
+/// - Opens each staged file with `O_NOFOLLOW | O_NONBLOCK`, checking `is_file()`, `nlink == 1`,
+///   exact byte count, and exact `SHA-256` recorded at intake;
+/// - Writes into `<vault>/contractors/<job_id>/<name>` (strictly outside `.git`, `.advance`,
+///   `.agent`, `.runtime`, skills, hooks, or runtime configs) with mode `0644` (no execute bit)
+///   and macOS `com.apple.quarantine` xattr;
+/// - Records one provenance git commit if `<vault>/.git` exists.
+pub async fn import_staged_deliverables_to_vault(
+    staging_dir: &Path,
+    expected_staging_id: (u64, u64),
+    expected_files: &[StagedDeliverableFile],
+    selected_names: Option<&[String]>,
+    vault_home: &Path,
+    job_id: &str,
+    recipe_id: &str,
+    git_queue: Option<&dyn advance_git::GitCommitQueue>,
+) -> Result<DeliverableImportReceipt, String> {
+    validate_job_id_token(job_id)?;
+
+    let live_staging_id = dir_dev_ino(staging_dir)?;
+    if live_staging_id != expected_staging_id {
+        return Err("import_staging_folder_swapped: staging directory identity mismatch".into());
+    }
+
+    // Ensure `<vault>/contractors` and `<vault>/contractors/<job_id>` are real directories (never
+    // symlinks into `.git` or `.advance`).
+    let contractors_dir = vault_home.join("contractors");
+    ensure_real_dir_nofollow(&contractors_dir)?;
+    let target_dir = contractors_dir.join(job_id);
+    ensure_real_dir_nofollow(&target_dir)?;
+
+    let mut existing_folded: BTreeSet<String> = BTreeSet::new();
+    for entry in fs::read_dir(&target_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if let Some(s) = entry.file_name().to_str() {
+            existing_folded.insert(fold_filename(s));
+        }
+    }
+
+    let to_import: Vec<&StagedDeliverableFile> = match selected_names {
+        Some(names) => {
+            let mut picked = Vec::new();
+            for n in names {
+                let item = expected_files
+                    .iter()
+                    .find(|f| &f.name == n)
+                    .ok_or_else(|| format!("import_unknown_file: {n:?} not in staged manifest"))?;
+                picked.push(item);
+            }
+            picked
+        }
+        None => expected_files.iter().collect(),
+    };
+
+    if to_import.is_empty() {
+        return Err("import_empty: no staged deliverables to import".into());
+    }
+
+    let mut imported_rel_paths = Vec::new();
+    for item in to_import {
+        validate_deliverable_filename(&item.name)?;
+        let folded = fold_filename(&item.name);
+        if !existing_folded.insert(folded) {
+            return Err(format!(
+                "import_name_collision: {:?} collides with an existing file in contractors/{job_id}/",
+                item.name
+            ));
+        }
+
+        let staged_path = staging_dir.join(&item.name);
+        let mut src = open_regular_nofollow_ro(&staged_path)?;
+        let meta = src.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("import_not_regular: {:?}", item.name));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(format!(
+                    "import_staged_hardlink_refused: {:?} has nlink={}",
+                    item.name,
+                    meta.nlink()
+                ));
+            }
+        }
+        if meta.len() != item.size_bytes {
+            return Err(format!(
+                "import_integrity_mismatch: {:?} size changed after intake",
+                item.name
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(item.size_bytes as usize);
+        src.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != item.size_bytes {
+            return Err("import_integrity_mismatch: read length mismatch".into());
+        }
+        let actual_sha = hex::encode(Sha256::digest(&bytes));
+        if actual_sha != item.sha256 {
+            return Err(format!(
+                "import_integrity_mismatch: {:?} SHA-256 changed after intake",
+                item.name
+            ));
+        }
+
+        let dst_path = target_dir.join(&item.name);
+        let mut dst = create_regular_nofollow_0644(&dst_path, 0o644)?;
+        dst.write_all(&bytes).map_err(|e| e.to_string())?;
+        dst.flush().map_err(|e| e.to_string())?;
+        drop(dst);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())?;
+        }
+        apply_macos_quarantine(&dst_path);
+
+        imported_rel_paths.push(format!("contractors/{job_id}/{}", item.name));
+    }
+
+    let commit_oid = commit_imported_files_if_git_repo(
+        vault_home,
+        job_id,
+        recipe_id,
+        &imported_rel_paths,
+        git_queue,
+    )
+    .await?;
+
+    Ok(DeliverableImportReceipt {
+        job_id: job_id.to_owned(),
+        vault_directory: format!("contractors/{job_id}"),
+        imported_files: imported_rel_paths,
+        commit_oid,
+    })
+}
+
+async fn commit_imported_files_if_git_repo(
+    vault_home: &Path,
+    job_id: &str,
+    recipe_id: &str,
+    rel_paths: &[String],
+    git_queue: Option<&dyn advance_git::GitCommitQueue>,
+) -> Result<Option<String>, String> {
+    let Some(queue) = git_queue else {
+        return Ok(None);
+    };
+    if !vault_home.join(".git").exists() {
+        return Ok(None);
+    }
+    let pathbufs: Vec<PathBuf> = rel_paths.iter().map(PathBuf::from).collect();
+    let msg = format!(
+        "import contractor job {job_id} (recipe: {recipe_id}, files: {})",
+        rel_paths.len()
+    );
+    let req = advance_git::CommitRequest::new(
+        "contractors",
+        msg,
+        pathbufs,
+        advance_git::CommitType::Micro,
+        "contractor-import",
+    );
+    let rx = queue.submit(req);
+    let oid = rx
+        .await
+        .map_err(|e| format!("git commit queue channel closed: {e}"))?
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    Ok(Some(oid.to_string()))
+}
+
+pub fn validate_deliverable_filename(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 200
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(format!("invalid_deliverable_name: {name:?}"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".git" | ".gitignore" | ".gitattributes" | ".gitmodules" | "claude.md" | "agents.md"
+    ) {
+        return Err(format!("reserved_deliverable_name: {name:?}"));
+    }
+    Ok(())
+}
+
+fn validate_job_id_token(job_id: &str) -> Result<(), String> {
+    if job_id.is_empty()
+        || job_id.len() > 64
+        || !job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("invalid_job_id".into());
+    }
+    Ok(())
+}
+
+fn fold_filename(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn ensure_real_dir_nofollow(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "target_dir_symlink_refused: {} is not a real directory",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn dir_dev_ino(dir: &Path) -> Result<(u64, u64), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{} is not a real directory", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, 0))
+    }
+}
+
+fn open_regular_nofollow_ro(path: &Path) -> Result<File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    Ok(f)
+}
+
+fn create_regular_nofollow_0644(path: &Path, mode: u32) -> Result<File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+fn apply_macos_quarantine(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        if let Some(s) = path.to_str() {
+            if let (Ok(p_c), Ok(attr_c)) =
+                (CString::new(s), CString::new("com.apple.quarantine"))
+            {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let val = format!("0083;{secs:08x};Along;");
+                unsafe {
+                    let _ = libc::setxattr(
+                        p_c.as_ptr(),
+                        attr_c.as_ptr(),
+                        val.as_ptr().cast(),
+                        val.len(),
+                        0,
+                        libc::XATTR_NOFOLLOW,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+    }
+}

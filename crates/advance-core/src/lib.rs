@@ -53,6 +53,8 @@ pub use cap_mcp;
 pub use cap_memory;
 pub use cap_secrets;
 pub use cap_skills;
+pub use cap_contractors;
+pub use cap_sandbox;
 pub use cap_tools;
 pub use cap_ui;
 

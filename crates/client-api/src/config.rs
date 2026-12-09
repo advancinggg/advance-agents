@@ -104,6 +104,10 @@ pub struct ClientApiConfig {
     pub files_raw_idempotency_ttl_ms: u64,
     /// Dedicated `files.raw` idempotency cap (default 4096).
     pub files_raw_idempotency_cap: usize,
+    /// CONTRACT-252: opt-in home-resident loopback login credential. When `Some`, loopback
+    /// `POST /client/sessions:login` under `SameUserLoopback` must present `loopback_secret`
+    /// (or `bootstrap_code`) matching this secret in constant time.
+    pub loopback_login_secret: Option<std::sync::Arc<str>>,
 }
 
 impl Default for ClientApiConfig {
@@ -145,6 +149,7 @@ impl Default for ClientApiConfig {
             raw_min_rate_bps: 256 * 1024,
             files_raw_idempotency_ttl_ms: 120_000,
             files_raw_idempotency_cap: 4096,
+            loopback_login_secret: None,
         }
     }
 }

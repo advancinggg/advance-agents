@@ -7,7 +7,9 @@ crates/capabilities/cap-llm/src/backend_cli.rs	let mut cmd = Command::new(comman
 crates/capabilities/cap-mcp/src/stdio_transport.rs	let mut cmd = Command::new(command);	1	policy-checked	admit(SpawnSite::McpStdio)
 crates/services/pack-manager/src/fetch.rs	let mut cmd = std::process::Command::new("git");	1	policy-checked	admit(SpawnSite::PackGitSource)
 crates/services/pack-manager/src/fetch.rs	std::process::Command::new("git")	1	policy-checked	admit(SpawnSite::PackGitSource)
-crates/advance-home/src/connect.rs	let mut cmd = Command::new(bin);	1	policy-checked	admit(SpawnSite::DaemonLauncher)
+crates/capabilities/cap-sandbox/src/spawn.rs	let mut cmd = std::process::Command::new(program);	1	policy-checked	admit(SpawnSite::DaemonLauncher)
+crates/capabilities/cap-sandbox/src/spawn.rs	let rc = libc::posix_spawn(	1	policy-checked	admit(SpawnSite::Contractor)
+crates/capabilities/cap-sandbox/src/spawn.rs	let rc = libc::posix_spawn(	2	policy-checked	admit(SpawnSite::DaemonLauncher)
 crates/capabilities/cap-skills/src/import.rs	std::process::Command::new("git")	1	unreachable-from-compose	git skill import; caller crates/cli/src/commands/skill.rs:249 (CLI command, outside the set)	unreached=import_from_git_url	allow=crates/capabilities/cap-skills/src/import.rs
 crates/capabilities/cap-skills/src/import.rs	std::process::Command::new("git")	2	unreachable-from-compose	same	unreached=import_from_git_url	allow=crates/capabilities/cap-skills/src/import.rs
 crates/client-api/src/compat.rs	Command::new("git")	1	build-tool	CONTRACT-192 compat baseline	unreached=parent_baseline,enforce_compat_gate,enforce_compat_gate_at	allow=crates/client-api/src/compat.rs,crates/client-api/src/schema.rs,crates/client-api/src/bin/

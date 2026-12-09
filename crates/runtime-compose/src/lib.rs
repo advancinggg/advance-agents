@@ -102,6 +102,7 @@ pub mod client_api_adapters;
 // (list/get/create/update/delete + template listing), its root-config persistence, and the
 // production terminate-controller composition the family drives.
 pub mod client_api_agents;
+pub mod client_api_contractors;
 pub mod client_api_costs;
 pub mod client_api_entities;
 pub mod client_api_files;

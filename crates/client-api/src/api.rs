@@ -1872,6 +1872,35 @@ impl ClientApi {
             if let Err(code) = self.auth.verify_bootstrap_code(code, now) {
                 return self.denied(request_id, family, method_str, code, "bootstrap");
             }
+        } else if let Some(expected) = self.config.loopback_login_secret.as_deref() {
+            // CONTRACT-252: home-resident loopback credential check.
+            let presented = req
+                .body
+                .get("loopback_secret")
+                .or_else(|| req.body.get("bootstrap_code"))
+                .and_then(|v| v.as_str());
+            match presented {
+                Some(secret) => {
+                    if let Err(code) = ClientSessionAuth::verify_loopback_secret(expected, secret) {
+                        return self.denied(
+                            request_id,
+                            family,
+                            method_str,
+                            code,
+                            "invalid loopback secret",
+                        );
+                    }
+                }
+                None => {
+                    return self.denied(
+                        request_id,
+                        family,
+                        method_str,
+                        ClientErrorCode::InvalidBootstrapCode,
+                        "loopback secret required",
+                    );
+                }
+            }
         }
 
         let platform = platform_from_body(&req.body, req.origin.is_some());

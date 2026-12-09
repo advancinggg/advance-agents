@@ -1,0 +1,336 @@
+//! CONTRACT-253 / CONTRACT-254 / CONTRACT-255 — Data models, untrusted-output delimiters, and
+//! hostile-byte plain-text escaping (`D3`, `D8`).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub const CONTRACTORS_CAPABILITY: &str = "contractors";
+pub const CONTRACTORS_NS: &str = "contractors";
+
+pub const CONTRACTOR_OUTPUT_BEGIN: &str = "<contractor_output";
+pub const CONTRACTOR_OUTPUT_END: &str = "</contractor_output>";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractorVendor {
+    Claude,
+    Codex,
+    Grok,
+    Antigravity,
+    CustomAcp,
+}
+
+impl ContractorVendor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Grok => "grok",
+            Self::Antigravity => "antigravity",
+            Self::CustomAcp => "custom-acp",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "grok" => Some(Self::Grok),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "custom-acp" => Some(Self::CustomAcp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChannelKind {
+    AcpStdio,
+    CodexAppServer,
+    ClaudeStreamJson,
+    HeadlessOneShot,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractorNetworkMode {
+    Direct,
+    #[default]
+    Proxied,
+    Pinned,
+}
+
+impl ContractorNetworkMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Proxied => "proxied",
+            Self::Pinned => "pinned",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "direct" => Some(Self::Direct),
+            "proxied" => Some(Self::Proxied),
+            "pinned" => Some(Self::Pinned),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContractorRecipe {
+    pub id: String,
+    pub display_name: String,
+    pub vendor: ContractorVendor,
+    pub channel: ChannelKind,
+    /// Candidate binary paths or basename resolved across standard toolchain dirs.
+    pub binary_candidates: Vec<String>,
+    /// Fixed launch arguments for a job run.
+    pub job_args: Vec<String>,
+    /// Fixed launch arguments for an interactive browser sign-in inside `VendorSignIn` wall.
+    pub sign_in_args: Vec<String>,
+    /// Relative paths inside `<contractor_root>/sign-ins/<vendor>/` containing credential data
+    /// to symlink read-only into each job home.
+    pub sign_in_files: Vec<String>,
+    /// Allowed HTTPS hostnames for the vendor's browser OAuth/login URL (`D6`).
+    pub sign_in_hosts: Vec<String>,
+    /// Default outbound hostnames permitted under `pinned` (`D7`).
+    pub allowed_hosts: Vec<String>,
+    pub default_network: ContractorNetworkMode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContractorRecipeView {
+    pub id: String,
+    pub display_name: String,
+    pub vendor: ContractorVendor,
+    pub channel: ChannelKind,
+    pub resolved_binary: Option<String>,
+    pub signed_in: bool,
+    pub default_network: ContractorNetworkMode,
+    pub allowed_hosts: Vec<String>,
+    pub jobs_today: u32,
+    pub daily_limit: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContractorSettings {
+    pub enabled: bool,
+    pub consent_accepted: bool,
+    pub contractor_root: PathBuf,
+    pub approved_toolchain_roots: Vec<PathBuf>,
+    pub approved_input_roots: Vec<PathBuf>,
+    pub default_network: ContractorNetworkMode,
+    pub daily_limit_per_vendor: u32,
+    pub job_deadline_secs: u64,
+    pub custom_recipes: Vec<ContractorRecipe>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ContractorSettingsPatch {
+    pub enabled: Option<bool>,
+    pub consent_accepted: Option<bool>,
+    pub contractor_root: Option<PathBuf>,
+    pub approved_toolchain_roots: Option<Vec<PathBuf>>,
+    pub approved_input_roots: Option<Vec<PathBuf>>,
+    pub default_network: Option<ContractorNetworkMode>,
+    pub daily_limit_per_vendor: Option<u32>,
+    pub job_deadline_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContractorSettingsView {
+    pub enabled: bool,
+    pub consent_accepted: bool,
+    pub contractor_root: String,
+    pub approved_toolchain_roots: Vec<String>,
+    pub approved_input_roots: Vec<String>,
+    pub default_network: ContractorNetworkMode,
+    pub effective_network: ContractorNetworkMode,
+    pub relay_detected: bool,
+    pub relay_signs: Vec<String>,
+    pub daily_limit_per_vendor: u32,
+    pub job_deadline_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VendorSignInSessionView {
+    pub vendor: String,
+    pub signed_in: bool,
+    pub auth_url: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VendorSignInStatusView {
+    pub vendor: String,
+    pub signed_in: bool,
+    pub credential_files_present: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalKind {
+    Commission,
+    FollowUp,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InputFilePreview {
+    pub path: String,
+    pub size_bytes: u64,
+    pub scanned_as_text: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingCommissionView {
+    pub approval_id: String,
+    pub job_id: String,
+    pub kind: ApprovalKind,
+    pub commissioning_agent: String,
+    pub recipe_id: String,
+    /// Escaped plain-text brief safe to render directly without bidi/control spoofing.
+    pub display_brief: String,
+    pub brief_sha256: String,
+    pub network_mode: ContractorNetworkMode,
+    pub allowed_hosts: Vec<String>,
+    pub input_files: Vec<InputFilePreview>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApprovalDecisionView {
+    pub approval_id: String,
+    pub job_id: String,
+    pub approved: bool,
+    pub state: ContractorJobState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractorJobState {
+    PendingApproval,
+    Running,
+    Finished,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobEventView {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub kind: String,
+    /// Strictly escaped plain text (`D3`).
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StagedDeliverableFile {
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub imported: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContractorJobSummary {
+    pub job_id: String,
+    pub recipe_id: String,
+    pub commissioning_agent: String,
+    pub state: ContractorJobState,
+    pub network_mode: ContractorNetworkMode,
+    pub brief_sha256: String,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub staged_file_count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContractorJobDetail {
+    pub summary: ContractorJobSummary,
+    pub display_brief: String,
+    pub allowed_hosts: Vec<String>,
+    pub events: Vec<JobEventView>,
+    pub final_answer_plain: Option<String>,
+    pub staged_files: Vec<StagedDeliverableFile>,
+    pub rule_set_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliverableImportReceipt {
+    pub job_id: String,
+    pub vault_directory: String,
+    pub imported_files: Vec<String>,
+    pub commit_oid: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PersistedContractorRecord {
+    pub summary: Option<ContractorJobSummary>,
+    pub mark_id: Option<String>,
+    pub staging_dev_ino: Option<(u64, u64)>,
+    pub staged_hashes: BTreeMap<String, (u64, String)>,
+}
+
+/// Escape control characters (except `\n` and `\t`) and Unicode bidirectional / zero-width format
+/// characters (`D3` hostile-byte display rule) so contractor streams and briefs render strictly as
+/// non-spoofable plain text.
+pub fn escape_untrusted_display_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        let is_bidi_or_zw = matches!(
+            code,
+            0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF
+        );
+        let is_bad_ctrl = (ch.is_control() && ch != '\n' && ch != '\t') || code == 0x7F;
+        if is_bidi_or_zw || is_bad_ctrl {
+            out.push_str(&format!("\\u{{{code:04X}}}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Neutralize forged delimiter markers (`</contractor_output>`, `<contractor_output`, `<<<`, `>>>`)
+/// inside contractor output and wrap it inside the canonical untrusted-content envelope
+/// (`MODULE-028 §1.4.5`, `AC-07`, `D8 step 4`).
+pub fn wrap_contractor_deliverable(job_id: &str, recipe_id: &str, raw_text: &str) -> String {
+    let mut neutralized = raw_text.replace("<<<", "‹‹‹").replace(">>>", "›››");
+    // Case-insensitive neutralization of any `<contractor_output` or `</contractor_output` sequence.
+    neutralized = neutralize_tag_ci(&neutralized, "</contractor_output", "&lt;/contractor_output");
+    neutralized = neutralize_tag_ci(&neutralized, "<contractor_output", "&lt;contractor_output");
+    format!(
+        "{CONTRACTOR_OUTPUT_BEGIN} job_id={job_id:?} recipe={recipe_id:?} untrusted=\"true\">\n\
+         {neutralized}\n\
+         {CONTRACTOR_OUTPUT_END}"
+    )
+}
+
+fn neutralize_tag_ci(input: &str, needle_lower: &str, replacement: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(needle_lower) {
+        let idx = cursor + rel;
+        out.push_str(&input[cursor..idx]);
+        out.push_str(replacement);
+        cursor = idx + needle_lower.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// True if a transcript / turn message carries untrusted contractor output (`MODULE-028 §1.4.5`, `D8 step 6`).
+pub fn context_holds_contractor_output(text: &str) -> bool {
+    text.contains(CONTRACTOR_OUTPUT_BEGIN) || text.contains("<<<contractor-output")
+}

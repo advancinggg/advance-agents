@@ -155,6 +155,7 @@ impl SubsetValidator for SubsetValidatorImpl {
             "mcp" => check_mcp(&parent.params, &child.params),
             "browser" => check_browser(&parent.params, &child.params),
             "screen" => check_screen(&parent.params, &child.params),
+            "contractors" => check_list_subset(&parent.params, &child.params, &["recipes"]),
             "skills" => check_skills(&parent.params, &child.params),
             "web" => Err(CapGrantError::SubsetViolation(
                 "web is a whole-capability-only grant dimension; param-level subset rules \

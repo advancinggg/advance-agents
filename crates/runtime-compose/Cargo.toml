@@ -62,6 +62,8 @@ cap-lifecycle = { path = "../capabilities/cap-lifecycle" }
 cap-channel = { path = "../capabilities/cap-channel" }
 cap-mcp = { path = "../capabilities/cap-mcp" }
 cap-ui = { path = "../capabilities/cap-ui" }
+cap-sandbox = { path = "../capabilities/cap-sandbox" }
+cap-contractors = { path = "../capabilities/cap-contractors" }
 jsonschema = { workspace = true }
 async-trait = { workspace = true }
 # `BoxFuture` (the extension shutdown hook) and `FutureExt::catch_unwind`.

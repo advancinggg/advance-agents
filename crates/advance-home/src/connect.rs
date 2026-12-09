@@ -1,7 +1,6 @@
 //! start_or_attach / adopt / ProcessLauncher.
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -181,23 +180,7 @@ pub(crate) fn launch_daemon(
     let bin = resolve_advance_bin().ok_or(ConnectError::LaunchFailed {
         reason: "advance-bin-not-found".into(),
     })?;
-    if policy.admit(SpawnSite::DaemonLauncher).is_err() {
-        return Err(ConnectError::LaunchFailed {
-            reason: PROCESS_FORBIDDEN.into(),
-        });
-    }
-    let mut cmd = Command::new(bin);
-    cmd.arg("start")
-        .arg("--workspace")
-        .arg(home)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    let mut env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     if let Ok(Some(key)) = cap_secrets::read_workspace_master_key(home) {
         let rendered = zeroize::Zeroizing::new(hex::encode(*key));
         let env_name = advance_runtime::config::load_config(
@@ -205,12 +188,25 @@ pub(crate) fn launch_daemon(
         )
         .map(|c| c.secrets.env_var_name)
         .unwrap_or_else(|_| "SECRETS_MASTER_KEY".into());
-        cmd.env(env_name, rendered.as_str());
+        env_map.insert(env_name, rendered.as_str().to_owned());
     }
-    cmd.spawn().map_err(|_| ConnectError::LaunchFailed {
-        reason: "spawn-failed".into(),
+    let home_str = home.to_str().ok_or(ConnectError::LaunchFailed {
+        reason: "invalid-home-utf8".into(),
     })?;
-    Ok(())
+    let args = vec![
+        "start".to_owned(),
+        "--workspace".to_owned(),
+        home_str.to_owned(),
+    ];
+    match cap_sandbox::spawn_disclaimed_null_stdio(policy, &bin, &args, &env_map) {
+        Ok(_) => Ok(()),
+        Err(cap_sandbox::SandboxError::ProcessForbidden(_)) => Err(ConnectError::LaunchFailed {
+            reason: PROCESS_FORBIDDEN.into(),
+        }),
+        Err(_) => Err(ConnectError::LaunchFailed {
+            reason: "spawn-failed".into(),
+        }),
+    }
 }
 
 fn launch_claim_path(home: &Path) -> std::path::PathBuf {

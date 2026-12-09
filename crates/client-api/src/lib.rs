@@ -23,6 +23,7 @@ pub mod clock;
 pub mod compat;
 pub mod config;
 pub mod context;
+pub mod contractors;
 pub mod costs;
 pub mod cursor;
 pub mod deltas;
@@ -65,6 +66,14 @@ pub use api::{ClientApi, ClientMutationContext, HandlerCtx, HandlerResponse, Han
 pub use audit::{AuditEvent, AuditSink, NoopSink};
 pub use clock::{Clock, SystemClock};
 pub use config::{ClientApiConfig, SessionAdmission};
+pub use contractors::{
+    map_contractor_error, register_contractors_family, ContractorsProvider,
+    PATH_CONTRACTORS_APPROVALS, PATH_CONTRACTORS_JOBS, PATH_CONTRACTORS_JOBS_COMMISSION,
+    PATH_CONTRACTORS_RECIPES, PATH_CONTRACTORS_SETTINGS, PATH_CONTRACTORS_SETTINGS_UPDATE,
+    TPL_CONTRACTORS_APPROVAL_DECIDE, TPL_CONTRACTORS_JOB_CANCEL, TPL_CONTRACTORS_JOB_FOLLOW_UP,
+    TPL_CONTRACTORS_JOB_GET, TPL_CONTRACTORS_JOB_IMPORT, TPL_CONTRACTORS_VENDOR_SIGN_IN,
+    TPL_CONTRACTORS_VENDOR_SIGN_OUT, TPL_CONTRACTORS_VENDOR_STATUS,
+};
 pub use context::{
     ClientContextAssembly, ClientContextEmbedding, ClientContextHistory, ClientContextIndex,
     ClientContextRecall, ClientContextRouting, ClientContextSection, ClientContextSnapshot,

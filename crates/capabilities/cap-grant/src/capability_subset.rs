@@ -90,6 +90,7 @@ fn allowed_param_keys(capability: &str) -> Option<&'static [&'static str]> {
         // `cap_ui` family reads through `UiPolicyReader`.
         "browser" => Some(&["origins", "surfaces", "confirm", "downloads"]),
         "screen" => Some(&["targets", "mode", "confirm", "secure-input"]),
+        "contractors" => Some(&["recipes"]),
         "skills" => Some(&["allowed-actions", "max-active-skills"]),
         "web" => Some(&[]),
         // Whole-capability only. An agent's memory is its own — every `agent-memory` call is

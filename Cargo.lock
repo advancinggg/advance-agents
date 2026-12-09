@@ -175,6 +175,7 @@ dependencies = [
  "advance-scheduler-auto-loop",
  "advance-shared-types",
  "cap-channel",
+ "cap-contractors",
  "cap-fs",
  "cap-grant",
  "cap-http",
@@ -182,6 +183,7 @@ dependencies = [
  "cap-llm",
  "cap-mcp",
  "cap-memory",
+ "cap-sandbox",
  "cap-secrets",
  "cap-skills",
  "cap-tools",
@@ -309,6 +311,7 @@ dependencies = [
  "base64",
  "cap-http",
  "cap-llm",
+ "cap-sandbox",
  "cap-secrets",
  "chrono",
  "hex",
@@ -480,6 +483,7 @@ dependencies = [
  "base64",
  "build-agent",
  "cap-channel",
+ "cap-contractors",
  "cap-data",
  "cap-fs",
  "cap-grant",
@@ -488,6 +492,7 @@ dependencies = [
  "cap-llm",
  "cap-mcp",
  "cap-memory",
+ "cap-sandbox",
  "cap-secrets",
  "cap-skills",
  "cap-tools",
@@ -1140,6 +1145,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cap-contractors"
+version = "0.1.72"
+dependencies = [
+ "advance-git",
+ "advance-runtime",
+ "advance-shared-types",
+ "async-trait",
+ "cap-http",
+ "cap-sandbox",
+ "chrono",
+ "hex",
+ "libc",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cap-data"
 version = "0.1.72"
 dependencies = [
@@ -1378,6 +1406,22 @@ checksum = "d8144c22e24bbcf26ade86cb6501a0916c46b7e4787abdb0045a467eb1645a1d"
 dependencies = [
  "ambient-authority",
  "rand 0.8.5",
+]
+
+[[package]]
+name = "cap-sandbox"
+version = "0.1.72"
+dependencies = [
+ "advance-shared-types",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

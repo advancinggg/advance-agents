@@ -1,0 +1,31 @@
+[package]
+name = "cap-sandbox"
+version.workspace = true
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CONTRACT-251 deny-default macOS Seatbelt sandbox wall: parameterized rule-set generator (job, vendor sign-in, broker), disclaimed clean-FD posix_spawn, 4-part sandbox mark kill, home hardlink/mount checks, 4-sign relay detector, and pre-start canary probe."
+
+publish = false
+
+[lib]
+name = "cap_sandbox"
+path = "src/lib.rs"
+
+[dependencies]
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+advance-shared-types = { path = "../../shared-types" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+
+[lints]
+workspace = true

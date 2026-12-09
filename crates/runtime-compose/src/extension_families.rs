@@ -88,9 +88,10 @@ pub(crate) fn run_client_families(
     config: &ClientApiConfig,
     parts: ExtensionServiceParts,
     gate: ExtensionRouteGate,
+    contractors: Option<Arc<dyn advance_client_api::ContractorsProvider>>,
     log: &LogHandle,
 ) -> Result<ExtensionFamilies, ComposeError> {
-    if exts.is_empty() {
+    if exts.is_empty() && contractors.is_none() {
         return Ok(ExtensionFamilies::empty());
     }
     let hooks: Arc<dyn ExtensionRouteHooks> = Arc::new(ComposeRouteHooks { log: log.clone() });
@@ -108,6 +109,11 @@ pub(crate) fn run_client_families(
         if let Err(error) = r {
             return Err(guard::failed(id, ExtensionPhase::ClientFamilies, &error));
         }
+    }
+    if let Some(provider) = contractors {
+        let mut reg = book.registrar("contractors");
+        advance_client_api::register_contractors_family(&mut reg, provider)
+            .map_err(to_compose_error)?;
     }
     book.finish().map_err(to_compose_error)
 }

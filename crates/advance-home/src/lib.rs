@@ -40,7 +40,10 @@ pub use contract::{
     WorkspaceHomeFirstOpen, WorkspaceHomeHandle,
 };
 pub use create::create_with_secrets_mode;
-pub use discovery::{write_client_api_discovery, ClientApiDiscovery};
+pub use discovery::{
+    client_api_secret_path, read_client_api_secret, write_client_api_discovery,
+    write_client_api_secret, ClientApiDiscovery,
+};
 pub use display_name::{TopLevelDisplayName, DISPLAY_NAME_KEY};
 pub use impls::HostWorkspaceHome;
 pub use ports::{
