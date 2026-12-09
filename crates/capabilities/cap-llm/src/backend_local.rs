@@ -11,8 +11,9 @@ use std::time::Duration;
 use advance_shared_types::inference::{
     InferenceBackendError, InferenceBackendPort, InferenceBackendRegistry, InferenceChatRequest,
     InferenceChatResponse, InferenceEmbedRequest, InferenceEmbedResponse, InferenceStream,
-    InferenceStreamClass, InferenceStreamHead, InferenceTextDelta, LocalHttpRequest,
-    LocalInferenceTransportPolicy, NormalizedUsage, SidecarHandoff,
+    InferenceStreamClass, InferenceStreamHead, InferenceTextDelta, InferenceToolCall,
+    InferenceToolCallDelta, LocalHttpRequest, LocalInferenceTransportPolicy, NormalizedUsage,
+    SidecarHandoff,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -520,7 +521,33 @@ fn oai_chat_body(req: &InferenceChatRequest) -> Value {
     let messages: Vec<Value> = req
         .messages
         .iter()
-        .map(|m| json!({"role": m.role, "content": m.content}))
+        .map(|m| {
+            if m.role == "tool" {
+                let mut obj = json!({
+                    "role": "tool",
+                    "content": m.content,
+                });
+                if let Some(id) = &m.tool_call_id {
+                    obj["tool_call_id"] = json!(id);
+                }
+                obj
+            } else if m.role == "assistant" && !m.tool_calls.is_empty() {
+                json!({
+                    "role": "assistant",
+                    "content": m.content,
+                    "tool_calls": m.tool_calls.iter().map(|c| json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.name,
+                            "arguments": c.arguments,
+                        }
+                    })).collect::<Vec<_>>(),
+                })
+            } else {
+                json!({"role": m.role, "content": m.content})
+            }
+        })
         .collect();
     let mut body = json!({
         "model": req.model,
@@ -623,6 +650,7 @@ impl InferenceStream for ClientStream {
                         usage: None,
                         terminal: true,
                         finish_reason: ev.finish_reason,
+                        tool_call_deltas: None,
                     });
                     continue;
                 }
@@ -631,7 +659,21 @@ impl InferenceStream for ClientStream {
                     output_tokens: u.output_tokens.unwrap_or(0),
                     cached_tokens: 0,
                 });
-                if ev.delta.is_none() && usage.is_none() && ev.finish_reason.is_none() {
+                let tool_call_deltas = ev.tool_call_deltas.map(|ds| {
+                    ds.into_iter()
+                        .map(|d| InferenceToolCallDelta {
+                            index: d.index,
+                            id: d.id,
+                            name: d.name,
+                            arguments: d.arguments,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                if ev.delta.is_none()
+                    && usage.is_none()
+                    && ev.finish_reason.is_none()
+                    && tool_call_deltas.is_none()
+                {
                     continue;
                 }
                 self.pending.push(InferenceTextDelta {
@@ -639,6 +681,7 @@ impl InferenceStream for ClientStream {
                     usage,
                     terminal: false,
                     finish_reason: ev.finish_reason,
+                    tool_call_deltas,
                 });
             }
             if !self.pending.is_empty() {
@@ -685,6 +728,15 @@ impl InferenceBackendPort for SidecarClient {
             input_tokens: outcome.input_tokens,
             output_tokens: outcome.output_tokens,
             finish_reason: outcome.finish_reason,
+            tool_calls: outcome
+                .tool_calls
+                .into_iter()
+                .map(|c| InferenceToolCall {
+                    id: c.id,
+                    name: c.name,
+                    arguments: c.arguments,
+                })
+                .collect(),
         })
     }
 
@@ -851,10 +903,7 @@ mod spawn_tests {
         let req = InferenceChatRequest {
             provider_id: "local".into(),
             model: "llama".into(),
-            messages: vec![InferenceMessage {
-                role: "user".into(),
-                content: "hi".into(),
-            }],
+            messages: vec![InferenceMessage::text("user", "hi")],
             temperature: None,
             max_tokens: None,
             stop_sequences: None,
@@ -880,10 +929,7 @@ mod spawn_tests {
         let mut req = InferenceChatRequest {
             provider_id: "local".into(),
             model: "llama".into(),
-            messages: vec![InferenceMessage {
-                role: "user".into(),
-                content: "ping".into(),
-            }],
+            messages: vec![InferenceMessage::text("user", "ping")],
             temperature: None,
             max_tokens: Some(16),
             stop_sequences: None,

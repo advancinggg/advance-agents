@@ -1760,6 +1760,7 @@ async fn agent_cli_callable_emulation_drives_multi_turn_tool_loop_and_flattens_h
                 input_tokens: 18,
                 output_tokens: 9,
                 finish_reason: "stop".into(),
+                tool_calls: Vec::new(),
             })
         }
         async fn embed(

@@ -84,6 +84,7 @@ impl MeshInferenceDispatch for SnapshotDispatch {
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         })
     }
     async fn dispatch_embed(
@@ -145,6 +146,7 @@ impl InferenceStream for SnapshotStream {
                 }),
                 terminal: true,
                 finish_reason: Some("stop".into()),
+                tool_call_deltas: None,
             })
         })
     }
@@ -513,6 +515,7 @@ impl InferenceStream for IncStream {
                 },
                 terminal,
                 finish_reason: if terminal { Some("stop".into()) } else { None },
+                tool_call_deltas: None,
             })
         })
     }
@@ -688,6 +691,7 @@ fn adapter_probe_req() -> InferenceChatRequest {
         messages: vec![InferenceMessage {
             role: "user".into(),
             content: "hi".into(),
+            ..Default::default()
         }],
         temperature: None,
         max_tokens: None,

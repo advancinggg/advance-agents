@@ -18,10 +18,38 @@ pub const LOCAL_TRANSPORT_PREFIX: &str = "local transport:";
 /// Prefix for AC-24 typed unsupported-capability errors.
 pub const UNSUPPORTED_CAPABILITY_PREFIX: &str = "unsupported capability:";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct InferenceToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct InferenceToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct InferenceMessage {
     pub role: String,
     pub content: String,
+    pub tool_call_id: Option<String>,
+    pub tool_calls: Vec<InferenceToolCall>,
+}
+
+impl InferenceMessage {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +85,15 @@ impl InferenceChatRequest {
             n = n
                 .saturating_add(m.role.len())
                 .saturating_add(m.content.len());
+            if let Some(id) = &m.tool_call_id {
+                n = n.saturating_add(id.len());
+            }
+            for c in &m.tool_calls {
+                n = n
+                    .saturating_add(c.id.len())
+                    .saturating_add(c.name.len())
+                    .saturating_add(c.arguments.len());
+            }
         }
         if let Some(schema) = &self.output_schema {
             n = n.saturating_add(schema.len());
@@ -78,13 +115,14 @@ impl InferenceChatRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct InferenceChatResponse {
     pub text: String,
     pub model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub finish_reason: String,
+    pub tool_calls: Vec<InferenceToolCall>,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +171,7 @@ pub struct InferenceTextDelta {
     pub usage: Option<NormalizedUsage>,
     pub terminal: bool,
     pub finish_reason: Option<String>,
+    pub tool_call_deltas: Option<Vec<InferenceToolCallDelta>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

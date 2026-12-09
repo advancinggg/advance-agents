@@ -190,6 +190,7 @@ impl ScriptedPort {
             input_tokens,
             output_tokens,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         }
     }
 }
@@ -280,6 +281,7 @@ impl InferenceStream for BreakAfterText {
                 usage: None,
                 terminal: false,
                 finish_reason: None,
+                tool_call_deltas: None,
             }));
         }
         if !self.done {
@@ -811,6 +813,7 @@ impl MeshInferenceDispatch for CountingMesh {
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         })
     }
     async fn dispatch_embed(

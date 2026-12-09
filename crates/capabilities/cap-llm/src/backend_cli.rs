@@ -2278,6 +2278,7 @@ impl InferenceBackendPort for AgentCliBackend {
             input_tokens: turn.usage.input_tokens,
             output_tokens: turn.usage.output_tokens,
             finish_reason: turn.finish_reason,
+            tool_calls: Vec::new(),
         })
     }
 
@@ -2305,6 +2306,7 @@ impl InferenceBackendPort for AgentCliBackend {
                 }),
                 terminal: true,
                 finish_reason: Some(turn.finish_reason),
+                tool_call_deltas: None,
             }),
         };
         Ok((
@@ -2374,6 +2376,7 @@ mod tests {
                 .map(|(r, c)| InferenceMessage {
                     role: r.into(),
                     content: c.into(),
+                    ..Default::default()
                 })
                 .collect(),
             temperature: None,
@@ -2512,18 +2515,22 @@ mod tests {
             InferenceMessage {
                 role: "system".into(),
                 content: "Be terse.".into(),
+                ..Default::default()
             },
             InferenceMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             },
             InferenceMessage {
                 role: "assistant".into(),
                 content: "hello".into(),
+                ..Default::default()
             },
             InferenceMessage {
                 role: "user".into(),
                 content: "bye".into(),
+                ..Default::default()
             },
         ];
         let r = render_prompt(&msgs);
@@ -3120,6 +3127,7 @@ mod module_001_ac32_tests {
             messages: vec![InferenceMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             temperature: None,
             max_tokens: None,
@@ -3276,22 +3284,27 @@ mod module_001_ac32_tests {
             InferenceMessage {
                 role: "system".into(),
                 content: "System A".into(),
+                ..Default::default()
             },
             InferenceMessage {
                 role: "system".into(),
                 content: TIER1B_TIER2_BREAKPOINT.into(),
+                ..Default::default()
             },
             InferenceMessage {
                 role: "system".into(),
                 content: "System B".into(),
+                ..Default::default()
             },
             InferenceMessage {
                 role: "system".into(),
                 content: TIER2_TIER3_BREAKPOINT.into(),
+                ..Default::default()
             },
             InferenceMessage {
                 role: "user".into(),
                 content: "Hello".into(),
+                ..Default::default()
             },
         ];
         let rendered = render_prompt(&messages);

@@ -100,6 +100,7 @@ impl InferenceBackendPort for RecordingPort {
             input_tokens: 10,
             output_tokens: 2,
             finish_reason: "end_turn".into(),
+            tool_calls: Vec::new(),
         })
     }
     async fn embed(

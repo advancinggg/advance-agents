@@ -146,20 +146,49 @@ impl ToolCallFold {
             return;
         };
         for d in deltas {
-            if self.slots.len() <= d.index {
-                self.slots
-                    .resize(d.index + 1, crate::gateway::ToolCall::default());
-            }
-            let slot = &mut self.slots[d.index];
-            if let Some(id) = d.id.as_ref().filter(|s| !s.is_empty()) {
-                slot.id = id.clone();
-            }
-            if let Some(name) = d.name.as_ref().filter(|s| !s.is_empty()) {
-                slot.name = name.clone();
-            }
-            if let Some(args) = &d.arguments {
-                slot.arguments.push_str(args);
-            }
+            self.apply_slot(
+                d.index,
+                d.id.as_deref(),
+                d.name.as_deref(),
+                d.arguments.as_deref(),
+            );
+        }
+    }
+
+    pub fn apply_inference_deltas(
+        &mut self,
+        deltas: &[advance_shared_types::inference::InferenceToolCallDelta],
+    ) {
+        for d in deltas {
+            self.apply_slot(
+                d.index,
+                d.id.as_deref(),
+                d.name.as_deref(),
+                d.arguments.as_deref(),
+            );
+        }
+    }
+
+    fn apply_slot(
+        &mut self,
+        index: usize,
+        id: Option<&str>,
+        name: Option<&str>,
+        arguments: Option<&str>,
+    ) {
+        if self.slots.len() <= index {
+            self.slots
+                .resize(index + 1, crate::gateway::ToolCall::default());
+        }
+        let slot = &mut self.slots[index];
+        if let Some(id) = id.filter(|s| !s.is_empty()) {
+            slot.id = id.to_string();
+        }
+        if let Some(name) = name.filter(|s| !s.is_empty()) {
+            slot.name = name.to_string();
+        }
+        if let Some(args) = arguments {
+            slot.arguments.push_str(args);
         }
     }
 
@@ -167,7 +196,11 @@ impl ToolCallFold {
         self.slots
             .into_iter()
             .filter(|c| !c.name.is_empty())
-            .map(|mut c| {
+            .enumerate()
+            .map(|(idx, mut c)| {
+                if c.id.trim().is_empty() {
+                    c.id = format!("call_{}", idx + 1);
+                }
                 if c.arguments.trim().is_empty() {
                     c.arguments = "{}".to_string();
                 }

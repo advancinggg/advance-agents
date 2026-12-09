@@ -269,6 +269,7 @@ impl advance_shared_types::inference::InferenceBackendPort for RecordingPort {
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         })
     }
     async fn embed(
@@ -319,6 +320,7 @@ impl advance_shared_types::inference::MeshInferenceDispatch for RecordingDispatc
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         })
     }
     async fn dispatch_embed(

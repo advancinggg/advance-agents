@@ -546,3 +546,338 @@ async fn t132_ssrf_blocked_not_retryable() {
         "ssrf blocked".into()
     )));
 }
+
+#[tokio::test]
+async fn local_sidecar_streams_native_openai_tool_calls_and_roundtrips_tool_results() {
+    use advance_shared_types::inference::SidecarHandoff;
+    use advance_shared_types::traits::HttpStreamingChain;
+    use cap_http::DefaultLeakDetector;
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::gateway::{LlmRequestContext, ToolCall, ToolDefinition};
+    use crate::stream::{PollOutcome, StreamRegistry};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_bodies);
+
+    let _server = tokio::spawn(async move {
+        for round in 0..2usize {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if raw.len() >= he + content_len {
+                        let parsed: Value =
+                            serde_json::from_slice(&raw[he..he + content_len]).unwrap();
+                        seen_clone.lock().unwrap().push(parsed);
+                        break;
+                    }
+                }
+            }
+            let sse = if round == 0 {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_first\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\".agent/AGENTS.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":9}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Identity verified.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"usage\":{\"prompt_tokens\":28,\"completion_tokens\":4}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                sse.len()
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.write_all(sse.as_bytes()).await;
+        }
+    });
+
+    let client = SidecarClient {
+        policy: Arc::new(DefaultLocalInferenceTransport),
+        supervisor: Arc::new(StaticHandoffSupervisor {
+            handoff: SidecarHandoff {
+                pid: 0,
+                loopback: addr,
+            },
+        }),
+        provider_id: "local".into(),
+        embedding_model: None,
+    };
+    let mut registry = InferenceBackendRegistry::new();
+    registry.insert("local", Arc::new(client));
+    let mut cfg = fixture_runtime_config();
+    cfg.llm_providers = vec![local_cfg()];
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    let gw = LlmGateway::new(
+        Arc::new(MockRuntimeConfigProvider::new(cfg)),
+        chain.clone(),
+        Arc::new(MockRunBudget::default()),
+        Arc::new(MockEventBusEmit::default()),
+        no_op_repetition_guard(),
+        "test-agent".into(),
+    )
+    .with_inference_backends(registry)
+    .with_live_streaming(
+        chain as Arc<dyn HttpStreamingChain>,
+        Arc::new(DefaultLeakDetector::default()),
+    );
+
+    let read_tool = ToolDefinition {
+        name: "read".into(),
+        description: "Read a workspace file".into(),
+        parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+    };
+    let streams = Arc::new(StreamRegistry::new());
+    let ctx1 = LlmRequestContext {
+        agent_id: "test-agent".into(),
+        callables_selected: true,
+        messages: vec![ChatMessage::new(ChatRole::User, "Who are you?")],
+        params: ChatParams {
+            model: Some("llama".into()),
+            tools: Some(vec![read_tool.clone()]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let h_first = gw
+        .stream_begin_live(ctx1, &streams)
+        .await
+        .expect("begin first");
+    let ready_first = loop {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            streams.poll_live(h_first, "test-agent"),
+        )
+        .await
+        .expect("poll first")
+        {
+            PollOutcome::Delta(_) => {}
+            PollOutcome::Done(r) => break r,
+            PollOutcome::Failed(e) => panic!("first stream failed: {e}"),
+            PollOutcome::Unknown => panic!("unknown first stream handle"),
+        }
+    };
+    assert_eq!(ready_first.response.finish_reason, "tool_calls");
+    assert_eq!(ready_first.response.tool_calls.len(), 1);
+    assert_eq!(ready_first.response.tool_calls[0].id, "call_first");
+    assert_eq!(ready_first.response.tool_calls[0].name, "read");
+    assert_eq!(
+        ready_first.response.tool_calls[0].arguments,
+        r#"{"path":".agent/AGENTS.md"}"#
+    );
+
+    let ctx2 = LlmRequestContext {
+        agent_id: "test-agent".into(),
+        callables_selected: true,
+        messages: vec![
+            ChatMessage::new(ChatRole::User, "Who are you?"),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_first".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":".agent/AGENTS.md"}"#.into(),
+                }],
+            },
+            ChatMessage::tool("call_first", "# Agent Identity"),
+        ],
+        params: ChatParams {
+            model: Some("llama".into()),
+            tools: Some(vec![read_tool]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let h_second = gw
+        .stream_begin_live(ctx2, &streams)
+        .await
+        .expect("begin second");
+    let mut visible2 = String::new();
+    let ready_second = loop {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            streams.poll_live(h_second, "test-agent"),
+        )
+        .await
+        .expect("poll second")
+        {
+            PollOutcome::Delta(d) => visible2.push_str(&d),
+            PollOutcome::Done(r) => break r,
+            PollOutcome::Failed(e) => panic!("second stream failed: {e}"),
+            PollOutcome::Unknown => panic!("unknown second stream handle"),
+        }
+    };
+    assert_eq!(visible2, "Identity verified.");
+    assert_eq!(ready_second.response.text, "Identity verified.");
+
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["tools"][0]["function"]["name"], "read");
+    assert!(
+        !bodies[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("# Tool Calling Protocol"))),
+        "local OpenAI sidecar must receive native wire tools without prompt-emulation clutter"
+    );
+    assert_eq!(
+        bodies[1]["messages"][1]["tool_calls"][0]["function"]["name"],
+        "read"
+    );
+    assert_eq!(bodies[1]["messages"][2]["role"], "tool");
+    assert_eq!(bodies[1]["messages"][2]["tool_call_id"], "call_first");
+}
+
+#[tokio::test]
+async fn local_sidecar_intercepts_unclosed_text_tool_calls_when_server_omits_tool_parser() {
+    use advance_shared_types::inference::SidecarHandoff;
+    use advance_shared_types::traits::HttpStreamingChain;
+    use cap_http::DefaultLeakDetector;
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::gateway::{LlmRequestContext, ToolDefinition};
+    use crate::stream::{PollOutcome, StreamRegistry};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = vec![0u8; 8192];
+        let _ = sock.read(&mut buf).await;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"I'll check my identity file to answer accurately.\\n\\n\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{\\\"name\\\": \\\"read\\\", \\\"arguments\\\": {\\\"path\\\": \\\".agent/AGENTS.md\\\"}}\\n\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<tool_call>{\\\"name\\\": \\\"read\\\", \\\"arguments\\\": {\\\"path\\\": \\\".agent/config.yaml\\\"}}\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":25}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            sse.len()
+        );
+        let _ = sock.write_all(header.as_bytes()).await;
+        let _ = sock.write_all(sse.as_bytes()).await;
+    });
+
+    let client = SidecarClient {
+        policy: Arc::new(DefaultLocalInferenceTransport),
+        supervisor: Arc::new(StaticHandoffSupervisor {
+            handoff: SidecarHandoff {
+                pid: 0,
+                loopback: addr,
+            },
+        }),
+        provider_id: "local".into(),
+        embedding_model: None,
+    };
+    let mut registry = InferenceBackendRegistry::new();
+    registry.insert("local", Arc::new(client));
+    let mut cfg = fixture_runtime_config();
+    cfg.llm_providers = vec![local_cfg()];
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    let gw = LlmGateway::new(
+        Arc::new(MockRuntimeConfigProvider::new(cfg)),
+        chain.clone(),
+        Arc::new(MockRunBudget::default()),
+        Arc::new(MockEventBusEmit::default()),
+        no_op_repetition_guard(),
+        "test-agent".into(),
+    )
+    .with_inference_backends(registry)
+    .with_live_streaming(
+        chain as Arc<dyn HttpStreamingChain>,
+        Arc::new(DefaultLeakDetector::default()),
+    );
+
+    let streams = Arc::new(StreamRegistry::new());
+    let ctx = LlmRequestContext {
+        agent_id: "test-agent".into(),
+        callables_selected: true,
+        messages: vec![ChatMessage::new(ChatRole::User, "Check identity")],
+        params: ChatParams {
+            model: Some("llama".into()),
+            tools: Some(vec![ToolDefinition {
+                name: "read".into(),
+                description: "Read a file".into(),
+                parameters: json!({"type": "object"}),
+            }]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let h = gw.stream_begin_live(ctx, &streams).await.expect("begin");
+    let mut visible = String::new();
+    let ready = loop {
+        match tokio::time::timeout(Duration::from_secs(5), streams.poll_live(h, "test-agent"))
+            .await
+            .expect("poll")
+        {
+            PollOutcome::Delta(d) => visible.push_str(&d),
+            PollOutcome::Done(r) => break r,
+            PollOutcome::Failed(e) => panic!("stream failed: {e}"),
+            PollOutcome::Unknown => panic!("unknown stream handle"),
+        }
+    };
+    assert!(
+        !visible.contains("<tool_call>"),
+        "leaked raw tag: {visible:?}"
+    );
+    assert_eq!(
+        visible.trim(),
+        "I'll check my identity file to answer accurately."
+    );
+    assert_eq!(ready.response.finish_reason, "tool_calls");
+    assert_eq!(ready.response.tool_calls.len(), 2);
+    assert_eq!(ready.response.tool_calls[0].name, "read");
+    assert_eq!(
+        ready.response.tool_calls[0].arguments,
+        r#"{"path":".agent/AGENTS.md"}"#
+    );
+    assert_eq!(ready.response.tool_calls[1].name, "read");
+    assert_eq!(
+        ready.response.tool_calls[1].arguments,
+        r#"{"path":".agent/config.yaml"}"#
+    );
+}

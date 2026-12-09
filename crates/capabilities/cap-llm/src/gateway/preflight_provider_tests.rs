@@ -38,6 +38,7 @@ impl InferenceBackendPort for RecordingPort {
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         })
     }
     async fn embed(
@@ -156,6 +157,7 @@ fn ping_messages() -> Vec<InferenceMessage> {
     vec![InferenceMessage {
         role: "user".into(),
         content: "ping".into(),
+        ..Default::default()
     }]
 }
 

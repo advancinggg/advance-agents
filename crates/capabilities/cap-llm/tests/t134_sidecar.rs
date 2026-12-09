@@ -50,6 +50,7 @@ fn t134_spawn_handoff_chat_kill() {
         messages: vec![InferenceMessage {
             role: "user".into(),
             content: "hi".into(),
+            ..Default::default()
         }],
         temperature: None,
         max_tokens: None,

@@ -1090,7 +1090,7 @@ async fn try_spawn_agent_loop(
     // each POST) and the serving loop's `WatchTurnObserver` (which clears it at
     // each turn boundary). One owner clears it: the observer when a turn ran, or
     // the listener's deliver-error branch when a turn never started.
-    let in_flight = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(InFlightGate::new(false));
     // Phase-2 Step-2: per-turn observer. At every `serve` turn boundary it (1)
     // `cancel`s the reply slot — a no-op if dispatch already fulfilled it
     // (happy / no-action turn), otherwise it drops the pending sender so a
@@ -1707,7 +1707,7 @@ pub(crate) struct SpawnedAgentLoop {
     /// Single-in-flight guard shared with the serving loop's `WatchTurnObserver`
     /// (which clears it at each turn boundary) and the `POST /msg` listener (which
     /// CASes it per POST). Phase-2 Step-2.
-    in_flight: Arc<AtomicBool>,
+    in_flight: Arc<InFlightGate>,
     /// C216 external ingress. `Some` only when the joint graph is active.
     execution_ingress: Option<Arc<ExecutionTurnIngress>>,
     /// Phase-2 Step-3 (when channels are configured): the `/hooks` listener with
@@ -1886,22 +1886,59 @@ pub async fn spawn_test_agent_loop(
 /// dispatch already fulfilled it; otherwise it drops the pending sender so a
 /// no-reply turn resolves the awaiting POST's rx to `Err` → 502 with no timeout
 /// hang) and clears the single-in-flight guard so the next serial POST proceeds.
+#[derive(Default)]
+pub(crate) struct InFlightGate {
+    active: AtomicBool,
+    cleared: tokio::sync::Notify,
+}
+
+impl InFlightGate {
+    pub(crate) fn new(initial: bool) -> Self {
+        Self {
+            active: AtomicBool::new(initial),
+            cleared: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self) -> bool {
+        self.active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn release(&self) {
+        self.active.store(false, Ordering::Release);
+        self.cleared.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_cleared(&self) {
+        loop {
+            let notified = self.cleared.notified();
+            if !self.active.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct WatchTurnObserver {
     reply_registry: Arc<ReplyRegistry>,
-    in_flight: Arc<AtomicBool>,
+    in_flight: Arc<InFlightGate>,
 }
 
 impl TurnObserver for WatchTurnObserver {
     fn on_turn_complete(&self, agent_id: &str) {
-        // Order: cancel the (possibly already-fulfilled) reply slot FIRST, then
-        // release in_flight. `cancel` is a no-op if dispatch's `fulfill` already
-        // removed the slot (the happy/no-action turn — the produced reply is
-        // already queued on the receiver). A pending slot (error/reject/trap turn
-        // that never reached dispatch) has its sender dropped → the POST's
-        // `rx.await` resolves `Err` → 502. Releasing in_flight last means a POST
-        // woken by the resolved rx sees in_flight already clear.
+        // Release `in_flight` first and wake any awaiting completed `POST /msg`
+        // handler, then cancel any still-pending reply slot so a woken caller
+        // sending the next serial POST always observes `in_flight` already clear.
+        self.in_flight.release();
         self.reply_registry.cancel(agent_id);
-        self.in_flight.store(false, Ordering::Release);
     }
 
     fn on_turn_start(&self, agent_id: &str, message_id: &str) {
@@ -1972,7 +2009,7 @@ struct MsgListenerState {
     /// turn boundary (or by the deliver-error branch if the turn never started).
     /// The agent-id-keyed registry holds one slot per agent, so a concurrent 2nd
     /// POST would collide; it is rejected (409) until the in-flight turn finishes.
-    in_flight: Arc<AtomicBool>,
+    in_flight: Arc<InFlightGate>,
     /// Cancelled when the daemon shuts down: the listener stops accepting, and a
     /// POST still waiting for its turn's reply answers 503 (unless the reply landed).
     shutdown: CancellationToken,
@@ -2001,7 +2038,7 @@ async fn spawn_msg_listener(
     agent_id: String,
     reply_registry: Arc<ReplyRegistry>,
     done: watch::Receiver<bool>,
-    in_flight: Arc<AtomicBool>,
+    in_flight: Arc<InFlightGate>,
     log: LogHandle,
     extras: MsgListenerExtras,
 ) -> Result<Listener, String> {
@@ -2111,11 +2148,7 @@ async fn handle_msg(
     }
     // Enforce single in-flight POST (the registry is agent-id-keyed). CAS the
     // guard; a concurrent second POST is rejected with 409.
-    if state
-        .in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    if !state.in_flight.try_acquire() {
         return (StatusCode::CONFLICT, Vec::new());
     }
 
@@ -2133,7 +2166,7 @@ async fn handle_msg(
     ) {
         // The turn never started → release the in-flight guard + drop the slot.
         state.reply_registry.cancel(&target);
-        state.in_flight.store(false, Ordering::Release);
+        state.in_flight.release();
         return match e {
             DeliverError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
             DeliverError::BadPayload => (StatusCode::BAD_REQUEST, Vec::new()),
@@ -2157,13 +2190,23 @@ async fn handle_msg(
         DaemonGone,
         Timeout,
     }
+    let deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
     let outcome = tokio::select! {
         biased;
         r = &mut rx => Outcome::Reply(r),
         _ = done.wait_for(|&d| d) => Outcome::DaemonGone,
         _ = state.shutdown.cancelled() => Outcome::DaemonGone,
-        _ = tokio::time::sleep(REPLY_TIMEOUT) => Outcome::Timeout,
+        _ = tokio::time::sleep_until(deadline) => Outcome::Timeout,
     };
+    if matches!(outcome, Outcome::Reply(_)) {
+        tokio::select! {
+            biased;
+            _ = state.in_flight.wait_cleared() => {}
+            _ = done.wait_for(|&d| d) => {}
+            _ = state.shutdown.cancelled() => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+    }
     match outcome {
         // Produced reply → 200 (Some) / 202 (None: a turn that reached dispatch
         // with an empty action batch). The j01 skeleton's no-action turn lands here.
@@ -2323,7 +2366,7 @@ mod tests {
     #[tokio::test]
     async fn turn_observer_cancels_pending_slot_and_clears_in_flight() {
         let reply_registry = Arc::new(ReplyRegistry::new());
-        let in_flight = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(InFlightGate::new(true));
         let observer = WatchTurnObserver {
             reply_registry: reply_registry.clone(),
             in_flight: in_flight.clone(),
@@ -2331,10 +2374,7 @@ mod tests {
         let target = DEFAULT_MSG_AGENT_ID;
         let rx = reply_registry.register(target); // turn produced no reply yet
         observer.on_turn_complete(target);
-        assert!(
-            !in_flight.load(Ordering::Acquire),
-            "in_flight must be released"
-        );
+        assert!(!in_flight.is_active(), "in_flight must be released");
         assert!(
             rx.await.is_err(),
             "a pending slot must be cancelled (sender dropped) → POST resolves Err → 502",
@@ -2347,7 +2387,7 @@ mod tests {
     #[tokio::test]
     async fn turn_observer_is_noop_on_already_fulfilled_slot() {
         let reply_registry = Arc::new(ReplyRegistry::new());
-        let in_flight = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(InFlightGate::new(true));
         let observer = WatchTurnObserver {
             reply_registry: reply_registry.clone(),
             in_flight: in_flight.clone(),
@@ -2361,10 +2401,7 @@ mod tests {
             Some(b"the reply".to_vec()),
             "the already-delivered reply must survive the observer's no-op cancel",
         );
-        assert!(
-            !in_flight.load(Ordering::Acquire),
-            "in_flight must be released"
-        );
+        assert!(!in_flight.is_active(), "in_flight must be released");
     }
 }
 

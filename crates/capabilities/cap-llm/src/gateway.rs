@@ -1349,6 +1349,19 @@ impl LlmGateway {
                     "agent-cli: egress scan blocked the prompt".into(),
                 ));
             }
+            for c in &m.tool_calls {
+                if matches!(
+                    detector.scan(&c.name, ScanContext::HttpOutbound),
+                    ScanResult::Blocked { .. }
+                ) || matches!(
+                    detector.scan(&c.arguments, ScanContext::HttpOutbound),
+                    ScanResult::Blocked { .. }
+                ) {
+                    return Err(LlmError::ProviderError(
+                        "agent-cli: egress scan blocked the prompt".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1586,7 +1599,15 @@ impl LlmGateway {
                 output_tokens: clamped_out,
                 finish_reason: resp.finish_reason,
                 parsed_output,
-                tool_calls: Vec::new(),
+                tool_calls: resp
+                    .tool_calls
+                    .into_iter()
+                    .map(|c| ToolCall {
+                        id: c.id,
+                        name: c.name,
+                        arguments: c.arguments,
+                    })
+                    .collect(),
             };
             return Ok(DispatchOutcome {
                 response: chat_response,
@@ -2498,6 +2519,8 @@ impl LlmGateway {
         let (caller, served_by) = (ctx.caller, resolved.id.clone());
         let pre_emul_record_ctx = ctx.clone();
 
+        let tools_offered =
+            ctx.callables_selected || ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty());
         let emulate_active =
             !crate::callable_emulation::supports_native_callables(&provider_cfg, &self.catalog)
                 && crate::callable_emulation::prepare_non_native_request(
@@ -2505,6 +2528,7 @@ impl LlmGateway {
                     &mut ctx.messages,
                     &mut ctx.params,
                 );
+        let intercept_text_tool_calls = emulate_active || tools_offered;
 
         // Stream path: absent max-tokens resolves to DEFAULT_STREAM_OUTPUT_TOKENS and
         // the RESOLVED value is serialized upstream — the reserved output ceiling is
@@ -2857,8 +2881,9 @@ impl LlmGateway {
             // --- Consume loop (plan §5) ---
             let mut fold = SseUsageFold::default();
             let mut tool_fold = ToolCallFold::default();
-            let mut emul_filter =
-                emulate_active.then(crate::callable_emulation::EmulatedStreamFilter::new);
+            let mut emul_filter = intercept_text_tool_calls
+                .then(crate::callable_emulation::EmulatedStreamFilter::new);
+            let mut extracted_text_tool_calls = false;
             let mut pipeline = crate::stream::DecodedPipeline::new();
             let mut saw_terminal = false;
             let mut finish_reason: Option<String> = None;
@@ -2915,6 +2940,10 @@ impl LlmGateway {
                         }
                         if let Some(fr) = &delta.finish_reason {
                             finish_reason = Some(fr.clone());
+                            progressed = true;
+                        }
+                        if let Some(tcd) = &delta.tool_call_deltas {
+                            tool_fold.apply_inference_deltas(tcd);
                             progressed = true;
                         }
                         if !delta.text.is_empty() {
@@ -3188,8 +3217,9 @@ impl LlmGateway {
                                 let mut chunk = f.push(&final_rel);
                                 let (tail, emul_calls) = f.finish();
                                 chunk.push_str(&tail);
-                                if tool_calls.is_empty() {
+                                if tool_calls.is_empty() && !emul_calls.is_empty() {
                                     tool_calls = emul_calls;
+                                    extracted_text_tool_calls = true;
                                 }
                                 chunk
                             }
@@ -3289,7 +3319,7 @@ impl LlmGateway {
                     served_owner.note(caller, &agent_owner, &served_by);
                     let final_reason = if !tool_calls.is_empty()
                         && finish_reason.as_deref() != Some("length")
-                        && emulate_active
+                        && (emulate_active || extracted_text_tool_calls)
                     {
                         "tool_calls".to_string()
                     } else {
@@ -3936,6 +3966,8 @@ impl LlmGateway {
     ) -> Result<DispatchOutcome, DispatchError> {
         let messages_snapshot = ctx.messages.clone();
         let tools_snapshot = ctx.params.tools.clone();
+        let tools_offered =
+            ctx.callables_selected || tools_snapshot.as_ref().is_some_and(|t| !t.is_empty());
         let emulate_active =
             !crate::callable_emulation::supports_native_callables(provider_cfg, &self.catalog)
                 && crate::callable_emulation::prepare_non_native_request(
@@ -3943,6 +3975,7 @@ impl LlmGateway {
                     &mut ctx.messages,
                     &mut ctx.params,
                 );
+        let intercept_text_tool_calls = emulate_active || tools_offered;
         let mut result = if resolved.backend_class.uses_inference_port() {
             self.dispatch_port(ctx, resolved, deadline, tee, tee_armed)
                 .await
@@ -3963,7 +3996,7 @@ impl LlmGateway {
             }
             result
         };
-        if emulate_active {
+        if intercept_text_tool_calls {
             if let Ok(outcome) = &mut result {
                 if outcome.response.tool_calls.is_empty() {
                     let (cleaned, calls) = crate::callable_emulation::extract_emulated_tool_calls(
@@ -5450,6 +5483,8 @@ impl LlmGateway {
             &ctx.user_constraints,
         )?;
         ctx.placement = Some(rec);
+        let tools_offered =
+            ctx.callables_selected || ctx.params.tools.as_ref().is_some_and(|t| !t.is_empty());
         let emulate_active =
             !crate::callable_emulation::supports_native_callables(&provider_cfg, &self.catalog)
                 && crate::callable_emulation::prepare_non_native_request(
@@ -5457,6 +5492,7 @@ impl LlmGateway {
                     &mut ctx.messages,
                     &mut ctx.params,
                 );
+        let intercept_text_tool_calls = emulate_active || tools_offered;
         let retry_cfg = resolve_retry_config(&provider_cfg, self.retry_overrides.as_ref(), None);
 
         // Budget preflight (run_id-gated) — "checked once before the stream
@@ -5528,9 +5564,17 @@ impl LlmGateway {
                     output_tokens: resp.output_tokens,
                     cache: CacheUsage::NONE,
                     finish_reason: resp.finish_reason,
-                    tool_calls: Vec::new(),
+                    tool_calls: resp
+                        .tool_calls
+                        .into_iter()
+                        .map(|c| ToolCall {
+                            id: c.id,
+                            name: c.name,
+                            arguments: c.arguments,
+                        })
+                        .collect(),
                 },
-                emulate_active,
+                intercept_text_tool_calls,
                 1,
                 start,
             );
@@ -5657,7 +5701,7 @@ impl LlmGateway {
             ctx,
             resolved,
             outcome,
-            emulate_active,
+            intercept_text_tool_calls,
             total_attempts,
             start,
         )
@@ -5864,36 +5908,55 @@ fn to_inference_chat_req(
     ctx: &LlmRequestContext,
     deadline: Instant,
 ) -> InferenceChatRequest {
+    let flatten_for_cli =
+        resolved.backend_class == advance_runtime::config::InferenceBackendClass::AgentCli;
     InferenceChatRequest {
         provider_id: resolved.id.clone(),
         model: resolved.model.clone(),
         // `system-messages: merge` applies before the IR is built, so a sidecar receives the
-        // merged system message like a cloud entry's upstream does.
+        // merged system message like a cloud entry's upstream does. OpenAI-compatible `local` and
+        // `mesh-remote` ports preserve structured `tool_calls` + `role: "tool"` entries; text-only
+        // `agent-cli` flattens them into user/assistant prose.
         messages: crate::providers::outgoing_messages(resolved, &ctx.messages)
             .iter()
-            .map(|m| match m.role {
-                ChatRole::Tool => InferenceMessage {
-                    role: "user".into(),
-                    content: match m.tool_call_id.as_deref() {
-                        Some(id) => format!("[tool result: {id}]\n{}", m.content),
-                        None => m.content.clone(),
-                    },
-                },
-                ChatRole::Assistant if !m.tool_calls.is_empty() && m.content.is_empty() => {
+            .map(|m| {
+                if flatten_for_cli {
+                    match m.role {
+                        ChatRole::Tool => InferenceMessage::text(
+                            "user",
+                            match m.tool_call_id.as_deref() {
+                                Some(id) => format!("[tool result: {id}]\n{}", m.content),
+                                None => m.content.clone(),
+                            },
+                        ),
+                        ChatRole::Assistant if !m.tool_calls.is_empty() && m.content.is_empty() => {
+                            InferenceMessage::text(
+                                "assistant",
+                                m.tool_calls
+                                    .iter()
+                                    .map(|c| format!("{}({})", c.name, c.arguments))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            )
+                        }
+                        _ => InferenceMessage::text(m.role.as_str(), m.content.clone()),
+                    }
+                } else {
                     InferenceMessage {
-                        role: "assistant".into(),
-                        content: m
+                        role: m.role.as_str().into(),
+                        content: m.content.clone(),
+                        tool_call_id: m.tool_call_id.clone(),
+                        tool_calls: m
                             .tool_calls
                             .iter()
-                            .map(|c| format!("{}({})", c.name, c.arguments))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
+                            .map(|c| advance_shared_types::inference::InferenceToolCall {
+                                id: c.id.clone(),
+                                name: c.name.clone(),
+                                arguments: c.arguments.clone(),
+                            })
+                            .collect(),
                     }
                 }
-                _ => InferenceMessage {
-                    role: m.role.as_str().into(),
-                    content: m.content.clone(),
-                },
             })
             .collect(),
         temperature: ctx.params.temperature,

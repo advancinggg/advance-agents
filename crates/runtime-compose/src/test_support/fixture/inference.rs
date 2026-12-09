@@ -225,6 +225,7 @@ fn terminal_delta(reply: &str, input_tokens: u64, output_tokens: u64) -> Inferen
         }),
         terminal: true,
         finish_reason: Some("stop".into()),
+        tool_call_deltas: None,
     }
 }
 
@@ -270,6 +271,7 @@ impl InferenceBackendPort for StubInferencePort {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         })
     }
 
@@ -363,6 +365,7 @@ impl MeshInferenceDispatch for StubMeshDispatch {
             input_tokens: 3,
             output_tokens: 3,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         })
     }
 
@@ -618,6 +621,7 @@ mod tests {
             messages: vec![InferenceMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             temperature: None,
             max_tokens: Some(16),

@@ -238,6 +238,7 @@ post-processor:
             input_tokens: 1,
             output_tokens: 1,
             finish_reason: "stop".into(),
+            tool_calls: Vec::new(),
         }
     }
 

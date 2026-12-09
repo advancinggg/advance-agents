@@ -101,8 +101,14 @@ fn parse_message_tool_calls(message: &Value) -> Vec<ToolCall> {
             Value::Null => item["arguments"].as_str().unwrap_or("{}").to_string(),
             other => other.to_string(),
         };
+        let id = item["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{}", out.len() + 1));
         out.push(ToolCall {
-            id: item["id"].as_str().unwrap_or("").to_string(),
+            id,
             name,
             arguments,
         });
