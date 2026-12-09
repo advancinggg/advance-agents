@@ -487,6 +487,14 @@ pub fn generate_schema_artifact() -> SchemaArtifact {
                 "ClientGitCommitLabel",
                 schema_value::<crate::git::ClientGitCommitLabel>(),
             ),
+            (
+                "ClientGitCommitFile",
+                schema_value::<crate::git::ClientGitCommitFile>(),
+            ),
+            (
+                "ClientGitCommitDetail",
+                schema_value::<crate::git::ClientGitCommitDetail>(),
+            ),
         ] {
             m.insert(name.to_string(), schema);
         }

@@ -4,6 +4,7 @@
 //! Routes (family `git`):
 //! - `GET  /client/git/status`                              repo honesty (`Scope::ReadInventory`)
 //! - `GET  /client/git/commits?cursor&limit&agent_id&commit_type`
+//! - `GET  /client/git/commits/{sha}`                       visible changed files + line stats
 //! - `GET  /client/git/checkpoints?agent_id`
 //! - `GET  /client/git/files/history?path=`                 (PR-3)
 //! - `GET  /client/git/files/content?path=&sha=`            (PR-3)
@@ -126,6 +127,42 @@ pub struct ClientGitCommitLabel {
 pub struct ClientGitCommitPage {
     pub items: Vec<ClientGitCommitEntry>,
     pub next_cursor: Option<String>,
+}
+
+/// One visible workspace file changed in a commit (`GET /client/git/commits/{sha}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientGitCommitFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// `added` | `modified` | `deleted` | `renamed`.
+    pub change: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    pub binary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_added: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_removed: Option<u64>,
+}
+
+/// `GET /client/git/commits/{sha}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientGitCommitDetail {
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_sha: Option<String>,
+    pub committed_at_ms: u64,
+    pub commit_type: Option<String>,
+    pub initiator: Option<String>,
+    pub subject: String,
+    pub affected_paths_count: u32,
+    pub visible_files_count: u32,
+    pub truncated: bool,
+    pub checkpoints: Vec<ClientGitCheckpointEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ClientGitCommitLabel>,
+    pub files: Vec<ClientGitCommitFile>,
 }
 
 /// `GET /client/git/checkpoints`.
@@ -493,6 +530,44 @@ impl crate::provider::GitHistoryProvider for GitHistoryReaderProvider {
         })
     }
 
+    fn commit_detail(&self, sha: &str) -> Result<ClientGitCommitDetail, ProviderError> {
+        let detail = self.reader.commit_detail(sha).map_err(map_history_err)?;
+        let mut by_sha = checkpoints_by_sha(self.reader.checkpoints(None).items);
+        let checkpoints = by_sha
+            .remove(&detail.entry.sha)
+            .unwrap_or_default()
+            .into_iter()
+            .map(checkpoint_dto)
+            .collect();
+        let files = detail
+            .files
+            .into_iter()
+            .map(|f| ClientGitCommitFile {
+                path: f.path,
+                old_path: f.old_path,
+                change: f.change,
+                size_bytes: f.size_bytes,
+                binary: f.binary,
+                lines_added: f.lines_added,
+                lines_removed: f.lines_removed,
+            })
+            .collect();
+        Ok(ClientGitCommitDetail {
+            sha: detail.entry.sha,
+            parent_sha: detail.parent_sha,
+            committed_at_ms: detail.entry.committed_at_ms,
+            commit_type: commit_type_token(detail.entry.commit_type),
+            initiator: detail.entry.initiator,
+            subject: detail.entry.subject,
+            affected_paths_count: detail.entry.affected_paths_count,
+            visible_files_count: detail.visible_files_count,
+            truncated: detail.truncated,
+            checkpoints,
+            label: detail.entry.label.as_ref().map(client_label),
+            files,
+        })
+    }
+
     fn checkpoints(
         &self,
         agent_id: Option<&str>,
@@ -645,6 +720,24 @@ pub(crate) fn register(api: &mut ClientApi, slot: GitProviderSlot) {
                 .commits(&query)
                 .map_err(ProviderError::into_client_error)?;
             Ok(serde_json::to_value(page).expect("ClientGitCommitPage serializes"))
+        })
+        .with_scopes(vec![Scope::ReadInventory]),
+    );
+
+    let s = slot.clone();
+    api.register_templated(
+        Method::Get,
+        routes::TPL_GIT_COMMIT_DETAIL,
+        HandlerSpec::read(true, move |ctx| {
+            let sha = ctx.path_param("sha")?;
+            if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(invalid("invalid sha"));
+            }
+            let provider = provider_or_unavailable(&s)?;
+            let detail = provider
+                .commit_detail(&sha)
+                .map_err(ProviderError::into_client_error)?;
+            Ok(serde_json::to_value(detail).expect("ClientGitCommitDetail serializes"))
         })
         .with_scopes(vec![Scope::ReadInventory]),
     );

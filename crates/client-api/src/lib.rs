@@ -128,8 +128,9 @@ pub use files::{
     FilesPath, PathUse,
 };
 pub use git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitEntry, ClientGitCommitLabel,
-    ClientGitCommitPage, ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
+    ClientGitCommitEntry, ClientGitCommitFile, ClientGitCommitLabel, ClientGitCommitPage,
+    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
     ClientGitFileVersion, ClientGitRollbackResult, ClientGitStatus, GitHistoryReaderProvider,
     ValidatedGitCommitQuery,
 };

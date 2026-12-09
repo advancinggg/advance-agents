@@ -19,8 +19,9 @@ use advance_client_api::files::{
     MAX_FILES_PATH_BYTES,
 };
 use advance_client_api::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitPage, ClientGitFileAt,
-    ClientGitFileHistory, ClientGitRollbackResult, ClientGitStatus, ValidatedGitCommitQuery,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
+    ClientGitCommitPage, ClientGitFileAt, ClientGitFileHistory, ClientGitRollbackResult,
+    ClientGitStatus, ValidatedGitCommitQuery,
     MAX_GIT_PATH_LEN,
 };
 use advance_client_api::routes;
@@ -1320,6 +1321,9 @@ fn git_path_cap_raised_to_1024() {
                 items: vec![],
                 next_cursor: None,
             })
+        }
+        fn commit_detail(&self, _sha: &str) -> Result<ClientGitCommitDetail, ProviderError> {
+            Err(ProviderError::NotFound("commit".into()))
         }
         fn checkpoints(
             &self,

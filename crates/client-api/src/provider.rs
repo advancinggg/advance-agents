@@ -43,8 +43,8 @@ use crate::files::{
     FilesReadQuery, FilesRestore, FilesSaveVersion, FilesSearchQuery, FilesStatQuery, WriteCheck,
 };
 use crate::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitPage,
-    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
+    ClientGitCommitPage, ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
     ClientGitRollbackResult, ClientGitStatus, ValidatedGitCommitQuery,
 };
 use crate::messages::{ClientMessageAck, ClientMessageStatus};
@@ -542,6 +542,7 @@ pub trait GitHistoryProvider: Send + Sync {
         &self,
         query: &ValidatedGitCommitQuery,
     ) -> Result<ClientGitCommitPage, ProviderError>;
+    fn commit_detail(&self, sha: &str) -> Result<ClientGitCommitDetail, ProviderError>;
     fn checkpoints(&self, agent_id: Option<&str>)
         -> Result<ClientGitCheckpointList, ProviderError>;
     fn file_history(&self, path: &str) -> Result<ClientGitFileHistory, ProviderError>;

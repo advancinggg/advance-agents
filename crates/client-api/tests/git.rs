@@ -15,7 +15,8 @@ use advance_client_api::audit::RecordingSink;
 use advance_client_api::clock::{Clock, TestClock};
 use advance_client_api::compat::{EXCLUDED_COMPONENTS, RESPONSE_COMPONENTS};
 use advance_client_api::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitEntry, ClientGitCommitPage,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
+    ClientGitCommitEntry, ClientGitCommitFile, ClientGitCommitPage,
     ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory, ClientGitFileVersion,
     ClientGitRollbackResult, ClientGitStatus, ValidatedGitCommitQuery,
 };
@@ -187,6 +188,40 @@ impl GitHistoryProvider for MemoryGit {
             next_cursor: None,
         })
     }
+    fn commit_detail(&self, sha: &str) -> Result<ClientGitCommitDetail, ProviderError> {
+        self.calls.commits.fetch_add(1, Ordering::SeqCst);
+        self.gate()?;
+        let item = self
+            .commits
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.sha == sha)
+            .cloned()
+            .ok_or_else(|| ProviderError::NotFound("commit".into()))?;
+        Ok(ClientGitCommitDetail {
+            sha: item.sha,
+            parent_sha: None,
+            committed_at_ms: item.committed_at_ms,
+            commit_type: item.commit_type,
+            initiator: item.initiator,
+            subject: item.subject,
+            affected_paths_count: item.affected_paths_count,
+            visible_files_count: 1,
+            truncated: false,
+            checkpoints: item.checkpoints,
+            label: item.label,
+            files: vec![ClientGitCommitFile {
+                path: "a.md".into(),
+                old_path: None,
+                change: "modified".into(),
+                size_bytes: Some(12),
+                binary: false,
+                lines_added: Some(2),
+                lines_removed: Some(1),
+            }],
+        })
+    }
     fn checkpoints(
         &self,
         agent_id: Option<&str>,
@@ -310,6 +345,7 @@ fn git_absent_provider_is_module_unavailable_not_unknown_route() {
     for req in [
         get(routes::PATH_GIT_STATUS),
         get(routes::PATH_GIT_COMMITS),
+        get(&format!("/client/git/commits/{}", "a".repeat(40))),
         get(routes::PATH_GIT_CHECKPOINTS),
         get_query(routes::PATH_GIT_FILE_HISTORY, json!({"path": "a.md"})),
         get_query(
@@ -348,6 +384,28 @@ fn git_status_ready() {
     assert_eq!(status.branch, "main");
     assert_eq!(status.head_sha.as_deref(), Some("a".repeat(40).as_str()));
     assert_eq!(status.commit_count, Some(1));
+}
+
+#[test]
+fn git_commit_detail_happy_bad_sha_and_not_found() {
+    let (api, _) = api_with(MemoryGit::ready());
+    operator(&api);
+    let page: ClientGitCommitPage = data(&api.handle(get(routes::PATH_GIT_COMMITS)));
+    let sha = &page.items[0].sha;
+    let detail: ClientGitCommitDetail =
+        data(&api.handle(get(&format!("/client/git/commits/{sha}"))));
+    assert_eq!(&detail.sha, sha);
+    assert_eq!(detail.visible_files_count, 1);
+    assert_eq!(detail.files.len(), 1);
+    assert_eq!(detail.files[0].path, "a.md");
+    assert_eq!(detail.files[0].lines_added, Some(2));
+    assert_eq!(detail.files[0].lines_removed, Some(1));
+
+    let bad = api.handle(get("/client/git/commits/not-a-sha"));
+    assert_eq!(code(&bad), Some(ClientErrorCode::InvalidRequest));
+
+    let missing = api.handle(get(&format!("/client/git/commits/{}", "f".repeat(40))));
+    assert_eq!(code(&missing), Some(ClientErrorCode::NotFound));
 }
 
 #[test]
@@ -634,6 +692,8 @@ fn git_schema_components_inventoried() {
         "ClientGitCheckpointEntry",
         "ClientGitCommitEntry",
         "ClientGitCommitPage",
+        "ClientGitCommitFile",
+        "ClientGitCommitDetail",
         "ClientGitCheckpointList",
         "ClientGitFileHistory",
         "ClientGitFileAt",

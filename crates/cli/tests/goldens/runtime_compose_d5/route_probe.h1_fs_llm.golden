@@ -27,6 +27,7 @@ GET /client/files/search -> 400 error invalid_request "invalid request" details=
 GET /client/files/stat -> 400 error invalid_request "invalid request" details=["invalid_path","reason:missing"]
 GET /client/git/checkpoints -> 200 data {"items":[]}
 GET /client/git/commits -> 200 data {"items":[],"next_cursor":null}
+GET /client/git/commits/{sha} -> 400 error invalid_request "invalid sha"
 GET /client/git/files/content -> 400 error invalid_request "invalid path"
 GET /client/git/files/history -> 400 error invalid_request "invalid path"
 GET /client/git/status -> 200 data {"branch":"main","checkpoint_count":0,"commit_count":0,"head_sha":null,"observed_ref":null,"reason":null,"repo":"ready"}

@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use advance_client_api::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitPage,
-    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
+    ClientGitCommitPage, ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
     ClientGitRollbackResult, ClientGitStatus, GitHistoryReaderProvider, ValidatedGitCommitQuery,
 };
 use advance_client_api::session::Principal;
@@ -100,6 +100,10 @@ impl GitHistoryProvider for WiredGitHistoryProvider {
         query: &ValidatedGitCommitQuery,
     ) -> Result<ClientGitCommitPage, ProviderError> {
         self.inner.commits(query)
+    }
+
+    fn commit_detail(&self, sha: &str) -> Result<ClientGitCommitDetail, ProviderError> {
+        self.inner.commit_detail(sha)
     }
 
     fn checkpoints(

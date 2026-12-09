@@ -255,6 +255,26 @@ fn make_ticker(interval_hours: u64) -> tokio::time::Interval {
     tokio::time::interval(tokio::time::Duration::from_secs(secs))
 }
 
+fn has_loose_objects(objects_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(objects_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(mut inner) = std::fs::read_dir(entry.path()) {
+                if inner.next().is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn run_gc(repo_path: &Path) -> Result<(), GitError> {
     // Test diagnostic hook. `GC_STARTED_TEST_HOOK` is `#[doc(hidden)]` +
     // `Mutex<Option<_>>`; production code never installs it, so the
@@ -286,6 +306,11 @@ fn run_gc(repo_path: &Path) -> Result<(), GitError> {
         return Ok(());
     };
 
+    let objects_dir = repo.path().join("objects");
+    if !has_loose_objects(&objects_dir) {
+        return Ok(());
+    }
+
     let mut revwalk = repo.revwalk()?;
     revwalk.push(head_oid)?;
     // Also include all local branches + tags to ensure we pack referenced
@@ -309,16 +334,17 @@ fn run_gc(repo_path: &Path) -> Result<(), GitError> {
 
     let mut pb = repo.packbuilder()?;
     pb.insert_walk(&mut revwalk)?;
+    if pb.object_count() == 0 {
+        return Ok(());
+    }
 
-    // Emit the pack into a `git2::Buf` in memory. write_buf does NOT touch
-    // `.git/objects/pack/` — it produces the pack bytes only. This is fine
-    // for Slice C+D since AC-13 is scheduling + concurrency, not observable
-    // storage compaction (documented in §3.8 caveats). A future slice
-    // shelling out to `git repack -a -d` or using an extended binding to
-    // persist packs in place can replace this body without changing the
-    // task's outer API.
-    let mut buf = git2::Buf::new();
-    pb.write_buf(&mut buf)?;
+    // Persist `pack-<sha>.pack` + `pack-<sha>.idx` atomically via libgit2's
+    // temp-then-rename into `.git/objects/pack/`. Loose object files are kept
+    // intact (libgit2 has no lock-free prune primitive), so concurrent readers
+    // and in-flight commits observe zero disruption.
+    let pack_dir = objects_dir.join("pack");
+    std::fs::create_dir_all(&pack_dir)?;
+    pb.write(&pack_dir, 0)?;
     Ok(())
 }
 
@@ -385,5 +411,42 @@ mod tests {
                 .unwrap();
         }
         assert!(run_gc(&p).is_ok());
+
+        let pack_dir = p.join(".git/objects/pack");
+        let names: Vec<String> = std::fs::read_dir(&pack_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.ends_with(".pack")),
+            "expected a persisted .pack file in {pack_dir:?}, got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with(".idx")),
+            "expected a persisted .idx file in {pack_dir:?}, got {names:?}"
+        );
+
+        // Remove loose objects and verify libgit2 reads the commit and blob straight from the pack.
+        for entry in std::fs::read_dir(p.join(".git/objects")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if let Some(s) = name.to_str() {
+                if s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    std::fs::remove_dir_all(entry.path()).unwrap();
+                }
+            }
+        }
+        assert!(!has_loose_objects(&p.join(".git/objects")));
+        assert!(run_gc(&p).is_ok(), "no loose objects → fast no-op");
+        let reopened = Repository::open(&p).unwrap();
+        let head = reopened.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.summary(), Some("seed"));
+        let blob_id = head
+            .tree()
+            .unwrap()
+            .get_path(Path::new("README.md"))
+            .unwrap()
+            .id();
+        assert_eq!(reopened.find_blob(blob_id).unwrap().content(), b"hello");
     }
 }

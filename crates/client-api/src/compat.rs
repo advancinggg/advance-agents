@@ -119,6 +119,8 @@ pub const RESPONSE_COMPONENTS: &[&str] = &[
     "ClientGitCheckpointEntry",
     "ClientGitCommitEntry",
     "ClientGitCommitPage",
+    "ClientGitCommitFile",
+    "ClientGitCommitDetail",
     "ClientGitCheckpointList",
     "ClientGitFileVersion",
     "ClientGitFileHistory",

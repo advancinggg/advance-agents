@@ -737,6 +737,9 @@ pub struct WiringHandles {
     /// Teardown owner of the one per-repo queue. `Some` when `fs ∨ skills ∨ files_served`
     /// and the workspace is a git repo.
     pub git_queue_owner: Option<Arc<DefaultGitCommitQueue>>,
+    /// Periodic loose-object pack task (`advance_git::GcTask`). Active whenever `git_queue_owner`
+    /// is present; signals shutdown and deregisters its canonical repo path on drop.
+    pub git_gc_task: Option<advance_git::GcTask>,
     /// Agent-facing queue (L6 / child contexts). `Some` iff `fs ∨ skills` (today's gate).
     pub git_queue: Option<Arc<DefaultGitCommitQueue>>,
     /// Operator files core. `Some` when files are served and `OperatorFiles::open` succeeded.
@@ -1712,12 +1715,9 @@ pub(crate) async fn wire_capabilities_inner(
     // single-branch guard keeps refusing commits until an operator restores it.
     // A directory that is not an initialized workspace is only probed.
     //
-    // `GcTask` (`advance_git::gc`) is deliberately NOT spawned here: its `run_gc`
-    // builds the pack into an in-memory buffer and never writes
-    // `.git/objects/pack/` (gc.rs §3.8 caveat), so a 24h tick would only burn CPU
-    // without compacting anything. Revisit when the pack is persisted; the
-    // read-only history reader goes through libgit2 and already reads packed
-    // objects, so spawning it later needs no reader change.
+    // `GcTask` (`advance_git::GcTask`) is spawned once wiring completes whenever
+    // `git_queue_owner` is present, persisting `pack-<sha>.pack` + `.idx` into
+    // `.git/objects/pack/` when loose objects accumulate.
     let git_repo_status = if is_initialized_workspace(workspace) {
         advance_git::ensure_workspace_repo(workspace)
     } else {
@@ -2861,6 +2861,7 @@ pub(crate) async fn wire_capabilities_inner(
             Err(_) => Arc::new(StaticGitConfigProvider::defaults()),
         }
     };
+    let git_config_for_gc = Arc::clone(&git_config);
     let git_queue_owner: Option<Arc<DefaultGitCommitQueue>> = if wants_git_queue {
         match DefaultGitCommitQueue::spawn_with_config_and_event_bus(
             workspace.to_path_buf(),
@@ -4489,6 +4490,11 @@ pub(crate) async fn wire_capabilities_inner(
         Some(Arc::new(ToolsGrantReaderImpl::new(cap_grant.store.clone())));
     // The sweeper task goes back where its owners read it.
     cap_grant.sweeper_handle = started.cap_grant_sweeper_handle.take();
+    let git_gc_task = if git_queue_owner.is_some() {
+        advance_git::GcTask::spawn(workspace.to_path_buf(), git_config_for_gc).ok()
+    } else {
+        None
+    };
     Ok((
         host,
         WiringHandles {
@@ -4507,6 +4513,7 @@ pub(crate) async fn wire_capabilities_inner(
             contract219_projector,
             client_api_server,
             git_queue_owner,
+            git_gc_task,
             git_queue: git_queue_handle,
             files_core,
             meta_maintainer,

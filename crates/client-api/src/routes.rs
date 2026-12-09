@@ -135,6 +135,7 @@ pub const PATH_SECRETS_SET_MODE: &str = "/client/secrets:set-mode";
 /// Git family (workspace history): status / linear commits / checkpoints (GET).
 pub const PATH_GIT_STATUS: &str = "/client/git/status";
 pub const PATH_GIT_COMMITS: &str = "/client/git/commits";
+pub const TPL_GIT_COMMIT_DETAIL: &str = "/client/git/commits/{sha}";
 pub const PATH_GIT_CHECKPOINTS: &str = "/client/git/checkpoints";
 pub const PATH_GIT_FILE_HISTORY: &str = "/client/git/files/history";
 pub const PATH_GIT_FILE_AT: &str = "/client/git/files/content";

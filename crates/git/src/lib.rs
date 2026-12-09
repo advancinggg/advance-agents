@@ -117,9 +117,9 @@ pub use gc::GcTask;
 pub use git_log::{GitLog, GitLogLevel};
 pub use history::{
     checkpoints_by_sha, clamp_limit, validate_workspace_path, CheckpointList, CheckpointRecord,
-    CommitEntry, CommitFilter, CommitPage, FileAtVersion, FileHistory, FileVersion,
-    GitFileHistoryProvider, GitHistoryReader, HistoryError, RepoSummary, DEFAULT_PAGE_LIMIT,
-    MAX_BLOB_BYTES, MAX_PAGE_LIMIT,
+    CommitDetail, CommitEntry, CommitFileChange, CommitFilter, CommitPage, FileAtVersion,
+    FileHistory, FileVersion, GitFileHistoryProvider, GitHistoryReader, HistoryError, RepoSummary,
+    DEFAULT_PAGE_LIMIT, MAX_BLOB_BYTES, MAX_COMMIT_DETAIL_FILES, MAX_PAGE_LIMIT,
 };
 pub use label::CommitLabel;
 pub use paths::RepoPath;

@@ -220,31 +220,31 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "route_probe.h1_fs_llm.golden",
-        "c563c9c1eb09c9472c48cfebc89b0db0dd36883adfc1a595c03ef93e2363693b",
+        "e0a93b4c169a8734f8938dd9fe54539571890aea78866320cc8fd5c64be8c592",
     ),
     (
         "route_probe.h2_all_capabilities.golden",
-        "f2690c0d6a17f68d988fab14181f219a4ccb33bf7a6970ccd12defed9d3fdc8b",
+        "94ea93c57535e6cbce38430620193d89e1a0258757e6241b5693f989a449e4ad",
     ),
     (
         "route_probe.h3_fs_llm_lifecycle.golden",
-        "47b6db990c57f78bf9956d416776634afa3dbf3688c52e4e47a9db00414b278d",
+        "6a44aa0dd6189b1340d59b128a03c75a2acda8f532fe6d896219caf67cdfefb0",
     ),
     (
         "route_probe.h4_fs_llm_grant.golden",
-        "eb970a90c87624c161a5724c8dc891413852872469b6ac62a3594e11dc573f89",
+        "353ffc86df3daa22ad429f5c44f37950e1a2a51e944114307c75e0cee09f7ce3",
     ),
     (
         "route_probe.h5_fs_llm_tools_no_driver.golden",
-        "60129d134a158f9bfb7b0ee8bf192acebc403d0c8fc4daa924c3863de8f1e81a",
+        "ef9868c9a03a2f74cea10bebc15ab7f3077523d42666e282a925c82121ef07fb",
     ),
     (
         "route_table.h1_fs_llm.golden",
-        "748a8041c4edfeba85a2a04a46984d0941d58e609c4e6f2e99c0978b4f952c35",
+        "865be2c34ff34d4595368c139bd7f3d8122cd370e15706c4c8037ced8587ba5c",
     ),
     (
         "route_table.h2_all_capabilities.golden",
-        "6391096313e259a0136751195f6cb96b7b61dfbdfa6ca2a0e7a48f8fa5bd3ea6",
+        "3f6b8889b2dd1367210e69e992f6874f48d348ebe65de6dde81dc58a0a6eed3e",
     ),
     (
         "runtime_files.h1_fs_llm.golden",

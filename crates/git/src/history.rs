@@ -28,11 +28,14 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use git2::{ObjectType, Oid, Repository, Sort};
+use advance_shared_types::workspace_path::{
+    classify_lexical, normalize_workspace_path, AccessClass,
+};
+use git2::{Delta, DiffFindOptions, ObjectType, Oid, Patch, Repository, Sort};
 
 use crate::checkpoint::parse_tag_message;
 use crate::commit_queue::CommitType;
-use crate::label::{label_of, CommitLabel, OP_SAVE_VERSION};
+use crate::label::{label_of, CommitLabel, MAX_STAT_BYTES, OP_SAVE_VERSION};
 use crate::repo::{repo_status, GitRepoStatus};
 use crate::user_lane::USER_NAMESPACE;
 
@@ -53,6 +56,8 @@ pub const MAX_FILE_HISTORY: usize = 1_000;
 pub const MAX_FILE_HISTORY_SCAN: usize = 50_000;
 /// Largest blob `read_file_at` returns — cap-fs's `MAX_READ_BYTES` (64 MiB).
 pub const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum visible changed-file rows returned by [`GitHistoryReader::commit_detail`].
+pub const MAX_COMMIT_DETAIL_FILES: usize = 256;
 
 const MAIN_REF: &str = "refs/heads/main";
 const CHECKPOINT_GLOB: &str = "refs/tags/checkpoint/*";
@@ -203,6 +208,39 @@ pub struct FileHistory {
 pub struct FileAtVersion {
     pub sha: String,
     pub bytes: Vec<u8>,
+}
+
+/// One visible workspace file changed in a commit (`GET /client/git/commits/{sha}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitFileChange {
+    /// Workspace-relative NFC path (post-change path, or pre-delete path when `change == "deleted"`).
+    pub path: String,
+    /// Previous workspace-relative NFC path when `change == "renamed"` (or copied from a visible source).
+    pub old_path: Option<String>,
+    /// `"added"` | `"modified"` | `"deleted"` | `"renamed"`.
+    pub change: String,
+    /// Post-change blob size in bytes (`None` when `change == "deleted"`).
+    pub size_bytes: Option<u64>,
+    /// `true` when either side's blob is detected as binary.
+    pub binary: bool,
+    /// Lines added (`None` when binary or either side exceeds `MAX_STAT_BYTES`).
+    pub lines_added: Option<u64>,
+    /// Lines removed (`None` when binary or either side exceeds `MAX_STAT_BYTES`).
+    pub lines_removed: Option<u64>,
+}
+
+/// Detailed view of one commit (`GET /client/git/commits/{sha}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDetail {
+    pub entry: CommitEntry,
+    /// First parent's 40-char hex SHA (`None` for a root commit).
+    pub parent_sha: Option<String>,
+    /// Visible (`Normal` or `ReadOnly`) changed files, sorted by `path`, capped at [`MAX_COMMIT_DETAIL_FILES`].
+    pub files: Vec<CommitFileChange>,
+    /// Total visible changed files before applying [`MAX_COMMIT_DETAIL_FILES`].
+    pub visible_files_count: u32,
+    /// `true` when more than [`MAX_COMMIT_DETAIL_FILES`] visible files changed in this commit.
+    pub truncated: bool,
 }
 
 /// Why a read was refused. Repository state is never an error (see the module
@@ -458,6 +496,125 @@ impl GitHistoryReader {
         Ok(FileAtVersion {
             sha: commit.id().to_string(),
             bytes: blob.content().to_vec(),
+        })
+    }
+
+    /// Detailed metadata and visible (`Normal` / `ReadOnly`) changed files for commit `sha`.
+    /// Private and junk paths (`.meta.yaml`, `.runtime/**`, `*.sqlite*`, `.agent/_*`, `.DS_Store`, …)
+    /// are filtered out through `advance_shared_types::workspace_path`.
+    pub fn commit_detail(&self, sha: &str) -> Result<CommitDetail, HistoryError> {
+        let oid = parse_sha(sha)?;
+        let (repo, _status) = self.open().map_err(HistoryError::Repo)?;
+        let commit = repo
+            .find_commit(oid)
+            .map_err(|_| HistoryError::UnknownCommit(sha.to_string()))?;
+        let unreadable = |e: git2::Error| {
+            HistoryError::Repo(GitRepoStatus::Unreadable {
+                reason: e.message().to_string(),
+            })
+        };
+        let entry = commit_entry(&repo, &commit).map_err(unreadable)?;
+        let parent = commit.parent(0).ok();
+        let parent_sha = parent.as_ref().map(|p| p.id().to_string());
+        let tree = commit.tree().map_err(unreadable)?;
+        let parent_tree = match &parent {
+            Some(p) => Some(p.tree().map_err(unreadable)?),
+            None => None,
+        };
+        let mut diff = repo
+            .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+            .map_err(unreadable)?;
+        let mut find_opts = DiffFindOptions::new();
+        find_opts.renames(true);
+        let _ = diff.find_similar(Some(&mut find_opts));
+
+        let mut candidates: Vec<(String, Option<String>, &'static str, Option<Oid>, Option<Oid>)> =
+            Vec::new();
+        for delta in diff.deltas() {
+            let old_v = visible_commit_path(delta.old_file().path());
+            let new_v = visible_commit_path(delta.new_file().path());
+            let old_id = non_zero_oid(delta.old_file().id());
+            let new_id = non_zero_oid(delta.new_file().id());
+            match delta.status() {
+                Delta::Added => {
+                    if let Some(p) = new_v {
+                        candidates.push((p, None, "added", None, new_id));
+                    }
+                }
+                Delta::Deleted => {
+                    if let Some(p) = old_v {
+                        candidates.push((p, None, "deleted", old_id, None));
+                    }
+                }
+                Delta::Renamed => match (old_v, new_v) {
+                    (Some(o), Some(n)) if o == n => {
+                        candidates.push((n, None, "modified", old_id, new_id));
+                    }
+                    (Some(o), Some(n)) => {
+                        candidates.push((n, Some(o), "renamed", old_id, new_id));
+                    }
+                    (None, Some(n)) => {
+                        candidates.push((n, None, "added", None, new_id));
+                    }
+                    (Some(o), None) => {
+                        candidates.push((o, None, "deleted", old_id, None));
+                    }
+                    (None, None) => {}
+                },
+                Delta::Copied => match (old_v, new_v) {
+                    (Some(o), Some(n)) if o != n => {
+                        candidates.push((n, Some(o), "added", None, new_id));
+                    }
+                    (_, Some(n)) => {
+                        candidates.push((n, None, "added", None, new_id));
+                    }
+                    _ => {}
+                },
+                Delta::Modified | Delta::Typechange => {
+                    if let Some(p) = new_v.or(old_v) {
+                        candidates.push((p, None, "modified", old_id, new_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        let visible_files_count = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+        let truncated = candidates.len() > MAX_COMMIT_DETAIL_FILES;
+        candidates.truncate(MAX_COMMIT_DETAIL_FILES);
+
+        let mut files = Vec::with_capacity(candidates.len());
+        for (path, old_path, change, old_id, new_id) in candidates {
+            let old_blob = old_id.and_then(|id| repo.find_blob(id).ok());
+            let new_blob = new_id.and_then(|id| repo.find_blob(id).ok());
+            let size_bytes = new_blob
+                .as_ref()
+                .and_then(|b| u64::try_from(b.size()).ok());
+            let binary = old_blob.as_ref().is_some_and(|b| b.is_binary())
+                || new_blob.as_ref().is_some_and(|b| b.is_binary());
+            let (lines_added, lines_removed) = if binary {
+                (None, None)
+            } else {
+                commit_blob_line_stat(old_blob.as_ref(), new_blob.as_ref())
+            };
+            files.push(CommitFileChange {
+                path,
+                old_path,
+                change: change.to_string(),
+                size_bytes,
+                binary,
+                lines_added,
+                lines_removed,
+            });
+        }
+
+        Ok(CommitDetail {
+            entry,
+            parent_sha,
+            files,
+            visible_files_count,
+            truncated,
         })
     }
 
@@ -831,6 +988,54 @@ pub fn checkpoints_by_sha(items: Vec<CheckpointRecord>) -> HashMap<String, Vec<C
     map
 }
 
+fn non_zero_oid(oid: Oid) -> Option<Oid> {
+    (!oid.is_zero()).then_some(oid)
+}
+
+fn visible_commit_path(path: Option<&Path>) -> Option<String> {
+    let raw = path?.to_str()?;
+    let nfc = normalize_workspace_path(raw, false).ok()?;
+    match classify_lexical(&nfc).access {
+        AccessClass::Normal | AccessClass::ReadOnly(_) => Some(nfc),
+        AccessClass::Private { .. } | AccessClass::Junk { .. } => None,
+    }
+}
+
+fn commit_blob_line_stat(
+    old_blob: Option<&git2::Blob<'_>>,
+    new_blob: Option<&git2::Blob<'_>>,
+) -> (Option<u64>, Option<u64>) {
+    let fits = |blob: &git2::Blob<'_>| {
+        u64::try_from(blob.size()).is_ok_and(|size| size <= MAX_STAT_BYTES) && !blob.is_binary()
+    };
+    if let Some(b) = old_blob {
+        if !fits(b) {
+            return (None, None);
+        }
+    }
+    if let Some(b) = new_blob {
+        if !fits(b) {
+            return (None, None);
+        }
+    }
+    let patch = match (old_blob, new_blob) {
+        (Some(o), Some(n)) => Patch::from_blobs(o, None, n, None, None).ok(),
+        (None, Some(n)) => Patch::from_buffers(&[], None, n.content(), None, None).ok(),
+        (Some(o), None) => Patch::from_buffers(o.content(), None, &[], None, None).ok(),
+        (None, None) => None,
+    };
+    let Some(patch) = patch else {
+        return (None, None);
+    };
+    match patch.line_stats() {
+        Ok((_, added, removed)) => (
+            Some(u64::try_from(added).unwrap_or(u64::MAX)),
+            Some(u64::try_from(removed).unwrap_or(u64::MAX)),
+        ),
+        Err(_) => (None, None),
+    }
+}
+
 /// Blob id of `rel` in `tree` (`None` when absent or not a blob).
 fn blob_at(tree: &git2::Tree<'_>, rel: &Path) -> Option<Oid> {
     let entry = tree.get_path(rel).ok()?;
@@ -1040,6 +1245,111 @@ mod tests {
         assert!(matches!(
             parse_sha(&"g".repeat(40)),
             Err(HistoryError::MalformedSha(_))
+        ));
+    }
+
+    #[test]
+    fn commit_detail_filters_private_paths_and_computes_stats_and_renames() {
+        use git2::Signature;
+
+        let td = tempfile::TempDir::new().unwrap();
+        let root = td.path().to_path_buf();
+        crate::repo::bootstrap_repo_at(&root).unwrap();
+        let repo = Repository::open(&root).unwrap();
+        let sig = Signature::now("agent:writer", "runtime@advance-agents").unwrap();
+
+        // Commit 1 (root): visible text + binary + private `.meta.yaml` & `.DS_Store`.
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/plan.md"), "line 1\nline 2\n").unwrap();
+        std::fs::write(root.join("notes/old.md"), "keep me\nline B\nline C\n").unwrap();
+        std::fs::write(root.join("notes/img.bin"), b"\x89PNG\r\n\x1a\n\x00\x01\x02").unwrap();
+        std::fs::write(root.join(".meta.yaml"), "private: true\n").unwrap();
+        std::fs::write(root.join(".DS_Store"), "junk").unwrap();
+        let c1_oid = {
+            let mut idx = repo.index().unwrap();
+            for p in [
+                "notes/plan.md",
+                "notes/old.md",
+                "notes/img.bin",
+                ".meta.yaml",
+                ".DS_Store",
+            ] {
+                idx.add_path(Path::new(p)).unwrap();
+            }
+            idx.write().unwrap();
+            let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "[turn] [agent:writer] initial notes",
+                &tree,
+                &[],
+            )
+            .unwrap()
+        };
+
+        let reader = GitHistoryReader::new(root.clone());
+        let d1 = reader.commit_detail(&c1_oid.to_string()).unwrap();
+        assert_eq!(d1.parent_sha, None);
+        assert_eq!(d1.visible_files_count, 3);
+        assert!(!d1.truncated);
+        let paths1: Vec<&str> = d1.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths1, vec!["notes/img.bin", "notes/old.md", "notes/plan.md"]);
+        assert!(d1.files[0].binary);
+        assert_eq!(d1.files[0].lines_added, None);
+        assert!(!d1.files[2].binary);
+        assert_eq!(d1.files[2].lines_added, Some(2));
+        assert_eq!(d1.files[2].lines_removed, Some(0));
+
+        // Commit 2: modify plan.md, rename old.md -> renamed.md, delete img.bin, touch .meta.yaml.
+        std::fs::write(root.join("notes/plan.md"), "line 1\nline 2 edited\nline 3\n").unwrap();
+        std::fs::remove_file(root.join("notes/old.md")).unwrap();
+        std::fs::write(root.join("notes/renamed.md"), "keep me\nline B\nline C\n").unwrap();
+        std::fs::remove_file(root.join("notes/img.bin")).unwrap();
+        std::fs::write(root.join(".meta.yaml"), "private: updated\n").unwrap();
+        let c2_oid = {
+            let c1 = repo.find_commit(c1_oid).unwrap();
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("notes/plan.md")).unwrap();
+            idx.remove_path(Path::new("notes/old.md")).unwrap();
+            idx.add_path(Path::new("notes/renamed.md")).unwrap();
+            idx.remove_path(Path::new("notes/img.bin")).unwrap();
+            idx.add_path(Path::new(".meta.yaml")).unwrap();
+            idx.write().unwrap();
+            let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "[turn] [agent:writer] update and rename",
+                &tree,
+                &[&c1],
+            )
+            .unwrap()
+        };
+
+        let d2 = reader.commit_detail(&c2_oid.to_string()).unwrap();
+        assert_eq!(d2.parent_sha, Some(c1_oid.to_string()));
+        assert_eq!(d2.visible_files_count, 3);
+        assert_eq!(d2.files[0].path, "notes/img.bin");
+        assert_eq!(d2.files[0].change, "deleted");
+        assert_eq!(d2.files[0].size_bytes, None);
+        assert_eq!(d2.files[1].path, "notes/plan.md");
+        assert_eq!(d2.files[1].change, "modified");
+        assert_eq!(d2.files[1].lines_added, Some(2));
+        assert_eq!(d2.files[1].lines_removed, Some(1));
+        assert_eq!(d2.files[2].path, "notes/renamed.md");
+        assert_eq!(d2.files[2].change, "renamed");
+        assert_eq!(d2.files[2].old_path.as_deref(), Some("notes/old.md"));
+
+        assert!(matches!(
+            reader.commit_detail("bad"),
+            Err(HistoryError::MalformedSha(_))
+        ));
+        assert!(matches!(
+            reader.commit_detail(&"f".repeat(40)),
+            Err(HistoryError::UnknownCommit(_))
         ));
     }
 }
