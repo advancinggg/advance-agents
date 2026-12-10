@@ -165,6 +165,7 @@ pub(crate) struct ProgressLifecycleActivation {
     pub(crate) cost_attribution: Arc<dyn TurnCostAttributionReadPort>,
     pub(crate) execution_boundary: Arc<dyn SchedulerTurnExecutionBoundary>,
     pub(crate) action_dispatcher: Arc<dyn AgentActionDispatcher>,
+    pub(crate) routed_sink: Arc<StagedRoutedOutboundSink>,
     pub(crate) source_closer: Arc<ProgressSourceCloser>,
     pub(crate) route_delivery: Arc<ProgressRouteDelivery>,
     pub(crate) typed_transport: Arc<dyn OutboundTransport>,
@@ -481,7 +482,10 @@ where
         )),
         Arc::new(EventBusRejectionSink::new(event_bus)),
     )
-    .publish_joint_routed_outbound(publication_permit, routed_sink)
+    .publish_joint_routed_outbound(
+        publication_permit,
+        Arc::clone(&routed_sink) as Arc<dyn advance_messaging::RoutedOutboundActionSink>,
+    )
     .map_err(|_| ProgressLifecycleActivationError::JointProviderBindingMismatch)?;
     let action_dispatcher: Arc<dyn AgentActionDispatcher> = Arc::new(dispatcher);
     on_joint_publication();
@@ -493,6 +497,7 @@ where
         cost_attribution,
         execution_boundary,
         action_dispatcher,
+        routed_sink,
         source_closer,
         route_delivery,
         typed_transport,

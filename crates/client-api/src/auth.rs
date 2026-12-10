@@ -137,10 +137,7 @@ impl ClientSessionAuth {
     }
 
     /// CONTRACT-252: constant-time check of an opt-in home-resident loopback login secret.
-    pub fn verify_loopback_secret(
-        expected: &str,
-        presented: &str,
-    ) -> Result<(), ClientErrorCode> {
+    pub fn verify_loopback_secret(expected: &str, presented: &str) -> Result<(), ClientErrorCode> {
         if !expected.is_empty() && ct_eq(presented.as_bytes(), expected.as_bytes()) {
             Ok(())
         } else {

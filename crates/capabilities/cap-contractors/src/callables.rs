@@ -20,9 +20,7 @@ use advance_runtime::callable_registry::{
 };
 use advance_runtime::host_registry::HostCallContext;
 use advance_shared_types::capability::{CapParams, GrantDecision};
-use advance_shared_types::security_validator::{
-    LeakDetector, ScanContext, ScanResult, TrustLevel,
-};
+use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult, TrustLevel};
 use advance_shared_types::traits::{GrantCheck, PromptInjectionHelpers};
 use serde_json::{json, Map, Value};
 
@@ -351,10 +349,7 @@ async fn handle_follow_up(
         .unwrap_or(0)
         .min(120);
 
-    let pending = match deps
-        .manager
-        .queue_follow_up(job_id, &ctx.agent_id, message)
-    {
+    let pending = match deps.manager.queue_follow_up(job_id, &ctx.agent_id, message) {
         Ok(p) => p,
         Err(err) => return map_manager_err_to_outcome(call_id, "follow_up", err),
     };

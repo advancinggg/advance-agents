@@ -99,7 +99,10 @@ where
             let detail = if stderr_tail.trim().is_empty() {
                 err
             } else {
-                format!("{err} | stderr: {}", escape_untrusted_display_text(stderr_tail.trim()))
+                format!(
+                    "{err} | stderr: {}",
+                    escape_untrusted_display_text(stderr_tail.trim())
+                )
             };
             on_event("failed", escape_untrusted_display_text(&detail));
             Err(detail)
@@ -146,7 +149,9 @@ async fn write_json_line(stdin: &mut tokio::fs::File, val: &Value) -> Result<(),
     stdin.flush().await.map_err(|e| e.to_string())
 }
 
-async fn read_bounded_line(reader: &mut BufReader<tokio::fs::File>) -> Result<Option<String>, String> {
+async fn read_bounded_line(
+    reader: &mut BufReader<tokio::fs::File>,
+) -> Result<Option<String>, String> {
     let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf().await.map_err(|e| e.to_string())?;
@@ -596,8 +601,7 @@ where
                                 }
                             }
                             "tool_use" => {
-                                let name =
-                                    b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
                                 on_event("tool", escape_untrusted_display_text(name));
                             }
                             _ => {}

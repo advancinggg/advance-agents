@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
 use cap_sandbox::{
     count_marked_processes, generate_profile, is_fake_ip_v4, kill_marked_tree, run_start_probe,
-    scan_homes_for_multi_hardlinks, spawn_keeper, spawn_sandboxed, validate_root_disjoint_from_homes,
-    ProbeSpec, SandboxError, SandboxKind, SandboxMark, SandboxNetworkRule, StdioMode,
+    scan_homes_for_multi_hardlinks, spawn_keeper, spawn_sandboxed,
+    validate_root_disjoint_from_homes, ProbeSpec, SandboxError, SandboxKind, SandboxMark,
+    SandboxNetworkRule, StdioMode,
 };
 
 #[test]
@@ -46,20 +47,14 @@ fn root_disjointness_and_hardlink_checks_enforced() {
     // Root inside home, equal to home, or parent containing home all fail:
     let sub = home.join("subdir");
     fs::create_dir_all(&sub).expect("mkdir sub");
-    assert!(validate_root_disjoint_from_homes(
-        "inside",
-        &sub,
-        std::slice::from_ref(&home),
-        None
-    )
-    .is_err());
-    assert!(validate_root_disjoint_from_homes(
-        "equal",
-        &home,
-        std::slice::from_ref(&home),
-        None
-    )
-    .is_err());
+    assert!(
+        validate_root_disjoint_from_homes("inside", &sub, std::slice::from_ref(&home), None)
+            .is_err()
+    );
+    assert!(
+        validate_root_disjoint_from_homes("equal", &home, std::slice::from_ref(&home), None)
+            .is_err()
+    );
     assert!(validate_root_disjoint_from_homes(
         "ancestor",
         base.path(),
@@ -122,7 +117,11 @@ fn w1_wall_blocks_vault_keychain_loopback_env_and_protects_signin_symlink() {
     fs::create_dir_all(&toolchain).expect("mkdir toolchain");
     fs::write(toolchain.join("tool.txt"), b"public-toolchain").expect("write tool");
     fs::write(toolchain.join("credentials.toml"), b"cargo-registry-secret").expect("write cred");
-    fs::write(toolchain.join(".npmrc"), b"//registry.npmjs.org/:_authToken=secret").expect("npmrc");
+    fs::write(
+        toolchain.join(".npmrc"),
+        b"//registry.npmjs.org/:_authToken=secret",
+    )
+    .expect("npmrc");
 
     let workspace = croot.join("jobs/j1/workspace");
     let job_home = croot.join("jobs/j1/home");
@@ -162,7 +161,9 @@ fn w1_wall_blocks_vault_keychain_loopback_env_and_protects_signin_symlink() {
             along_homes: std::slice::from_ref(&vault),
             writable_dir: &workspace,
             readonly_signin_files: std::slice::from_ref(&signin_cred),
-            real_user_home: std::env::var_os("HOME").as_deref().map(std::path::Path::new),
+            real_user_home: std::env::var_os("HOME")
+                .as_deref()
+                .map(std::path::Path::new),
         },
     )
     .expect("pre-start probe passes");
@@ -314,11 +315,19 @@ print("ALL_W1_W3_PASSED")
     );
     env_map.insert(
         "HOME".into(),
-        job_home.canonicalize().unwrap().to_string_lossy().into_owned(),
+        job_home
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     );
     env_map.insert(
         "TMPDIR".into(),
-        job_home.canonicalize().unwrap().to_string_lossy().into_owned(),
+        job_home
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     );
 
     let mut child = spawn_sandboxed(
@@ -421,7 +430,11 @@ time.sleep(60)
     );
     env_map.insert(
         "HOME".into(),
-        job_home.canonicalize().unwrap().to_string_lossy().into_owned(),
+        job_home
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     );
     let child1 = spawn_sandboxed(
         ProcessPolicy::Allow,
@@ -471,8 +484,8 @@ time.sleep(60)
     )
     .expect("profile2");
 
-    let keeper = spawn_keeper(ProcessPolicy::Allow, &mark2, Duration::from_secs(30))
-        .expect("spawn keeper");
+    let keeper =
+        spawn_keeper(ProcessPolicy::Allow, &mark2, Duration::from_secs(30)).expect("spawn keeper");
     let detach_py2 = detach_py.replace("ready1", "ready2");
     let child2 = spawn_sandboxed(
         ProcessPolicy::Allow,

@@ -4,9 +4,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use advance_client_api::{
-    map_contractor_error, ClientError, ClientErrorCode, ContractorsProvider,
-};
+use advance_client_api::{map_contractor_error, ClientError, ClientErrorCode, ContractorsProvider};
 use cap_contractors::{
     CommissionRequest, ContractorNetworkMode, ContractorSettingsPatch, ContractorsManager,
 };
@@ -88,8 +86,10 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
     }
 
     fn update_settings(&self, body: &Value) -> Result<Value, ClientError> {
-        let patch: ContractorSettingsPatch = serde_json::from_value(body.clone())
-            .map_err(|_| ClientError::new(ClientErrorCode::InvalidRequest, "invalid settings patch"))?;
+        let patch: ContractorSettingsPatch =
+            serde_json::from_value(body.clone()).map_err(|_| {
+                ClientError::new(ClientErrorCode::InvalidRequest, "invalid settings patch")
+            })?;
         let view = self
             .manager
             .update_settings(patch)
@@ -130,7 +130,10 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             .get("approved")
             .and_then(Value::as_bool)
             .ok_or_else(|| {
-                ClientError::new(ClientErrorCode::InvalidRequest, "missing boolean `approved`")
+                ClientError::new(
+                    ClientErrorCode::InvalidRequest,
+                    "missing boolean `approved`",
+                )
             })?;
         let brief_sha256 = body
             .get("brief_sha256")
@@ -201,10 +204,9 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
     }
 
     fn follow_up_job(&self, job_id: &str, body: &Value) -> Result<Value, ClientError> {
-        let message = body
-            .get("message")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ClientError::new(ClientErrorCode::InvalidRequest, "missing `message`"))?;
+        let message = body.get("message").and_then(Value::as_str).ok_or_else(|| {
+            ClientError::new(ClientErrorCode::InvalidRequest, "missing `message`")
+        })?;
         let pending = self
             .manager
             .queue_follow_up(job_id, "operator", message)
@@ -228,9 +230,8 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
         };
         let mgr = Arc::clone(&self.manager);
         let id = job_id.to_owned();
-        let res = block_on_contractor_future(async move {
-            mgr.import_deliverables(&id, selected).await
-        });
+        let res =
+            block_on_contractor_future(async move { mgr.import_deliverables(&id, selected).await });
         let receipt = res.map_err(|e| map_contractor_error(&e))?;
         to_value(receipt)
     }

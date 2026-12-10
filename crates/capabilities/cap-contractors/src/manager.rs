@@ -167,8 +167,7 @@ impl ContractorsManager {
                 if rec.detail.summary.state == ContractorJobState::Running {
                     rec.detail.summary.state = ContractorJobState::Interrupted;
                     rec.detail.summary.finished_at_ms = Some(now_ms());
-                    rec.detail.summary.error =
-                        Some("interrupted by daemon shutdown".to_owned());
+                    rec.detail.summary.error = Some("interrupted by daemon shutdown".to_owned());
                     marks.push((job_id.clone(), rec.mark_id.clone()));
                     let _ = persist_job_record(&root, rec);
                 }
@@ -275,10 +274,7 @@ impl ContractorsManager {
             return Err("invalid_recipe_id: empty id".into());
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .settings
-            .custom_recipes
-            .retain(|r| r.id != recipe.id);
+        guard.settings.custom_recipes.retain(|r| r.id != recipe.id);
         guard.settings.custom_recipes.push(recipe);
         save_settings(&guard.settings.contractor_root, &guard.settings)
     }
@@ -331,17 +327,14 @@ impl ContractorsManager {
             )
         };
         scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
-        let binary = resolve_recipe_binary(
-            &recipe,
-            self.cfg.real_user_home.as_deref(),
-            &toolchains,
-        )
-        .ok_or_else(|| {
-            format!(
-                "binary_not_found: could not locate executable for recipe {:?}",
-                recipe.id
-            )
-        })?;
+        let binary =
+            resolve_recipe_binary(&recipe, self.cfg.real_user_home.as_deref(), &toolchains)
+                .ok_or_else(|| {
+                    format!(
+                        "binary_not_found: could not locate executable for recipe {:?}",
+                        recipe.id
+                    )
+                })?;
 
         start_sandboxed_vendor_sign_in(
             self.cfg.process_policy,
@@ -655,7 +648,10 @@ impl ContractorsManager {
             let recipe = find_recipe(&guard.settings, &entry.view.recipe_id)?;
             let today = today_utc_key();
             let daily_limit = guard.settings.daily_limit_per_vendor;
-            let count = guard.daily_counts.entry((today, recipe.vendor)).or_insert(0);
+            let count = guard
+                .daily_counts
+                .entry((today, recipe.vendor))
+                .or_insert(0);
             if *count >= daily_limit {
                 return Err(format!(
                     "daily_limit_reached: vendor {:?} reached daily cap",
@@ -727,7 +723,10 @@ impl ContractorsManager {
         guard.jobs.get(job_id).map(|r| r.detail.clone())
     }
 
-    pub fn get_job_raw_answer(&self, job_id: &str) -> Option<(ContractorJobSummary, Option<String>)> {
+    pub fn get_job_raw_answer(
+        &self,
+        job_id: &str,
+    ) -> Option<(ContractorJobSummary, Option<String>)> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .jobs
@@ -969,17 +968,14 @@ impl ContractorsManager {
         check_mounts_under_roots(&roots_to_check).map_err(|e| e.to_string())?;
         check_volume_free_space(&contractor_root, DEFAULT_FREE_SPACE_FLOOR_BYTES)?;
 
-        let binary = resolve_recipe_binary(
-            &recipe,
-            self.cfg.real_user_home.as_deref(),
-            &toolchains,
-        )
-        .ok_or_else(|| {
-            format!(
-                "binary_not_found: executable for recipe {:?} is not installed",
-                recipe.id
-            )
-        })?;
+        let binary =
+            resolve_recipe_binary(&recipe, self.cfg.real_user_home.as_deref(), &toolchains)
+                .ok_or_else(|| {
+                    format!(
+                        "binary_not_found: executable for recipe {:?} is not installed",
+                        recipe.id
+                    )
+                })?;
 
         let job_dir = contractor_root.join("jobs").join(job_id);
         let workspace = job_dir.join("workspace");
@@ -987,9 +983,8 @@ impl ContractorsManager {
         fs::create_dir_all(workspace.join("outbox")).map_err(|e| e.to_string())?;
         fs::create_dir_all(&job_home).map_err(|e| e.to_string())?;
 
-        let sign_in_targets =
-            prepare_job_home_and_symlinks(&contractor_root, &job_home, &recipe)
-                .map_err(|e| e.to_string())?;
+        let sign_in_targets = prepare_job_home_and_symlinks(&contractor_root, &job_home, &recipe)
+            .map_err(|e| e.to_string())?;
         copy_inputs_into_workspace(&entry.input_paths, &workspace)?;
 
         let mut proxy_guard = None;
@@ -1257,7 +1252,8 @@ fn prepare_contractor_root_dirs(
     along_homes: &[PathBuf],
     real_user_home: Option<&Path>,
 ) -> Result<(), String> {
-    fs::create_dir_all(root).map_err(|e| format!("create contractor_root {}: {e}", root.display()))?;
+    fs::create_dir_all(root)
+        .map_err(|e| format!("create contractor_root {}: {e}", root.display()))?;
     validate_root_disjoint_from_homes("contractor_root", root, along_homes, real_user_home)
         .map_err(|e| e.to_string())?;
     for sub in ["jobs", "staging", "records", "sign-ins"] {

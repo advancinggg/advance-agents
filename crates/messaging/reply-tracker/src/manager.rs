@@ -430,6 +430,7 @@ pub(crate) type SessionEntry = (
 pub(crate) struct LivenessRec {
     pub(crate) last_activity: tokio::time::Instant,
     pub(crate) idle_timeout_secs: u32,
+    pub(crate) evicted: Arc<tokio::sync::Notify>,
 }
 
 /// Helper: decrement `per_caller_count[caller]`; remove the entry entirely
@@ -575,10 +576,14 @@ impl AwaitSessionManagerImpl {
     /// Poison-tolerant; `remove` is idempotent (no-op if already gone, e.g.
     /// the monitor's claim already removed it). No `.await` inside.
     fn evict_liveness(&self, sid: &SessionId) {
-        self.liveness
+        let removed = self
+            .liveness
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sid);
+        if let Some(rec) = removed {
+            rec.evicted.notify_one();
+        }
     }
 
     /// AC-10: reset a session's idle clock to "now" if the record is still
@@ -1517,6 +1522,7 @@ impl AwaitSessionManagerImpl {
         // inherent to the frozen periodic-monitor design; trading it for an
         // unsafe `abort()` is a strictly worse deal (R21-F1). See
         // MODULE-007 §3.6.
+        let evicted = Arc::new(tokio::sync::Notify::new());
         {
             self.liveness
                 .lock()
@@ -1526,6 +1532,7 @@ impl AwaitSessionManagerImpl {
                     LivenessRec {
                         last_activity: tokio::time::Instant::now(),
                         idle_timeout_secs,
+                        evicted: Arc::clone(&evicted),
                     },
                 );
         }
@@ -1536,6 +1543,7 @@ impl AwaitSessionManagerImpl {
             self.turn_mailbox_dispatch.clone(),
             Arc::clone(&self.turn_batches),
             id.clone(),
+            evicted,
             // Wave-15 Lane A: the idle monitor emits `await_idle_timeout` on the
             // ReturnPartial resolution (SYS-AC-252); `None` ⇒ no emit. The
             // effective idle timeout is the event's `idle_seconds` payload.
@@ -2136,15 +2144,36 @@ impl AwaitSessionManagerImpl {
     /// can still receive a stale detached loser's `send` (or, if none exists, `NoMatch`
     /// mailbox-delivers to the parent). Neither outcome emits `reply_late`. Concurrent
     /// residual remains CLOSED; sequential late-send aliasing is a separate hazard.
-    async fn try_route_reply(&self, owner: &str, source: &str, payload: &[u8]) -> RouteOutcome {
+    pub(crate) async fn try_route_reply(
+        &self,
+        owner: &str,
+        source: &str,
+        payload: &[u8],
+    ) -> RouteOutcome {
         let source_bare = bare_agent_name(source);
+        let bridged_owner = self
+            .options
+            .id_bridge
+            .as_ref()
+            .and_then(|b| {
+                b.resolve_owned(&format!("agent:{owner}"))
+                    .or_else(|| b.resolve_owned(owner))
+            })
+            .map(|(bare, _)| bare);
+        let bridged_source_mailbox = self
+            .options
+            .id_bridge
+            .as_ref()
+            .and_then(|b| b.resolve_owned(source))
+            .map(|(_, mailbox)| mailbox);
         // Deterministic min-(created_at, slot) lookup under a brief read guard.
         let found: Option<(SessionId, u32, String)> = {
             let sessions = self.sessions.read().await;
             let mut best: Option<(std::time::Instant, u32, SessionId, String)> = None;
             for (sid, (session, _)) in sessions.iter() {
-                if !matches!(session.status, crate::session::SessionStatus::Open)
-                    || session.agent_id != owner
+                let owner_matches = session.agent_id == owner
+                    || bridged_owner.as_deref() == Some(session.agent_id.as_str());
+                if !matches!(session.status, crate::session::SessionStatus::Open) || !owner_matches
                 {
                     continue;
                 }
@@ -2153,8 +2182,10 @@ impl AwaitSessionManagerImpl {
                         // Agent-only match: `source` (the host-fn caller) is always
                         // a bare AGENT id, so a `user:`/`system` expected target
                         // legitimately never matches a `send`-sourced reply.
+                        let source_matches = bare_agent_name(&a.target) == source_bare
+                            || bridged_source_mailbox.as_deref() == Some(a.target.as_str());
                         if a.target.starts_with("agent:")
-                            && bare_agent_name(&a.target) == source_bare
+                            && source_matches
                             && session.received[i].is_none()
                         {
                             let key = (session.created_at, i as u32);
@@ -2200,8 +2231,8 @@ impl AwaitSessionManagerImpl {
     }
 }
 
-/// await-leg B-3 — outcome of [`AwaitSessionManagerImpl::try_route_reply`].
-enum RouteOutcome {
+/// Outcome of [`AwaitSessionManagerImpl::try_route_reply`].
+pub(crate) enum RouteOutcome {
     /// The `send` matched an open await slot and was delivered to `on_reply`
     /// (including a benign post-match race where the reply turned out moot).
     Routed,

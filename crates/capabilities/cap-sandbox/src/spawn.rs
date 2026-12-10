@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 
 use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
 
@@ -105,7 +107,8 @@ pub fn spawn_sandboxed(
         tmp.flush()?;
 
         let sandbox_exec = PathBuf::from("/usr/bin/sandbox-exec");
-        let mut full_args: Vec<String> = Vec::with_capacity(4 + profile.params.len() * 2 + args.len());
+        let mut full_args: Vec<String> =
+            Vec::with_capacity(4 + profile.params.len() * 2 + args.len());
         full_args.push("-f".into());
         full_args.push(
             tmp.path()

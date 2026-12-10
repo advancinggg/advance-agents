@@ -124,7 +124,10 @@ fn detect_active_ipv4_utun() -> Option<String> {
                 let family = (*ifa.ifa_addr).sa_family as libc::c_int;
                 if up && family == libc::AF_INET {
                     if let Ok(name) = CStr::from_ptr(ifa.ifa_name).to_str() {
-                        if name.starts_with("utun") || name.starts_with("tun") || name.starts_with("ppp") {
+                        if name.starts_with("utun")
+                            || name.starts_with("tun")
+                            || name.starts_with("ppp")
+                        {
                             found = Some(name.to_owned());
                             break;
                         }

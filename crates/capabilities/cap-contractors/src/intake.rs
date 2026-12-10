@@ -80,10 +80,7 @@ fn collect_input_previews(
         return Ok(());
     }
     if !meta.is_file() {
-        return Err(format!(
-            "input_non_regular_refused: {}",
-            path.display()
-        ));
+        return Err(format!("input_non_regular_refused: {}", path.display()));
     }
     #[cfg(unix)]
     {
@@ -560,9 +557,7 @@ fn apply_macos_quarantine(path: &Path) {
     {
         use std::ffi::CString;
         if let Some(s) = path.to_str() {
-            if let (Ok(p_c), Ok(attr_c)) =
-                (CString::new(s), CString::new("com.apple.quarantine"))
-            {
+            if let (Ok(p_c), Ok(attr_c)) = (CString::new(s), CString::new("com.apple.quarantine")) {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())

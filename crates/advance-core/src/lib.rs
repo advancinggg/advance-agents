@@ -44,6 +44,7 @@ pub use advance_runtime_compose::api as runtime_compose;
 
 // ── capability crates (11) ────────────────────────────────────────────────────────
 pub use cap_channel;
+pub use cap_contractors;
 pub use cap_fs;
 pub use cap_grant;
 pub use cap_http;
@@ -51,10 +52,9 @@ pub use cap_lifecycle;
 pub use cap_llm;
 pub use cap_mcp;
 pub use cap_memory;
+pub use cap_sandbox;
 pub use cap_secrets;
 pub use cap_skills;
-pub use cap_contractors;
-pub use cap_sandbox;
 pub use cap_tools;
 pub use cap_ui;
 

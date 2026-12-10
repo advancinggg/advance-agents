@@ -72,7 +72,9 @@ use advance_shared_types::agent_tree::{
 use advance_shared_types::capability::{CapParams, CapabilityId};
 use advance_shared_types::mailbox::{Message, MessageKind};
 use cap_grant::GrantStore;
-use cap_lifecycle::spawn::{SpawnChildConfig, Spawner, SpawnerSubsetGate};
+use cap_lifecycle::spawn::{
+    SpawnChildConfig, SpawnObserver, SpawnSubConfig, Spawner, SpawnerSubsetGate,
+};
 use cap_lifecycle::templates::TemplateResolver;
 use cap_lifecycle::terminate::{LoopCascade, MailboxCascade, MemoryArchiver, TerminateController};
 use cap_lifecycle::{
@@ -460,6 +462,320 @@ impl AgentAdminAdapter {
             Err(_) => Err(ProviderError::Unavailable("workspace remove".into())),
         }
     }
+
+    fn create_agent_with_driver_policy(
+        &self,
+        request: &ClientCreateAgentRequest,
+        force_default_driver: bool,
+        initial_instructions: Option<&str>,
+    ) -> Result<ClientAgentDetail, ProviderError> {
+        let _guard = self.mutation.lock().unwrap_or_else(|p| p.into_inner());
+        let parent_handle = request
+            .parent
+            .clone()
+            .unwrap_or_else(|| self.handle_of(&self.root_id));
+        let parent = self
+            .resolve_node(&parent_handle)
+            .map_err(|_| ProviderError::NotFound("parent".into()))?;
+        if parent.kind == AgentKind::Sub {
+            return Err(ProviderError::InvalidRequest("sub parent".into()));
+        }
+        let handle = self.settle_handle(request)?;
+        let template = self
+            .templates
+            .resolve(&request.template_ref)
+            .map_err(|_| ProviderError::InvalidRequest("template".into()))?;
+        if let Some(yaml) = &request.config_yaml {
+            self.validate_config_document(yaml)?;
+        }
+        if let Some(llm) = &request.llm {
+            self.validate_llm_provider(llm)?;
+        }
+        if let Some(name) = &request.display_name {
+            validate_display_name(name)
+                .map_err(|_| ProviderError::InvalidRequest("display name".into()))?;
+        }
+        let relative = request
+            .workspace_path
+            .clone()
+            .unwrap_or_else(|| handle.clone());
+        let target = parent.workspace_path.join(&relative);
+        if self
+            .tree
+            .snapshot()
+            .nodes
+            .iter()
+            .any(|n| n.workspace_path == target)
+            || is_real_dir(&target.join(AGENT_DIR))
+        {
+            return Err(ProviderError::AlreadyExists("workspace".into()));
+        }
+        let capabilities: Vec<Capability> = request
+            .capabilities
+            .iter()
+            .map(|c| Capability {
+                id: CapabilityId::new(c.as_str()),
+                params: CapParams::empty(),
+            })
+            .collect();
+        let parent_agent_dir = parent.workspace_path.join(AGENT_DIR);
+        let parent_has_driver = is_regular_file(&parent_agent_dir.join("behavior.component.wasm"))
+            || is_regular_file(&parent_agent_dir.join("behavior.wasm"));
+        let child_has_llm = request.capabilities.iter().any(|c| c == "llm");
+        let binary = (template.behavior_wasm.is_none()
+            && child_has_llm
+            && (force_default_driver || parent_has_driver))
+            .then(|| advance_home::create_driver_bytes().to_vec());
+
+        let persisted = self.record_declared_child(
+            &parent_handle,
+            &handle,
+            &request.template_ref,
+            &relative,
+            &request.capabilities,
+        )?;
+        let cfg = SpawnChildConfig {
+            handle: Some(handle.clone()),
+            parent_id: parent.id.clone(),
+            child_id: AgentId(cap_lifecycle::identity::new_agent_id()),
+            child_workspace_path: PathBuf::from(&relative),
+            capabilities,
+            template_ref: Some(request.template_ref.clone()),
+            binary,
+        };
+        if let Err(e) = self.spawner.spawn_child(cfg) {
+            if persisted {
+                let _ = self.remove_declared_child(&handle);
+            }
+            return Err(map_spawn_err(e));
+        }
+        let node = self.node(&handle)?;
+        if let Some(yaml) = &request.config_yaml {
+            self.write_config_text(&node.workspace_path, yaml)?;
+            cap_lifecycle::identity::upsert_config_key(
+                &node.workspace_path,
+                cap_lifecycle::identity::ID_KEY,
+                &node.id.0,
+            )
+            .map_err(|_| ProviderError::Unavailable("agent id write".into()))?;
+        }
+        if let Some(llm) = &request.llm {
+            self.write_llm_block(&node.workspace_path, llm)?;
+        }
+        if let Some(name) = &request.display_name {
+            TopLevelDisplayName::set(&node.workspace_path, name)
+                .map_err(|_| ProviderError::Unavailable("display name write".into()))?;
+        }
+        if let Some(md) = initial_instructions {
+            if !md.trim().is_empty() {
+                write_agents_document(&node.workspace_path, md)?;
+            }
+        }
+        Ok(self.detail(&node))
+    }
+
+    // ── caller-scoped Layer 3 lifecycle operations ───────────────────────────────────────────
+
+    pub fn resolve_node(&self, id_or_handle: &str) -> Result<AgentNode, ProviderError> {
+        let bare = id_or_handle.strip_prefix("agent:").unwrap_or(id_or_handle);
+        self.tree
+            .node_by_handle(bare)
+            .or_else(|| self.tree.get_node(&AgentId(bare.to_string())))
+            .ok_or_else(|| ProviderError::NotFound(format!("agent '{bare}' not found")))
+    }
+
+    pub fn is_strict_descendant(&self, ancestor_id: &AgentId, candidate_id: &AgentId) -> bool {
+        if ancestor_id == candidate_id {
+            return false;
+        }
+        let snapshot = self.tree.snapshot();
+        let mut cur = Some(candidate_id.clone());
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            if hops > snapshot.nodes.len() {
+                return false;
+            }
+            hops += 1;
+            let Some(Some(parent)) = snapshot.parent_of.get(&id) else {
+                return false;
+            };
+            if parent == ancestor_id {
+                return true;
+            }
+            cur = Some(parent.clone());
+        }
+        false
+    }
+
+    pub fn list_children_for_caller(
+        &self,
+        caller_id: &str,
+    ) -> Result<(Vec<ClientAgentDetail>, Vec<ClientAgentTemplate>), ProviderError> {
+        let caller = self.resolve_node(caller_id)?;
+        let snapshot = self.tree.snapshot();
+        let mut descendants: Vec<ClientAgentDetail> = snapshot
+            .nodes
+            .iter()
+            .filter(|n| self.is_strict_descendant(&caller.id, &n.id))
+            .map(|n| self.detail(n))
+            .collect();
+        descendants.sort_by(|a, b| a.agent.agent_id.cmp(&b.agent.agent_id));
+        let templates = self.list_templates()?;
+        Ok((descendants, templates))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_child_for_caller(
+        &self,
+        caller_id: &str,
+        handle: Option<String>,
+        display_name: Option<String>,
+        template_ref: Option<String>,
+        instructions: Option<String>,
+        workspace_path: Option<String>,
+        requested_caps: Option<Vec<String>>,
+    ) -> Result<ClientAgentDetail, ProviderError> {
+        let caller = self.resolve_node(caller_id)?;
+        if caller.kind == AgentKind::Sub {
+            return Err(ProviderError::InvalidRequest(
+                "sub-agents cannot spawn child agents".into(),
+            ));
+        }
+        let caller_caps: Vec<String> = caller
+            .capabilities
+            .iter()
+            .map(|c| c.id.as_str().to_string())
+            .collect();
+        let capabilities = settle_delegated_capabilities(&caller_caps, requested_caps, true);
+        let req = ClientCreateAgentRequest {
+            agent_id: handle,
+            parent: Some(self.handle_of(&caller.id)),
+            template_ref: template_ref.unwrap_or_else(|| "general-purpose".to_string()),
+            workspace_path,
+            display_name,
+            capabilities,
+            config_yaml: None,
+            llm: None,
+        };
+        self.create_agent_with_driver_policy(&req, true, instructions.as_deref())
+    }
+
+    pub fn spawn_sub_for_caller(
+        &self,
+        caller_id: &str,
+        template_ref: Option<String>,
+        instructions: Option<String>,
+        requested_caps: Option<Vec<String>>,
+        perchild: Option<&crate::perchild_daemon::PerChildLoopManager>,
+    ) -> Result<ClientAgentDetail, ProviderError> {
+        let _guard = self.mutation.lock().unwrap_or_else(|p| p.into_inner());
+        let caller = self.resolve_node(caller_id)?;
+        if caller.kind == AgentKind::Sub {
+            return Err(ProviderError::InvalidRequest(
+                "sub-agents cannot spawn sub-agents".into(),
+            ));
+        }
+        let tpl_name = template_ref.unwrap_or_else(|| "general-purpose".to_string());
+        let template = self
+            .templates
+            .resolve(&tpl_name)
+            .map_err(|_| ProviderError::InvalidRequest("template".into()))?;
+        let caller_caps: Vec<String> = caller
+            .capabilities
+            .iter()
+            .map(|c| c.id.as_str().to_string())
+            .collect();
+        let cap_names = settle_delegated_capabilities(&caller_caps, requested_caps, false);
+        let sub_has_llm = cap_names.iter().any(|c| c == "llm");
+        let capabilities: Vec<Capability> = cap_names
+            .iter()
+            .map(|c| Capability {
+                id: CapabilityId::new(c.as_str()),
+                params: CapParams::empty(),
+            })
+            .collect();
+        let sub_id = self
+            .spawner
+            .spawn_sub(SpawnSubConfig {
+                parent_id: caller.id.clone(),
+                capabilities,
+                template_ref: Some(tpl_name),
+            })
+            .map_err(map_spawn_err)?;
+        let sub_node = self
+            .tree
+            .get_node(&sub_id)
+            .ok_or_else(|| ProviderError::NotFound("sub-agent".into()))?;
+        if template.behavior_wasm.is_none() && sub_has_llm {
+            let driver_path = sub_node
+                .workspace_path
+                .join(AGENT_DIR)
+                .join("behavior.wasm");
+            atomic_write(&driver_path, advance_home::create_driver_bytes())
+                .map_err(|_| ProviderError::Unavailable("sub driver write".into()))?;
+        }
+        if let Some(md) = instructions.as_deref() {
+            if !md.trim().is_empty() {
+                write_agents_document(&sub_node.workspace_path, md)?;
+            }
+        }
+        if let Some(mgr) = perchild {
+            mgr.on_child_spawned(&caller.id, &sub_id, &sub_node.workspace_path);
+        }
+        Ok(self.detail(&sub_node))
+    }
+
+    pub fn update_descendant_for_caller(
+        &self,
+        caller_id: &str,
+        target_id_or_handle: &str,
+        instructions: Option<String>,
+        display_name: Option<String>,
+    ) -> Result<ClientAgentDetail, ProviderError> {
+        if instructions.is_none() && display_name.is_none() {
+            return Err(ProviderError::InvalidRequest(
+                "at least one of instructions or display_name is required".into(),
+            ));
+        }
+        let _guard = self.mutation.lock().unwrap_or_else(|p| p.into_inner());
+        let caller = self.resolve_node(caller_id)?;
+        let target = self.resolve_node(target_id_or_handle)?;
+        if !self.is_strict_descendant(&caller.id, &target.id) {
+            return Err(ProviderError::InvalidState(
+                "target is not a descendant of caller".into(),
+            ));
+        }
+        if let Some(name) = &display_name {
+            validate_display_name(name)
+                .map_err(|_| ProviderError::InvalidRequest("display name".into()))?;
+            TopLevelDisplayName::set(&target.workspace_path, name)
+                .map_err(|_| ProviderError::Unavailable("display name write".into()))?;
+        }
+        if let Some(md) = &instructions {
+            write_agents_document(&target.workspace_path, md)?;
+        }
+        Ok(self.detail(&target))
+    }
+
+    pub fn terminate_descendant_for_caller(
+        &self,
+        caller_id: &str,
+        target_id_or_handle: &str,
+        remove_workspace: bool,
+    ) -> Result<ClientAgentDeleteResult, ProviderError> {
+        let caller = self.resolve_node(caller_id)?;
+        let target = self.resolve_node(target_id_or_handle)?;
+        if !self.is_strict_descendant(&caller.id, &target.id) {
+            return Err(ProviderError::InvalidState(
+                "target is not a descendant of caller".into(),
+            ));
+        }
+        let target_handle = self.handle_of(&target.id);
+        self.delete_agent(
+            &target_handle,
+            &ClientDeleteAgentRequest { remove_workspace },
+        )
+    }
 }
 
 impl AgentAdminProvider for AgentAdminAdapter {
@@ -484,100 +800,7 @@ impl AgentAdminProvider for AgentAdminAdapter {
         &self,
         request: &ClientCreateAgentRequest,
     ) -> Result<ClientAgentDetail, ProviderError> {
-        let _guard = self.mutation.lock().unwrap_or_else(|p| p.into_inner());
-        let parent_handle = request
-            .parent
-            .clone()
-            .unwrap_or_else(|| self.handle_of(&self.root_id));
-        let parent = self
-            .node(&parent_handle)
-            .map_err(|_| ProviderError::NotFound("parent".into()))?;
-        if parent.kind == AgentKind::Sub {
-            return Err(ProviderError::InvalidRequest("sub parent".into()));
-        }
-        let handle = self.settle_handle(request)?;
-        self.templates
-            .resolve(&request.template_ref)
-            .map_err(|_| ProviderError::InvalidRequest("template".into()))?;
-        if let Some(yaml) = &request.config_yaml {
-            self.validate_config_document(yaml)?;
-        }
-        if let Some(llm) = &request.llm {
-            self.validate_llm_provider(llm)?;
-        }
-        if let Some(name) = &request.display_name {
-            validate_display_name(name)
-                .map_err(|_| ProviderError::InvalidRequest("display name".into()))?;
-        }
-        let relative = request
-            .workspace_path
-            .clone()
-            .unwrap_or_else(|| handle.clone());
-        // Territory pre-checks (clean codes instead of the spawner's stringly tree errors).
-        let target = parent.workspace_path.join(&relative);
-        if self
-            .tree
-            .snapshot()
-            .nodes
-            .iter()
-            .any(|n| n.workspace_path == target)
-            || is_real_dir(&target.join(AGENT_DIR))
-        {
-            return Err(ProviderError::AlreadyExists("workspace".into()));
-        }
-        let capabilities: Vec<Capability> = request
-            .capabilities
-            .iter()
-            .map(|c| Capability {
-                id: CapabilityId::new(c.as_str()),
-                params: CapParams::empty(),
-            })
-            .collect();
-
-        // Persist FIRST so a spawn failure can roll the declaration back; a successful spawn is
-        // never left undeclared.
-        let persisted = self.record_declared_child(
-            &parent_handle,
-            &handle,
-            &request.template_ref,
-            &relative,
-            &request.capabilities,
-        )?;
-        let cfg = SpawnChildConfig {
-            handle: Some(handle.clone()),
-            parent_id: parent.id.clone(),
-            child_id: AgentId(cap_lifecycle::identity::new_agent_id()),
-            child_workspace_path: PathBuf::from(&relative),
-            capabilities,
-            template_ref: Some(request.template_ref.clone()),
-            binary: None,
-        };
-        if let Err(e) = self.spawner.spawn_child(cfg) {
-            if persisted {
-                let _ = self.remove_declared_child(&handle);
-            }
-            return Err(map_spawn_err(e));
-        }
-        let node = self.node(&handle)?;
-        if let Some(yaml) = &request.config_yaml {
-            self.write_config_text(&node.workspace_path, yaml)?;
-            // The initial document replaced the spawner's; re-pin the immutable id.
-            cap_lifecycle::identity::upsert_config_key(
-                &node.workspace_path,
-                cap_lifecycle::identity::ID_KEY,
-                &node.id.0,
-            )
-            .map_err(|_| ProviderError::Unavailable("agent id write".into()))?;
-        }
-        // The llm block goes in AFTER the document so it wins over a block the document carries.
-        if let Some(llm) = &request.llm {
-            self.write_llm_block(&node.workspace_path, llm)?;
-        }
-        if let Some(name) = &request.display_name {
-            TopLevelDisplayName::set(&node.workspace_path, name)
-                .map_err(|_| ProviderError::Unavailable("display name write".into()))?;
-        }
-        Ok(self.detail(&node))
+        self.create_agent_with_driver_policy(request, false, None)
     }
 
     fn update_agent(
@@ -1010,6 +1233,47 @@ pub fn install_agent_admin(api: &ClientApi, adapter: Arc<AgentAdminAdapter>) {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────────────────────
+
+fn settle_delegated_capabilities(
+    caller_caps: &[String],
+    requested: Option<Vec<String>>,
+    allow_memory: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    match requested {
+        Some(list) => {
+            for item in list {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !allow_memory && trimmed == "memory" {
+                    // Preserve explicit `memory` so `spawn_sub` returns a clear SubsetViolation.
+                }
+                if !out.iter().any(|c| c == trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            if caller_caps.iter().any(|c| c == "llm") && !out.iter().any(|c| c == "llm") {
+                out.push("llm".to_string());
+            }
+        }
+        None => {
+            for cap in caller_caps {
+                if matches!(cap.as_str(), "lifecycle" | "grant" | "contractors") {
+                    continue;
+                }
+                if !allow_memory && cap == "memory" {
+                    continue;
+                }
+                if !out.iter().any(|c| c == cap) {
+                    out.push(cap.clone());
+                }
+            }
+        }
+    }
+    out
+}
 
 fn kind_name(kind: &AgentKind) -> &'static str {
     match kind {

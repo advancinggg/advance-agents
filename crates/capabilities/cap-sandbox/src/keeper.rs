@@ -5,14 +5,17 @@
 //! expires, `keeper` invokes `sandbox_check` + `proc_listallpids` via `ctypes` to kill every
 //! process carrying the job's 4-part sandbox mark.
 
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::fs::File;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::time::Duration;
 
 use advance_shared_types::process_policy::ProcessPolicy;
 
 use crate::mark::SandboxMark;
+#[cfg(target_os = "macos")]
 use crate::spawn::{spawn_unsandboxed_contractor_helper, StdioMode};
 use crate::SandboxError;
 
@@ -46,6 +49,7 @@ impl Drop for KeeperHandle {
     }
 }
 
+#[cfg(target_os = "macos")]
 const KEEPER_PY: &str = r#"
 import ctypes, ctypes.util, os, platform, select, signal, sys, time
 

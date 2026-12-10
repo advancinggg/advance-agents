@@ -515,11 +515,18 @@ pub async fn start_sandboxed_vendor_sign_in(
 pub fn extract_verified_https_url(text: &str, allowed_hosts: &[String]) -> Option<String> {
     for token in text.split_whitespace() {
         let cleaned = token.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.')
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.'
+            )
         });
         if let Some(rest) = cleaned.strip_prefix("https://") {
             let authority = rest.split('/').next().unwrap_or("");
-            let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+            let host = authority
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if !host.is_empty()
                 && allowed_hosts.iter().any(|ah| {
                     let ah_l = ah.to_ascii_lowercase();
@@ -537,5 +544,6 @@ pub fn is_safe_rel_path(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
         return false;
     }
-    rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }

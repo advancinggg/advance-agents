@@ -243,6 +243,7 @@ pub struct StagedRoutedOutboundSink {
     registry: Arc<ReplyRegistry>,
     channel: Option<RoutedChannelEgress>,
     evidence_ids: Mutex<Arc<EvidenceIdStore>>,
+    direct_turn_reply: Mutex<Option<Arc<advance_reply_tracker::DirectTurnReplyCompleter>>>,
 }
 
 impl StagedRoutedOutboundSink {
@@ -251,6 +252,7 @@ impl StagedRoutedOutboundSink {
             registry,
             channel: None,
             evidence_ids: Mutex::new(Arc::new(EvidenceIdStore::new())),
+            direct_turn_reply: Mutex::new(None),
         })
     }
 
@@ -268,11 +270,43 @@ impl StagedRoutedOutboundSink {
                 routes,
             }),
             evidence_ids: Mutex::new(Arc::new(EvidenceIdStore::new())),
+            direct_turn_reply: Mutex::new(None),
         })
     }
 
     pub fn set_evidence_ids(&self, ids: Arc<EvidenceIdStore>) {
         *self.evidence_ids.lock().unwrap_or_else(|p| p.into_inner()) = ids;
+    }
+
+    pub fn bind_direct_turn_reply_completer(
+        &self,
+        completer: Arc<advance_reply_tracker::DirectTurnReplyCompleter>,
+    ) {
+        *self
+            .direct_turn_reply
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(completer);
+    }
+
+    async fn maybe_complete_awaited_turn(
+        &self,
+        agent_id: &str,
+        source: &Message,
+        payload: Vec<u8>,
+    ) {
+        if source.kind != advance_shared_types::mailbox::MessageKind::Agent {
+            return;
+        }
+        let completer = self
+            .direct_turn_reply
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(completer) = completer {
+            let _ = completer
+                .try_complete_awaited_turn(agent_id, &source.id, &source.from, payload)
+                .await;
+        }
     }
 
     fn strip_message(&self, message: &RoutedOutboundMessage) -> RoutedOutboundMessage {
@@ -303,10 +337,12 @@ impl RoutedOutboundActionSink for StagedRoutedOutboundSink {
     async fn deliver_routed(
         &self,
         agent_id: &str,
-        _source: &Message,
+        source: &Message,
         messages: &[RoutedOutboundMessage],
     ) -> Result<DeliveryReport, DispatchError> {
         if messages.is_empty() {
+            self.maybe_complete_awaited_turn(agent_id, source, Vec::new())
+                .await;
             self.registry.fulfill(agent_id, None);
             return Ok(DeliveryReport::empty());
         }
@@ -326,6 +362,8 @@ impl RoutedOutboundActionSink for StagedRoutedOutboundSink {
                     "channel egress unavailable".into(),
                 )),
                 (OutboundRoute::DirectReply, _) => {
+                    self.maybe_complete_awaited_turn(agent_id, source, first.body.clone())
+                        .await;
                     self.registry.fulfill(agent_id, Some(first.body.clone()));
                     Ok(DeliveryReport::empty())
                 }

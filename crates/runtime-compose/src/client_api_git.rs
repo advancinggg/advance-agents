@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use advance_client_api::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
-    ClientGitCommitPage, ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail, ClientGitCommitPage,
+    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
     ClientGitRollbackResult, ClientGitStatus, GitHistoryReaderProvider, ValidatedGitCommitQuery,
 };
 use advance_client_api::session::Principal;

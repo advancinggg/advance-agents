@@ -2771,6 +2771,23 @@ pub(crate) async fn wire_capabilities_inner(
         let sink: Arc<dyn RunSuspendSink> = Arc::new(
             crate::await_wiring::RunManagerSuspendSink::new(Arc::clone(&run_manager)),
         );
+        let pl = progress_lifecycle
+            .as_ref()
+            .expect("messaging host functions require joint activation");
+        pl.routed_sink.bind_direct_turn_reply_completer(Arc::new(
+            advance_reply_tracker::DirectTurnReplyCompleter::new(
+                Arc::downgrade(&manager),
+                Some(pl.reply_routing.clone()),
+            ),
+        ));
+        crate::callables::register_messaging_callables(
+            &*builder.callable_registry(),
+            crate::callables::MessagingCallableDeps {
+                manager: Arc::clone(&manager),
+                run_suspend_sink: Some(Arc::clone(&sink)),
+                turn_reply: Some(pl.reply_routing.clone()),
+            },
+        );
         // await-leg B-3 (2026-06-22): register the WASM `send` host-fn (the
         // child→parent reply ingress → MODULE-007 `on_reply`, else M006 mailbox
         // delivery) alongside await-replies/heartbeat, under the SAME
@@ -2781,11 +2798,7 @@ pub(crate) async fn wire_capabilities_inner(
         register_send_host_fn_with_turn_reply_routing(
             &*registry,
             Arc::clone(&manager),
-            progress_lifecycle
-                .as_ref()
-                .expect("messaging host functions require joint activation")
-                .reply_routing
-                .clone(),
+            pl.reply_routing.clone(),
         );
         register_reply_tracker_host_fns_with_suspend_sink(
             &*registry,
@@ -4006,49 +4019,66 @@ pub(crate) async fn wire_capabilities_inner(
         probe_record!(probe, |record| record.ui_callables = Some(family.names()));
     }
 
-    // ADR 2026-11-22 (CONTRACT-253 / CONTRACT-254 / CONTRACT-255): out-of-tree sandboxed
-    // contractors manager, Layer 3 `contractors__*` callables, and `/client/contractors/*` family.
-    let contractors_provider: Option<Arc<dyn advance_client_api::ContractorsProvider>> = {
-        let default_contractor_root =
-            crate::client_api_contractors::platform_contractors_directory(workspace, state_root);
-        let real_user_home = if cfg!(feature = "test-support") {
-            None
-        } else {
-            std::env::var_os("HOME").map(PathBuf::from)
-        };
-        let git_dyn = git_queue_owner
-            .as_ref()
-            .map(|q| Arc::clone(q) as Arc<dyn advance_git::GitCommitQueue>);
-        match cap_contractors::ContractorsManager::open(cap_contractors::ContractorsManagerConfig {
-            vault_home: workspace.to_path_buf(),
-            along_homes: vec![workspace.to_path_buf()],
-            real_user_home,
-            default_contractor_root,
-            process_policy: processes,
-            leak_detector: Arc::clone(&public_leak_detector),
-            events: Some(event_bus_dyn.clone()),
-            git_queue: git_dyn,
-            relay_override: None,
-        }) {
-            Ok(mgr) => {
-                if declares(cap_contractors::CONTRACTORS_CAPABILITY) {
-                    let _family = cap_contractors::register_contractors_callables(
-                        &*host.callable_registry(),
-                        cap_contractors::ContractorsCallableDeps {
-                            manager: Arc::clone(&mgr),
-                            grant: Arc::clone(&cap_grant.grant_check) as Arc<dyn GrantCheck>,
-                            leak: Arc::clone(&public_leak_detector),
-                            injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
-                        },
-                    );
-                }
-                Some(Arc::new(
-                    crate::client_api_contractors::ClientApiContractorsAdapter::new(mgr),
-                ))
+    // ADR 2026-11-22 (CONTRACT-252 / CONTRACT-253 / CONTRACT-254 / CONTRACT-255): out-of-tree
+    // sandboxed contractors manager, Layer 3 `contractors__*` callables, and `/client/contractors/*`
+    // family. Activated when the home declares `contractors` or runs under CONTRACT-252 loopback
+    // secret admission (`along-runtime`), leaving plain `advance start` route tables untouched.
+    let contractors_enabled = declares(cap_contractors::CONTRACTORS_CAPABILITY)
+        || matches!(
+            client_api_options,
+            ClientApiOptions::Loopback {
+                admission: Admission::SameUserLoopbackWithSecret,
+                ..
             }
-            Err(_) => None,
-        }
-    };
+        );
+    let contractors_provider: Option<Arc<dyn advance_client_api::ContractorsProvider>> =
+        if contractors_enabled {
+            let default_contractor_root =
+                crate::client_api_contractors::platform_contractors_directory(
+                    workspace, state_root,
+                );
+            let real_user_home = if cfg!(feature = "test-support") {
+                None
+            } else {
+                std::env::var_os("HOME").map(PathBuf::from)
+            };
+            let git_dyn = git_queue_owner
+                .as_ref()
+                .map(|q| Arc::clone(q) as Arc<dyn advance_git::GitCommitQueue>);
+            match cap_contractors::ContractorsManager::open(
+                cap_contractors::ContractorsManagerConfig {
+                    vault_home: workspace.to_path_buf(),
+                    along_homes: vec![workspace.to_path_buf()],
+                    real_user_home,
+                    default_contractor_root,
+                    process_policy: processes,
+                    leak_detector: Arc::clone(&public_leak_detector),
+                    events: Some(event_bus_dyn.clone()),
+                    git_queue: git_dyn,
+                    relay_override: None,
+                },
+            ) {
+                Ok(mgr) => {
+                    if declares(cap_contractors::CONTRACTORS_CAPABILITY) {
+                        let _family = cap_contractors::register_contractors_callables(
+                            &*host.callable_registry(),
+                            cap_contractors::ContractorsCallableDeps {
+                                manager: Arc::clone(&mgr),
+                                grant: Arc::clone(&cap_grant.grant_check) as Arc<dyn GrantCheck>,
+                                leak: Arc::clone(&public_leak_detector),
+                                injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
+                            },
+                        );
+                    }
+                    Some(Arc::new(
+                        crate::client_api_contractors::ClientApiContractorsAdapter::new(mgr),
+                    ))
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
 
     // MODULE-001 §1.4.7 (a): extension client families — after tools, before
     // bind_runtime and the Client API bind factory.
@@ -4138,7 +4168,7 @@ pub(crate) async fn wire_capabilities_inner(
                 if let Some(executor) = pack_executor.as_ref() {
                     let _ = executor.set_terminate_controller(Arc::clone(&terminator));
                 }
-                Some(Arc::new(
+                let adapter = Arc::new(
                     crate::client_api_agents::AgentAdminAdapter::new(
                         (**tree).clone(),
                         Arc::clone(spawner),
@@ -4152,7 +4182,17 @@ pub(crate) async fn wire_capabilities_inner(
                         host.config_watcher() as Arc<dyn RuntimeConfigProvider>,
                     )
                     .with_effective_capabilities(effective.clone()),
-                ))
+                );
+                if declares("lifecycle") {
+                    crate::callables::register_lifecycle_callables(
+                        &*host.callable_registry(),
+                        crate::callables::LifecycleCallableDeps {
+                            admin: Arc::clone(&adapter),
+                            perchild: perchild_manager.as_ref().map(Arc::downgrade),
+                        },
+                    );
+                }
+                Some(adapter)
             }
             _ => None,
         };

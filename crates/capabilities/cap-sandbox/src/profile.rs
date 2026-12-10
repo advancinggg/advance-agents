@@ -142,7 +142,9 @@ pub fn generate_profile(
     let mut sb = String::with_capacity(6144);
     sb.push_str("(version 1)\n(deny default)\n\n");
     sb.push_str("; close classes left open by (deny default) in version-1 profiles\n");
-    sb.push_str("(deny process-info*)\n(deny nvram*)\n(deny iokit-get-properties)\n(deny file-search)\n");
+    sb.push_str(
+        "(deny process-info*)\n(deny nvram*)\n(deny iokit-get-properties)\n(deny file-search)\n",
+    );
     sb.push_str(
         "(deny syscall-unix\n  \
          (syscall-number SYS_fsgetpath_ext) (syscall-number SYS_searchfs)\n  \
@@ -190,7 +192,9 @@ pub fn generate_profile(
          (literal \"/dev/dtracehelper\") (regex #\"^/dev/fd/[0-9]+$\"))\n",
     );
     sb.push_str("(deny file-read* (subpath \"/System/Volumes\"))\n");
-    sb.push_str("(allow file-read* file-test-existence (subpath \"/System/Volumes/Preboot/Cryptexes\"))\n");
+    sb.push_str(
+        "(allow file-read* file-test-existence (subpath \"/System/Volumes/Preboot/Cryptexes\"))\n",
+    );
     sb.push_str("(allow file-read-metadata file-test-existence (literal \"/System/Volumes\") (literal \"/System/Volumes/Preboot\"))\n");
     sb.push_str(
         "(allow file-read-metadata\n  \
@@ -274,7 +278,10 @@ pub fn generate_profile(
                 "SIGNIN_DIR".into(),
                 validate_param_path("sign_in_dir", sign_in_dir)?,
             );
-            params.insert("WORK_DIR".into(), validate_param_path("work_dir", work_dir)?);
+            params.insert(
+                "WORK_DIR".into(),
+                validate_param_path("work_dir", work_dir)?,
+            );
             collect_ancestors(sign_in_dir, &mut ancestors);
             collect_ancestors(work_dir, &mut ancestors);
 

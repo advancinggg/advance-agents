@@ -225,7 +225,11 @@ pub fn scan_homes_for_multi_hardlinks(along_homes: &[PathBuf]) -> Result<(), FsC
     Ok(())
 }
 
-fn walk_hardlinks(dir: &Path, hits: &mut Vec<HardlinkHit>, depth: usize) -> Result<(), FsCheckError> {
+fn walk_hardlinks(
+    dir: &Path,
+    hits: &mut Vec<HardlinkHit>,
+    depth: usize,
+) -> Result<(), FsCheckError> {
     if depth > 64 {
         return Ok(());
     }

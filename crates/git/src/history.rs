@@ -528,8 +528,13 @@ impl GitHistoryReader {
         find_opts.renames(true);
         let _ = diff.find_similar(Some(&mut find_opts));
 
-        let mut candidates: Vec<(String, Option<String>, &'static str, Option<Oid>, Option<Oid>)> =
-            Vec::new();
+        let mut candidates: Vec<(
+            String,
+            Option<String>,
+            &'static str,
+            Option<Oid>,
+            Option<Oid>,
+        )> = Vec::new();
         for delta in diff.deltas() {
             let old_v = visible_commit_path(delta.old_file().path());
             let new_v = visible_commit_path(delta.new_file().path());
@@ -588,9 +593,7 @@ impl GitHistoryReader {
         for (path, old_path, change, old_id, new_id) in candidates {
             let old_blob = old_id.and_then(|id| repo.find_blob(id).ok());
             let new_blob = new_id.and_then(|id| repo.find_blob(id).ok());
-            let size_bytes = new_blob
-                .as_ref()
-                .and_then(|b| u64::try_from(b.size()).ok());
+            let size_bytes = new_blob.as_ref().and_then(|b| u64::try_from(b.size()).ok());
             let binary = old_blob.as_ref().is_some_and(|b| b.is_binary())
                 || new_blob.as_ref().is_some_and(|b| b.is_binary());
             let (lines_added, lines_removed) = if binary {
@@ -1295,7 +1298,10 @@ mod tests {
         assert_eq!(d1.visible_files_count, 3);
         assert!(!d1.truncated);
         let paths1: Vec<&str> = d1.files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths1, vec!["notes/img.bin", "notes/old.md", "notes/plan.md"]);
+        assert_eq!(
+            paths1,
+            vec!["notes/img.bin", "notes/old.md", "notes/plan.md"]
+        );
         assert!(d1.files[0].binary);
         assert_eq!(d1.files[0].lines_added, None);
         assert!(!d1.files[2].binary);
@@ -1303,7 +1309,11 @@ mod tests {
         assert_eq!(d1.files[2].lines_removed, Some(0));
 
         // Commit 2: modify plan.md, rename old.md -> renamed.md, delete img.bin, touch .meta.yaml.
-        std::fs::write(root.join("notes/plan.md"), "line 1\nline 2 edited\nline 3\n").unwrap();
+        std::fs::write(
+            root.join("notes/plan.md"),
+            "line 1\nline 2 edited\nline 3\n",
+        )
+        .unwrap();
         std::fs::remove_file(root.join("notes/old.md")).unwrap();
         std::fs::write(root.join("notes/renamed.md"), "keep me\nline B\nline C\n").unwrap();
         std::fs::remove_file(root.join("notes/img.bin")).unwrap();

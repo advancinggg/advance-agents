@@ -586,7 +586,10 @@ fn is_high_impact_tainted_call(name: &str, source: CallableSource, args: &Value)
     {
         return true;
     }
-    if name.starts_with("fs__write") || name.starts_with("fs__delete") || name.starts_with("fs__move") {
+    if name.starts_with("fs__write")
+        || name.starts_with("fs__delete")
+        || name.starts_with("fs__move")
+    {
         if let Some(p) = args
             .get("path")
             .or_else(|| args.get("to"))

@@ -50,7 +50,10 @@ async fn t02_loopback_session_secret_enforced_when_configured() {
         .await;
     assert_eq!(no_secret.status, 401, "body={:?}", no_secret.body);
     assert_eq!(
-        no_secret.body.pointer("/error/code").and_then(Value::as_str),
+        no_secret
+            .body
+            .pointer("/error/code")
+            .and_then(Value::as_str),
         Some("invalid_bootstrap_code")
     );
 
@@ -129,9 +132,15 @@ async fn t08_client_api_contractors_family_settings_consent_leak_gate_and_approv
         .pointer("/data/recipes")
         .and_then(Value::as_array)
         .expect("recipes array");
-    assert!(recipe_list.iter().any(|r| r.get("id") == Some(&json!("claude"))));
-    assert!(recipe_list.iter().any(|r| r.get("id") == Some(&json!("codex"))));
-    assert!(recipe_list.iter().any(|r| r.get("id") == Some(&json!("grok"))));
+    assert!(recipe_list
+        .iter()
+        .any(|r| r.get("id") == Some(&json!("claude"))));
+    assert!(recipe_list
+        .iter()
+        .any(|r| r.get("id") == Some(&json!("codex"))));
+    assert!(recipe_list
+        .iter()
+        .any(|r| r.get("id") == Some(&json!("grok"))));
 
     // 3. Enabling without `consent_accepted` fails with `consent_required`!
     let no_consent = Http::post(addr, "/client/contractors/settings:update")
@@ -152,7 +161,10 @@ async fn t08_client_api_contractors_family_settings_consent_leak_gate_and_approv
         .json(json!({ "consent_accepted": true, "enabled": true }))
         .await;
     assert_eq!(enable_resp.status, 200);
-    assert_eq!(enable_resp.body.pointer("/data/enabled"), Some(&json!(true)));
+    assert_eq!(
+        enable_resp.body.pointer("/data/enabled"),
+        Some(&json!(true))
+    );
 
     let replay_resp = Http::post(addr, "/client/contractors/settings:update")
         .session(&token)
@@ -160,7 +172,10 @@ async fn t08_client_api_contractors_family_settings_consent_leak_gate_and_approv
         .json(json!({ "consent_accepted": true, "enabled": true }))
         .await;
     assert_eq!(replay_resp.status, 200);
-    assert_eq!(replay_resp.body.pointer("/data"), enable_resp.body.pointer("/data"));
+    assert_eq!(
+        replay_resp.body.pointer("/data"),
+        enable_resp.body.pointer("/data")
+    );
 
     // 5. Secret-bearing brief via `/client/contractors/jobs:commission` fails closed!
     let leak_comm = Http::post(addr, "/client/contractors/jobs:commission")
@@ -231,7 +246,10 @@ async fn t08_client_api_contractors_family_settings_consent_leak_gate_and_approv
     .json(json!({ "approved": false, "brief_sha256": brief_sha }))
     .await;
     assert_eq!(decide.status, 200, "decide={:?}", decide.body);
-    assert_eq!(decide.body.pointer("/data/state"), Some(&json!("cancelled")));
+    assert_eq!(
+        decide.body.pointer("/data/state"),
+        Some(&json!("cancelled"))
+    );
 
     let job_detail = Http::get(addr, &format!("/client/contractors/jobs/{job_id}"))
         .session(&token)

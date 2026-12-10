@@ -9,17 +9,24 @@
 //! 5. Writing inside the writable target directory (`workspace` or `sign_in_dir`) succeeds;
 //! 6. Zero lingering processes carry the profile's 4-part mark once the probe exits.
 
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::io::Read;
+#[cfg(target_os = "macos")]
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use advance_shared_types::process_policy::ProcessPolicy;
 
+#[cfg(target_os = "macos")]
 use crate::mark::{count_marked_processes, kill_marked_tree};
 use crate::profile::GeneratedProfile;
+#[cfg(target_os = "macos")]
 use crate::spawn::{spawn_sandboxed, StdioMode};
 use crate::SandboxError;
 
@@ -30,6 +37,7 @@ pub struct ProbeSpec<'a> {
     pub real_user_home: Option<&'a Path>,
 }
 
+#[cfg(target_os = "macos")]
 const PROBE_PY: &str = r#"
 import json, os, socket, sys
 

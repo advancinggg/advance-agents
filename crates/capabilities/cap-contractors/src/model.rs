@@ -307,7 +307,11 @@ pub fn escape_untrusted_display_text(raw: &str) -> String {
 pub fn wrap_contractor_deliverable(job_id: &str, recipe_id: &str, raw_text: &str) -> String {
     let mut neutralized = raw_text.replace("<<<", "‹‹‹").replace(">>>", "›››");
     // Case-insensitive neutralization of any `<contractor_output` or `</contractor_output` sequence.
-    neutralized = neutralize_tag_ci(&neutralized, "</contractor_output", "&lt;/contractor_output");
+    neutralized = neutralize_tag_ci(
+        &neutralized,
+        "</contractor_output",
+        "&lt;/contractor_output",
+    );
     neutralized = neutralize_tag_ci(&neutralized, "<contractor_output", "&lt;contractor_output");
     format!(
         "{CONTRACTOR_OUTPUT_BEGIN} job_id={job_id:?} recipe={recipe_id:?} untrusted=\"true\">\n\

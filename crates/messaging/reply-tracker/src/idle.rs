@@ -59,6 +59,7 @@ const IDLE_TICK_SECS: u64 = 5;
 /// guard** (atomically claiming the resolution) before dropping the guard and
 /// calling `resolve_idle`. A heartbeat/reply reset that lands after the claim
 /// sees `None` and is a no-op.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn idle_monitor_task(
     sessions: Arc<RwLock<HashMap<SessionId, SessionEntry>>>,
     per_caller_count: Arc<Mutex<HashMap<String, usize>>>,
@@ -66,6 +67,7 @@ pub(crate) async fn idle_monitor_task(
     turn_mailbox_dispatch: Option<Arc<dyn TurnMailboxDispatchPort>>,
     turn_batches: Arc<std::sync::Mutex<HashMap<SessionId, PreparedTurnBatch>>>,
     sid: SessionId,
+    evicted: Arc<tokio::sync::Notify>,
     // Wave-15 Lane A: optional sink for `orchestration.await_idle_timeout`
     // (SYS-AC-252), + the effective idle-timeout threshold for the event's
     // `idle_seconds` payload. Cloned from `ManagerOptions.event_emitter` at the
@@ -74,7 +76,10 @@ pub(crate) async fn idle_monitor_task(
     idle_timeout_secs: u32,
 ) {
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(IDLE_TICK_SECS)).await;
+        tokio::select! {
+            _ = evicted.notified() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(IDLE_TICK_SECS)) => {}
+        }
 
         // Claim-under-the-deciding-lock. `liveness` is a std-Mutex held only
         // for O(1) map ops — no `.await` inside this block.

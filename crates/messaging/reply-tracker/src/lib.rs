@@ -113,7 +113,7 @@ pub use events::{
 pub use host_fn::{
     register_reply_tracker_host_fns, register_reply_tracker_host_fns_with_suspend_sink,
     register_send_host_fn, register_send_host_fn_with_turn_reply_routing, AwaitRepliesHandler,
-    HeartbeatHandler, SendHandler,
+    DirectTurnReplyCompleter, HeartbeatHandler, SendHandler,
 };
 pub use manager::{
     AwaitSessionManager, AwaitSessionManagerImpl, CapabilityConfig, ManagerOptions, MAX_FANOUT,

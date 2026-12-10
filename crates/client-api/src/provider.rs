@@ -43,8 +43,8 @@ use crate::files::{
     FilesReadQuery, FilesRestore, FilesSaveVersion, FilesSearchQuery, FilesStatQuery, WriteCheck,
 };
 use crate::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
-    ClientGitCommitPage, ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail, ClientGitCommitPage,
+    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
     ClientGitRollbackResult, ClientGitStatus, ValidatedGitCommitQuery,
 };
 use crate::messages::{ClientMessageAck, ClientMessageStatus};

@@ -19,10 +19,9 @@ use advance_client_api::files::{
     MAX_FILES_PATH_BYTES,
 };
 use advance_client_api::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
-    ClientGitCommitPage, ClientGitFileAt, ClientGitFileHistory, ClientGitRollbackResult,
-    ClientGitStatus, ValidatedGitCommitQuery,
-    MAX_GIT_PATH_LEN,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail, ClientGitCommitPage,
+    ClientGitFileAt, ClientGitFileHistory, ClientGitRollbackResult, ClientGitStatus,
+    ValidatedGitCommitQuery, MAX_GIT_PATH_LEN,
 };
 use advance_client_api::routes;
 use advance_client_api::schema::generate_schema_artifact;

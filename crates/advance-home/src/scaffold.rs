@@ -227,6 +227,11 @@ pub(crate) fn write_0600_nofollow(path: &Path, bytes: &[u8]) -> Result<(), std::
 /// invoke-callable → generate against the host catalog.
 const CREATE_DRIVER: &[u8] = include_bytes!("fixtures/behavior.core.wasm");
 
+/// Default embedded `CREATE_DRIVER` WASM bytes (`guest-rust-callables.core.wasm`).
+pub fn create_driver_bytes() -> &'static [u8] {
+    CREATE_DRIVER
+}
+
 /// Sha256 of every CREATE_DRIVER ever shipped (ADR 2026-10-24 D8).
 ///
 /// Full 64-char hex, or an 8-char prefix when the original blob is gone

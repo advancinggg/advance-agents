@@ -66,6 +66,11 @@ pub use api::{ClientApi, ClientMutationContext, HandlerCtx, HandlerResponse, Han
 pub use audit::{AuditEvent, AuditSink, NoopSink};
 pub use clock::{Clock, SystemClock};
 pub use config::{ClientApiConfig, SessionAdmission};
+pub use context::{
+    ClientContextAssembly, ClientContextEmbedding, ClientContextHistory, ClientContextIndex,
+    ClientContextRecall, ClientContextRouting, ClientContextSection, ClientContextSnapshot,
+    ClientContextTierTokens, ContextInspectProvider, CONTEXT_TOKEN_ESTIMATE,
+};
 pub use contractors::{
     map_contractor_error, register_contractors_family, ContractorsProvider,
     PATH_CONTRACTORS_APPROVALS, PATH_CONTRACTORS_JOBS, PATH_CONTRACTORS_JOBS_COMMISSION,
@@ -73,11 +78,6 @@ pub use contractors::{
     TPL_CONTRACTORS_APPROVAL_DECIDE, TPL_CONTRACTORS_JOB_CANCEL, TPL_CONTRACTORS_JOB_FOLLOW_UP,
     TPL_CONTRACTORS_JOB_GET, TPL_CONTRACTORS_JOB_IMPORT, TPL_CONTRACTORS_VENDOR_SIGN_IN,
     TPL_CONTRACTORS_VENDOR_SIGN_OUT, TPL_CONTRACTORS_VENDOR_STATUS,
-};
-pub use context::{
-    ClientContextAssembly, ClientContextEmbedding, ClientContextHistory, ClientContextIndex,
-    ClientContextRecall, ClientContextRouting, ClientContextSection, ClientContextSnapshot,
-    ClientContextTierTokens, ContextInspectProvider, CONTEXT_TOKEN_ESTIMATE,
 };
 pub use costs::{
     ClientAgentCostEntry, ClientAgentCostList, ClientAgentCostReport, ClientCostQuery,
@@ -128,11 +128,10 @@ pub use files::{
     FilesPath, PathUse,
 };
 pub use git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
-    ClientGitCommitEntry, ClientGitCommitFile, ClientGitCommitLabel, ClientGitCommitPage,
-    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
-    ClientGitFileVersion, ClientGitRollbackResult, ClientGitStatus, GitHistoryReaderProvider,
-    ValidatedGitCommitQuery,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail, ClientGitCommitEntry,
+    ClientGitCommitFile, ClientGitCommitLabel, ClientGitCommitPage,
+    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory, ClientGitFileVersion,
+    ClientGitRollbackResult, ClientGitStatus, GitHistoryReaderProvider, ValidatedGitCommitQuery,
 };
 pub use messages::{
     ClientMessageAck, ClientMessageStatus, ClientSendMessageRequest, FAILURE_CLASS_AGENT_ERROR,

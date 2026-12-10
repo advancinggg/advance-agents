@@ -413,6 +413,191 @@ fn turn_reply_msg_error(error: TurnReplyError) -> MsgError {
     MsgError::CapabilityDenied(error.code().to_string())
 }
 
+impl SendHandler {
+    /// Execute a turn-aware inter-agent send, routing into an open C216/M007
+    /// await slot when `target` is awaiting a reply from `ctx.agent_id`, and
+    /// falling back to ordinary M006 mailbox delivery otherwise.
+    pub async fn deliver_or_route(
+        &self,
+        ctx: &HostCallContext,
+        target: &str,
+        payload: Vec<u8>,
+        context: Option<MessageContext>,
+    ) -> Result<(), MsgError> {
+        self.claim_recovery.recover();
+        if let (Some(port), Some(turn_id)) = (&self.turn_reply, ctx.turn_id.as_deref()) {
+            match port.classify_send(turn_id, &ctx.agent_id, target) {
+                SendTurnClassification::ActiveParent | SendTurnClassification::DetachedParent => {
+                    match port.claim_active_reply(turn_id, &ctx.agent_id, target) {
+                        Ok(ReplyRouteClaim::Active(claimed)) => {
+                            let (route, token) = claimed.into_parts();
+                            let settlement = ClaimedReplySettlement::new(Arc::clone(port), token);
+                            let _guard = ActiveReplyDeliveryGuard::new(
+                                Arc::clone(&settlement),
+                                Arc::clone(&self.claim_recovery),
+                            );
+                            if let Err(error) = settlement.begin_delivery() {
+                                Err(turn_reply_msg_error(error))
+                            } else {
+                                match self
+                                    .manager
+                                    .route_claimed_reply(&route, payload, Arc::clone(&settlement))
+                                    .await
+                                {
+                                    Ok(()) => Ok(()),
+                                    Err(_) if settlement.slot_was_recorded() => {
+                                        Err(MsgError::CapabilityDenied(
+                                            "reply-recovery-pending".to_string(),
+                                        ))
+                                    }
+                                    Err(_) => match settlement.settle_definite_rejection() {
+                                        Ok(()) => Err(MsgError::CapabilityDenied(
+                                            "turn-reply-not-accepted".to_string(),
+                                        )),
+                                        Err(error) => Err(turn_reply_msg_error(error)),
+                                    },
+                                }
+                            }
+                        }
+                        Ok(ReplyRouteClaim::DetachedLate(token)) => {
+                            self.manager
+                                .emit_detached_reply_late(&ctx.agent_id, target, turn_id);
+                            port.complete_reply_late(token)
+                                .map_err(turn_reply_msg_error)
+                        }
+                        Ok(ReplyRouteClaim::AlreadyHandled) => Ok(()),
+                        Err(error) => Err(turn_reply_msg_error(error)),
+                    }
+                }
+                SendTurnClassification::NonCallable(_)
+                | SendTurnClassification::IdentityMismatch => {
+                    Err(MsgError::CapabilityDenied("turn-not-callable".to_string()))
+                }
+                SendTurnClassification::DetachedUnrelated => {
+                    let sanitized = context.map(|mut value| {
+                        value.run_id = None;
+                        value.execution_id = None;
+                        value.trace_id = None;
+                        value.in_reply_to = None;
+                        value.correlation_id = None;
+                        value
+                    });
+                    self.manager
+                        .handle_send(&ctx.agent_id, target, payload, sanitized)
+                        .await
+                }
+                SendTurnClassification::Untracked => {
+                    self.manager
+                        .handle_send(&ctx.agent_id, target, payload, context)
+                        .await
+                }
+            }
+        } else {
+            self.manager
+                .handle_send(&ctx.agent_id, target, payload, context)
+                .await
+        }
+    }
+}
+
+/// Completes an open `AwaitSession` slot when a served child/sub agent finishes
+/// an awaited inter-agent turn via a direct `ActionResult` reply (such as the
+/// default `CREATE_DRIVER` forwarder guest) instead of calling `agent-messaging::send`.
+///
+/// Holds a `Weak<AwaitSessionManagerImpl>` so the outbound action sink forms no
+/// ownership cycle with the messaging composition graph. Never falls back to
+/// mailbox delivery when no await slot is waiting, preventing reply ping-pong on
+/// fire-and-forget inter-agent sends.
+pub struct DirectTurnReplyCompleter {
+    manager: std::sync::Weak<AwaitSessionManagerImpl>,
+    turn_reply: Option<Arc<dyn TurnReplyRoutingPort>>,
+    claim_recovery: Arc<ReplyClaimRecoveryLatch>,
+}
+
+impl DirectTurnReplyCompleter {
+    pub fn new(
+        manager: std::sync::Weak<AwaitSessionManagerImpl>,
+        turn_reply: Option<Arc<dyn TurnReplyRoutingPort>>,
+    ) -> Self {
+        Self {
+            manager,
+            turn_reply,
+            claim_recovery: Arc::new(ReplyClaimRecoveryLatch::new()),
+        }
+    }
+
+    pub async fn try_complete_awaited_turn(
+        &self,
+        responder_agent_id: &str,
+        turn_id: &str,
+        source_from: &str,
+        payload: Vec<u8>,
+    ) -> bool {
+        if !source_from.starts_with("agent:") || !advance_messaging::is_safe_id(source_from) {
+            return false;
+        }
+        let Some(manager) = self.manager.upgrade() else {
+            return false;
+        };
+        self.claim_recovery.recover();
+        let owner_bare = source_from.strip_prefix("agent:").unwrap_or(source_from);
+        if let Some(port) = &self.turn_reply {
+            match port.classify_send(turn_id, responder_agent_id, source_from) {
+                SendTurnClassification::ActiveParent | SendTurnClassification::DetachedParent => {
+                    match port.claim_active_reply(turn_id, responder_agent_id, source_from) {
+                        Ok(ReplyRouteClaim::Active(claimed)) => {
+                            let (route, token) = claimed.into_parts();
+                            let settlement = ClaimedReplySettlement::new(Arc::clone(port), token);
+                            let _guard = ActiveReplyDeliveryGuard::new(
+                                Arc::clone(&settlement),
+                                Arc::clone(&self.claim_recovery),
+                            );
+                            if settlement.begin_delivery().is_err() {
+                                return false;
+                            }
+                            match manager
+                                .route_claimed_reply(&route, payload, Arc::clone(&settlement))
+                                .await
+                            {
+                                Ok(()) => true,
+                                Err(_) if settlement.slot_was_recorded() => false,
+                                Err(_) => {
+                                    let _ = settlement.settle_definite_rejection();
+                                    false
+                                }
+                            }
+                        }
+                        Ok(ReplyRouteClaim::DetachedLate(token)) => {
+                            manager.emit_detached_reply_late(
+                                responder_agent_id,
+                                source_from,
+                                turn_id,
+                            );
+                            let _ = port.complete_reply_late(token);
+                            true
+                        }
+                        Ok(ReplyRouteClaim::AlreadyHandled) | Err(_) => false,
+                    }
+                }
+                SendTurnClassification::Untracked => matches!(
+                    manager
+                        .try_route_reply(owner_bare, responder_agent_id, &payload)
+                        .await,
+                    crate::manager::RouteOutcome::Routed
+                ),
+                _ => false,
+            }
+        } else {
+            matches!(
+                manager
+                    .try_route_reply(owner_bare, responder_agent_id, &payload)
+                    .await,
+                crate::manager::RouteOutcome::Routed
+            )
+        }
+    }
+}
+
 impl HostFunctionHandler for SendHandler {
     fn call(
         &self,
@@ -420,11 +605,12 @@ impl HostFunctionHandler for SendHandler {
         params: Vec<Val>,
         _results_len: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Val>, HostCallError>> + Send + 'static>> {
-        let manager = Arc::clone(&self.manager);
-        let turn_reply = self.turn_reply.clone();
-        let claim_recovery = Arc::clone(&self.claim_recovery);
+        let handler = Self {
+            manager: Arc::clone(&self.manager),
+            turn_reply: self.turn_reply.clone(),
+            claim_recovery: Arc::clone(&self.claim_recovery),
+        };
         Box::pin(async move {
-            claim_recovery.recover();
             // Step 1: decode params (or return msg-error Err arm).
             let (target, payload, context) = match decode_send_params(&params) {
                 Ok(d) => d,
@@ -439,88 +625,9 @@ impl HostFunctionHandler for SendHandler {
             };
             // Step 2: a trusted turn stamp selects the exact C216 route. The
             // legacy heuristic remains only for untracked/non-parent sends.
-            let result = if let (Some(port), Some(turn_id)) = (turn_reply, ctx.turn_id.as_deref()) {
-                match port.classify_send(turn_id, &ctx.agent_id, &target) {
-                    SendTurnClassification::ActiveParent
-                    | SendTurnClassification::DetachedParent => {
-                        match port.claim_active_reply(turn_id, &ctx.agent_id, &target) {
-                            Ok(ReplyRouteClaim::Active(claimed)) => {
-                                let (route, token) = claimed.into_parts();
-                                let settlement =
-                                    ClaimedReplySettlement::new(Arc::clone(&port), token);
-                                let _guard = ActiveReplyDeliveryGuard::new(
-                                    Arc::clone(&settlement),
-                                    Arc::clone(&claim_recovery),
-                                );
-                                if let Err(error) = settlement.begin_delivery() {
-                                    Err(turn_reply_msg_error(error))
-                                } else {
-                                    match manager
-                                        .route_claimed_reply(
-                                            &route,
-                                            payload,
-                                            Arc::clone(&settlement),
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => Ok(()),
-                                        Err(_) if settlement.slot_was_recorded() => {
-                                            Err(MsgError::CapabilityDenied(
-                                                "reply-recovery-pending".to_string(),
-                                            ))
-                                        }
-                                        Err(_) => match settlement.settle_definite_rejection() {
-                                            Ok(()) => Err(MsgError::CapabilityDenied(
-                                                "turn-reply-not-accepted".to_string(),
-                                            )),
-                                            Err(error) => Err(turn_reply_msg_error(error)),
-                                        },
-                                    }
-                                }
-                            }
-                            Ok(ReplyRouteClaim::DetachedLate(token)) => {
-                                // CONTRACT-216 late disposition is claimed under
-                                // the registry lock before this branch.  Emit the
-                                // single audit outcome, drop the payload without
-                                // any mailbox/session lookup, then complete the
-                                // opaque claim.  A repeat observes AlreadyHandled
-                                // and therefore emits nothing.
-                                manager.emit_detached_reply_late(&ctx.agent_id, &target, turn_id);
-                                port.complete_reply_late(token)
-                                    .map_err(turn_reply_msg_error)
-                            }
-                            Ok(ReplyRouteClaim::AlreadyHandled) => Ok(()),
-                            Err(error) => Err(turn_reply_msg_error(error)),
-                        }
-                    }
-                    SendTurnClassification::NonCallable(_)
-                    | SendTurnClassification::IdentityMismatch => {
-                        Err(MsgError::CapabilityDenied("turn-not-callable".to_string()))
-                    }
-                    SendTurnClassification::DetachedUnrelated => {
-                        let sanitized = context.map(|mut value| {
-                            value.run_id = None;
-                            value.execution_id = None;
-                            value.trace_id = None;
-                            value.in_reply_to = None;
-                            value.correlation_id = None;
-                            value
-                        });
-                        manager
-                            .handle_send(&ctx.agent_id, &target, payload, sanitized)
-                            .await
-                    }
-                    SendTurnClassification::Untracked => {
-                        manager
-                            .handle_send(&ctx.agent_id, &target, payload, context)
-                            .await
-                    }
-                }
-            } else {
-                manager
-                    .handle_send(&ctx.agent_id, &target, payload, context)
-                    .await
-            };
+            let result = handler
+                .deliver_or_route(&ctx, &target, payload, context)
+                .await;
             // Step 3: lower onto WIT `result<_, msg-error>`.
             Ok(vec![match result {
                 Ok(()) => encode_msg_result_unit_ok(),

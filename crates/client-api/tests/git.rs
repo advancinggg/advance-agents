@@ -15,10 +15,10 @@ use advance_client_api::audit::RecordingSink;
 use advance_client_api::clock::{Clock, TestClock};
 use advance_client_api::compat::{EXCLUDED_COMPONENTS, RESPONSE_COMPONENTS};
 use advance_client_api::git::{
-    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail,
-    ClientGitCommitEntry, ClientGitCommitFile, ClientGitCommitPage,
-    ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory, ClientGitFileVersion,
-    ClientGitRollbackResult, ClientGitStatus, ValidatedGitCommitQuery,
+    ClientGitCheckpointEntry, ClientGitCheckpointList, ClientGitCommitDetail, ClientGitCommitEntry,
+    ClientGitCommitFile, ClientGitCommitPage, ClientGitCreateCheckpointRequest, ClientGitFileAt,
+    ClientGitFileHistory, ClientGitFileVersion, ClientGitRollbackResult, ClientGitStatus,
+    ValidatedGitCommitQuery,
 };
 use advance_client_api::routes;
 use advance_client_api::schema::generate_schema_artifact;
