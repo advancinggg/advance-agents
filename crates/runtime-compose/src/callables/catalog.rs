@@ -123,18 +123,52 @@ fn mcp_display_name(entry: &McpToolEntry) -> String {
 pub struct CatalogHostFnInventory {
     registry: Arc<dyn CallableRegistry>,
     caps: Vec<String>,
+    lookup: Option<(Arc<dyn super::dispatch::AgentCapsLookup>, String)>,
 }
 
 impl CatalogHostFnInventory {
     pub fn new(registry: Arc<dyn CallableRegistry>, caps: Vec<String>) -> Self {
-        Self { registry, caps }
+        Self {
+            registry,
+            caps,
+            lookup: None,
+        }
+    }
+
+    /// Queries `lookup` dynamically on every assembly so live Layer-3 capability
+    /// changes (such as enabling sandboxed Contractors in Settings) immediately
+    /// project into `# Available Tools` without a daemon restart.
+    pub fn with_lookup(
+        registry: Arc<dyn CallableRegistry>,
+        lookup: Arc<dyn super::dispatch::AgentCapsLookup>,
+        default_agent_id: String,
+    ) -> Self {
+        Self {
+            registry,
+            caps: Vec::new(),
+            lookup: Some((lookup, default_agent_id)),
+        }
     }
 }
 
 impl HostFnInventoryReader for CatalogHostFnInventory {
-    fn list_host_fns(&self, _agent_id: &str) -> Vec<HostFnEntry> {
+    fn list_host_fns(&self, agent_id: &str) -> Vec<HostFnEntry> {
+        let live_caps;
+        let caps_ref: &[String] = match &self.lookup {
+            Some((lookup, fallback_id)) => {
+                let bare = agent_id.rsplit(':').next().unwrap_or(agent_id);
+                let target = if bare.is_empty() {
+                    fallback_id.as_str()
+                } else {
+                    bare
+                };
+                live_caps = lookup.capabilities(target);
+                &live_caps
+            }
+            None => &self.caps,
+        };
         self.registry
-            .list_for_capabilities(&self.caps)
+            .list_for_capabilities(caps_ref)
             .into_iter()
             .map(|s| HostFnEntry {
                 name: s.name,

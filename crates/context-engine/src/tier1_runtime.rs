@@ -109,6 +109,15 @@ pub fn format_runtime_architecture_section(info: &RuntimeInfoView) -> Option<Str
     if info.mcp_enabled {
         s.push_str("- mcp: enabled (tools listed in `# Available Tools` as `<server>__<tool>`)\n");
     }
+    if info.capabilities.iter().any(|c| c == "contractors") || info.contractors_status.is_some() {
+        s.push_str(
+            "- contractors: external coding agents (`claude` / Claude Code, `codex` / Codex, \
+             `grok` / Grok, `antigravity` / Google Antigravity) run outside the workspace inside \
+             an isolated macOS kernel sandbox; commission them via `contractors__commission` \
+             (distinct from in-workspace child agents in `# Available Children`), which queues a \
+             mandatory human approval before launch\n",
+        );
+    }
     if info
         .capabilities
         .iter()
@@ -233,6 +242,12 @@ pub fn format_runtime_state_section(
         caps.sort();
         caps.dedup();
         s.push_str(&format!("- capabilities: {}\n", caps.join(", ")));
+    }
+    if let Some(cs) = &info.contractors_status {
+        if !cs.trim().is_empty() {
+            let cleaned = sanitize_description(&truncate_to(cs, 256));
+            s.push_str(&format!("- contractors: {cleaned}\n"));
+        }
     }
     if !info.active_grants.is_empty() {
         let mut grants: Vec<String> = info
@@ -366,5 +381,22 @@ mod tests {
         j.llm_model = Some("evil\u{202E}model\u{200B}".into());
         let st = format_runtime_state_section(&j, 1, 1).unwrap();
         assert!(!st.contains('\u{202E}') && !st.contains('\u{200B}'));
+    }
+
+    #[test]
+    fn contractors_architecture_and_state_render_when_active() {
+        let mut i = info();
+        i.capabilities.push("contractors".into());
+        i.contractors_status =
+            Some("enabled; ready: antigravity; sign-in needed in Settings > Contractors: claude".into());
+        let arch = format_runtime_architecture_section(&i).unwrap();
+        assert!(arch.contains("`antigravity` / Google Antigravity"));
+        assert!(arch.contains("`contractors__commission`"));
+
+        let state = format_runtime_state_section(&i, 128_000, 108_800).unwrap();
+        assert!(state.contains("- capabilities: contractors, fs, llm, memory\n"));
+        assert!(state.contains(
+            "- contractors: enabled; ready: antigravity; sign-in needed in Settings > Contractors: claude\n"
+        ));
     }
 }

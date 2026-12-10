@@ -112,6 +112,8 @@ pub struct CallableDispatcher {
     /// the composition has let go.
     gateway: RwLock<Option<std::sync::Weak<cap_llm::LlmGateway>>>,
     web: RwLock<Option<(Arc<WebFamilyDispatcher>, Arc<dyn GrantCheck>)>>,
+    live_contractors:
+        RwLock<Option<Arc<crate::client_api_contractors::LiveContractorsActivation>>>,
     /// Turn transcript scopes (`(agent_id, scope)`) that have ingested untrusted
     /// `<contractor_output` in this turn (`MODULE-028 §1.4.5`, `D8 step 6`).
     tainted_contractor_scopes: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
@@ -138,8 +140,31 @@ impl CallableDispatcher {
             mcp: RwLock::new(None),
             gateway: RwLock::new(None),
             web: RwLock::new(None),
+            live_contractors: RwLock::new(None),
             tainted_contractor_scopes: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
+    }
+
+    pub fn caps_lookup(&self) -> Arc<dyn AgentCapsLookup> {
+        Arc::clone(&self.caps)
+    }
+
+    pub fn bind_live_contractors(
+        &self,
+        live: Arc<crate::client_api_contractors::LiveContractorsActivation>,
+    ) {
+        *self
+            .live_contractors
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(live);
+    }
+
+    pub fn contractors_status_for(&self, agent_id: &str) -> Option<String> {
+        self.live_contractors
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|live| live.prompt_status_for_agent(agent_id))
     }
 
     pub fn bind_inventory(&self, inventory: Arc<dyn CallableInventoryReader>) {

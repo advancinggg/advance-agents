@@ -1071,11 +1071,16 @@ fn live_message_targets(tree: &dyn AgentTreeSnapshot, agent_id: &str) -> Vec<Str
     targets
 }
 
+pub type LiveCapabilitiesSource = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+pub type LiveContractorsStatusSource = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 struct DynamicRuntimeInfo {
     view: RuntimeInfoView,
     embedding_model: Option<EmbeddingModelSource>,
     agent_tree: Arc<dyn AgentTreeSnapshot>,
     write_agent_id: String,
+    live_capabilities: Option<LiveCapabilitiesSource>,
+    contractors_status: Option<LiveContractorsStatusSource>,
 }
 
 #[async_trait]
@@ -1084,6 +1089,16 @@ impl RuntimeInfoReader for DynamicRuntimeInfo {
         let mut view = self.view.clone();
         if let Some(source) = &self.embedding_model {
             view.embedding_enabled = source().is_some();
+        }
+        if let Some(caps_source) = &self.live_capabilities {
+            for cap in caps_source(&self.write_agent_id) {
+                if !view.capabilities.contains(&cap) {
+                    view.capabilities.push(cap);
+                }
+            }
+        }
+        if let Some(cs_source) = &self.contractors_status {
+            view.contractors_status = cs_source(&self.write_agent_id);
         }
         if view.message_targets.is_empty()
             && view
@@ -3283,6 +3298,8 @@ pub fn build_context_assembler_for_agent_with_pack_skills(
         native_tools: None,
         chat_model: None,
         context_loading: None,
+        live_capabilities: None,
+        contractors_status: None,
     })
 }
 
@@ -3344,6 +3361,10 @@ pub struct ProductionAssemblerParts<'a> {
     /// Progressive context-loading thresholds and remaining-budget partition ratios
     /// (`runtime-config.yaml` `context_loading`). `None` → `ContextLoadingConfig::default()`.
     pub context_loading: Option<advance_context_engine::ContextLoadingConfig>,
+    /// Optional per-turn capability list refresh (e.g. live Layer-3 `contractors` toggle).
+    pub live_capabilities: Option<LiveCapabilitiesSource>,
+    /// Optional per-turn sandboxed contractors readiness summary for `# Runtime State`.
+    pub contractors_status: Option<LiveContractorsStatusSource>,
 }
 
 /// The production agent-level builder the daemon calls (every frozen
@@ -3374,6 +3395,8 @@ pub fn build_context_assembler_for_agent_production(
         native_tools,
         chat_model,
         context_loading,
+        live_capabilities,
+        contractors_status,
     } = parts;
     let tree_for_info = Arc::clone(&agent_tree);
     let info_agent_id = write_agent_id.to_string();
@@ -3560,6 +3583,8 @@ pub fn build_context_assembler_for_agent_production(
             embedding_model: live_model,
             agent_tree: tree_for_info,
             write_agent_id: info_agent_id,
+            live_capabilities,
+            contractors_status,
         })),
         None => assembler,
     };

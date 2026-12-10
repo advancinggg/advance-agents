@@ -55,6 +55,7 @@ pub struct ChildContextDeps {
     pub meta_maintainer: Option<Arc<MetaMaintainer>>,
     pub host_registry: Arc<dyn HostRegistry>,
     pub callable_registry: Arc<dyn CallableRegistry>,
+    pub callable_dispatcher: Option<Arc<crate::callables::CallableDispatcher>>,
     pub assembler_model: String,
     pub llm_provider: Option<String>,
     pub runtime_version: String,
@@ -186,17 +187,39 @@ pub fn attach_child_context(
             .get(cap_agent_id)
             .cloned()
             .unwrap_or_default(),
+        contractors_status: deps
+            .callable_dispatcher
+            .as_ref()
+            .and_then(|d| d.contractors_status_for(cap_agent_id)),
     };
 
     let sqlite_index = child_index.or_else(|| deps.memory_index.clone());
+    let host_fn_inventory = match deps.callable_dispatcher.as_ref() {
+        Some(disp) => Arc::new(CatalogHostFnInventory::with_lookup(
+            Arc::clone(&deps.callable_registry),
+            disp.caps_lookup(),
+            cap_agent_id.to_string(),
+        )),
+        None => Arc::new(CatalogHostFnInventory::new(
+            Arc::clone(&deps.callable_registry),
+            declared_caps.to_vec(),
+        )),
+    };
+    let live_capabilities = deps.callable_dispatcher.as_ref().map(|disp| {
+        let lookup = disp.caps_lookup();
+        Arc::new(move |id: &str| lookup.capabilities(id))
+            as crate::context_wiring::LiveCapabilitiesSource
+    });
+    let contractors_status = deps.callable_dispatcher.as_ref().map(|disp| {
+        let disp = Arc::clone(disp);
+        Arc::new(move |id: &str| disp.contractors_status_for(id))
+            as crate::context_wiring::LiveContractorsStatusSource
+    });
     let inner = crate::context_wiring::build_context_assembler_for_agent_production(
         crate::context_wiring::ProductionAssemblerParts {
             event_bus: deps.event_bus.clone(),
             callable_inventory: callable,
-            host_fn_inventory: Arc::new(CatalogHostFnInventory::new(
-                Arc::clone(&deps.callable_registry),
-                declared_caps.to_vec(),
-            )),
+            host_fn_inventory,
             agent_tree,
             memory: child_memory,
             write_agent_id: cap_agent_id,
@@ -228,6 +251,8 @@ pub fn attach_child_context(
                 cap_agent_id,
             )),
             context_loading: Some(deps.context_loading.clone()),
+            live_capabilities,
+            contractors_status,
         },
     );
 

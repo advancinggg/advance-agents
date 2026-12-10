@@ -425,6 +425,7 @@ pub(crate) async fn compose_graph(
             meta_maintainer: wiring_handles.meta_maintainer.clone(),
             host_registry: host.host_registry(),
             callable_registry: host.callable_registry(),
+            callable_dispatcher: wiring_handles.callable_dispatcher.clone(),
             assembler_model,
             llm_provider,
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1338,6 +1339,12 @@ async fn try_spawn_agent_loop(
         let llm_provider = resolve_provider_and_model(&host.config().llm_providers, None)
             .ok()
             .map(|r| r.id);
+        let mut context_cap_names = declared_cap_names.clone();
+        for l3 in crate::agent_config::active_layer3_capabilities(agent_yaml.as_deref()) {
+            if !context_cap_names.contains(&l3) {
+                context_cap_names.push(l3);
+            }
+        }
         let runtime_info = advance_context_engine::RuntimeInfoView {
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
             agent_kind: agent_tree.agent_kind(&cap_agent_id).map(|k| {
@@ -1352,7 +1359,7 @@ async fn try_spawn_agent_loop(
             // The root the fs tools resolve paths against, shown as `.`: they take paths
             // relative to it and refuse absolute ones, so the prompt shows no host path.
             workspace: Some(".".to_string()),
-            capabilities: declared_cap_names.clone(),
+            capabilities: context_cap_names.clone(),
             mode: Some(
                 if channels_active {
                     "channels"
@@ -1385,6 +1392,9 @@ async fn try_spawn_agent_loop(
                 .get(&cap_agent_id)
                 .cloned()
                 .unwrap_or_default(),
+            contractors_status: callable_dispatcher
+                .as_ref()
+                .and_then(|d| d.contractors_status_for(&cap_agent_id)),
         };
         // The inspector answers for the root AND every child from one adapter:
         // each agent's posture is its own route, asked at request time.
@@ -1396,14 +1406,32 @@ async fn try_spawn_agent_loop(
                 &cap_agent_id,
             ),
         ));
+        let host_fn_inventory = match callable_dispatcher.as_ref() {
+            Some(disp) => Arc::new(crate::callables::CatalogHostFnInventory::with_lookup(
+                host.callable_registry(),
+                disp.caps_lookup(),
+                cap_agent_id.clone(),
+            )),
+            None => Arc::new(crate::callables::CatalogHostFnInventory::new(
+                host.callable_registry(),
+                context_cap_names.clone(),
+            )),
+        };
+        let live_capabilities = callable_dispatcher.as_ref().map(|disp| {
+            let lookup = disp.caps_lookup();
+            Arc::new(move |id: &str| lookup.capabilities(id))
+                as crate::context_wiring::LiveCapabilitiesSource
+        });
+        let contractors_status = callable_dispatcher.as_ref().map(|disp| {
+            let disp = Arc::clone(disp);
+            Arc::new(move |id: &str| disp.contractors_status_for(id))
+                as crate::context_wiring::LiveContractorsStatusSource
+        });
         let inner = crate::context_wiring::build_context_assembler_for_agent_production(
             crate::context_wiring::ProductionAssemblerParts {
                 event_bus: assembler_bus,
                 callable_inventory: callable,
-                host_fn_inventory: Arc::new(crate::callables::CatalogHostFnInventory::new(
-                    host.callable_registry(),
-                    declared_cap_names.clone(),
-                )),
+                host_fn_inventory,
                 agent_tree,
                 memory: memory_store,
                 write_agent_id: &cap_agent_id,
@@ -1441,6 +1469,8 @@ async fn try_spawn_agent_loop(
                     &cap_agent_id,
                 )),
                 context_loading: Some(host.config().context_loading.clone()),
+                live_capabilities,
+                contractors_status,
             },
         );
         // Wave-12 (SYS-AC-122): LATE-BIND THIS per-agent assembler into the
@@ -1826,6 +1856,7 @@ pub async fn spawn_test_agent_loop(
             meta_maintainer: handles.meta_maintainer.clone(),
             host_registry: host.host_registry(),
             callable_registry: host.callable_registry(),
+            callable_dispatcher: handles.callable_dispatcher.clone(),
             assembler_model,
             llm_provider,
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),

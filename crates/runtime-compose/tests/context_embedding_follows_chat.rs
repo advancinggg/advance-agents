@@ -273,6 +273,8 @@ impl Rig {
             context_loading: None,
             tasks_root: None,
             workspace_root: None,
+            live_capabilities: None,
+            contractors_status: None,
         })
     }
 

@@ -134,6 +134,97 @@ pub fn yaml_declares_active_capability(bytes: &[u8], cap: &str) -> bool {
     }
 }
 
+/// Returns `true` iff `bytes` explicitly sets `capabilities.<cap>: false`.
+pub fn yaml_explicitly_disables_capability(bytes: &[u8], cap: &str) -> bool {
+    let Ok(v) = serde_yml::from_slice::<serde_yml::Value>(bytes) else {
+        return false;
+    };
+    let Some(caps) = v
+        .as_mapping()
+        .and_then(|m| m.get(serde_yml::Value::String("capabilities".into())))
+        .and_then(|c| c.as_mapping())
+    else {
+        return false;
+    };
+    caps.iter()
+        .find(|(k, _)| k.as_str() == Some(cap))
+        .is_some_and(|(_, val)| matches!(val, serde_yml::Value::Bool(false)))
+}
+
+/// Active [`LAYER3_CAPABILITIES`] (`browser`, `screen`, `contractors`) declared in `yaml`.
+/// Unlike [`active_capabilities`], Layer-3 capabilities register no WASM WIT host functions
+/// and instead project directly into the model's Layer-3 callable catalog and `# Available Tools`.
+pub fn active_layer3_capabilities(yaml: Option<&[u8]>) -> Vec<String> {
+    let Some(bytes) = yaml else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_yml::from_slice::<serde_yml::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(caps) = v
+        .as_mapping()
+        .and_then(|m| m.get(serde_yml::Value::String("capabilities".into())))
+        .and_then(|c| c.as_mapping())
+    else {
+        return Vec::new();
+    };
+    LAYER3_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|cap| declares_active_in(caps, cap))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ensures `<workspace>/.agent/config.yaml` declares `<cap>: true` under top-level
+/// `capabilities:` unless `<cap>` is already active or explicitly set to `false`.
+/// Preserves existing comments and sibling keys; verifies the updated document parses cleanly
+/// before atomically replacing `<workspace>/.agent/config.yaml`.
+pub fn ensure_yaml_declares_capability(workspace: &Path, cap: &str) -> std::io::Result<bool> {
+    let agent_dir = workspace.join(".agent");
+    let path = agent_dir.join("config.yaml");
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.file_type().is_file() || meta.len() > MAX_AGENT_YAML_BYTES as u64 {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(&path)?;
+    if yaml_declares_active_capability(&bytes, cap)
+        || yaml_explicitly_disables_capability(&bytes, cap)
+    {
+        return Ok(false);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(false);
+    };
+    let mut out = String::with_capacity(text.len() + cap.len() + 16);
+    let mut inserted = false;
+    for line in text.split_inclusive('\n') {
+        out.push_str(line);
+        if !inserted {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            let code = trimmed.split('#').next().unwrap_or("").trim_end();
+            if code == "capabilities:" {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("  {cap}: true\n"));
+                inserted = true;
+            }
+        }
+    }
+    if !inserted {
+        return Ok(false);
+    }
+    if !yaml_declares_active_capability(out.as_bytes(), cap) {
+        return Ok(false);
+    }
+    let tmp_path = agent_dir.join(format!(".config.yaml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, out.as_bytes())?;
+    let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(true)
+}
+
 /// The `CapRequest` set an agent loop injects into its guest's linker, derived
 /// from the agent's `.agent/config.yaml` snapshot. `None` (no config) ⇒ empty
 /// set (graceful degradation). Each active [`KNOWN_CAPABILITIES`] entry becomes

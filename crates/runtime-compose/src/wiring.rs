@@ -2863,10 +2863,31 @@ pub(crate) async fn wire_capabilities_inner(
     // → degrade (no commits), identical to pre-Wave-10. Built AFTER the earlier
     // auto-notify error path (so only the `builder.build()` error path sees it
     // live + drops it).
+    let contractors_surface_active = declares(cap_contractors::CONTRACTORS_CAPABILITY)
+        || matches!(
+            client_api_options,
+            ClientApiOptions::Loopback {
+                admission: Admission::SameUserLoopbackWithSecret,
+                ..
+            }
+        );
+    let live_contractors: Option<Arc<crate::client_api_contractors::LiveContractorsActivation>> =
+        if contractors_surface_active {
+            Some(Arc::new(
+                crate::client_api_contractors::LiveContractorsActivation::new(
+                    workspace.to_path_buf(),
+                    root_uid.clone(),
+                    Arc::clone(&cap_grant.store),
+                    declares(cap_contractors::CONTRACTORS_CAPABILITY),
+                ),
+            ))
+        } else {
+            None
+        };
     let wants_git_queue = declares_fs
         || declares_skills
         || files_served
-        || declares(cap_contractors::CONTRACTORS_CAPABILITY);
+        || contractors_surface_active;
     let git_config: Arc<dyn GitConfigProvider> = {
         let git = &builder.config().git;
         match StaticGitConfigProvider::new(git.gc_interval_hours, git.max_tracked_file_mb) {
@@ -3648,6 +3669,16 @@ pub(crate) async fn wire_capabilities_inner(
             } else {
                 Arc::new(crate::callables::HomeLayer3Caps::new(tree_caps, layer3))
             };
+            let caps_lookup: Arc<dyn crate::callables::AgentCapsLookup> =
+                match live_contractors.as_ref() {
+                    Some(live) => Arc::new(
+                        crate::client_api_contractors::LiveContractorsCapsLookup::new(
+                            caps_lookup,
+                            Arc::clone(live),
+                        ),
+                    ),
+                    None => caps_lookup,
+                };
             let dispatcher = Arc::new(crate::callables::CallableDispatcher::new(
                 builder.callable_registry(),
                 caps_lookup,
@@ -3656,6 +3687,9 @@ pub(crate) async fn wire_capabilities_inner(
                 Arc::new(NotWiredRepetitionGuard),
                 event_bus_dyn.clone(),
             ));
+            if let Some(live) = live_contractors.as_ref() {
+                dispatcher.bind_live_contractors(Arc::clone(live));
+            }
             crate::callables::register_agent_callables(&*registry, Arc::clone(&dispatcher));
             gateway.set_callable_catalog(
                 Arc::clone(&dispatcher) as Arc<dyn cap_llm::CallableCatalogPort>
@@ -4023,16 +4057,8 @@ pub(crate) async fn wire_capabilities_inner(
     // sandboxed contractors manager, Layer 3 `contractors__*` callables, and `/client/contractors/*`
     // family. Activated when the home declares `contractors` or runs under CONTRACT-252 loopback
     // secret admission (`along-runtime`), leaving plain `advance start` route tables untouched.
-    let contractors_enabled = declares(cap_contractors::CONTRACTORS_CAPABILITY)
-        || matches!(
-            client_api_options,
-            ClientApiOptions::Loopback {
-                admission: Admission::SameUserLoopbackWithSecret,
-                ..
-            }
-        );
     let contractors_provider: Option<Arc<dyn advance_client_api::ContractorsProvider>> =
-        if contractors_enabled {
+        if contractors_surface_active {
             let default_contractor_root =
                 crate::client_api_contractors::platform_contractors_directory(
                     workspace, state_root,
@@ -4059,19 +4085,23 @@ pub(crate) async fn wire_capabilities_inner(
                 },
             ) {
                 Ok(mgr) => {
-                    if declares(cap_contractors::CONTRACTORS_CAPABILITY) {
-                        let _family = cap_contractors::register_contractors_callables(
-                            &*host.callable_registry(),
-                            cap_contractors::ContractorsCallableDeps {
-                                manager: Arc::clone(&mgr),
-                                grant: Arc::clone(&cap_grant.grant_check) as Arc<dyn GrantCheck>,
-                                leak: Arc::clone(&public_leak_detector),
-                                injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
-                            },
-                        );
+                    let _family = cap_contractors::register_contractors_callables(
+                        &*host.callable_registry(),
+                        cap_contractors::ContractorsCallableDeps {
+                            manager: Arc::clone(&mgr),
+                            grant: Arc::clone(&cap_grant.grant_check) as Arc<dyn GrantCheck>,
+                            leak: Arc::clone(&public_leak_detector),
+                            injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
+                        },
+                    );
+                    if let Some(live) = live_contractors.as_ref() {
+                        live.bind_manager(Arc::clone(&mgr));
                     }
                     Some(Arc::new(
-                        crate::client_api_contractors::ClientApiContractorsAdapter::new(mgr),
+                        crate::client_api_contractors::ClientApiContractorsAdapter::with_live_activation(
+                            mgr,
+                            live_contractors.clone(),
+                        ),
                     ))
                 }
                 Err(_) => None,

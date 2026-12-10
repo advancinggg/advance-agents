@@ -892,6 +892,9 @@ pub struct RuntimeInfoView {
     /// ⑦ Available secret placeholder names (names only, never secret values).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secret_placeholders: Vec<String>,
+    /// Live summary of out-of-tree sandboxed contractors when `contractors` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contractors_status: Option<String>,
 }
 
 /// Tier 1a/1b runtime-info source. Read-only; `None` ⇒ the three runtime

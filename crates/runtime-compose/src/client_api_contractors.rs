@@ -2,24 +2,198 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use advance_client_api::{map_contractor_error, ClientError, ClientErrorCode, ContractorsProvider};
 use cap_contractors::{
     CommissionRequest, ContractorNetworkMode, ContractorSettingsPatch, ContractorsManager,
+    CONTRACTORS_CAPABILITY,
 };
+use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::agent_config::{
+    ensure_yaml_declares_capability, read_agent_yaml, yaml_explicitly_disables_capability,
+};
+use crate::callables::AgentCapsLookup;
 use crate::contract218_bootstrap::workspace_key;
+
+/// Live bridge between [`ContractorsManager`] settings (`Settings › Contractors › Enable`) and
+/// the root agent's Layer-3 `contractors` capability, static grant, `.agent/config.yaml`, and
+/// per-turn `# Runtime State` status summary.
+pub struct LiveContractorsActivation {
+    workspace: PathBuf,
+    root_agent_id: String,
+    grant_store: Arc<cap_grant::GrantStore>,
+    static_home_declares_contractors: bool,
+    manager: OnceLock<Arc<ContractorsManager>>,
+}
+
+impl LiveContractorsActivation {
+    pub fn new(
+        workspace: PathBuf,
+        root_agent_id: String,
+        grant_store: Arc<cap_grant::GrantStore>,
+        static_home_declares_contractors: bool,
+    ) -> Self {
+        Self {
+            workspace,
+            root_agent_id,
+            grant_store,
+            static_home_declares_contractors,
+            manager: OnceLock::new(),
+        }
+    }
+
+    pub fn bind_manager(&self, manager: Arc<ContractorsManager>) {
+        let _ = self.manager.set(manager);
+        self.sync_root_grant_and_config();
+    }
+
+    fn bare_agent_id(agent_id: &str) -> &str {
+        agent_id.rsplit(':').next().unwrap_or(agent_id)
+    }
+
+    fn root_explicitly_disabled(&self) -> bool {
+        read_agent_yaml(&self.workspace).is_some_and(|bytes| {
+            yaml_explicitly_disables_capability(&bytes, CONTRACTORS_CAPABILITY)
+        })
+    }
+
+    fn has_active_grant(&self, bare_agent_id: &str) -> bool {
+        let now = Utc::now();
+        self.grant_store
+            .list_by_grantee(bare_agent_id)
+            .into_iter()
+            .any(|g| {
+                g.capability == CONTRACTORS_CAPABILITY
+                    && g.status == cap_grant::GrantStatus::Active
+                    && g.expires_at.is_none_or(|exp| exp > now)
+            })
+    }
+
+    fn ensure_root_grant(&self) {
+        if self.root_agent_id.is_empty() || self.root_agent_id.contains(':') {
+            return;
+        }
+        if self.has_active_grant(&self.root_agent_id) {
+            return;
+        }
+        let grant = cap_grant::Grant {
+            id: cap_grant::GrantId(format!(
+                "static:{}:{CONTRACTORS_CAPABILITY}",
+                self.root_agent_id
+            )),
+            grantee: self.root_agent_id.clone(),
+            capability: CONTRACTORS_CAPABILITY.to_string(),
+            params: Vec::new(),
+            ttl: cap_grant::GrantTtl::Persistent,
+            issuer: cap_grant::GrantIssuer::Config,
+            provenance: cap_grant::GrantProvenance::StaticConfig,
+            status: cap_grant::GrantStatus::Active,
+            created_at: Utc::now(),
+            expires_at: None,
+        };
+        let _ = self.grant_store.insert(grant);
+    }
+
+    /// Synchronizes the root agent's active `contractors` grant and `<workspace>/.agent/config.yaml`
+    /// whenever `ContractorsManager` starts or `POST /client/contractors/settings:update` toggles
+    /// `enabled: true`, so enabling Contractors in Settings immediately takes effect on the next
+    /// chat turn without restarting the daemon (while respecting an explicit `contractors: false`).
+    pub fn sync_root_grant_and_config(&self) {
+        let Some(mgr) = self.manager.get() else {
+            return;
+        };
+        if !mgr.settings_view().enabled || self.root_explicitly_disabled() {
+            return;
+        }
+        self.ensure_root_grant();
+        let _ = ensure_yaml_declares_capability(&self.workspace, CONTRACTORS_CAPABILITY);
+    }
+
+    pub fn is_active_for_agent(&self, agent_id: &str) -> bool {
+        if self.static_home_declares_contractors {
+            return true;
+        }
+        let Some(mgr) = self.manager.get() else {
+            return false;
+        };
+        if !mgr.settings_view().enabled {
+            return false;
+        }
+        let bare = Self::bare_agent_id(agent_id);
+        if bare == self.root_agent_id {
+            if self.root_explicitly_disabled() {
+                return false;
+            }
+            self.ensure_root_grant();
+            true
+        } else {
+            self.has_active_grant(bare)
+        }
+    }
+
+    pub fn prompt_status_for_agent(&self, agent_id: &str) -> Option<String> {
+        if !self.is_active_for_agent(agent_id) {
+            return None;
+        }
+        let mgr = self.manager.get()?;
+        if let Some(summary) = mgr.prompt_recipes_summary() {
+            Some(summary)
+        } else {
+            Some(
+                "disabled in Settings > Contractors; ask operator to enable Contractors first"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+/// Appends `"contractors"` dynamically to an agent's capability list whenever
+/// [`LiveContractorsActivation::is_active_for_agent`] holds.
+pub struct LiveContractorsCapsLookup {
+    inner: Arc<dyn AgentCapsLookup>,
+    live: Arc<LiveContractorsActivation>,
+}
+
+impl LiveContractorsCapsLookup {
+    pub fn new(inner: Arc<dyn AgentCapsLookup>, live: Arc<LiveContractorsActivation>) -> Self {
+        Self { inner, live }
+    }
+}
+
+impl AgentCapsLookup for LiveContractorsCapsLookup {
+    fn capabilities(&self, agent_id: &str) -> Vec<String> {
+        let mut caps = self.inner.capabilities(agent_id);
+        if !caps.iter().any(|c| c == CONTRACTORS_CAPABILITY)
+            && self.live.is_active_for_agent(agent_id)
+        {
+            caps.push(CONTRACTORS_CAPABILITY.to_string());
+        }
+        caps
+    }
+}
 
 pub struct ClientApiContractorsAdapter {
     manager: Arc<ContractorsManager>,
+    live: Option<Arc<LiveContractorsActivation>>,
 }
 
 impl ClientApiContractorsAdapter {
     pub fn new(manager: Arc<ContractorsManager>) -> Self {
-        Self { manager }
+        Self {
+            manager,
+            live: None,
+        }
+    }
+
+    pub fn with_live_activation(
+        manager: Arc<ContractorsManager>,
+        live: Option<Arc<LiveContractorsActivation>>,
+    ) -> Self {
+        Self { manager, live }
     }
 
     pub fn manager(&self) -> &Arc<ContractorsManager> {
@@ -94,6 +268,9 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             .manager
             .update_settings(patch)
             .map_err(|e| map_contractor_error(&e))?;
+        if let Some(live) = &self.live {
+            live.sync_root_grant_and_config();
+        }
         to_value(view)
     }
 

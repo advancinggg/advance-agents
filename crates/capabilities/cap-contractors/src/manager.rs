@@ -328,6 +328,50 @@ impl ContractorsManager {
             .collect()
     }
 
+    /// Fast, zero-subprocess summary of contractor recipe readiness for per-turn prompt
+    /// assembly (`# Runtime State`). Performs only filesystem existence checks and omits all
+    /// host paths so prompt privacy invariants are preserved.
+    pub fn prompt_recipes_summary(&self) -> Option<String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.settings.enabled {
+            return None;
+        }
+        let all = combined_recipes(&guard.settings);
+        let mut ready = Vec::new();
+        let mut sign_in_needed = Vec::new();
+        for r in all {
+            let installed = resolve_recipe_binary(
+                &r,
+                self.cfg.real_user_home.as_deref(),
+                &guard.settings.approved_toolchain_roots,
+            )
+            .is_some();
+            if !installed {
+                continue;
+            }
+            let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
+            if status.signed_in {
+                ready.push(r.id);
+            } else {
+                sign_in_needed.push(r.id);
+            }
+        }
+        let summary = match (!ready.is_empty(), !sign_in_needed.is_empty()) {
+            (true, true) => format!(
+                "enabled; ready: {}; sign-in needed in Settings > Contractors: {}",
+                ready.join(" / "),
+                sign_in_needed.join(" / ")
+            ),
+            (true, false) => format!("enabled; ready: {}", ready.join(" / ")),
+            (false, true) => format!(
+                "enabled; sign-in needed in Settings > Contractors: {}",
+                sign_in_needed.join(" / ")
+            ),
+            (false, false) => "enabled; no contractor CLI detected on this Mac yet".to_string(),
+        };
+        Some(summary)
+    }
+
     pub async fn vendor_sign_in(
         &self,
         vendor_or_recipe: &str,
