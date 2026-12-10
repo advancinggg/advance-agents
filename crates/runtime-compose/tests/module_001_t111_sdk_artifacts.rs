@@ -10,7 +10,10 @@
 //! `model_context_windows` and the context family its model and history fields, all optional
 //! (MODULE-010; `api_version` unchanged), when the context family's routing method gained
 //! the value `follow-up` (PRD §11.3.1; `api_version` unchanged), and when the providers
-//! family gained optional `private_inference` (MODULE-011; `api_version` unchanged).
+//! family gained optional `private_inference` (MODULE-011; `api_version` unchanged), when
+//! the contractors family and loopback login secret were added (CONTRACT-252/255; `api_version`
+//! unchanged), and when the git family gained `GET /client/git/commits/{sha}` (MODULE-020;
+//! `api_version` unchanged).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const LANE_BASE: &str = include_str!("fixtures/sdk_artifacts_lane_base.sha256");
-const SCHEMA_HASH: &str = "c3221a7aad366046bb04549d66a0cc5c4fc406bd023a9b10ab17ff241a2c52b2";
+const SCHEMA_HASH: &str = "a1274e9d01184a85efb62e4651fc059455ff3c082282a8367e467d88486a29ea";
 const API_VERSION: &str = "2026-09-17";
 
 fn artifacts_dir() -> PathBuf {
