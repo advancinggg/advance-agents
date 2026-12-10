@@ -29,7 +29,7 @@ use advance_shared_types::mailbox::MessageContext;
 use advance_shared_types::turn_attribution::TurnReplyRoutingPort;
 use serde_json::{json, Value};
 
-use crate::client_api_agents::AgentAdminAdapter;
+use crate::client_api_agents::{AgentAdminAdapter, CallerSpawnOutcome};
 use crate::perchild_daemon::PerChildLoopManager;
 
 const LIFECYCLE_CAPABILITY: &str = "lifecycle";
@@ -86,7 +86,7 @@ pub fn register_lifecycle_callables(callables: &dyn CallableRegistry, deps: Life
                 "capabilities": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Subset of your capabilities to grant the child. Defaults to your delegatable capabilities (llm, fs, memory, messaging, tools, mcp, skills, genui, web)."
+                    "description": "Optional subset of capabilities YOU currently hold (see `# Runtime State` -> capabilities) to grant the child. Omit this field to automatically grant all of your delegatable capabilities. Capabilities you do not hold are unavailable and automatically omitted without failing creation."
                 }
             },
             "additionalProperties": false
@@ -117,7 +117,7 @@ pub fn register_lifecycle_callables(callables: &dyn CallableRegistry, deps: Life
                 "capabilities": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Subset of your capabilities (excluding memory) to grant the sub-agent."
+                    "description": "Optional subset of capabilities YOU currently hold (excluding memory) to grant the sub-agent. Omit this field to automatically grant all of your delegatable capabilities. Capabilities you do not hold (or memory) are automatically omitted without failing creation."
                 }
             },
             "additionalProperties": false
@@ -391,6 +391,25 @@ fn agent_detail_json(detail: &advance_client_api::agents::ClientAgentDetail) -> 
     })
 }
 
+fn spawned_agent_json(outcome: &CallerSpawnOutcome) -> Value {
+    let mut payload = agent_detail_json(&outcome.detail);
+    if !outcome.omitted_capabilities.is_empty() {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert(
+                "omitted_unavailable_capabilities".to_string(),
+                json!(outcome.omitted_capabilities),
+            );
+            map.insert(
+                "capability_note".to_string(),
+                json!(
+                    "Agent created and active. Requested capabilities not held by the caller were automatically omitted; do not retry."
+                ),
+            );
+        }
+    }
+    payload
+}
+
 fn exec_spawn_child(
     deps: &LifecycleCallableDeps,
     caller_id: &str,
@@ -406,7 +425,7 @@ fn exec_spawn_child(
     let workspace_path = opt_non_empty_str(args, "workspace_path");
     let capabilities = opt_string_vec(args, "capabilities")?;
 
-    let detail = deps.admin.spawn_child_for_caller(
+    let outcome = deps.admin.spawn_child_for_caller(
         caller_id,
         handle,
         display_name,
@@ -415,7 +434,7 @@ fn exec_spawn_child(
         workspace_path,
         capabilities,
     )?;
-    Ok(agent_detail_json(&detail))
+    Ok(spawned_agent_json(&outcome))
 }
 
 fn exec_spawn_sub(
@@ -431,14 +450,14 @@ fn exec_spawn_sub(
     let capabilities = opt_string_vec(args, "capabilities")?;
     let perchild = deps.perchild.as_ref().and_then(Weak::upgrade);
 
-    let detail = deps.admin.spawn_sub_for_caller(
+    let outcome = deps.admin.spawn_sub_for_caller(
         caller_id,
         template,
         instructions,
         capabilities,
         perchild.as_deref(),
     )?;
-    Ok(agent_detail_json(&detail))
+    Ok(spawned_agent_json(&outcome))
 }
 
 fn exec_list_children(

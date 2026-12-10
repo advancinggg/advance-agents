@@ -268,12 +268,18 @@ impl HttpExecutor for MultiAgentPeer {
                     "lifecycle__spawn_sub",
                     json!({
                         "template": "explorer",
-                        "instructions": "ROLE_MARKER_EPHEMERAL_SUB"
+                        "instructions": "ROLE_MARKER_EPHEMERAL_SUB",
+                        "capabilities": ["fs", "memory", "web"]
                     }),
                 ),
                 1 => {
                     let spawned: Value =
                         serde_json::from_str(&results[0]).expect("spawn_sub json result");
+                    assert_eq!(
+                        spawned.get("omitted_unavailable_capabilities"),
+                        Some(&json!(["memory", "web"])),
+                        "sub-agent spawn must omit memory and unheld capabilities cleanly: {spawned}"
+                    );
                     let sub_id = spawned["agent_id"].as_str().expect("sub agent_id");
                     tool_call_response(
                         "call_delegate_sub",
@@ -336,7 +342,7 @@ impl HttpExecutor for MultiAgentPeer {
                     "lifecycle__spawn_child",
                     json!({
                         "handle": "beta",
-                        "capabilities": ["fs", "llm"]
+                        "capabilities": ["fs", "llm", "web", "tools"]
                     }),
                 ),
                 2 => tool_call_response(
@@ -629,6 +635,23 @@ async fn parallel_fanout_and_subtree_isolation_refuse_root_and_sibling_mutation(
             .find(|b| last_user_text(b).contains("TURN_FANOUT_AND_ISOLATION"))
             .expect("final root body");
         let results = tool_results(final_root);
+        assert_eq!(
+            results.len(),
+            3,
+            "expected spawn_a, spawn_b, and delegate without any retry failure: {results:?}"
+        );
+        let beta_spawn_json: Value =
+            serde_json::from_str(&results[1]).expect("beta spawn json payload");
+        assert_eq!(
+            beta_spawn_json.get("omitted_unavailable_capabilities"),
+            Some(&json!(["web", "tools"])),
+            "unheld capabilities must be omitted cleanly without failing spawn: {beta_spawn_json}"
+        );
+        assert_eq!(
+            beta_spawn_json.get("capabilities"),
+            Some(&json!(["fs", "llm"])),
+            "beta must receive exact held subset: {beta_spawn_json}"
+        );
         let delegate_json = results.last().expect("delegate result");
         assert!(
             delegate_json.contains("ALPHA_ISOLATION_VERIFIED")

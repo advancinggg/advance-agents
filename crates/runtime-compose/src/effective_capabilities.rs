@@ -177,7 +177,7 @@ impl SpawnerSubsetGate for EffectiveSubsetGate {
     }
 }
 
-fn is_whole_capability(params: &advance_shared_types::capability::CapParams) -> bool {
+pub(crate) fn is_whole_capability(params: &advance_shared_types::capability::CapParams) -> bool {
     match params.as_value() {
         serde_json::Value::Null => true,
         serde_json::Value::Object(map) if map.is_empty() => true,

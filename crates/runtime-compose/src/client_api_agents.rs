@@ -87,13 +87,22 @@ use crate::agent_config::{
     parse_agent_llm_config, parse_agents_config_with, read_agent_yaml, upsert_llm_block, AgentDecl,
     AgentLlmDecl,
 };
-use crate::effective_capabilities::{EffectiveCapabilities, EffectiveSubsetGate};
+use crate::effective_capabilities::{
+    is_whole_capability, EffectiveCapabilities, EffectiveSubsetGate,
+};
 
 const AGENT_DIR: &str = ".agent";
 const CONFIG_FILE: &str = "config.yaml";
 const AGENTS_MD_FILE: &str = "AGENTS.md";
 const MAX_PROJECTED_PARAMS: usize = 64;
 const MAX_PROJECTED_PARAM_BYTES: usize = 4096;
+
+/// Result of a caller-scoped conversational spawn (`lifecycle__spawn_child` / `lifecycle__spawn_sub`).
+#[derive(Debug, Clone)]
+pub struct CallerSpawnOutcome {
+    pub detail: ClientAgentDetail,
+    pub omitted_capabilities: Vec<String>,
+}
 
 /// The production `AgentAdminProvider`.
 pub struct AgentAdminAdapter {
@@ -634,7 +643,7 @@ impl AgentAdminAdapter {
         instructions: Option<String>,
         workspace_path: Option<String>,
         requested_caps: Option<Vec<String>>,
-    ) -> Result<ClientAgentDetail, ProviderError> {
+    ) -> Result<CallerSpawnOutcome, ProviderError> {
         let caller = self.resolve_node(caller_id)?;
         if caller.kind == AgentKind::Sub {
             return Err(ProviderError::InvalidRequest(
@@ -644,9 +653,11 @@ impl AgentAdminAdapter {
         let caller_caps: Vec<String> = caller
             .capabilities
             .iter()
+            .filter(|c| is_whole_capability(&c.params))
             .map(|c| c.id.as_str().to_string())
             .collect();
-        let capabilities = settle_delegated_capabilities(&caller_caps, requested_caps, true);
+        let (capabilities, omitted_capabilities) =
+            settle_delegated_capabilities(&caller_caps, requested_caps, true);
         let req = ClientCreateAgentRequest {
             agent_id: handle,
             parent: Some(self.handle_of(&caller.id)),
@@ -657,7 +668,11 @@ impl AgentAdminAdapter {
             config_yaml: None,
             llm: None,
         };
-        self.create_agent_with_driver_policy(&req, true, instructions.as_deref())
+        let detail = self.create_agent_with_driver_policy(&req, true, instructions.as_deref())?;
+        Ok(CallerSpawnOutcome {
+            detail,
+            omitted_capabilities,
+        })
     }
 
     pub fn spawn_sub_for_caller(
@@ -667,7 +682,7 @@ impl AgentAdminAdapter {
         instructions: Option<String>,
         requested_caps: Option<Vec<String>>,
         perchild: Option<&crate::perchild_daemon::PerChildLoopManager>,
-    ) -> Result<ClientAgentDetail, ProviderError> {
+    ) -> Result<CallerSpawnOutcome, ProviderError> {
         let _guard = self.mutation.lock().unwrap_or_else(|p| p.into_inner());
         let caller = self.resolve_node(caller_id)?;
         if caller.kind == AgentKind::Sub {
@@ -683,9 +698,11 @@ impl AgentAdminAdapter {
         let caller_caps: Vec<String> = caller
             .capabilities
             .iter()
+            .filter(|c| is_whole_capability(&c.params))
             .map(|c| c.id.as_str().to_string())
             .collect();
-        let cap_names = settle_delegated_capabilities(&caller_caps, requested_caps, false);
+        let (cap_names, omitted_capabilities) =
+            settle_delegated_capabilities(&caller_caps, requested_caps, false);
         let sub_has_llm = cap_names.iter().any(|c| c == "llm");
         let capabilities: Vec<Capability> = cap_names
             .iter()
@@ -722,7 +739,10 @@ impl AgentAdminAdapter {
         if let Some(mgr) = perchild {
             mgr.on_child_spawned(&caller.id, &sub_id, &sub_node.workspace_path);
         }
-        Ok(self.detail(&sub_node))
+        Ok(CallerSpawnOutcome {
+            detail: self.detail(&sub_node),
+            omitted_capabilities,
+        })
     }
 
     pub fn update_descendant_for_caller(
@@ -1234,45 +1254,59 @@ pub fn install_agent_admin(api: &ClientApi, adapter: Arc<AgentAdminAdapter>) {
 
 // ── helpers ──────────────────────────────────────────────────────────────────────────────────
 
+fn default_delegated_capabilities(caller_caps: &[String], allow_memory: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for cap in caller_caps {
+        if matches!(cap.as_str(), "lifecycle" | "grant" | "contractors") {
+            continue;
+        }
+        if !allow_memory && cap == "memory" {
+            continue;
+        }
+        if !out.iter().any(|c| c == cap) {
+            out.push(cap.clone());
+        }
+    }
+    out
+}
+
 fn settle_delegated_capabilities(
     caller_caps: &[String],
     requested: Option<Vec<String>>,
     allow_memory: bool,
-) -> Vec<String> {
-    let mut out = Vec::new();
+) -> (Vec<String>, Vec<String>) {
     match requested {
         Some(list) => {
+            let mut granted = Vec::new();
+            let mut omitted = Vec::new();
             for item in list {
                 let trimmed = item.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if !allow_memory && trimmed == "memory" {
-                    // Preserve explicit `memory` so `spawn_sub` returns a clear SubsetViolation.
-                }
-                if !out.iter().any(|c| c == trimmed) {
-                    out.push(trimmed.to_string());
+                let held = caller_caps.iter().any(|c| c == trimmed);
+                let permitted = held && (allow_memory || trimmed != "memory");
+                if permitted {
+                    if !granted.iter().any(|c| c == trimmed) {
+                        granted.push(trimmed.to_string());
+                    }
+                } else if !omitted.iter().any(|c| c == trimmed) {
+                    omitted.push(trimmed.to_string());
                 }
             }
-            if caller_caps.iter().any(|c| c == "llm") && !out.iter().any(|c| c == "llm") {
-                out.push("llm".to_string());
+            if granted.is_empty() && !omitted.is_empty() {
+                granted = default_delegated_capabilities(caller_caps, allow_memory);
+            } else if caller_caps.iter().any(|c| c == "llm") && !granted.iter().any(|c| c == "llm")
+            {
+                granted.push("llm".to_string());
             }
+            (granted, omitted)
         }
-        None => {
-            for cap in caller_caps {
-                if matches!(cap.as_str(), "lifecycle" | "grant" | "contractors") {
-                    continue;
-                }
-                if !allow_memory && cap == "memory" {
-                    continue;
-                }
-                if !out.iter().any(|c| c == cap) {
-                    out.push(cap.clone());
-                }
-            }
-        }
+        None => (
+            default_delegated_capabilities(caller_caps, allow_memory),
+            Vec::new(),
+        ),
     }
-    out
 }
 
 fn kind_name(kind: &AgentKind) -> &'static str {
