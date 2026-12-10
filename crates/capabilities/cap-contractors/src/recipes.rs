@@ -245,8 +245,7 @@ pub fn recipe_status_note(
             );
         }
         return Some(
-            "Isolated sandbox keychain (your macOS Keychain & Along Vault remain closed)"
-                .into(),
+            "Isolated sandbox keychain (your macOS Keychain & Along Vault remain closed)".into(),
         );
     }
     if recipe.uses_isolated_keychain {
@@ -382,8 +381,7 @@ pub fn prepare_job_home_and_symlinks(
         .filter(|r| *r != ISOLATED_KEYCHAIN_MARKER)
         .cloned()
         .collect();
-    if recipe.uses_isolated_keychain
-        && !rel_targets.iter().any(|r| r == ISOLATED_KEYCHAIN_REL_PATH)
+    if recipe.uses_isolated_keychain && !rel_targets.iter().any(|r| r == ISOLATED_KEYCHAIN_REL_PATH)
     {
         rel_targets.push(ISOLATED_KEYCHAIN_REL_PATH.to_owned());
     }
@@ -550,7 +548,9 @@ pub fn verify_antigravity_cli_version(
 
 fn parse_semver_major_minor(text: &str) -> Option<(u32, u32, String)> {
     for tok in text.split_whitespace() {
-        let trimmed = tok.trim_start_matches('v').trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let trimmed = tok
+            .trim_start_matches('v')
+            .trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
         let mut parts = trimmed.split('.');
         let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
             continue;
@@ -875,8 +875,10 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::fs::PermissionsExt;
-                                    let _ =
-                                        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600));
+                                    let _ = fs::set_permissions(
+                                        &marker,
+                                        fs::Permissions::from_mode(0o600),
+                                    );
                                 }
                             }
                             break;
@@ -1015,7 +1017,8 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         message: if status.signed_in {
             "Vendor sign-in present in contractor sign-in folder.".into()
         } else if auth_url.is_some() {
-            "Complete vendor sign-in in your browser — Along will detect completion automatically.".into()
+            "Complete vendor sign-in in your browser — Along will detect completion automatically."
+                .into()
         } else {
             "Vendor sign-in started inside contractor sandbox.".into()
         },

@@ -947,7 +947,10 @@ for line in sys.stdin:
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
     let st = h.manager.vendor_status("antigravity").unwrap();
-    assert!(st.signed_in, "expected antigravity signed_in after ACP authenticate");
+    assert!(
+        st.signed_in,
+        "expected antigravity signed_in after ACP authenticate"
+    );
 
     // Host login keychain must NOT contain `agy-contractor-test`!
     let host_kc = std::process::Command::new("/usr/bin/security")

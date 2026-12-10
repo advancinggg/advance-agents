@@ -286,6 +286,12 @@ async fn sys_ac_265_notify_agent_reaches_production_serve_loop() {
         poll_file_eq(&h.workspace.join("j01.txt"), &NOTIFY_PAYLOAD).await,
         "target serve loop should consume the notify message and write j01.txt"
     );
+    for _ in 0..400 {
+        if mailbox_depth(&h.shared_store, "agent:root") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(mailbox_depth(&h.shared_store, "agent:root"), 0);
 }
 

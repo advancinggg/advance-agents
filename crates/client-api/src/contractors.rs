@@ -91,9 +91,7 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         "unsupported_platform"
         | "process_forbidden"
         | "binary_not_found"
-        | "agy_upgrade_required" => {
-            ClientErrorCode::ModuleUnavailable
-        }
+        | "agy_upgrade_required" => ClientErrorCode::ModuleUnavailable,
         _ => ClientErrorCode::InvalidRequest,
     };
 

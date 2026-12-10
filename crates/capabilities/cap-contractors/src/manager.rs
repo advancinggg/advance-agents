@@ -43,7 +43,8 @@ use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_pr
 use crate::recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
     collect_binary_read_roots, prepare_job_home_and_symlinks, recipe_status_note,
-    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark, verify_antigravity_cli_version,
+    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark,
+    verify_antigravity_cli_version,
 };
 
 const DEFAULT_DAILY_LIMIT_PER_VENDOR: u32 = 20;
