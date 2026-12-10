@@ -909,8 +909,8 @@ for line in sys.stdin:
     if method == "initialize":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
     elif method == "authenticate":
-        # Invoke `open` via PATH just like `agy` oauth_loopback.go!
-        subprocess.run(["open", "https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fauth%2Fcallback"], check=True)
+        # Invoke `open` with stdout/stderr redirected to DEVNULL just like Go's `exec.Command("open", url).Run()`!
+        subprocess.run(["open", "https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fauth%2Fcallback"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         time.sleep(0.35)
         r = subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "agy-contractor-test", "-a", "oauth", "-w", "AGY_TOKEN_OK"], capture_output=True)
         if r.returncode != 0:

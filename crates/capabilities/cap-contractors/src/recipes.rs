@@ -633,20 +633,22 @@ fn ensure_isolated_keychain_initialized(
     Ok(())
 }
 
-fn write_open_url_capture_shim(work_dir: &Path) -> std::io::Result<PathBuf> {
+fn write_open_url_capture_shim(work_dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     let shim_dir = work_dir.join(".along-bin");
     fs::create_dir_all(&shim_dir)?;
+    let capture_file = work_dir.join(".along-captured-url");
+    let _ = fs::remove_file(&capture_file);
     let shim_path = shim_dir.join("open");
     fs::write(
         &shim_path,
-        b"#!/bin/sh\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >&2\ndone\nexit 0\n",
+        b"#!/bin/sh\nfor arg in \"$@\"; do\n  if [ -n \"$ALONG_OPEN_CAPTURE_FILE\" ]; then\n    printf '%s\\n' \"$arg\" >> \"$ALONG_OPEN_CAPTURE_FILE\"\n  fi\n  printf '%s\\n' \"$arg\" >&2\ndone\nexit 0\n",
     )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755))?;
     }
-    Ok(shim_path)
+    Ok((shim_path, capture_file))
 }
 
 /// Start a sandboxed vendor login inside `SandboxKind::VendorSignIn` (`D6`, `O13`), capturing any
@@ -708,7 +710,8 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         }
     }
 
-    let open_shim = write_open_url_capture_shim(&work_dir).map_err(|e| e.to_string())?;
+    let (open_shim, capture_file) =
+        write_open_url_capture_shim(&work_dir).map_err(|e| e.to_string())?;
 
     let mut ro_roots = extra_roots.to_vec();
     for br in collect_binary_read_roots(binary, along_homes, real_user_home) {
@@ -745,6 +748,10 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         }
         env_map.insert("PATH".into(), prepend.join(":"));
         env_map.insert("BROWSER".into(), open_shim.to_string_lossy().into_owned());
+        env_map.insert(
+            "ALONG_OPEN_CAPTURE_FILE".into(),
+            capture_file.to_string_lossy().into_owned(),
+        );
     }
 
     if recipe.vendor == ContractorVendor::Antigravity {
@@ -757,6 +764,32 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
     let (url_tx, url_rx) = tokio::sync::oneshot::channel::<Option<String>>();
     let url_tx_shared = Arc::new(Mutex::new(Some(url_tx)));
     let allowed_hosts = recipe.sign_in_hosts.clone();
+
+    // Poll `capture_file` concurrently so Go CLIs (`exec.Command("open", url).Run()`) that wire
+    // child stdout/stderr to `/dev/null` still deliver the OAuth URL immediately via disk inside `work_dir`.
+    {
+        let tx_file = Arc::clone(&url_tx_shared);
+        let hosts_file = allowed_hosts.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(7500) {
+                if tx_file.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                    return;
+                }
+                if let Ok(contents) = fs::read_to_string(&capture_file) {
+                    if let Some(u) = extract_verified_https_url(&contents, &hosts_file) {
+                        if let Some(tx) =
+                            tx_file.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            let _ = tx.send(Some(u));
+                        }
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+    }
 
     if let Some(acp_method) = recipe.acp_auth_method.clone() {
         let mut child = spawn_sandboxed(
@@ -956,7 +989,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         std::thread::spawn(move || {
             let mut combined = String::new();
             let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(3200) {
+            while start.elapsed() < Duration::from_millis(7000) {
                 match chunk_rx.recv_timeout(Duration::from_millis(150)) {
                     Ok(chunk) => {
                         if combined.len() < 64 * 1024 {
@@ -1003,7 +1036,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         });
     }
 
-    let auth_url = tokio::time::timeout(Duration::from_millis(3600), url_rx)
+    let auth_url = tokio::time::timeout(Duration::from_secs(8), url_rx)
         .await
         .ok()
         .and_then(Result::ok)
