@@ -1,18 +1,27 @@
 //! MODULE-028-AC-01 / AC-02 / AC-08 (`T01`, `T02`, `T08` W1/W5/W7 kernel sandbox wall suite).
 
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::io::Read;
+#[cfg(target_os = "macos")]
 use std::net::TcpListener;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
+#[cfg(target_os = "macos")]
 use cap_sandbox::{
-    count_marked_processes, generate_profile, is_fake_ip_v4, kill_marked_tree, run_start_probe,
-    scan_homes_for_multi_hardlinks, spawn_keeper, spawn_sandboxed,
-    validate_root_disjoint_from_homes, ProbeSpec, SandboxError, SandboxKind, SandboxMark,
-    SandboxNetworkRule, StdioMode,
+    count_marked_processes, generate_profile, kill_marked_tree, run_start_probe, spawn_keeper,
+    spawn_sandboxed, ProbeSpec, SandboxError, SandboxKind, SandboxMark, SandboxNetworkRule,
+    StdioMode,
+};
+use cap_sandbox::{
+    is_fake_ip_v4, scan_homes_for_multi_hardlinks, validate_root_disjoint_from_homes,
 };
 
 #[test]
