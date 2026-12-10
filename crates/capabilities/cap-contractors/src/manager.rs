@@ -42,7 +42,8 @@ use crate::model::{
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
-    prepare_job_home_and_symlinks, resolve_recipe_binary, start_sandboxed_vendor_sign_in,
+    collect_binary_read_roots, prepare_job_home_and_symlinks, recipe_status_note,
+    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark, verify_antigravity_cli_version,
 };
 
 const DEFAULT_DAILY_LIMIT_PER_VENDOR: u32 = 20;
@@ -93,6 +94,9 @@ struct ManagerState {
     jobs: BTreeMap<String, StoredJobRecord>,
     /// `(utc_ymd, vendor)` -> count of approved commissions today.
     daily_counts: BTreeMap<(String, ContractorVendor), u32>,
+    /// Active background `VendorSignIn` sandbox marks per vendor so re-starting sign-in or
+    /// signing out tears down any prior callback listener cleanly.
+    active_sign_ins: BTreeMap<ContractorVendor, SandboxMark>,
 }
 
 pub struct ContractorsManager {
@@ -134,6 +138,7 @@ impl ContractorsManager {
                 approvals: BTreeMap::new(),
                 jobs,
                 daily_counts: BTreeMap::new(),
+                active_sign_ins: BTreeMap::new(),
             }),
             notify: Notify::new(),
             rt_handle: tokio::runtime::Handle::try_current().ok(),
@@ -159,7 +164,7 @@ impl ContractorsManager {
     }
 
     pub fn shutdown_all(&self) {
-        let running_marks: Vec<(String, Option<String>)> = {
+        let (running_marks, signin_marks): (Vec<(String, Option<String>)>, Vec<SandboxMark>) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut marks = Vec::new();
             let root = guard.settings.contractor_root.clone();
@@ -172,13 +177,19 @@ impl ContractorsManager {
                     let _ = persist_job_record(&root, rec);
                 }
             }
-            marks
+            let sin = std::mem::take(&mut guard.active_sign_ins)
+                .into_values()
+                .collect();
+            (marks, sin)
         };
         for (_job_id, mark_opt) in running_marks {
             if let Some(mark_id) = mark_opt {
                 let mark = SandboxMark::from_id(&mark_id);
                 let _ = kill_marked_tree(&mark, Duration::from_millis(100));
             }
+        }
+        for sm in signin_marks {
+            let _ = kill_marked_tree(&sm, Duration::from_millis(80));
         }
         self.notify.notify_waiters();
     }
@@ -285,12 +296,13 @@ impl ContractorsManager {
         let all = combined_recipes(&guard.settings);
         all.into_iter()
             .map(|r| {
-                let resolved = resolve_recipe_binary(
+                let resolved_path = resolve_recipe_binary(
                     &r,
                     self.cfg.real_user_home.as_deref(),
                     &guard.settings.approved_toolchain_roots,
-                )
-                .map(|p| p.to_string_lossy().into_owned());
+                );
+                let status_note = recipe_status_note(&r, resolved_path.as_deref());
+                let resolved = resolved_path.map(|p| p.to_string_lossy().into_owned());
                 let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
                 let jobs_today = guard
                     .daily_counts
@@ -308,6 +320,8 @@ impl ContractorsManager {
                     allowed_hosts: r.allowed_hosts,
                     jobs_today,
                     daily_limit: guard.settings.daily_limit_per_vendor,
+                    uses_isolated_keychain: r.uses_isolated_keychain,
+                    status_note,
                 }
             })
             .collect()
@@ -317,32 +331,44 @@ impl ContractorsManager {
         &self,
         vendor_or_recipe: &str,
     ) -> Result<VendorSignInSessionView, String> {
-        let (recipe, root, toolchains) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mark = SandboxMark::new_random();
+        let (recipe, root, toolchains, prior_mark) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+            let prior = guard.active_sign_ins.insert(r.vendor, mark.clone());
             (
                 r,
                 guard.settings.contractor_root.clone(),
                 guard.settings.approved_toolchain_roots.clone(),
+                prior,
             )
         };
+        if let Some(old_mark) = prior_mark {
+            let _ = kill_marked_tree(&old_mark, Duration::from_millis(80));
+        }
         scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
         let binary =
             resolve_recipe_binary(&recipe, self.cfg.real_user_home.as_deref(), &toolchains)
                 .ok_or_else(|| {
-                    format!(
-                        "binary_not_found: could not locate executable for recipe {:?}",
-                        recipe.id
-                    )
+                    if recipe.vendor == ContractorVendor::Antigravity {
+                        "binary_not_found: Antigravity CLI ('agy' v1.5+) is not installed (Antigravity.app desktop does not bundle 'agy'; install via: curl -fsSL https://antigravity.google/install.sh | sh)".to_owned()
+                    } else {
+                        format!(
+                            "binary_not_found: could not locate executable for recipe {:?}",
+                            recipe.id
+                        )
+                    }
                 })?;
 
-        start_sandboxed_vendor_sign_in(
+        start_sandboxed_vendor_sign_in_with_mark(
             self.cfg.process_policy,
             &root,
             &self.cfg.along_homes,
+            self.cfg.real_user_home.as_deref(),
             &recipe,
             &binary,
             &toolchains,
+            mark,
         )
         .await
     }
@@ -360,14 +386,17 @@ impl ContractorsManager {
         &self,
         vendor_or_recipe: &str,
     ) -> Result<VendorSignInStatusView, String> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let recipe = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
-        clear_vendor_sign_in(&guard.settings.contractor_root, recipe.vendor)
-            .map_err(|e| e.to_string())?;
-        Ok(check_vendor_sign_in_status(
-            &guard.settings.contractor_root,
-            &recipe,
-        ))
+        let (recipe, root, prior_mark) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+            let prior = guard.active_sign_ins.remove(&r.vendor);
+            (r, guard.settings.contractor_root.clone(), prior)
+        };
+        if let Some(old_mark) = prior_mark {
+            let _ = kill_marked_tree(&old_mark, Duration::from_millis(80));
+        }
+        clear_vendor_sign_in(&root, recipe.vendor).map_err(|e| e.to_string())?;
+        Ok(check_vendor_sign_in_status(&root, &recipe))
     }
 
     /// Queue a new commission behind the mandatory human-review confirmation gate (`policy = always`,
@@ -1030,18 +1059,13 @@ impl ContractorsManager {
         let job_ports = allocate_ephemeral_port_pair();
 
         let mut ro_roots = toolchains.clone();
-        if let Some(bin_parent) = binary.parent() {
-            let bp = bin_parent.to_path_buf();
-            if validate_root_disjoint_from_homes(
-                "recipe_binary_parent",
-                &bp,
-                &self.cfg.along_homes,
-                self.cfg.real_user_home.as_deref(),
-            )
-            .is_ok()
-                && !ro_roots.contains(&bp)
-            {
-                ro_roots.push(bp);
+        for br in collect_binary_read_roots(
+            &binary,
+            &self.cfg.along_homes,
+            self.cfg.real_user_home.as_deref(),
+        ) {
+            if !ro_roots.contains(&br) {
+                ro_roots.push(br);
             }
         }
 
@@ -1053,6 +1077,7 @@ impl ContractorsManager {
                 sign_in_files: sign_in_targets.clone(),
                 network: network_rule,
                 job_ports,
+                isolated_keychain: recipe.uses_isolated_keychain,
             },
             &self.cfg.along_homes,
             mark.clone(),
@@ -1093,6 +1118,25 @@ impl ContractorsManager {
         .map_err(|e| format!("start probe join error: {e}"))?
         .map_err(|e| e.to_string())?;
 
+        let mut env_map = build_contractor_env(&recipe, &job_home, &toolchains, proxy_port);
+        if let Some(bin_dir) = binary.parent() {
+            if let Some(existing_path) = env_map.get("PATH").cloned() {
+                env_map.insert(
+                    "PATH".into(),
+                    format!("{}:{existing_path}", bin_dir.to_string_lossy()),
+                );
+            }
+        }
+        if recipe.vendor == ContractorVendor::Antigravity {
+            verify_antigravity_cli_version(
+                self.cfg.process_policy,
+                &profile,
+                &binary,
+                &env_map,
+                &workspace,
+            )?;
+        }
+
         // Spawn out-of-wall `keeper` watchdog (`D10`).
         let keeper = spawn_keeper(
             self.cfg.process_policy,
@@ -1101,7 +1145,6 @@ impl ContractorsManager {
         )
         .map_err(|e| e.to_string())?;
 
-        let env_map = build_contractor_env(&recipe, &job_home, &toolchains, proxy_port);
         let mut child = spawn_sandboxed(
             self.cfg.process_policy,
             &profile,

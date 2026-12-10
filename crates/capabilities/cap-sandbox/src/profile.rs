@@ -45,14 +45,19 @@ pub enum SandboxKind {
         sign_in_files: Vec<PathBuf>,
         network: SandboxNetworkRule,
         job_ports: Option<RangeInclusive<u16>>,
+        /// When true (`O13`, e.g. `agy acp`), permits `SecurityServer` / `securityd.xpc` so the
+        /// harness can read its ephemeral `<job_home>/Library/Keychains/login.keychain-db` while
+        /// `~/Library/Keychains`, `/Library/Keychains`, and `com.apple.secd` remain closed.
+        isolated_keychain: bool,
     },
-    /// Sandboxed vendor CLI sign-in / renewal / plan-usage check (`D2`, `D6`).
+    /// Sandboxed vendor CLI sign-in / renewal / plan-usage check (`D2`, `D6`, `O13`).
     VendorSignIn {
         sign_in_dir: PathBuf,
         work_dir: PathBuf,
         read_only_roots: Vec<PathBuf>,
         callback_port: Option<u16>,
         proxy_port: Option<u16>,
+        isolated_keychain: bool,
     },
     /// Broker worker that copies external inputs in or stages `outbox/` files out (`D2`, `D3`).
     BrokerFileWorker {
@@ -170,7 +175,7 @@ pub fn generate_profile(
          (sysctl-name \"kern.osproductversion\") (sysctl-name \"kern.osproductversioncompat\") (sysctl-name \"kern.osrelease\")\n  \
          (sysctl-name \"kern.ostype\") (sysctl-name \"kern.osvariant_status\") (sysctl-name \"kern.osversion\")\n  \
          (sysctl-name \"kern.secure_kernel\") (sysctl-name \"kern.usrstack64\") (sysctl-name \"kern.version\")\n  \
-         (sysctl-name \"security.mac.lockdown_mode_state\") (sysctl-name \"vm.loadavg\")\n  \
+         (sysctl-name \"security.mac.lockdown_mode_state\") (sysctl-name \"security.mac.sandbox.sentinel\") (sysctl-name \"vm.loadavg\")\n  \
          (sysctl-name-regex #\"^net\\.routetable\\.0\\.(0|2|30)\\.3\\.[0-9]+$\"))\n\n",
     );
 
@@ -210,6 +215,7 @@ pub fn generate_profile(
     // Kind-specific filesystem & network rules.
     let mut needs_tls_services = false;
     let mut needs_dns_services = false;
+    let mut needs_isolated_keychain = false;
 
     match kind {
         SandboxKind::Job {
@@ -219,7 +225,9 @@ pub fn generate_profile(
             sign_in_files,
             network,
             job_ports,
+            isolated_keychain,
         } => {
+            needs_isolated_keychain = *isolated_keychain;
             params.insert(
                 "WORKSPACE".into(),
                 validate_param_path("workspace", workspace)?,
@@ -273,7 +281,9 @@ pub fn generate_profile(
             read_only_roots,
             callback_port,
             proxy_port,
+            isolated_keychain,
         } => {
+            needs_isolated_keychain = *isolated_keychain;
             params.insert(
                 "SIGNIN_DIR".into(),
                 validate_param_path("sign_in_dir", sign_in_dir)?,
@@ -312,6 +322,12 @@ pub fn generate_profile(
                 &mut needs_tls_services,
                 &mut needs_dns_services,
             )?;
+            // Allow ephemeral localhost OAuth callback listener binds & inbound browser redirects
+            // (Claude Code, Antigravity ACP loopback OAuth, Codex) while outbound localhost stays closed.
+            sb.push_str(
+                "(allow network-inbound (local tcp \"localhost:*\"))\n\
+                 (allow network-bind (local tcp \"localhost:*\"))\n",
+            );
         }
         SandboxKind::BrokerFileWorker {
             job_dir,
@@ -381,7 +397,17 @@ pub fn generate_profile(
         ));
     }
 
-    // Minimal Mach lookups (no Security/Keychain, no TCC, no WindowServer, no pasteboard).
+    if needs_isolated_keychain {
+        sb.push_str(
+            "\n; isolated per-vendor keychain file in redirected HOME (O13: real ~/Library/Keychains, /Library/Keychains, and com.apple.secd remain closed)\n\
+             (allow ipc-posix-shm*\n  \
+             (ipc-posix-name \"apple.shm.notification_center\")\n  \
+             (ipc-posix-name \"com.apple.AppleDatabaseChanged\")\n  \
+             (ipc-posix-name-prefix \"com.apple.security.\"))\n",
+        );
+    }
+
+    // Minimal Mach lookups (no TCC, no WindowServer, no pasteboard, no iCloud secd).
     sb.push_str("\n; minimal Mach services + unique 4-part sandbox mark\n");
     sb.push_str("(allow mach-lookup\n  (global-name \"com.apple.system.opendirectoryd.libinfo\")\n  (global-name \"com.apple.system.logger\") (global-name \"com.apple.logd\")\n");
     if needs_tls_services {
@@ -393,6 +419,12 @@ pub fn generate_profile(
     }
     if needs_dns_services {
         sb.push_str("  (global-name \"com.apple.dnssd.service\")\n");
+    }
+    if needs_isolated_keychain {
+        sb.push_str(
+            "  (global-name \"com.apple.SecurityServer\")\n  \
+             (global-name \"com.apple.securityd.xpc\")\n",
+        );
     }
     sb.push_str("  (global-name (param \"MARK_ALLOW\")))\n\n");
 

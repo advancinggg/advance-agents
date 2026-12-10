@@ -102,6 +102,14 @@ pub struct ContractorRecipe {
     /// Default outbound hostnames permitted under `pinned` (`D7`).
     pub allowed_hosts: Vec<String>,
     pub default_network: ContractorNetworkMode,
+    /// When true (`O13`, e.g. Antigravity `agy acp`), provisions an isolated per-vendor keychain
+    /// file `<sign_in_dir>/Library/Keychains/login.keychain-db` while keeping host/iCloud keychains closed.
+    #[serde(default)]
+    pub uses_isolated_keychain: bool,
+    /// Optional ACP JSON-RPC `authenticate` method ID (e.g. `"oauth-personal"`) when vendor login
+    /// runs over the recipe's ACP stdio server instead of a standalone CLI login subcommand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_auth_method: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,6 +124,10 @@ pub struct ContractorRecipeView {
     pub allowed_hosts: Vec<String>,
     pub jobs_today: u32,
     pub daily_limit: u32,
+    #[serde(default)]
+    pub uses_isolated_keychain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

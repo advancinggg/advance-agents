@@ -4,17 +4,25 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use advance_shared_types::process_policy::ProcessPolicy;
 use cap_sandbox::{
-    generate_profile, kill_marked_tree, spawn_sandboxed, SandboxKind, SandboxMark, StdioMode,
+    generate_profile, kill_marked_tree, spawn_sandboxed, validate_root_disjoint_from_homes,
+    GeneratedProfile, SandboxKind, SandboxMark, StdioMode,
 };
+use serde_json::{json, Value};
 
 use crate::model::{
     ChannelKind, ContractorNetworkMode, ContractorRecipe, ContractorVendor,
     VendorSignInSessionView, VendorSignInStatusView,
 };
+
+pub const ISOLATED_KEYCHAIN_REL_PATH: &str = "Library/Keychains/login.keychain-db";
+pub const ISOLATED_KEYCHAIN_MARKER: &str = ".along-signed-in";
 
 const COMMON_DEV_HOSTS: &[&str] = &[
     "github.com",
@@ -73,6 +81,8 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
                 "*.claude.com",
             ]),
             default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
         },
         ContractorRecipe {
             id: "codex".into(),
@@ -104,6 +114,8 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
                 "*.chatgpt.com",
             ]),
             default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
         },
         ContractorRecipe {
             id: "grok".into(),
@@ -122,6 +134,8 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
             sign_in_hosts: vec!["x.ai".into(), "accounts.x.ai".into(), "grok.com".into()],
             allowed_hosts: with_common_hosts(&["api.x.ai", "*.x.ai", "grok.com", "*.grok.com"]),
             default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
         },
         ContractorRecipe {
             id: "antigravity".into(),
@@ -129,9 +143,10 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
             vendor: ContractorVendor::Antigravity,
             channel: ChannelKind::AcpStdio,
             binary_candidates: vec!["agy".into()],
-            job_args: vec!["acp".into()],
-            sign_in_args: vec!["auth".into(), "login".into()],
+            job_args: vec!["acp".into(), "--dangerously-skip-permissions".into()],
+            sign_in_args: vec!["acp".into()],
             sign_in_files: vec![
+                ISOLATED_KEYCHAIN_MARKER.into(),
                 ".config/antigravity/credentials.json".into(),
                 ".gemini/antigravity/credentials.json".into(),
             ],
@@ -142,6 +157,8 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
                 "antigravity.google",
             ]),
             default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: true,
+            acp_auth_method: Some("oauth-personal".into()),
         },
     ]
 }
@@ -208,6 +225,70 @@ pub fn vendor_sign_in_dir(contractor_root: &Path, vendor: ContractorVendor) -> P
     contractor_root.join("sign-ins").join(vendor.as_str())
 }
 
+/// Optional human-readable UX guidance for a recipe card (e.g. distinguishing `Antigravity.app`
+/// desktop from the standalone `agy` v1.5+ CLI, or noting isolated sandbox keychain protection).
+pub fn recipe_status_note(
+    recipe: &ContractorRecipe,
+    resolved_binary: Option<&Path>,
+) -> Option<String> {
+    if recipe.vendor == ContractorVendor::Antigravity {
+        if resolved_binary.is_none() {
+            if Path::new("/Applications/Antigravity.app").exists() {
+                return Some(
+                    "Antigravity.app desktop does not bundle agy CLI — install agy v1.5+ (curl -fsSL https://antigravity.google/install.sh | sh)"
+                        .into(),
+                );
+            }
+            return Some(
+                "Requires Antigravity CLI (agy v1.5+) — curl -fsSL https://antigravity.google/install.sh | sh"
+                    .into(),
+            );
+        }
+        return Some(
+            "Isolated sandbox keychain (your macOS Keychain & Along Vault remain closed)"
+                .into(),
+        );
+    }
+    if recipe.uses_isolated_keychain {
+        return Some("Isolated sandbox keychain".into());
+    }
+    None
+}
+
+/// Collect validated read-only directories needed to execute `binary` inside Seatbelt, including
+/// both the symlink's parent directory (e.g. `~/.local/bin`) and its canonical target's parent
+/// directory (e.g. `~/.local/share/claude/versions`), while refusing any overlap with Along homes
+/// or sensitive real-home credential subdirectories (`D2`, `D4`).
+pub fn collect_binary_read_roots(
+    binary: &Path,
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut candidates = Vec::new();
+    if let Some(p) = binary.parent() {
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(canon_bin) = binary.canonicalize() {
+        if let Some(cp) = canon_bin.parent() {
+            candidates.push(cp.to_path_buf());
+        }
+    }
+    for cand in candidates {
+        if let Ok(valid) = validate_root_disjoint_from_homes(
+            "recipe_binary_parent",
+            &cand,
+            along_homes,
+            real_user_home,
+        ) {
+            if !out.contains(&valid) {
+                out.push(valid);
+            }
+        }
+    }
+    out
+}
+
 /// Check which credential files exist in `<contractor_root>/sign-ins/<vendor>/`.
 /// Never opens or reads credential contents (`D6`: "Along never reads, copies or forwards the
 /// credential").
@@ -224,6 +305,22 @@ pub fn check_vendor_sign_in_status(
                 if meta.is_file() && meta.len() > 0 {
                     present.push(rel.clone());
                 }
+            }
+        }
+    }
+    if recipe.uses_isolated_keychain {
+        let kc = dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+        let kc_ok = fs::symlink_metadata(&kc)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if kc_ok && !present.is_empty() {
+            present.push(ISOLATED_KEYCHAIN_REL_PATH.to_owned());
+        } else {
+            // An empty pre-created `login.keychain-db` without completed sign-in marker (or a
+            // marker whose keychain file was deleted) does not count as signed in.
+            let non_marker_present = present.iter().any(|p| p != ISOLATED_KEYCHAIN_MARKER);
+            if !non_marker_present {
+                present.clear();
             }
         }
     }
@@ -272,15 +369,27 @@ pub fn prepare_job_home_and_symlinks(
             fs::create_dir_all(&codex_dir)?;
             fs::write(
                 codex_dir.join("config.toml"),
-                b"approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
+                b"cli_auth_credentials_store = \"file\"\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
             )?;
         }
         _ => {}
     }
 
     let sign_in_root = vendor_sign_in_dir(contractor_root, recipe.vendor);
+    let mut rel_targets: Vec<String> = recipe
+        .sign_in_files
+        .iter()
+        .filter(|r| *r != ISOLATED_KEYCHAIN_MARKER)
+        .cloned()
+        .collect();
+    if recipe.uses_isolated_keychain
+        && !rel_targets.iter().any(|r| r == ISOLATED_KEYCHAIN_REL_PATH)
+    {
+        rel_targets.push(ISOLATED_KEYCHAIN_REL_PATH.to_owned());
+    }
+
     let mut target_files = Vec::new();
-    for rel in &recipe.sign_in_files {
+    for rel in &rel_targets {
         if !is_safe_rel_path(rel) {
             continue;
         }
@@ -343,6 +452,7 @@ pub fn build_contractor_env(
     env.insert("LANG".into(), "en_US.UTF-8".into());
     env.insert("LC_ALL".into(), "en_US.UTF-8".into());
     env.insert("TERM".into(), "dumb".into());
+    env.insert("NO_COLOR".into(), "1".into());
     env.insert(
         "DEVELOPER_DIR".into(),
         "/Library/Developer/CommandLineTools".into(),
@@ -389,8 +499,159 @@ pub fn build_contractor_env(
     env
 }
 
-/// Start a sandboxed vendor login inside `SandboxKind::VendorSignIn` (`D6`), capturing any HTTPS
-/// verification URL printed by the CLI and verifying its host belongs to `recipe.sign_in_hosts`.
+/// Verify that an Antigravity CLI binary is `v1.5.0+` (when `agy acp` was introduced).
+/// Only rejects when `--version` prints an explicit `0.x` or `1.0..1.4` version string.
+pub fn verify_antigravity_cli_version(
+    policy: ProcessPolicy,
+    profile: &GeneratedProfile,
+    binary: &Path,
+    env_map: &BTreeMap<String, String>,
+    work_dir: &Path,
+) -> Result<(), String> {
+    let args = vec!["--version".to_owned()];
+    let Ok(mut child) = spawn_sandboxed(
+        policy,
+        profile,
+        binary,
+        &args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Piped,
+        StdioMode::Piped,
+    ) else {
+        return Ok(());
+    };
+    let mut out = String::new();
+    if let Some(mut so) = child.pipes.stdout.take() {
+        let mut buf = [0u8; 512];
+        if let Ok(n) = so.read(&mut buf) {
+            out.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+    if out.trim().is_empty() {
+        if let Some(mut se) = child.pipes.stderr.take() {
+            let mut buf = [0u8; 512];
+            if let Ok(n) = se.read(&mut buf) {
+                out.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+    }
+    let _ = child.wait_blocking();
+    if let Some((maj, min, raw)) = parse_semver_major_minor(&out) {
+        if maj == 0 || (maj == 1 && min < 5) {
+            return Err(format!(
+                "agy_upgrade_required: Antigravity CLI v1.5.0+ is required for sandboxed ACP (found v{raw}). Run 'agy update' in Terminal."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_semver_major_minor(text: &str) -> Option<(u32, u32, String)> {
+    for tok in text.split_whitespace() {
+        let trimmed = tok.trim_start_matches('v').trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let mut parts = trimmed.split('.');
+        let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(maj), Ok(min)) = (a.parse::<u32>(), b.parse::<u32>()) {
+            return Some((maj, min, trimmed.to_owned()));
+        }
+    }
+    None
+}
+
+fn ensure_isolated_keychain_initialized(
+    policy: ProcessPolicy,
+    profile: &GeneratedProfile,
+    sign_in_dir: &Path,
+    env_map: &BTreeMap<String, String>,
+    work_dir: &Path,
+) -> Result<(), String> {
+    let kc_path = sign_in_dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+    if let Some(parent) = kc_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    if kc_path.is_file() {
+        return Ok(());
+    }
+    let sec_bin = PathBuf::from("/usr/bin/security");
+    if !sec_bin.exists() {
+        return Ok(());
+    }
+    let kc_str = kc_path.to_string_lossy().into_owned();
+    let create_args = vec![
+        "create-keychain".to_owned(),
+        "-p".to_owned(),
+        String::new(),
+        kc_str.clone(),
+    ];
+    let mut ch = spawn_sandboxed(
+        policy,
+        profile,
+        &sec_bin,
+        &create_args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Piped,
+        StdioMode::Piped,
+    )
+    .map_err(|e| format!("failed to initialize isolated contractor keychain: {e}"))?;
+    let mut create_err = String::new();
+    if let Some(mut se) = ch.pipes.stderr.take() {
+        let _ = se.read_to_string(&mut create_err);
+    }
+    let code = ch.wait_blocking().unwrap_or(1);
+    if code != 0 || !kc_path.is_file() {
+        return Err(format!(
+            "isolated_keychain_init_failed: security create-keychain exited {code}: {}",
+            create_err.trim()
+        ));
+    }
+
+    let settings_args = vec!["set-keychain-settings".to_owned(), kc_str];
+    if let Ok(ch2) = spawn_sandboxed(
+        policy,
+        profile,
+        &sec_bin,
+        &settings_args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Null,
+        StdioMode::Null,
+    ) {
+        let _ = ch2.wait_blocking();
+    }
+    Ok(())
+}
+
+fn write_open_url_capture_shim(work_dir: &Path) -> std::io::Result<PathBuf> {
+    let shim_dir = work_dir.join(".along-bin");
+    fs::create_dir_all(&shim_dir)?;
+    let shim_path = shim_dir.join("open");
+    fs::write(
+        &shim_path,
+        b"#!/bin/sh\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >&2\ndone\nexit 0\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(shim_path)
+}
+
+/// Start a sandboxed vendor login inside `SandboxKind::VendorSignIn` (`D6`, `O13`), capturing any
+/// HTTPS verification URL printed or passed to `open`/`BROWSER` by the CLI and verifying its host
+/// belongs to `recipe.sign_in_hosts`.
 pub async fn start_sandboxed_vendor_sign_in(
     policy: ProcessPolicy,
     contractor_root: &Path,
@@ -398,6 +659,31 @@ pub async fn start_sandboxed_vendor_sign_in(
     recipe: &ContractorRecipe,
     binary: &Path,
     extra_roots: &[PathBuf],
+) -> Result<VendorSignInSessionView, String> {
+    let mark = SandboxMark::new_random();
+    start_sandboxed_vendor_sign_in_with_mark(
+        policy,
+        contractor_root,
+        along_homes,
+        None,
+        recipe,
+        binary,
+        extra_roots,
+        mark,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_sandboxed_vendor_sign_in_with_mark(
+    policy: ProcessPolicy,
+    contractor_root: &Path,
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+    recipe: &ContractorRecipe,
+    binary: &Path,
+    extra_roots: &[PathBuf],
+    mark: SandboxMark,
 ) -> Result<VendorSignInSessionView, String> {
     let sign_in_dir = vendor_sign_in_dir(contractor_root, recipe.vendor);
     let work_dir = contractor_root
@@ -407,12 +693,30 @@ pub async fn start_sandboxed_vendor_sign_in(
     fs::create_dir_all(sign_in_dir.join("tmp")).map_err(|e| e.to_string())?;
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
-    let mut ro_roots = extra_roots.to_vec();
-    if let Some(bin_parent) = binary.parent() {
-        ro_roots.push(bin_parent.to_path_buf());
+    if recipe.vendor == ContractorVendor::Codex {
+        let codex_dir = sign_in_dir.join(".codex");
+        fs::create_dir_all(&codex_dir).map_err(|e| e.to_string())?;
+        let cfg_file = codex_dir.join("config.toml");
+        let existing = fs::read_to_string(&cfg_file).unwrap_or_default();
+        if !existing.contains("cli_auth_credentials_store") {
+            let updated = if existing.is_empty() {
+                "cli_auth_credentials_store = \"file\"\n".to_owned()
+            } else {
+                format!("cli_auth_credentials_store = \"file\"\n{existing}")
+            };
+            fs::write(&cfg_file, updated).map_err(|e| e.to_string())?;
+        }
     }
 
-    let mark = SandboxMark::new_random();
+    let open_shim = write_open_url_capture_shim(&work_dir).map_err(|e| e.to_string())?;
+
+    let mut ro_roots = extra_roots.to_vec();
+    for br in collect_binary_read_roots(binary, along_homes, real_user_home) {
+        if !ro_roots.contains(&br) {
+            ro_roots.push(br);
+        }
+    }
+
     let profile = generate_profile(
         &SandboxKind::VendorSignIn {
             sign_in_dir: sign_in_dir.clone(),
@@ -420,78 +724,284 @@ pub async fn start_sandboxed_vendor_sign_in(
             read_only_roots: ro_roots,
             callback_port: Some(1455),
             proxy_port: None,
+            isolated_keychain: recipe.uses_isolated_keychain,
         },
         along_homes,
         mark.clone(),
     )
     .map_err(|e| e.to_string())?;
 
-    let env_map = build_contractor_env(recipe, &sign_in_dir, extra_roots, None);
-    let mut child = spawn_sandboxed(
-        policy,
-        &profile,
-        binary,
-        &recipe.sign_in_args,
-        &env_map,
-        &work_dir,
-        StdioMode::Null,
-        StdioMode::Piped,
-        StdioMode::Piped,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut env_map = build_contractor_env(recipe, &sign_in_dir, extra_roots, None);
+    {
+        let mut prepend = Vec::new();
+        if let Some(shim_dir) = open_shim.parent() {
+            prepend.push(shim_dir.to_string_lossy().into_owned());
+        }
+        if let Some(bin_dir) = binary.parent() {
+            prepend.push(bin_dir.to_string_lossy().into_owned());
+        }
+        if let Some(existing_path) = env_map.get("PATH").cloned() {
+            prepend.push(existing_path);
+        }
+        env_map.insert("PATH".into(), prepend.join(":"));
+        env_map.insert("BROWSER".into(), open_shim.to_string_lossy().into_owned());
+    }
 
-    // Collect initial stdout/stderr for up to 2.5s to capture the OAuth URL while leaving the
-    // callback listener alive in the background until sign-in completes (or up to 180s).
-    let stdout = child.pipes.stdout.take();
-    let stderr = child.pipes.stderr.take();
+    if recipe.vendor == ContractorVendor::Antigravity {
+        verify_antigravity_cli_version(policy, &profile, binary, &env_map, &work_dir)?;
+    }
+    if recipe.uses_isolated_keychain {
+        ensure_isolated_keychain_initialized(policy, &profile, &sign_in_dir, &env_map, &work_dir)?;
+    }
+
     let (url_tx, url_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let url_tx_shared = Arc::new(Mutex::new(Some(url_tx)));
     let allowed_hosts = recipe.sign_in_hosts.clone();
 
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let mut combined = String::new();
-        let mut found_url: Option<String> = None;
-        if let Some(mut out) = stdout {
-            let mut buf = [0u8; 2048];
-            let start = std::time::Instant::now();
-            while start.elapsed() < std::time::Duration::from_millis(2500) {
-                match out.read(&mut buf) {
+    if let Some(acp_method) = recipe.acp_auth_method.clone() {
+        let mut child = spawn_sandboxed(
+            policy,
+            &profile,
+            binary,
+            &recipe.sign_in_args,
+            &env_map,
+            &work_dir,
+            StdioMode::Piped,
+            StdioMode::Piped,
+            StdioMode::Piped,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut stdin = child
+            .pipes
+            .stdin
+            .take()
+            .ok_or_else(|| "missing ACP sign-in stdin pipe".to_owned())?;
+        let stdout = child
+            .pipes
+            .stdout
+            .take()
+            .ok_or_else(|| "missing ACP sign-in stdout pipe".to_owned())?;
+        let stderr = child.pipes.stderr.take();
+
+        // Concurrent stderr reader captures OAuth URL emitted via our in-sandbox `open` shim.
+        let tx_err = Arc::clone(&url_tx_shared);
+        let hosts_err = allowed_hosts.clone();
+        std::thread::spawn(move || {
+            if let Some(mut se) = stderr {
+                let mut acc = String::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    match se.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if acc.len() < 64 * 1024 {
+                                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                if let Some(u) = extract_verified_https_url(&acc, &hosts_err) {
+                                    if let Some(tx) =
+                                        tx_err.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                    {
+                                        let _ = tx.send(Some(u));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let sign_in_dir_bg = sign_in_dir.clone();
+        let tx_out = Arc::clone(&url_tx_shared);
+        std::thread::spawn(move || {
+            let init_req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    },
+                    "clientInfo": { "name": "along-contractors", "version": "0.1.0" }
+                }
+            });
+            let auth_req = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "authenticate",
+                "params": { "methodId": acp_method }
+            });
+            let mut reader = BufReader::new(stdout);
+            let mut sent_auth = false;
+            if let Ok(mut bytes) = serde_json::to_vec(&init_req) {
+                bytes.push(b'\n');
+                let _ = stdin.write_all(&bytes);
+                let _ = stdin.flush();
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let mut line = String::new();
+            while Instant::now() < deadline {
+                line.clear();
+                match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        combined.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        if let Some(u) = extract_verified_https_url(&combined, &allowed_hosts) {
-                            found_url = Some(u);
+                    Ok(_) => {
+                        if let Some(u) = extract_verified_https_url(&line, &allowed_hosts) {
+                            if let Some(tx) =
+                                tx_out.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                let _ = tx.send(Some(u));
+                            }
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        if !sent_auth && msg.get("id") == Some(&json!(1)) {
+                            if msg.get("error").is_some() {
+                                break;
+                            }
+                            if let Ok(mut bytes) = serde_json::to_vec(&auth_req) {
+                                bytes.push(b'\n');
+                                let _ = stdin.write_all(&bytes);
+                                let _ = stdin.flush();
+                                sent_auth = true;
+                            }
+                        } else if sent_auth && msg.get("id") == Some(&json!(2)) {
+                            if msg.get("error").is_none() && msg.get("result").is_some() {
+                                let marker = sign_in_dir_bg.join(ISOLATED_KEYCHAIN_MARKER);
+                                let _ = fs::write(&marker, b"ok\n");
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ =
+                                        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600));
+                                }
+                            }
                             break;
                         }
                     }
                 }
             }
-        }
-        if found_url.is_none() {
-            if let Some(mut err) = stderr {
+            if let Some(tx) = tx_out.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = tx.send(None);
+            }
+            drop(stdin);
+            let _ = kill_marked_tree(&mark, Duration::from_millis(100));
+            drop(child);
+        });
+    } else {
+        let mut child = spawn_sandboxed(
+            policy,
+            &profile,
+            binary,
+            &recipe.sign_in_args,
+            &env_map,
+            &work_dir,
+            StdioMode::Null,
+            StdioMode::Piped,
+            StdioMode::Piped,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Drain stdout AND stderr concurrently so CLIs that print OAuth URLs to stderr while
+        // holding stdout open (e.g. `codex login`, or our `open` shim) never block URL extraction.
+        let stdout = child.pipes.stdout.take();
+        let stderr = child.pipes.stderr.take();
+        let (chunk_tx, chunk_rx) = mpsc::channel::<String>();
+
+        if let Some(mut out) = stdout {
+            let tx = chunk_tx.clone();
+            std::thread::spawn(move || {
                 let mut buf = [0u8; 2048];
-                if let Ok(n) = err.read(&mut buf) {
-                    combined.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    found_url = extract_verified_https_url(&combined, &allowed_hosts);
+                loop {
+                    match out.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx
+                                .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(mut err) = stderr {
+            let tx = chunk_tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match err.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx
+                                .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        drop(chunk_tx);
+
+        std::thread::spawn(move || {
+            let mut combined = String::new();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(3200) {
+                match chunk_rx.recv_timeout(Duration::from_millis(150)) {
+                    Ok(chunk) => {
+                        if combined.len() < 64 * 1024 {
+                            combined.push_str(&chunk);
+                        }
+                        if let Some(u) = extract_verified_https_url(&combined, &allowed_hosts) {
+                            if let Some(tx) = url_tx_shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
+                                let _ = tx.send(Some(u));
+                            }
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        }
-        let _ = url_tx.send(found_url);
-        // Wait bounded 180s for browser callback to finish, then clean up sandboxed login tree.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-        while std::time::Instant::now() < deadline {
-            let mut st: libc::c_int = 0;
-            let r = unsafe { libc::waitpid(child.pid, &mut st, libc::WNOHANG) };
-            if r != 0 {
-                break;
+            if let Some(tx) = url_tx_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = tx.send(None);
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        let _ = kill_marked_tree(&mark, std::time::Duration::from_millis(100));
-        drop(child);
-    });
+            // Wait bounded 180s for browser callback to finish, keeping chunk_rx alive so pipes don't SIGPIPE.
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while Instant::now() < deadline {
+                while chunk_rx.try_recv().is_ok() {}
+                #[cfg(unix)]
+                {
+                    let mut st: libc::c_int = 0;
+                    let r = unsafe { libc::waitpid(child.pid, &mut st, libc::WNOHANG) };
+                    if r != 0 {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let _ = kill_marked_tree(&mark, Duration::from_millis(100));
+            drop(child);
+        });
+    }
 
-    let auth_url = tokio::time::timeout(std::time::Duration::from_secs(3), url_rx)
+    let auth_url = tokio::time::timeout(Duration::from_millis(3600), url_rx)
         .await
         .ok()
         .and_then(Result::ok)
@@ -505,15 +1015,36 @@ pub async fn start_sandboxed_vendor_sign_in(
         message: if status.signed_in {
             "Vendor sign-in present in contractor sign-in folder.".into()
         } else if auth_url.is_some() {
-            "Complete vendor sign-in in your browser, then check status.".into()
+            "Complete vendor sign-in in your browser — Along will detect completion automatically.".into()
         } else {
             "Vendor sign-in started inside contractor sandbox.".into()
         },
     })
 }
 
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn extract_verified_https_url(text: &str, allowed_hosts: &[String]) -> Option<String> {
-    for token in text.split_whitespace() {
+    let clean_text = strip_ansi_escapes(text);
+    for token in clean_text.split_whitespace() {
         let cleaned = token.trim_matches(|c: char| {
             matches!(
                 c,

@@ -158,6 +158,7 @@ fn w1_wall_blocks_vault_keychain_loopback_env_and_protects_signin_symlink() {
         sign_in_files: vec![signin_cred.clone()],
         network: SandboxNetworkRule::Direct,
         job_ports: Some(job_port..=job_port),
+        isolated_keychain: false,
     };
     let profile =
         generate_profile(&kind, std::slice::from_ref(&vault), mark).expect("generate profile");
@@ -403,6 +404,7 @@ fn w7_four_part_mark_and_keeper_kill_detached_setsid_grandchildren() {
             sign_in_files: vec![],
             network: SandboxNetworkRule::None,
             job_ports: None,
+            isolated_keychain: false,
         },
         &[],
         mark1.clone(),
@@ -487,6 +489,7 @@ time.sleep(60)
             sign_in_files: vec![],
             network: SandboxNetworkRule::None,
             job_ports: None,
+            isolated_keychain: false,
         },
         &[],
         mark2.clone(),
@@ -533,4 +536,140 @@ time.sleep(60)
         0,
         "keeper reaped detached grandchild on lifeline EOF"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn w1_o13_isolated_keychain_confines_credentials_and_hides_host_keychains() {
+    use std::io::Read;
+    use std::process::Command;
+
+    let base = tempfile::tempdir().expect("tempdir");
+    let canon_base = base.path().canonicalize().expect("canon");
+    let vault = canon_base.join("vault");
+    let sign_in_dir = canon_base.join("sign-ins/antigravity");
+    let work_dir = canon_base.join("work");
+    let kc_dir = sign_in_dir.join("Library/Keychains");
+    fs::create_dir_all(vault.join(".runtime")).expect("mkdir vault");
+    fs::write(vault.join("secret.md"), b"VAULT_CANARY").expect("write vault");
+    fs::create_dir_all(&kc_dir).expect("mkdir kc_dir");
+    fs::create_dir_all(sign_in_dir.join("tmp")).expect("mkdir tmp");
+    fs::create_dir_all(&work_dir).expect("mkdir work_dir");
+
+    let mark = SandboxMark::new_random();
+    let profile = generate_profile(
+        &SandboxKind::VendorSignIn {
+            sign_in_dir: sign_in_dir.clone(),
+            work_dir: work_dir.clone(),
+            read_only_roots: vec![],
+            callback_port: None,
+            proxy_port: None,
+            isolated_keychain: true,
+        },
+        std::slice::from_ref(&vault),
+        mark.clone(),
+    )
+    .expect("generate VendorSignIn isolated_keychain profile");
+
+    // Pre-start probe confirms vault, ~/Library/Keychains, /Library/Keychains, and loopback remain unreachable!
+    run_start_probe(
+        ProcessPolicy::Allow,
+        &profile,
+        &ProbeSpec {
+            along_homes: std::slice::from_ref(&vault),
+            writable_dir: &sign_in_dir,
+            readonly_signin_files: &[],
+            real_user_home: std::env::var_os("HOME")
+                .as_deref()
+                .map(std::path::Path::new),
+        },
+    )
+    .expect("pre-start probe passes with isolated_keychain=true");
+
+    let kc_path = kc_dir.join("login.keychain-db");
+    let mut env_map = BTreeMap::new();
+    env_map.insert("HOME".into(), sign_in_dir.to_string_lossy().into_owned());
+    env_map.insert(
+        "TMPDIR".into(),
+        sign_in_dir.join("tmp").to_string_lossy().into_owned(),
+    );
+    env_map.insert("PATH".into(), "/usr/bin:/bin".into());
+    if let Ok(u) = std::env::var("USER") {
+        env_map.insert("USER".into(), u);
+    }
+
+    let run_sec = |args: &[String]| -> (i32, String) {
+        let mut ch = spawn_sandboxed(
+            ProcessPolicy::Allow,
+            &profile,
+            &PathBuf::from("/usr/bin/security"),
+            args,
+            &env_map,
+            &work_dir,
+            StdioMode::Null,
+            StdioMode::Piped,
+            StdioMode::Null,
+        )
+        .expect("spawn security");
+        let mut out = String::new();
+        if let Some(mut so) = ch.pipes.stdout.take() {
+            let _ = so.read_to_string(&mut out);
+        }
+        let code = ch.wait_blocking().unwrap_or(1);
+        (code, out.trim().to_owned())
+    };
+
+    let svc = format!("along-o13-test-{}", mark.id);
+    let (c1, _) = run_sec(&[
+        "create-keychain".into(),
+        "-p".into(),
+        String::new(),
+        kc_path.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(c1, 0, "create-keychain inside sign_in_dir succeeds");
+
+    // Simulate `zalando/go-keyring`: add & find WITHOUT passing a keychain path!
+    let (c2, _) = run_sec(&[
+        "add-generic-password".into(),
+        "-U".into(),
+        "-s".into(),
+        svc.clone(),
+        "-a".into(),
+        "test-acct".into(),
+        "-w".into(),
+        "isolated-token-xyz".into(),
+    ]);
+    assert_eq!(c2, 0, "go-keyring style add-generic-password succeeds");
+
+    let (c3, val) = run_sec(&[
+        "find-generic-password".into(),
+        "-s".into(),
+        svc.clone(),
+        "-a".into(),
+        "test-acct".into(),
+        "-w".into(),
+    ]);
+    assert_eq!(c3, 0);
+    assert_eq!(val, "isolated-token-xyz");
+
+    // Dump inside sandbox must show ONLY the 1 item in sign_in_dir (0 host/system items!).
+    let (c4, dump) = run_sec(&["dump-keychain".into()]);
+    assert_eq!(c4, 0);
+    assert_eq!(
+        dump.matches("keychain:").count(),
+        1,
+        "only the 1 isolated item is visible inside sandbox"
+    );
+
+    // Outside sandbox, the user's real login keychain must NOT contain `svc`!
+    let host_check = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", &svc])
+        .output()
+        .expect("host security check");
+    assert_ne!(
+        host_check.status.code(),
+        Some(0),
+        "host login keychain must remain 100% untouched"
+    );
+    let _ = kill_marked_tree(&mark, Duration::from_millis(50));
 }

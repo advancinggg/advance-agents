@@ -37,6 +37,6 @@ pub use proxy::{
 };
 pub use recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
-    extract_verified_https_url, prepare_job_home_and_symlinks, resolve_recipe_binary,
-    start_sandboxed_vendor_sign_in, vendor_sign_in_dir,
+    collect_binary_read_roots, extract_verified_https_url, prepare_job_home_and_symlinks,
+    recipe_status_note, resolve_recipe_binary, start_sandboxed_vendor_sign_in, vendor_sign_in_dir,
 };

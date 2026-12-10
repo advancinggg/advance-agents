@@ -88,7 +88,10 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         | "import_staging_folder_swapped"
         | "import_name_collision"
         | "free_space_below_floor" => ClientErrorCode::InvalidState,
-        "unsupported_platform" | "process_forbidden" | "binary_not_found" => {
+        "unsupported_platform"
+        | "process_forbidden"
+        | "binary_not_found"
+        | "agy_upgrade_required" => {
             ClientErrorCode::ModuleUnavailable
         }
         _ => ClientErrorCode::InvalidRequest,

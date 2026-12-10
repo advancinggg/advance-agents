@@ -255,6 +255,8 @@ for raw in sys.stdin:
             sign_in_hosts: vec!["x.ai".into()],
             allowed_hosts: vec!["api.x.ai".into()],
             default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
         })
         .unwrap();
 
@@ -544,6 +546,8 @@ sys.stdout.flush()
                 sign_in_hosts: vec![],
                 allowed_hosts: vec![],
                 default_network: ContractorNetworkMode::Pinned,
+                uses_isolated_keychain: false,
+                acp_auth_method: None,
             })
             .unwrap();
 
@@ -745,6 +749,8 @@ for raw in sys.stdin:
             sign_in_hosts: vec![],
             allowed_hosts: vec![],
             default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
         })
         .unwrap();
 
@@ -827,4 +833,162 @@ for raw in sys.stdin:
     );
 
     drop(h.git_queue);
+}
+
+#[tokio::test]
+async fn t09_o13_antigravity_acp_signin_isolated_keychain_and_symlinked_cli() {
+    let h = TestHarness::build(false, Some(RelayReport::none()));
+
+    // Place real mock `agy` binary in a separate target dir and invoke via a symlink in a second
+    // directory (mirroring `~/.local/bin/claude -> ~/.local/share/claude/versions/*`).
+    let real_share = h._tmp.path().canonicalize().unwrap().join("share-agy");
+    let link_bin_dir = h._tmp.path().canonicalize().unwrap().join("link-bin");
+    fs::create_dir_all(&real_share).unwrap();
+    fs::create_dir_all(&link_bin_dir).unwrap();
+
+    // 1. Old version (`1.4.9`) must be rejected with `agy_upgrade_required`!
+    let old_target = write_executable_python(
+        &real_share,
+        "agy-old",
+        r#"
+import sys
+if "--version" in sys.argv:
+    print("1.4.9")
+    sys.exit(0)
+"#,
+    );
+    let agy_link = link_bin_dir.join("agy");
+    std::os::unix::fs::symlink(&old_target, &agy_link).unwrap();
+
+    h.manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "antigravity".into(),
+            display_name: "Antigravity (ACP)".into(),
+            vendor: ContractorVendor::Antigravity,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec![agy_link.to_string_lossy().into_owned()],
+            job_args: vec!["acp".into(), "--dangerously-skip-permissions".into()],
+            sign_in_args: vec!["acp".into()],
+            sign_in_files: vec![".along-signed-in".into()],
+            sign_in_hosts: vec!["accounts.google.com".into(), "antigravity.google".into()],
+            allowed_hosts: vec!["*.googleapis.com".into()],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: true,
+            acp_auth_method: Some("oauth-personal".into()),
+        })
+        .unwrap();
+
+    let err = h.manager.vendor_sign_in("antigravity").await.unwrap_err();
+    assert!(
+        err.starts_with("agy_upgrade_required:"),
+        "expected agy_upgrade_required, got: {err}"
+    );
+
+    // 2. Upgrade symlink target to `1.5.27` mock ACP server that:
+    //    - uses `open <https://accounts.google.com/...>` on `authenticate("oauth-personal")`,
+    //    - stores an OAuth token via `/usr/bin/security add-generic-password` (go-keyring style),
+    //    - completes `authenticate` (`id == 2`),
+    //    - and during `acp` job run reads the token back from the ephemeral `job_home` keychain!
+    let new_target = write_executable_python(
+        &real_share,
+        "agy-1527",
+        r#"
+import json, os, subprocess, sys, time
+
+if "--version" in sys.argv:
+    print("1.5.27")
+    sys.exit(0)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "authenticate":
+        # Invoke `open` via PATH just like `agy` oauth_loopback.go!
+        subprocess.run(["open", "https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fauth%2Fcallback"], check=True)
+        time.sleep(0.35)
+        r = subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "agy-contractor-test", "-a", "oauth", "-w", "AGY_TOKEN_OK"], capture_output=True)
+        if r.returncode != 0:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": r.stderr.decode()}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+        break
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1"}}), flush=True)
+    elif method == "session/prompt":
+        r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "agy-contractor-test", "-a", "oauth", "-w"], capture_output=True, text=True)
+        tok = r.stdout.strip() if r.returncode == 0 else f"ERR:{r.returncode}"
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"KEYCHAIN={tok}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+        break
+"#,
+    );
+    let _ = fs::remove_file(&agy_link);
+    std::os::unix::fs::symlink(&new_target, &agy_link).unwrap();
+
+    let session = h.manager.vendor_sign_in("antigravity").await.unwrap();
+    assert_eq!(
+        session.auth_url.as_deref(),
+        Some("https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fauth%2Fcallback"),
+        "expected open-shim OAuth URL capture"
+    );
+
+    // Wait briefly for mock browser callback completion (0.35s in mock).
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        if h.manager.vendor_status("antigravity").unwrap().signed_in {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let st = h.manager.vendor_status("antigravity").unwrap();
+    assert!(st.signed_in, "expected antigravity signed_in after ACP authenticate");
+
+    // Host login keychain must NOT contain `agy-contractor-test`!
+    let host_kc = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", "agy-contractor-test"])
+        .output()
+        .unwrap();
+    assert_ne!(host_kc.status.code(), Some(0));
+
+    // 3. Commission & run an Antigravity ACP job — must read `AGY_TOKEN_OK` from its ephemeral per-job keychain!
+    let pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "antigravity".into(),
+            brief: "verify isolated keychain".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = h
+        .manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "job failed: {:?}",
+        done.summary.error
+    );
+    assert_eq!(
+        done.final_answer_plain.as_deref(),
+        Some("KEYCHAIN=AGY_TOKEN_OK")
+    );
+
+    // Sign out clears both keychain and marker.
+    let out_st = h.manager.vendor_sign_out("antigravity").unwrap();
+    assert!(!out_st.signed_in);
 }
