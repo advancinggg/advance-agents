@@ -327,6 +327,7 @@ pub fn check_vendor_sign_in_status(
         vendor: recipe.vendor.as_str().to_owned(),
         signed_in: !present.is_empty(),
         credential_files_present: present,
+        usage: None,
     }
 }
 

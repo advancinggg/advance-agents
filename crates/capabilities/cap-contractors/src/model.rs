@@ -112,6 +112,74 @@ pub struct ContractorRecipe {
     pub acp_auth_method: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VendorPlanOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_price_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_or_renews_at: Option<String>,
+}
+
+impl VendorPlanOverride {
+    pub fn is_empty(&self) -> bool {
+        self.plan_tier
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && self.monthly_price_usd.is_none()
+            && self
+                .expires_or_renews_at
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContractorUsageView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_group_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_price_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_or_renews_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_note: Option<String>,
+}
+
+impl ContractorUsageView {
+    pub fn is_empty(&self) -> bool {
+        self.five_hour_used_percent.is_none()
+            && self.five_hour_resets_at.is_none()
+            && self.weekly_used_percent.is_none()
+            && self.weekly_resets_at.is_none()
+            && self.secondary_group_note.is_none()
+            && self.plan_tier.is_none()
+            && self.monthly_price_usd.is_none()
+            && self.expires_or_renews_at.is_none()
+            && self.fetched_at_ms.is_none()
+            && self.fetch_note.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContractorRecipeView {
     pub id: String,
@@ -128,6 +196,8 @@ pub struct ContractorRecipeView {
     pub uses_isolated_keychain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ContractorUsageView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,6 +211,8 @@ pub struct ContractorSettings {
     pub daily_limit_per_vendor: u32,
     pub job_deadline_secs: u64,
     pub custom_recipes: Vec<ContractorRecipe>,
+    #[serde(default)]
+    pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -153,6 +225,8 @@ pub struct ContractorSettingsPatch {
     pub default_network: Option<ContractorNetworkMode>,
     pub daily_limit_per_vendor: Option<u32>,
     pub job_deadline_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_plans: Option<BTreeMap<String, VendorPlanOverride>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -168,6 +242,8 @@ pub struct ContractorSettingsView {
     pub relay_signs: Vec<String>,
     pub daily_limit_per_vendor: u32,
     pub job_deadline_secs: u64,
+    #[serde(default)]
+    pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,6 +259,8 @@ pub struct VendorSignInStatusView {
     pub vendor: String,
     pub signed_in: bool,
     pub credential_files_present: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ContractorUsageView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

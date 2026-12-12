@@ -995,3 +995,135 @@ for line in sys.stdin:
     let out_st = h.manager.vendor_sign_out("antigravity").unwrap();
     assert!(!out_st.signed_in);
 }
+
+#[tokio::test]
+async fn t11_sandboxed_live_usage_and_vendor_plan_overrides() {
+    use cap_contractors::VendorPlanOverride;
+    use std::collections::BTreeMap;
+
+    let h = TestHarness::build(false, Some(RelayReport::none()));
+    fs::write(h.vault_home.join("vault-secret.txt"), b"TOP-SECRET-VAULT").unwrap();
+
+    // Mock `agy` CLI handling `--log-file <file> usage --json` inside `SandboxKind::VendorSignIn`.
+    let vault_probe = h.vault_home.join("vault-secret.txt");
+    write_executable_python(
+        &h.toolchain_dir.join("bin"),
+        "agy",
+        &format!(
+            r#"
+import json, os, sys
+if "--version" in sys.argv:
+    print("agy version 1.5.27", flush=True)
+    sys.exit(0)
+if "usage" in sys.argv and "--json" in sys.argv:
+    # Vault must remain strictly unreadable from inside the usage probe sandbox!
+    try:
+        open({vault_probe:?}, "rb").read()
+        sys.exit(99)
+    except PermissionError:
+        pass
+    except FileNotFoundError:
+        pass
+    print(json.dumps({{
+        "status": "ok",
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [
+                    {{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.62, "reset_time": "2026-12-12T18:00:00Z"}},
+                            {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.85, "reset_time": "2026-12-18T00:00:00Z"}}
+                        ]
+                    }},
+                    {{
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {{"id": "3p-5h", "window": "5h", "remaining_fraction": 0.50, "reset_time": "2026-12-12T18:00:00Z"}}
+                        ]
+                    }}
+                ]
+            }}
+        }}
+    }}), flush=True)
+    sys.exit(0)
+sys.exit(1)
+"#
+        ),
+    );
+
+    // Seed isolated keychain + marker for `antigravity`.
+    let agy_signin = vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity);
+    fs::create_dir_all(agy_signin.join("Library/Keychains")).unwrap();
+    fs::write(agy_signin.join(".along-signed-in"), b"ok").unwrap();
+    fs::write(
+        agy_signin.join("Library/Keychains/login.keychain-db"),
+        b"isolated-kc",
+    )
+    .unwrap();
+
+    // Persist operator subscription tier, monthly price, and renewal date overrides.
+    let mut plans = BTreeMap::new();
+    plans.insert(
+        "antigravity".to_owned(),
+        VendorPlanOverride {
+            plan_tier: Some("Google AI Pro".into()),
+            monthly_price_usd: Some(19.99),
+            expires_or_renews_at: Some("2027-01-12".into()),
+        },
+    );
+    plans.insert(
+        "grok".to_owned(),
+        VendorPlanOverride {
+            plan_tier: Some("SuperGrok".into()),
+            monthly_price_usd: Some(30.0),
+            expires_or_renews_at: Some("2027-01-20".into()),
+        },
+    );
+    let updated_settings = h
+        .manager
+        .update_settings(ContractorSettingsPatch {
+            vendor_plans: Some(plans),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(updated_settings.vendor_plans.len(), 2);
+
+    let live_status = h
+        .manager
+        .vendor_status_with_live_usage("antigravity")
+        .await
+        .unwrap();
+    assert!(live_status.signed_in);
+    let u = live_status.usage.expect("expected live usage");
+    assert_eq!(u.five_hour_used_percent, Some(38.0));
+    assert_eq!(u.weekly_used_percent, Some(15.0));
+    assert_eq!(u.plan_tier.as_deref(), Some("Google AI Pro"));
+    assert_eq!(u.monthly_price_usd, Some(19.99));
+    assert_eq!(u.expires_or_renews_at.as_deref(), Some("2027-01-12"));
+    assert_eq!(
+        u.secondary_group_note.as_deref(),
+        Some("Claude and GPT models: 5h 50%")
+    );
+
+    // `list_recipes` immediately surfaces cached live quota + manual plan metadata in <1ms.
+    let recipes = h.manager.list_recipes();
+    let agy_rec = recipes.iter().find(|r| r.id == "antigravity").unwrap();
+    let agy_usage = agy_rec.usage.as_ref().expect("cached recipe usage");
+    assert_eq!(agy_usage.five_hour_used_percent, Some(38.0));
+    assert_eq!(agy_usage.monthly_price_usd, Some(19.99));
+
+    let grok_rec = recipes.iter().find(|r| r.id == "grok").unwrap();
+    let grok_usage = grok_rec.usage.as_ref().expect("manual grok plan");
+    assert_eq!(grok_usage.plan_tier.as_deref(), Some("SuperGrok"));
+    assert_eq!(grok_usage.monthly_price_usd, Some(30.0));
+
+    // Signing out clears live quota cache for `antigravity`.
+    let out = h.manager.vendor_sign_out("antigravity").unwrap();
+    assert!(!out.signed_in);
+    assert_eq!(
+        out.usage.as_ref().and_then(|x| x.five_hour_used_percent),
+        None
+    );
+}

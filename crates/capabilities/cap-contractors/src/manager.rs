@@ -36,8 +36,8 @@ use crate::model::{
     escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, ContractorJobDetail,
     ContractorJobState, ContractorJobSummary, ContractorNetworkMode, ContractorRecipe,
     ContractorRecipeView, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
-    ContractorVendor, DeliverableImportReceipt, JobEventView, PendingCommissionView,
-    VendorSignInSessionView, VendorSignInStatusView,
+    ContractorUsageView, ContractorVendor, DeliverableImportReceipt, JobEventView,
+    PendingCommissionView, VendorSignInSessionView, VendorSignInStatusView,
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
@@ -45,6 +45,10 @@ use crate::recipes::{
     collect_binary_read_roots, prepare_job_home_and_symlinks, recipe_status_note,
     resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark,
     verify_antigravity_cli_version,
+};
+use crate::usage::{
+    compose_vendor_usage, fetch_live_vendor_usage_blocking, sanitize_vendor_plan_override,
+    LIVE_USAGE_MIN_REFRESH_INTERVAL_MS,
 };
 
 const DEFAULT_DAILY_LIMIT_PER_VENDOR: u32 = 20;
@@ -98,6 +102,8 @@ struct ManagerState {
     /// Active background `VendorSignIn` sandbox marks per vendor so re-starting sign-in or
     /// signing out tears down any prior callback listener cleanly.
     active_sign_ins: BTreeMap<ContractorVendor, SandboxMark>,
+    /// Cached live quota telemetry per vendor key (`"claude"`, `"codex"`, `"antigravity"`, ...).
+    usage_cache: BTreeMap<String, ContractorUsageView>,
 }
 
 pub struct ContractorsManager {
@@ -131,6 +137,7 @@ impl ContractorsManager {
 
         let mut jobs = load_stored_jobs(&settings.contractor_root);
         sweep_orphans_on_boot(&settings.contractor_root, &mut jobs);
+        let usage_cache = load_usage_cache(&settings.contractor_root);
 
         let mgr = Arc::new(Self {
             cfg,
@@ -140,6 +147,7 @@ impl ContractorsManager {
                 jobs,
                 daily_counts: BTreeMap::new(),
                 active_sign_ins: BTreeMap::new(),
+                usage_cache,
             }),
             notify: Notify::new(),
             rt_handle: tokio::runtime::Handle::try_current().ok(),
@@ -275,6 +283,22 @@ impl ContractorsManager {
         if let Some(deadline) = patch.job_deadline_secs {
             next.job_deadline_secs = deadline.clamp(5, 7200);
         }
+        if let Some(plans_patch) = patch.vendor_plans {
+            for (raw_key, raw_ov) in plans_patch {
+                let norm_key = ContractorVendor::parse(&raw_key)
+                    .map(|v| v.as_str().to_owned())
+                    .unwrap_or_else(|| raw_key.trim().to_ascii_lowercase());
+                if norm_key.is_empty() || norm_key.len() > 48 {
+                    continue;
+                }
+                let clean = sanitize_vendor_plan_override(&raw_ov);
+                if clean.is_empty() {
+                    next.vendor_plans.remove(&norm_key);
+                } else {
+                    next.vendor_plans.insert(norm_key, clean);
+                }
+            }
+        }
 
         save_settings(&next.contractor_root, &next)?;
         guard.settings = next;
@@ -310,6 +334,20 @@ impl ContractorsManager {
                     .get(&(today.clone(), r.vendor))
                     .copied()
                     .unwrap_or(0);
+                let vendor_key = r.vendor.as_str();
+                let manual_plan = guard
+                    .settings
+                    .vendor_plans
+                    .get(&r.id)
+                    .or_else(|| guard.settings.vendor_plans.get(vendor_key));
+                let cached_live = guard.usage_cache.get(vendor_key);
+                let usage = compose_vendor_usage(
+                    &guard.settings.contractor_root,
+                    &r,
+                    status.signed_in,
+                    cached_live,
+                    manual_plan,
+                );
                 ContractorRecipeView {
                     id: r.id,
                     display_name: r.display_name,
@@ -323,6 +361,7 @@ impl ContractorsManager {
                     daily_limit: guard.settings.daily_limit_per_vendor,
                     uses_isolated_keychain: r.uses_isolated_keychain,
                     status_note,
+                    usage,
                 }
             })
             .collect()
@@ -421,10 +460,88 @@ impl ContractorsManager {
     pub fn vendor_status(&self, vendor_or_recipe: &str) -> Result<VendorSignInStatusView, String> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let recipe = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
-        Ok(check_vendor_sign_in_status(
+        let mut status = check_vendor_sign_in_status(&guard.settings.contractor_root, &recipe);
+        let vendor_key = recipe.vendor.as_str();
+        let manual_plan = guard
+            .settings
+            .vendor_plans
+            .get(&recipe.id)
+            .or_else(|| guard.settings.vendor_plans.get(vendor_key));
+        status.usage = compose_vendor_usage(
             &guard.settings.contractor_root,
             &recipe,
-        ))
+            status.signed_in,
+            guard.usage_cache.get(vendor_key),
+            manual_plan,
+        );
+        Ok(status)
+    }
+
+    /// Check vendor sign-in status and, when signed in, refresh live 5h/weekly quota telemetry
+    /// inside [`SandboxKind::VendorSignIn`] (debounced by [`LIVE_USAGE_MIN_REFRESH_INTERVAL_MS`]).
+    pub async fn vendor_status_with_live_usage(
+        &self,
+        vendor_or_recipe: &str,
+    ) -> Result<VendorSignInStatusView, String> {
+        let (recipe, root, toolchains, skip_live) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+            let st = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
+            let now = now_ms();
+            let recently_fetched = guard
+                .usage_cache
+                .get(r.vendor.as_str())
+                .and_then(|u| {
+                    let ts = u.fetched_at_ms?;
+                    if (u.five_hour_used_percent.is_some() || u.weekly_used_percent.is_some())
+                        && now.saturating_sub(ts) < LIVE_USAGE_MIN_REFRESH_INTERVAL_MS
+                    {
+                        Some(())
+                    } else {
+                        None
+                    }
+                })
+                .is_some();
+            (
+                r,
+                guard.settings.contractor_root.clone(),
+                guard.settings.approved_toolchain_roots.clone(),
+                !st.signed_in || recently_fetched,
+            )
+        };
+
+        if skip_live {
+            return self.vendor_status(vendor_or_recipe);
+        }
+
+        let policy = self.cfg.process_policy;
+        let along_homes = self.cfg.along_homes.clone();
+        let real_home = self.cfg.real_user_home.clone();
+        let recipe_for_probe = recipe.clone();
+        let root_for_probe = root.clone();
+        let live_opt = tokio::task::spawn_blocking(move || {
+            fetch_live_vendor_usage_blocking(
+                policy,
+                &root_for_probe,
+                &along_homes,
+                real_home.as_deref(),
+                &recipe_for_probe,
+                &toolchains,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(live) = live_opt {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .usage_cache
+                .insert(recipe.vendor.as_str().to_owned(), live);
+            let _ = save_usage_cache(&guard.settings.contractor_root, &guard.usage_cache);
+        }
+
+        self.vendor_status(vendor_or_recipe)
     }
 
     pub fn vendor_sign_out(
@@ -435,13 +552,15 @@ impl ContractorsManager {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
             let prior = guard.active_sign_ins.remove(&r.vendor);
+            guard.usage_cache.remove(r.vendor.as_str());
+            let _ = save_usage_cache(&guard.settings.contractor_root, &guard.usage_cache);
             (r, guard.settings.contractor_root.clone(), prior)
         };
         if let Some(old_mark) = prior_mark {
             let _ = kill_marked_tree(&old_mark, Duration::from_millis(80));
         }
         clear_vendor_sign_in(&root, recipe.vendor).map_err(|e| e.to_string())?;
-        Ok(check_vendor_sign_in_status(&root, &recipe))
+        self.vendor_status(vendor_or_recipe)
     }
 
     /// Queue a new commission behind the mandatory human-review confirmation gate (`policy = always`,
@@ -1297,6 +1416,7 @@ fn build_settings_view(
         relay_signs: signs,
         daily_limit_per_vendor: settings.daily_limit_per_vendor,
         job_deadline_secs: settings.job_deadline_secs,
+        vendor_plans: settings.vendor_plans.clone(),
     }
 }
 
@@ -1408,9 +1528,34 @@ fn load_or_init_settings(root: &Path) -> Result<ContractorSettings, String> {
         daily_limit_per_vendor: DEFAULT_DAILY_LIMIT_PER_VENDOR,
         job_deadline_secs: DEFAULT_JOB_DEADLINE_SECS,
         custom_recipes: Vec::new(),
+        vendor_plans: BTreeMap::new(),
     };
     save_settings(root, &defaults)?;
     Ok(defaults)
+}
+
+fn load_usage_cache(root: &Path) -> BTreeMap<String, ContractorUsageView> {
+    let path = root.join("usage-cache.json");
+    let Ok(bytes) = fs::read(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_usage_cache(
+    root: &Path,
+    cache: &BTreeMap<String, ContractorUsageView>,
+) -> Result<(), String> {
+    let path = root.join("usage-cache.json");
+    let tmp = root.join("usage-cache.json.tmp");
+    let bytes = serde_json::to_vec_pretty(cache).map_err(|e| e.to_string())?;
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 fn save_settings(root: &Path, settings: &ContractorSettings) -> Result<(), String> {

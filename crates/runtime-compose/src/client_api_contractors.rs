@@ -283,10 +283,12 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
     }
 
     fn check_vendor_status(&self, vendor: &str) -> Result<Value, ClientError> {
-        let status = self
-            .manager
-            .vendor_status(vendor)
-            .map_err(|e| map_contractor_error(&e))?;
+        let mgr = Arc::clone(&self.manager);
+        let v = vendor.to_owned();
+        let res = block_on_contractor_future(async move {
+            mgr.vendor_status_with_live_usage(&v).await
+        });
+        let status = res.map_err(|e| map_contractor_error(&e))?;
         to_value(status)
     }
 

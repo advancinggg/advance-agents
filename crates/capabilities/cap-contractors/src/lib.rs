@@ -8,6 +8,7 @@ pub mod manager;
 pub mod model;
 pub mod proxy;
 pub mod recipes;
+pub mod usage;
 
 pub use callables::{
     register_contractors_callables, ContractorsCallableDeps, ContractorsFamily,
@@ -25,11 +26,11 @@ pub use model::{
     context_holds_contractor_output, escape_untrusted_display_text, wrap_contractor_deliverable,
     ApprovalDecisionView, ApprovalKind, ChannelKind, ContractorJobDetail, ContractorJobState,
     ContractorJobSummary, ContractorNetworkMode, ContractorRecipe, ContractorRecipeView,
-    ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorVendor,
-    DeliverableImportReceipt, InputFilePreview, JobEventView, PendingCommissionView,
-    PersistedContractorRecord, StagedDeliverableFile, VendorSignInSessionView,
-    VendorSignInStatusView, CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN,
-    CONTRACTOR_OUTPUT_END,
+    ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView,
+    ContractorVendor, DeliverableImportReceipt, InputFilePreview, JobEventView,
+    PendingCommissionView, PersistedContractorRecord, StagedDeliverableFile, VendorPlanOverride,
+    VendorSignInSessionView, VendorSignInStatusView, CONTRACTORS_CAPABILITY, CONTRACTORS_NS,
+    CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
 };
 pub use proxy::{
     collect_local_interface_ips, host_matches_allowlist, is_forbidden_local_or_special_ip,
