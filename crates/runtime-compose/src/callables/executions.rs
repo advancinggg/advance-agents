@@ -54,7 +54,7 @@ pub fn register_execution_callables(callables: &dyn CallableRegistry, deps: Exec
             "properties": {
                 "id": {
                     "type": "string",
-                    "description": "Optional execution ID (`^[a-z0-9][a-z0-9_-]{0,63}$`). Derived from `name` or generated if omitted."
+                    "description": "Optional execution ID (1 to 64 lowercase alphanumeric, underscore, or hyphen characters). Derived from name or generated if omitted."
                 },
                 "owner_agent_id": {
                     "type": "string",
@@ -74,27 +74,39 @@ pub fn register_execution_callables(callables: &dyn CallableRegistry, deps: Exec
                 },
                 "trigger": {
                     "type": "object",
-                    "description": "Trigger definition (`{\"kind\":\"manual\"}`, `{\"kind\":\"startup\"}`, `{\"kind\":\"time\",\"schedule\":\"cron\",\"expr\":\"0 9 * * *\",\"timezone\":\"America/Los_Angeles\"}`, `{\"kind\":\"event\",...}`, or `{\"kind\":\"any_of\",\"triggers\":[...]}`)."
+                    "description": "Trigger object with kind = manual | immediate | startup | time (schedule = at | delay | interval | cron with expr and timezone) | event (cardinality = once | continuous, source with type = mailbox_message | file_watch | event_bus | webhook) | any_of (triggers array)."
                 },
                 "target": {
                     "type": "object",
-                    "description": "Target definition (`{\"kind\":\"behavior\",\"prompt\":\"...\",\"session_mode\":\"main\"|\"isolated_sub_turn\"}` or `{\"kind\":\"program\",\"entrypoint\":{...}}`)."
+                    "description": "Target object with kind = behavior (prompt string and optional session_mode = main | isolated_sub_turn) or kind = program (entrypoint object with type = callable | native_service | wasm_program | os_process, plus optional output_dir)."
                 },
                 "lifecycle": {
                     "type": "object",
-                    "description": "Optional lifecycle (`{\"kind\":\"one_shot\",...}` default, or `{\"kind\":\"persistent\",...}` for background services)."
+                    "description": "Optional lifecycle object with kind = one_shot (default, optional timeout_ms and retry) or kind = persistent (for background services, optional restart_policy, backoff, shutdown_grace_ms)."
                 },
                 "environment": {
                     "type": "string",
                     "enum": ["native", "wasm", "os_sandbox", "os-sandbox"],
-                    "description": "Optional execution environment (inferred from `target` if omitted)."
+                    "description": "Optional execution environment (inferred from target if omitted)."
                 },
                 "capabilities": {
                     "type": "array",
-                    "description": "Optional subset of capabilities granted to this execution."
+                    "items": {
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "object" }
+                        ]
+                    },
+                    "description": "Optional subset of capabilities granted to this execution (capability ID strings or id/params objects)."
                 },
                 "requested_grants": {
                     "type": "array",
+                    "items": {
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "object" }
+                        ]
+                    },
                     "description": "Optional subset of parameterized active grants delegated to this execution."
                 },
                 "limits": {
@@ -200,8 +212,24 @@ pub fn register_execution_callables(callables: &dyn CallableRegistry, deps: Exec
                     "type": "string",
                     "enum": ["native", "wasm", "os_sandbox", "os-sandbox"]
                 },
-                "capabilities": { "type": "array" },
-                "requested_grants": { "type": "array" },
+                "capabilities": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "object" }
+                        ]
+                    }
+                },
+                "requested_grants": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "object" }
+                        ]
+                    }
+                },
                 "limits": { "type": "object" },
                 "sensitive_params": {
                     "type": "array",
@@ -845,5 +873,160 @@ impl CallableHandler for ExecutionCallableHandler {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use advance_runtime::callable_registry::InMemoryCallableRegistry;
+    use advance_scheduler::execution_admission::ExecutionAdmissionEngine;
+    use advance_scheduler::execution_reconciler::{
+        BehaviorExecutionDispatcher, ExecutionFireContext, OneShotProgramDispatcher,
+        PersistentProgramSupervisor, SingleWorkspaceLookup,
+    };
+    use advance_scheduler::execution_store::ExecutionStateStore;
+    use advance_scheduler::hook::HookError;
+    use advance_scheduler::trigger_bus::TriggerBusDispatchImpl;
+    use advance_shared_types::execution::BehaviorSessionMode;
+    use async_trait::async_trait;
+    use std::path::Path;
+    use tokio_util::sync::CancellationToken;
+
+    struct NoopExecPorts;
+
+    #[async_trait]
+    impl BehaviorExecutionDispatcher for NoopExecPorts {
+        async fn dispatch_behavior(
+            &self,
+            _spec: &ExecutionSpec,
+            _prompt: &str,
+            _mode: BehaviorSessionMode,
+            _ctx: &ExecutionFireContext,
+            _cancel: CancellationToken,
+        ) -> Result<Value, HookError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[async_trait]
+    impl OneShotProgramDispatcher for NoopExecPorts {
+        async fn dispatch_oneshot_program(
+            &self,
+            _spec: &ExecutionSpec,
+            _entry: &ProgramEntrypoint,
+            _ws: &Path,
+            _ctx: &ExecutionFireContext,
+            _cancel: CancellationToken,
+        ) -> Result<Value, HookError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[async_trait]
+    impl PersistentProgramSupervisor for NoopExecPorts {
+        async fn run_persistent_program(
+            &self,
+            _spec: &ExecutionSpec,
+            _entry: &ProgramEntrypoint,
+            _ws: &Path,
+            _grace_ms: u64,
+            _cancel: CancellationToken,
+        ) -> Result<(), HookError> {
+            Ok(())
+        }
+    }
+
+    fn contains_secret_placeholder(s: &str) -> Option<String> {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'-'
+                        || bytes[end] == b'_'
+                        || bytes[end] == b'.')
+                {
+                    end += 1;
+                }
+                if end > start && end < bytes.len() && bytes[end] == b'}' {
+                    return Some(s[i..=end].to_owned());
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn assert_arrays_define_items(path: &str, schema: &Value) {
+        if let Some(obj) = schema.as_object() {
+            if obj.get("type").and_then(Value::as_str) == Some("array") {
+                assert!(
+                    obj.get("items").is_some_and(Value::is_object),
+                    "array schema at {path} must define an `items` schema object"
+                );
+            }
+            for (k, v) in obj {
+                assert_arrays_define_items(&format!("{path}.{k}"), v);
+            }
+        } else if let Some(arr) = schema.as_array() {
+            for (idx, v) in arr.iter().enumerate() {
+                assert_arrays_define_items(&format!("{path}[{idx}]"), v);
+            }
+        }
+    }
+
+    #[test]
+    fn execution_callable_schemas_have_zero_secret_placeholders_and_strict_array_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ExecutionStateStore::open_lazy_for_home(tmp.path()).unwrap());
+        let noop = Arc::new(NoopExecPorts);
+        let reconciler = Arc::new(ExecutionReconciler::new(
+            Arc::new(ExecutionAdmissionEngine::new()),
+            store,
+            Arc::new(SingleWorkspaceLookup {
+                owner_agent_id: "root".into(),
+                workspace_path: tmp.path().to_path_buf(),
+            }),
+            Arc::new(TriggerBusDispatchImpl::new()),
+            Arc::clone(&noop) as Arc<dyn BehaviorExecutionDispatcher>,
+            Arc::clone(&noop) as Arc<dyn OneShotProgramDispatcher>,
+            noop as Arc<dyn PersistentProgramSupervisor>,
+            CancellationToken::new(),
+        ));
+
+        let reg = InMemoryCallableRegistry::new();
+        register_execution_callables(
+            &reg,
+            ExecutionCallableDeps {
+                reconciler,
+                root_agent_id: "root".into(),
+                root_handle: "root".into(),
+                agent_tree: None,
+            },
+        );
+        let specs = reg.list_for_capabilities(&[String::from("lifecycle")]);
+        assert_eq!(specs.len(), 6);
+        for spec in &specs {
+            let wire = serde_json::to_string(&json!({
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                contains_secret_placeholder(&wire),
+                None,
+                "callable {} contains cap-http secret placeholder token in serialized tool wire payload",
+                spec.name
+            );
+            assert_arrays_define_items(&spec.name, &spec.parameters);
+        }
     }
 }
