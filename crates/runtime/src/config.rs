@@ -395,6 +395,16 @@ pub struct ChannelUserMapping {
     pub user: String,
 }
 
+pub const DEFAULT_TOOL_FUEL_PER_CALL: u64 = 50_000_000;
+
+fn default_tool_fuel_per_call() -> Option<u64> {
+    Some(DEFAULT_TOOL_FUEL_PER_CALL)
+}
+
+fn default_wasm_fuel_enabled() -> bool {
+    true
+}
+
 /// Slice m017-B (2026-05-14) — `tools.*` configuration section.
 /// Mirrors MODULE-017 §2.10. All fields are `#[serde(default)]` so a
 /// `tools:` block declaring only a subset still deserializes cleanly.
@@ -439,7 +449,10 @@ pub struct ToolsConfig {
     /// injects a trap point and bounds runaway execution even without
     /// epoch interruption. Recommended operator action: set this in
     /// adversarial-tool scenarios.
-    #[serde(rename = "tool-fuel-per-call", default)]
+    #[serde(
+        rename = "tool-fuel-per-call",
+        default = "default_tool_fuel_per_call"
+    )]
     pub tool_fuel_per_call: Option<u64>,
     /// Slice m017-C (2026-05-16, adversarial round 1 fix for C4) —
     /// timeout for the `tool-exports.describe()` call during cold-load.
@@ -529,7 +542,7 @@ impl Default for ToolsConfig {
             lazy_load_timeout_sec: default_lazy_load_timeout_sec(),
             max_result_bytes: default_max_result_bytes(),
             tool_invoke_timeout_sec: default_tool_invoke_timeout_sec(),
-            tool_fuel_per_call: None,
+            tool_fuel_per_call: default_tool_fuel_per_call(),
             bring_up_describe_timeout_sec: default_bring_up_describe_timeout_sec(),
         }
     }
@@ -540,7 +553,18 @@ impl Default for ToolsConfig {
 pub struct WasmConfig {
     pub max_memory_pages: u32,
     pub epoch_interruption_ms: u64,
+    #[serde(default = "default_wasm_fuel_enabled")]
     pub fuel_enabled: bool,
+}
+
+impl Default for WasmConfig {
+    fn default() -> Self {
+        Self {
+            max_memory_pages: 1024,
+            epoch_interruption_ms: 100,
+            fuel_enabled: true,
+        }
+    }
 }
 
 /// Upstream wire-protocol family for an LLM provider (per ADR 2026-07-22
@@ -3630,7 +3654,7 @@ mod module_001_ac32_tests {
 wasm:
   max_memory_pages: 512
   epoch_interruption_ms: 100
-  fuel_enabled: false
+  fuel_enabled: true
 
 llm-providers: []
 

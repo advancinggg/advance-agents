@@ -938,7 +938,7 @@ impl ReplyRegistry {
         }
         let class = match (outcome, pending) {
             _ if replied => None,
-            (TurnOutcome::Completed, _) => None,
+            (TurnOutcome::Completed | TurnOutcome::Cancelled, _) => None,
             (TurnOutcome::Failed, Some(ModelFailure::UsageLimit)) => {
                 Some(cap_llm::SUBSCRIPTION_USAGE_LIMIT_CLASS)
             }
@@ -957,10 +957,11 @@ impl ReplyRegistry {
         // A message's stream its dispatched reply did not end ends with its turn, after
         // its class is final: a client that reads the status once the stream has ended
         // sees the class. One no call opened ends as the class says.
-        let unopened = match class {
-            None => LlmTerminalReason::Completed,
-            Some(advance_client_api::FAILURE_CLASS_AGENT_ERROR) => LlmTerminalReason::Reaped,
-            Some(_) => LlmTerminalReason::ProviderError,
+        let unopened = match (outcome, class) {
+            (TurnOutcome::Cancelled, _) => LlmTerminalReason::Reaped,
+            (_, None) => LlmTerminalReason::Completed,
+            (_, Some(advance_client_api::FAILURE_CLASS_AGENT_ERROR)) => LlmTerminalReason::Reaped,
+            (_, Some(_)) => LlmTerminalReason::ProviderError,
         };
         self.end_message_stream(&slot, Some(message_id), StreamEnd::Ended(unopened));
     }

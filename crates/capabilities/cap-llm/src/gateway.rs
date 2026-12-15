@@ -739,6 +739,9 @@ pub struct LlmGateway {
     /// with the owner task of a live stream, which records the entry once the stream has
     /// ended well.
     chats_served: Arc<ChatsServed>,
+    /// Optional cycle-free turn-cancellation port (`CONTRACT-259`) so mid-turn `:stop`
+    /// aborts in-flight `generate()` calls immediately even outside `AgentLoopDriverImpl`.
+    turn_cancel: RwLock<Option<Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>>>,
 }
 
 /// What it takes to tell the credential source that the upstream rejected an entry's
@@ -854,7 +857,29 @@ impl LlmGateway {
             agent_policy: None,
             credential_source: None,
             chats_served: Arc::default(),
+            turn_cancel: RwLock::new(None),
         }
+    }
+
+    /// Wire the cycle-free [`advance_shared_types::turn_cancel::TurnCancelPort`] so
+    /// mid-turn `:stop` aborts in-flight `generate()` waits promptly (`CONTRACT-259`).
+    pub fn set_turn_cancel_port(
+        &self,
+        port: Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+    ) {
+        *self
+            .turn_cancel
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(port);
+    }
+
+    fn turn_cancel_port(
+        &self,
+    ) -> Option<Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>> {
+        self.turn_cancel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Late-bind the Layer 3 catalog (gateway is already `Arc` before tools exist).
@@ -4021,6 +4046,22 @@ impl LlmGateway {
     /// host_fn `AgentLlmGenerateHandler` (Slice C will pass `run_id` through
     /// `HostCallContext`). Hosts MODULE-009 §1.4.2's full generate flow.
     pub(crate) async fn generate(&self, ctx: LlmRequestContext) -> Result<ChatResponse, LlmError> {
+        if let Some(port) = self.turn_cancel_port() {
+            if port.is_turn_cancelled(&ctx.agent_id, None) {
+                return Err(LlmError::ProviderError("cancelled".into()));
+            }
+            if let Some(mut rx) = port.subscribe_turn_cancel(&ctx.agent_id, None) {
+                let agent_id = ctx.agent_id.clone();
+                return tokio::select! {
+                    biased;
+                    _ = rx.wait_for(|cancelled| *cancelled) => {
+                        let _ = agent_id;
+                        Err(LlmError::ProviderError("cancelled".into()))
+                    }
+                    res = self.generate_pinned(ctx, None) => res,
+                };
+            }
+        }
         self.generate_pinned(ctx, None).await
     }
 

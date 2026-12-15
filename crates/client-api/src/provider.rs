@@ -19,9 +19,10 @@ use advance_shared_types::security_validator::LeakDetector;
 use advance_shared_types::sensitive_observation::SensitiveObservationRedactor;
 
 use crate::agents::{
-    ClientAgentDeleteResult, ClientAgentDetail, ClientAgentSummary, ClientAgentTemplate,
-    ClientAgentsMd, ClientCreateAgentRequest, ClientDeleteAgentRequest, ClientSetAgentsMdRequest,
-    ClientUpdateAgentRequest,
+    ClientAgentControlRequest, ClientAgentControlResult, ClientAgentDeleteResult,
+    ClientAgentDetail, ClientAgentSummary, ClientAgentTemplate, ClientAgentsMd,
+    ClientCreateAgentRequest, ClientDeleteAgentRequest, ClientSetAgentsMdRequest,
+    ClientStopAgentRequest, ClientUpdateAgentRequest,
 };
 use crate::costs::{
     ClientAgentCostEntry, ClientAgentCostReport, ClientProviderCostEntry, ClientProviderCostReport,
@@ -318,6 +319,33 @@ pub trait AgentAdminProvider: Send + Sync {
     fn admits_capability_name(&self, name: &str) -> bool {
         let _ = name;
         false
+    }
+    /// Abort the agent's active turn (`CONTRACT-259`), optionally draining queued mailbox messages.
+    fn stop_agent(
+        &self,
+        agent_id: &str,
+        request: &ClientStopAgentRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        let _ = (agent_id, request);
+        Err(ProviderError::Unavailable("agent-control".into()))
+    }
+    /// Pause mailbox dequeue for `agent_id` and abort any active turn (`CONTRACT-259`).
+    fn pause_agent(
+        &self,
+        agent_id: &str,
+        request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        let _ = (agent_id, request);
+        Err(ProviderError::Unavailable("agent-control".into()))
+    }
+    /// Resume mailbox dequeue for `agent_id` (`CONTRACT-259`).
+    fn resume_agent(
+        &self,
+        agent_id: &str,
+        request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        let _ = (agent_id, request);
+        Err(ProviderError::Unavailable("agent-control".into()))
     }
 }
 

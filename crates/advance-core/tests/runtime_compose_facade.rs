@@ -18,9 +18,11 @@ use std::sync::Arc;
 
 use advance_core::runtime_compose::{
     async_trait, compose, launch_reasons, log_keys, method_label, provider_or_unavailable,
-    scan_client_text, Admission, BoxFuture, BrowserDriverPort, CapParams, CapabilityRefusal,
-    ClientApiCheck, ClientApiEndpoint, ClientApiOptions, ClientApiRebindError, ClientError,
-    ClientErrorCode, ClientFamilyRegistrar, ClientWarning, ComponentFunc, ComposeCx, ComposeError,
+    scan_client_text, Admission, AgentControlAction, BoxFuture, BrowserDriverPort, CapParams,
+    CapabilityRefusal, ClientAgentActivityState, ClientAgentControlRequest,
+    ClientAgentControlResult, ClientApiCheck, ClientApiEndpoint, ClientApiOptions,
+    ClientApiRebindError, ClientError, ClientErrorCode, ClientFamilyRegistrar,
+    ClientStopAgentRequest, ClientWarning, ComponentFunc, ComposeCx, ComposeError,
     ComposeExtension, ComposeLog, ComposeLogLine, ComposeOptions, ComposeProfile, ComposedRuntime,
     ConfigView, DuplicateOf, EmitError, EmitReceipt, ExtensionCursorCodec, ExtensionEmitter,
     ExtensionError, ExtensionFailure, ExtensionGrantCheck, ExtensionHealth, ExtensionPhase,
@@ -35,8 +37,8 @@ use advance_core::runtime_compose::{
     RouteOptions, RouteRefusal, RouteRefusalReason, RunInfo, RunView, RuntimeHealthView,
     RuntimePhase, Scope, ScreenDriverPort, SecretViewError, ShutdownHandle, StartedCx,
     TaskRunStatus, TaskSpawner, ToolDescription, ToolError, ToolRefusal, ToolRegistrar,
-    UiDriverRefusal, UiDriverRegistrar, UnknownPlatform, Unsupported, Val, ViewError, WasmEngine,
-    Zeroizing,
+    TurnCancelPort, UiDriverRefusal, UiDriverRegistrar, UnknownPlatform, Unsupported, Val,
+    ViewError, WasmEngine, Zeroizing,
 };
 
 /// The CONTRACT-244 API: every name `api/mod.rs` may re-export, and must.
@@ -141,6 +143,12 @@ const ALLOWED: &[&str] = &[
     "CapParams",
     "GrantDecision",
     "TaskRunStatus",
+    "AgentControlAction",
+    "ClientAgentActivityState",
+    "ClientAgentControlRequest",
+    "ClientAgentControlResult",
+    "ClientStopAgentRequest",
+    "TurnCancelPort",
     "launch_reasons",
     "InProcessLauncher",
     "InProcessLauncherError",
@@ -283,6 +291,12 @@ fn uses_the_api_through_the_facade(home: std::path::PathBuf) {
     let _: Option<Arc<dyn ScreenDriverPort>> = None;
     let _: Option<UiDriverRefusal> = None;
     let _: Option<UiDriverRegistrar> = None;
+    let _: Option<AgentControlAction> = None;
+    let _: Option<ClientAgentActivityState> = None;
+    let _: Option<ClientAgentControlRequest> = None;
+    let _: Option<ClientAgentControlResult> = None;
+    let _: Option<ClientStopAgentRequest> = None;
+    let _: Option<Arc<dyn TurnCancelPort>> = None;
 }
 
 #[test]

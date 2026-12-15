@@ -35,11 +35,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use advance_client_api::agents::{
-    validate_display_name, ClientAgentCapability, ClientAgentConfig, ClientAgentDeclaredChild,
-    ClientAgentDeleteResult, ClientAgentDetail, ClientAgentLlm, ClientAgentSummary,
-    ClientAgentTemplate, ClientAgentsMd, ClientCreateAgentRequest, ClientDeleteAgentRequest,
-    ClientSetAgentsMdRequest, ClientUpdateAgentRequest, MAX_AGENTS_MD_BYTES,
-    MAX_AGENT_CONFIG_BYTES,
+    validate_display_name, AgentControlAction, ClientAgentActivityState, ClientAgentCapability,
+    ClientAgentConfig, ClientAgentControlRequest, ClientAgentControlResult,
+    ClientAgentDeclaredChild, ClientAgentDeleteResult, ClientAgentDetail, ClientAgentLlm,
+    ClientAgentSummary, ClientAgentTemplate, ClientAgentsMd, ClientCreateAgentRequest,
+    ClientDeleteAgentRequest, ClientSetAgentsMdRequest, ClientStopAgentRequest,
+    ClientUpdateAgentRequest, MAX_AGENTS_MD_BYTES, MAX_AGENT_CONFIG_BYTES,
 };
 use advance_client_api::{AgentAdminProvider, ClientApi, ClientCapParam, ProviderError};
 use advance_home::{TopLevelDisplayName, DISPLAY_NAME_KEY};
@@ -71,7 +72,9 @@ use advance_shared_types::agent_tree::{
 };
 use advance_shared_types::capability::{CapParams, CapabilityId};
 use advance_shared_types::mailbox::{Message, MessageKind};
-use cap_grant::GrantStore;
+use advance_shared_types::run::TaskRunStatus;
+use advance_shared_types::turn_cancel::TurnCancelPort;
+use cap_grant::{GrantApprovalIntake, GrantStore};
 use cap_lifecycle::spawn::{
     SpawnChildConfig, SpawnObserver, SpawnSubConfig, Spawner, SpawnerSubsetGate,
 };
@@ -104,6 +107,19 @@ pub struct CallerSpawnOutcome {
     pub omitted_capabilities: Vec<String>,
 }
 
+/// Live runtime dependencies wired onto [`AgentAdminAdapter`] so `ClientAgentSummary` projects
+/// real turn/approval/pause activity and `:stop` / `:pause` / `:resume` preempt active turns
+/// without cyclic dependencies (`CONTRACT-259`).
+#[derive(Clone)]
+pub struct AgentRuntimeControlDeps {
+    pub turn_control: Arc<advance_scheduler::TurnControlRegistry>,
+    pub stream_reaper: Option<Arc<cap_llm::AgentStreamReaper>>,
+    pub mailbox_store: Arc<MailboxStore>,
+    pub mailbox_resolver: MailboxKeyResolver,
+    pub run_manager: Arc<RunManager>,
+    pub grant_intake: Option<Arc<GrantApprovalIntake>>,
+}
+
 /// The production `AgentAdminProvider`.
 pub struct AgentAdminAdapter {
     tree: AgentTreeStore,
@@ -118,6 +134,8 @@ pub struct AgentAdminAdapter {
     mutation: Mutex<()>,
     /// Known ∪ extension capabilities this composition admits.
     capabilities: EffectiveCapabilities,
+    /// Optional live turn/pause/activity wiring (`Some` in full daemon/composed runtimes).
+    runtime_control: Option<AgentRuntimeControlDeps>,
 }
 
 impl AgentAdminAdapter {
@@ -140,6 +158,7 @@ impl AgentAdminAdapter {
             config,
             mutation: Mutex::new(()),
             capabilities: EffectiveCapabilities::default(),
+            runtime_control: None,
         }
     }
 
@@ -147,6 +166,14 @@ impl AgentAdminAdapter {
     /// hierarchy check, subset gate).
     pub fn with_effective_capabilities(mut self, capabilities: EffectiveCapabilities) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    /// Attach live turn-control, stream-reaper, mailbox, run-manager, and grant-intake handles
+    /// so `ClientAgentSummary` projects live `activity_state` / `active_turn_id` and
+    /// `:stop` / `:pause` / `:resume` operate directly on the live runtime (`CONTRACT-259`).
+    pub fn with_runtime_control(mut self, deps: AgentRuntimeControlDeps) -> Self {
+        self.runtime_control = Some(deps);
         self
     }
 
@@ -203,9 +230,60 @@ impl AgentAdminAdapter {
         }
     }
 
+    fn project_activity(&self, node: &AgentNode, handle: &str) -> (ClientAgentActivityState, Option<String>) {
+        if node.status == AgentStatus::Failed {
+            return (ClientAgentActivityState::Degraded, None);
+        }
+        let Some(rc) = self.runtime_control.as_ref() else {
+            let state = match node.status {
+                AgentStatus::Paused => ClientAgentActivityState::Paused,
+                AgentStatus::Failed => ClientAgentActivityState::Degraded,
+                AgentStatus::Active | AgentStatus::Terminated => ClientAgentActivityState::Idle,
+            };
+            return (state, None);
+        };
+        let active_turn_id = rc.turn_control.active_turn_id(&node.id.0);
+        if node.status == AgentStatus::Paused || rc.turn_control.is_agent_paused(&node.id.0) {
+            return (ClientAgentActivityState::Paused, active_turn_id);
+        }
+        let colon_key = (rc.mailbox_resolver)(&node.id.0);
+        let matches_caller = |caller: &str| {
+            caller == node.id.0 || caller == handle || caller == colon_key
+        };
+        let mut any_run_paused = false;
+        let mut any_run_suspended = false;
+        for run in rc.run_manager.list_runs() {
+            if !matches_caller(&run.controller_agent) {
+                continue;
+            }
+            match run.status {
+                TaskRunStatus::Paused => any_run_paused = true,
+                TaskRunStatus::Suspended => any_run_suspended = true,
+                _ => {}
+            }
+        }
+        if any_run_paused {
+            return (ClientAgentActivityState::Paused, active_turn_id);
+        }
+        if let Some(intake) = rc.grant_intake.as_ref() {
+            if intake.list_pending().iter().any(|p| matches_caller(&p.caller)) {
+                return (ClientAgentActivityState::AwaitingApproval, active_turn_id);
+            }
+        }
+        if any_run_suspended {
+            return (ClientAgentActivityState::AwaitingChildren, active_turn_id);
+        }
+        if active_turn_id.is_some() {
+            return (ClientAgentActivityState::Working, active_turn_id);
+        }
+        (ClientAgentActivityState::Idle, None)
+    }
+
     fn summary(&self, node: &AgentNode) -> ClientAgentSummary {
+        let handle = self.handle_of(&node.id);
+        let (activity_state, active_turn_id) = self.project_activity(node, &handle);
         ClientAgentSummary {
-            agent_id: self.handle_of(&node.id),
+            agent_id: handle,
             id: node.id.0.clone(),
             kind: kind_name(&node.kind).to_string(),
             parent: node.parent.as_ref().map(|p| self.handle_of(p)),
@@ -213,6 +291,11 @@ impl AgentAdminAdapter {
             workspace_path: self.relative_path(&node.workspace_path),
             template_ref: node.template_ref.clone(),
             display_name: TopLevelDisplayName::get(&node.workspace_path),
+            activity_state,
+            active_turn_id,
+            automation_count: 0,
+            service_count: 0,
+            running_service_count: 0,
         }
     }
 
@@ -580,6 +663,12 @@ impl AgentAdminAdapter {
                 write_agents_document(&node.workspace_path, md)?;
             }
         }
+        if let Some(rc) = self.runtime_control.as_ref() {
+            let h = self.handle_of(&node.id);
+            let colon = (rc.mailbox_resolver)(&node.id.0);
+            rc.turn_control
+                .register_aliases(&[node.id.0.as_str(), h.as_str(), colon.as_str()]);
+        }
         Ok(self.detail(&node))
     }
 
@@ -796,6 +885,142 @@ impl AgentAdminAdapter {
             &ClientDeleteAgentRequest { remove_workspace },
         )
     }
+
+    fn execute_stop_node(
+        &self,
+        node: &AgentNode,
+        request: &ClientStopAgentRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        if node.status == AgentStatus::Terminated {
+            return Err(ProviderError::InvalidState("terminated".into()));
+        }
+        let Some(rc) = self.runtime_control.as_ref() else {
+            return Err(ProviderError::Unavailable("agent-control".into()));
+        };
+        let reason = request.reason.as_deref().unwrap_or("operator_stop");
+        let stopped_turn_id =
+            rc.turn_control
+                .cancel_active_turn(&node.id.0, request.turn_id.as_deref(), reason);
+        if request.turn_id.is_none() || stopped_turn_id.is_some() {
+            if let Some(reaper) = rc.stream_reaper.as_ref() {
+                reaper.cancel_agent_streams(&node.id.0);
+            }
+        }
+        let mut drained_messages: u32 = 0;
+        if request.drain_queue {
+            let key = (rc.mailbox_resolver)(&node.id.0);
+            if let Some(mb) = rc.mailbox_store.get(&key) {
+                let mut budget = mb.depth().saturating_add(16);
+                while budget > 0 {
+                    budget -= 1;
+                    let popped = match mb.poll_turn() {
+                        Ok(Some(_)) => true,
+                        _ => mb.poll().is_some(),
+                    };
+                    if popped {
+                        drained_messages = drained_messages.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let fresh = self.tree.get_node(&node.id).unwrap_or_else(|| node.clone());
+        let handle = self.handle_of(&fresh.id);
+        let (mut activity_state, _) = self.project_activity(&fresh, &handle);
+        if stopped_turn_id.is_some() && activity_state == ClientAgentActivityState::Working {
+            activity_state = ClientAgentActivityState::Idle;
+        }
+        Ok(ClientAgentControlResult {
+            agent_id: handle,
+            activity_state,
+            stopped_turn_id,
+            drained_messages,
+        })
+    }
+
+    fn execute_pause_node(
+        &self,
+        node: &AgentNode,
+        request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        if node.status == AgentStatus::Terminated {
+            return Err(ProviderError::InvalidState("terminated".into()));
+        }
+        let Some(rc) = self.runtime_control.as_ref() else {
+            return Err(ProviderError::Unavailable("agent-control".into()));
+        };
+        let reason = request.reason.as_deref().unwrap_or("operator_pause");
+        rc.turn_control.set_agent_paused(&node.id.0, true);
+        let stopped_turn_id = rc
+            .turn_control
+            .cancel_active_turn(&node.id.0, None, reason);
+        if let Some(reaper) = rc.stream_reaper.as_ref() {
+            reaper.cancel_agent_streams(&node.id.0);
+        }
+        if node.status == AgentStatus::Active {
+            let _ = self.tree.set_status(&node.id, AgentStatus::Paused);
+        }
+        Ok(ClientAgentControlResult {
+            agent_id: self.handle_of(&node.id),
+            activity_state: ClientAgentActivityState::Paused,
+            stopped_turn_id,
+            drained_messages: 0,
+        })
+    }
+
+    fn execute_resume_node(
+        &self,
+        node: &AgentNode,
+        _request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        if node.status == AgentStatus::Terminated {
+            return Err(ProviderError::InvalidState("terminated".into()));
+        }
+        let Some(rc) = self.runtime_control.as_ref() else {
+            return Err(ProviderError::Unavailable("agent-control".into()));
+        };
+        rc.turn_control.set_agent_paused(&node.id.0, false);
+        if node.status == AgentStatus::Paused {
+            let _ = self.tree.set_status(&node.id, AgentStatus::Active);
+        }
+        let fresh = self.tree.get_node(&node.id).unwrap_or_else(|| node.clone());
+        let handle = self.handle_of(&fresh.id);
+        let (activity_state, _) = self.project_activity(&fresh, &handle);
+        Ok(ClientAgentControlResult {
+            agent_id: handle,
+            activity_state,
+            stopped_turn_id: None,
+            drained_messages: 0,
+        })
+    }
+
+    /// Host/bridge entry accepting a handle, immutable UUID, or `agent:<handle>`.
+    pub fn control_agent_any(
+        &self,
+        id_or_handle: &str,
+        action: AgentControlAction,
+        reason: Option<&str>,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        let node = self.resolve_node(id_or_handle)?;
+        let reason_owned = reason.map(str::to_string);
+        match action {
+            AgentControlAction::Stop => self.execute_stop_node(
+                &node,
+                &ClientStopAgentRequest {
+                    turn_id: None,
+                    drain_queue: false,
+                    reason: reason_owned,
+                },
+            ),
+            AgentControlAction::Pause => {
+                self.execute_pause_node(&node, &ClientAgentControlRequest { reason: reason_owned })
+            }
+            AgentControlAction::Resume => {
+                self.execute_resume_node(&node, &ClientAgentControlRequest { reason: reason_owned })
+            }
+        }
+    }
 }
 
 impl AgentAdminProvider for AgentAdminAdapter {
@@ -918,6 +1143,14 @@ impl AgentAdminProvider for AgentAdminAdapter {
                 self.tree
                     .set_handle(&node.id, new_handle)
                     .map_err(map_spawn_err)?;
+                if let Some(rc) = self.runtime_control.as_ref() {
+                    let colon = format!("agent:{new_handle}");
+                    rc.turn_control.register_aliases(&[
+                        node.id.0.as_str(),
+                        new_handle.as_str(),
+                        colon.as_str(),
+                    ]);
+                }
             }
         }
         if let Some(capabilities) = &request.capabilities {
@@ -1084,6 +1317,33 @@ impl AgentAdminProvider for AgentAdminAdapter {
             agent_id: self.handle_of(&node.id),
             content: read_agents_document(&node.workspace_path)?,
         })
+    }
+
+    fn stop_agent(
+        &self,
+        agent_id: &str,
+        request: &ClientStopAgentRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        let node = self.node(agent_id)?;
+        self.execute_stop_node(&node, request)
+    }
+
+    fn pause_agent(
+        &self,
+        agent_id: &str,
+        request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        let node = self.node(agent_id)?;
+        self.execute_pause_node(&node, request)
+    }
+
+    fn resume_agent(
+        &self,
+        agent_id: &str,
+        request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        let node = self.node(agent_id)?;
+        self.execute_resume_node(&node, request)
     }
 }
 

@@ -320,6 +320,9 @@ pub struct RunManager {
     /// pause/cancel cascades. Counts allow overlapping root cascades to block
     /// the same descendant agent until every active cascade exits.
     pub(crate) run_creation_scoped_block_counts: RwLock<HashMap<String, usize>>,
+    /// CONTRACT-259 optional cycle-free turn-cancellation port.
+    pub(crate) turn_cancel_port:
+        RwLock<Option<Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>>>,
 }
 
 struct ScopedRunCreationBlock<'a> {
@@ -394,7 +397,29 @@ impl RunManager {
             agent_tree: None,
             run_creation_terminated_agents: RwLock::new(HashSet::new()),
             run_creation_scoped_block_counts: RwLock::new(HashMap::new()),
+            turn_cancel_port: RwLock::new(None),
         }
+    }
+
+    /// Install the shared `CONTRACT-259` [`TurnCancelPort`] so forced agent run
+    /// cancellation also signals any in-flight turn immediately.
+    pub fn with_turn_cancel_port(
+        self,
+        port: Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+    ) -> Self {
+        self.set_turn_cancel_port(port);
+        self
+    }
+
+    /// Late-bind a [`TurnCancelPort`] onto an existing `RunManager`.
+    pub fn set_turn_cancel_port(
+        &self,
+        port: Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+    ) {
+        *self
+            .turn_cancel_port
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(port);
     }
 
     /// Slice B convenience: builds the manager already wrapped in `Arc<Self>`
@@ -1832,6 +1857,16 @@ impl RunManager {
             ))
         };
         if let Some(evt) = evt_opt {
+            if let Some(port) = self
+                .turn_cancel_port
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                if !evt.agent_id.is_empty() {
+                    let _ = port.cancel_active_turn(&evt.agent_id, None, reason);
+                }
+            }
             self.persist_snapshot_best_effort(run_id);
             self.event_bus.emit(evt);
             return Ok(true);

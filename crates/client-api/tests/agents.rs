@@ -15,11 +15,13 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use advance_client_api::agents::{
-    ClientAgentCapability, ClientAgentConfig, ClientAgentDeclaredChild, ClientAgentDeleteResult,
-    ClientAgentDetail, ClientAgentLlm, ClientAgentSummary, ClientAgentTemplate, ClientAgentsMd,
+    ClientAgentActivityState, ClientAgentCapability, ClientAgentConfig, ClientAgentControlRequest,
+    ClientAgentControlResult, ClientAgentDeclaredChild, ClientAgentDeleteResult, ClientAgentDetail,
+    ClientAgentLlm, ClientAgentSummary, ClientAgentTemplate, ClientAgentsMd,
     ClientCreateAgentRequest, ClientDeleteAgentRequest, ClientSetAgentsMdRequest,
-    ClientUpdateAgentRequest, MAX_AGENTS_MD_BYTES, MAX_AGENT_CONFIG_BYTES, MAX_DISPLAY_NAME_BYTES,
-    MAX_REQUESTED_CAPABILITIES, MAX_WORKSPACE_PATH_DEPTH, WARNING_RESTART_REQUIRED,
+    ClientStopAgentRequest, ClientUpdateAgentRequest, MAX_AGENTS_MD_BYTES, MAX_AGENT_CONFIG_BYTES,
+    MAX_DISPLAY_NAME_BYTES, MAX_REQUESTED_CAPABILITIES, MAX_WORKSPACE_PATH_DEPTH,
+    WARNING_RESTART_REQUIRED,
 };
 use advance_client_api::audit::RecordingSink;
 use advance_client_api::clock::{Clock, TestClock};
@@ -56,6 +58,9 @@ struct Calls {
     templates: AtomicUsize,
     get_md: AtomicUsize,
     set_md: AtomicUsize,
+    stop: AtomicUsize,
+    pause: AtomicUsize,
+    resume: AtomicUsize,
 }
 
 struct MemoryAgentAdmin {
@@ -84,6 +89,11 @@ impl MemoryAgentAdmin {
                     workspace_path: ".".into(),
                     template_ref: None,
                     display_name: Some("Home".into()),
+                    activity_state: ClientAgentActivityState::Idle,
+                    active_turn_id: None,
+                    automation_count: 0,
+                    service_count: 0,
+                    running_service_count: 0,
                 },
                 config_yaml: Some("capabilities:\n  fs: true\n  llm: true\n".into()),
                 capabilities: vec!["fs".into(), "llm".into()],
@@ -104,6 +114,11 @@ impl MemoryAgentAdmin {
                     workspace_path: "research".into(),
                     template_ref: Some("explorer".into()),
                     display_name: None,
+                    activity_state: ClientAgentActivityState::Working,
+                    active_turn_id: Some("turn-research-1".into()),
+                    automation_count: 0,
+                    service_count: 0,
+                    running_service_count: 0,
                 },
                 config_yaml: None,
                 capabilities: vec!["fs".into()],
@@ -237,6 +252,11 @@ impl AgentAdminProvider for MemoryAgentAdmin {
                     .unwrap_or_else(|| handle.clone()),
                 template_ref: Some(request.template_ref.clone()),
                 display_name: request.display_name.clone(),
+                activity_state: ClientAgentActivityState::Idle,
+                active_turn_id: None,
+                automation_count: 0,
+                service_count: 0,
+                running_service_count: 0,
             },
             config_yaml: request.config_yaml.clone(),
             capabilities: request.capabilities.clone(),
@@ -363,6 +383,75 @@ impl AgentAdminProvider for MemoryAgentAdmin {
             },
         ])
     }
+
+    fn stop_agent(
+        &self,
+        agent_id: &str,
+        request: &ClientStopAgentRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        self.calls.stop.fetch_add(1, Ordering::SeqCst);
+        let mut agents = self.agents.lock().unwrap();
+        let rec = agents
+            .get_mut(agent_id)
+            .ok_or_else(|| ProviderError::NotFound("agent".into()))?;
+        let stopped_turn_id = match (&rec.summary.active_turn_id, &request.turn_id) {
+            (Some(active), Some(expected)) if active != expected => None,
+            (Some(_), _) => rec.summary.active_turn_id.take(),
+            (None, _) => None,
+        };
+        if stopped_turn_id.is_some()
+            && rec.summary.activity_state == ClientAgentActivityState::Working
+        {
+            rec.summary.activity_state = ClientAgentActivityState::Idle;
+        }
+        Ok(ClientAgentControlResult {
+            agent_id: rec.summary.agent_id.clone(),
+            activity_state: rec.summary.activity_state,
+            stopped_turn_id,
+            drained_messages: if request.drain_queue { 2 } else { 0 },
+        })
+    }
+
+    fn pause_agent(
+        &self,
+        agent_id: &str,
+        _request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        self.calls.pause.fetch_add(1, Ordering::SeqCst);
+        let mut agents = self.agents.lock().unwrap();
+        let rec = agents
+            .get_mut(agent_id)
+            .ok_or_else(|| ProviderError::NotFound("agent".into()))?;
+        let stopped_turn_id = rec.summary.active_turn_id.take();
+        rec.summary.status = "paused".into();
+        rec.summary.activity_state = ClientAgentActivityState::Paused;
+        Ok(ClientAgentControlResult {
+            agent_id: rec.summary.agent_id.clone(),
+            activity_state: rec.summary.activity_state,
+            stopped_turn_id,
+            drained_messages: 0,
+        })
+    }
+
+    fn resume_agent(
+        &self,
+        agent_id: &str,
+        _request: &ClientAgentControlRequest,
+    ) -> Result<ClientAgentControlResult, ProviderError> {
+        self.calls.resume.fetch_add(1, Ordering::SeqCst);
+        let mut agents = self.agents.lock().unwrap();
+        let rec = agents
+            .get_mut(agent_id)
+            .ok_or_else(|| ProviderError::NotFound("agent".into()))?;
+        rec.summary.status = "active".into();
+        rec.summary.activity_state = ClientAgentActivityState::Idle;
+        Ok(ClientAgentControlResult {
+            agent_id: rec.summary.agent_id.clone(),
+            activity_state: rec.summary.activity_state,
+            stopped_turn_id: None,
+            drained_messages: 0,
+        })
+    }
 }
 
 // ── Scaffolding ──────────────────────────────────────────────────────────────────────────────
@@ -453,6 +542,9 @@ fn ag01_absent_provider_is_module_unavailable_not_unknown_route() {
             "k-update",
         ),
         post("/client/agents/research:delete", Value::Null, "k-delete"),
+        post("/client/agents/research:stop", Value::Null, "k-stop"),
+        post("/client/agents/research:pause", Value::Null, "k-pause"),
+        post("/client/agents/research:resume", Value::Null, "k-resume"),
         post(
             "/client/agents/research:set-agents-md",
             json!({ "content": "# Research\n" }),
@@ -1193,6 +1285,10 @@ fn ag16_contract_surface_registered() {
         "ClientAgentLlm",
         "ClientAgentsMd",
         "ClientSetAgentsMdRequest",
+        "ClientAgentActivityState",
+        "ClientAgentControlResult",
+        "ClientStopAgentRequest",
+        "ClientAgentControlRequest",
     ] {
         assert!(comps.contains_key(dto), "schema missing {dto}");
     }
@@ -1203,6 +1299,8 @@ fn ag16_contract_surface_registered() {
         "ClientAgentTemplate",
         "ClientAgentLlm",
         "ClientAgentsMd",
+        "ClientAgentActivityState",
+        "ClientAgentControlResult",
     ] {
         assert!(RESPONSE_COMPONENTS.contains(&r), "{r} inventoried");
     }
@@ -1211,6 +1309,8 @@ fn ag16_contract_surface_registered() {
         "ClientUpdateAgentRequest",
         "ClientDeleteAgentRequest",
         "ClientSetAgentsMdRequest",
+        "ClientStopAgentRequest",
+        "ClientAgentControlRequest",
     ] {
         assert!(EXCLUDED_COMPONENTS.contains(&x), "{x} excluded");
     }
@@ -1267,9 +1367,22 @@ fn ag18_dto_wire_shape() {
         workspace_path: "a".into(),
         template_ref: None,
         display_name: None,
+        activity_state: ClientAgentActivityState::Idle,
+        active_turn_id: None,
+        automation_count: 0,
+        service_count: 0,
+        running_service_count: 0,
     };
     let v = serde_json::to_value(&summary).unwrap();
-    assert!(v.get("parent").is_none() && v.get("template_ref").is_none());
+    assert!(
+        v.get("parent").is_none()
+            && v.get("template_ref").is_none()
+            && v.get("active_turn_id").is_none()
+    );
+    assert_eq!(v["activity_state"], json!("idle"));
+    assert_eq!(v["automation_count"], json!(0));
+    assert_eq!(v["service_count"], json!(0));
+    assert_eq!(v["running_service_count"], json!(0));
     let cfg = ClientAgentConfig {
         config_yaml: None,
         capabilities: vec![],
@@ -1643,4 +1756,82 @@ fn ag21_agents_md_read_and_replace() {
         .any(|e| e.family == "agents" && e.kind == "client_api.response"));
     assert!(provider.calls.get_md.load(Ordering::SeqCst) > 0);
     assert!(provider.calls.set_md.load(Ordering::SeqCst) > 0);
+}
+
+// ── AG-22: real mid-turn stop / pause / resume routes and additive summary activity fields ───
+#[test]
+fn ag22_stop_pause_resume_and_activity_summary_fields() {
+    let provider = MemoryAgentAdmin::new();
+    let (api, _sink) = api_with(provider.clone());
+    operator(&api);
+
+    // List exposes live activity_state + active_turn_id + Phase 1 counts.
+    let env = api.handle(get(routes::PATH_AGENTS));
+    assert!(env.is_ok(), "{:?}", env.error);
+    let agents: Vec<ClientAgentSummary> =
+        serde_json::from_value(env.data.unwrap()["agents"].clone()).unwrap();
+    let research = agents.iter().find(|a| a.agent_id == "research").unwrap();
+    assert_eq!(research.activity_state, ClientAgentActivityState::Working);
+    assert_eq!(research.active_turn_id.as_deref(), Some("turn-research-1"));
+    assert_eq!(research.automation_count, 0);
+    assert_eq!(research.service_count, 0);
+    assert_eq!(research.running_service_count, 0);
+
+    // Stop with mismatched turn_id is a safe no-op.
+    let env = api.handle(post(
+        "/client/agents/research:stop",
+        json!({ "turn_id": "stale-turn" }),
+        "k-stop-stale",
+    ));
+    assert!(env.is_ok(), "{:?}", env.error);
+    let res: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
+    assert_eq!(res.stopped_turn_id, None);
+    assert_eq!(res.activity_state, ClientAgentActivityState::Working);
+
+    // Stop active turn + drain_queue.
+    let env = api.handle(post(
+        "/client/agents/research:stop",
+        json!({ "drain_queue": true, "reason": "user stop" }),
+        "k-stop-ok",
+    ));
+    assert!(env.is_ok(), "{:?}", env.error);
+    let res: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
+    assert_eq!(res.agent_id, "research");
+    assert_eq!(res.stopped_turn_id.as_deref(), Some("turn-research-1"));
+    assert_eq!(res.activity_state, ClientAgentActivityState::Idle);
+    assert_eq!(res.drained_messages, 2);
+
+    // Pause transitions activity_state to paused; null body is accepted.
+    let env = api.handle(post("/client/agents/research:pause", Value::Null, "k-pause-ok"));
+    assert!(env.is_ok(), "{:?}", env.error);
+    let res: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
+    assert_eq!(res.activity_state, ClientAgentActivityState::Paused);
+
+    // Resume transitions activity_state back to idle; {} body is accepted.
+    let env = api.handle(post("/client/agents/research:resume", json!({}), "k-resume-ok"));
+    assert!(env.is_ok(), "{:?}", env.error);
+    let res: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
+    assert_eq!(res.activity_state, ClientAgentActivityState::Idle);
+
+    // Validation rejects malformed turn_id / control reason / unknown fields before provider entry.
+    let stops_before = provider.calls.stop.load(Ordering::SeqCst);
+    for (body, key) in [
+        (json!({ "turn_id": "" }), "k-stop-empty-turn"),
+        (json!({ "turn_id": "bad turn" }), "k-stop-ws-turn"),
+        (json!({ "reason": "bad\nreason" }), "k-stop-ctrl-reason"),
+        (json!({ "unknown": true }), "k-stop-unknown"),
+    ] {
+        let env = api.handle(post("/client/agents/research:stop", body, key));
+        assert_eq!(code(&env), Some(ClientErrorCode::InvalidRequest), "{key}");
+    }
+    assert_eq!(provider.calls.stop.load(Ordering::SeqCst), stops_before);
+
+    // Read-only scope is forbidden on control routes.
+    mint(&api, "ro-only", vec![Scope::ReadRuns], None);
+    let env = api.handle(
+        ClientRequest::post("/client/agents/research:stop", json!({}))
+            .with_session("ro-only")
+            .with_idempotency_key("k-stop-ro"),
+    );
+    assert_eq!(code(&env), Some(ClientErrorCode::Forbidden));
 }

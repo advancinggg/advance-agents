@@ -239,6 +239,46 @@ impl BridgeHandle {
         }
     }
 
+    /// Abort the currently active turn for `agent_id` on a running v2 `full` composed handle
+    /// (`CONTRACT-259`). Returns `Ok(Some(turn_id))` when an in-flight turn was preempted, or
+    /// `Ok(None)` when `agent_id` had no matching active turn.
+    pub fn cancel_turn(
+        &self,
+        agent_id: &str,
+        expected_turn_id: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Option<String>, BridgeError> {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return Err(BridgeError::Unsupported("runtime is stopped".into()));
+        }
+        let rt = self.composed_runtime().ok_or_else(|| {
+            BridgeError::Unsupported(
+                "turn control is available only on running v2 full composed handles".into(),
+            )
+        })?;
+        Ok(rt.cancel_turn(agent_id, expected_turn_id, reason))
+    }
+
+    /// Perform live agent control (`Stop`, `Pause`, `Resume`) on `agent_id` on a running v2 `full`
+    /// composed handle (`CONTRACT-259`).
+    pub fn control_agent(
+        &self,
+        agent_id: &str,
+        action: advance_runtime_compose::AgentControlAction,
+        reason: Option<&str>,
+    ) -> Result<advance_runtime_compose::ClientAgentControlResult, BridgeError> {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return Err(BridgeError::Unsupported("runtime is stopped".into()));
+        }
+        let rt = self.composed_runtime().ok_or_else(|| {
+            BridgeError::Unsupported(
+                "agent control is available only on running v2 full composed handles".into(),
+            )
+        })?;
+        rt.control_agent(agent_id, action, reason)
+            .map_err(|e| BridgeError::Internal(format!("{e:?}")))
+    }
+
     pub fn client_api_base(&self) -> Result<String, BridgeError> {
         let settings = self.inner.v2.as_ref().ok_or_else(no_client_api)?;
         if !settings.client_api {

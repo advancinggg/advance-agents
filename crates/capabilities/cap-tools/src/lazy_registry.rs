@@ -52,8 +52,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use advance_runtime::component_loader::ToolEngineHandle;
-use advance_runtime::config::ToolsConfig;
+use advance_runtime::component_loader::{EpochTickerKeepalive, ToolEngineHandle};
+use advance_runtime::config::{ToolsConfig, DEFAULT_TOOL_FUEL_PER_CALL};
+use advance_shared_types::turn_cancel::TurnCancelPort;
 use async_trait::async_trait;
 use lru::LruCache;
 use tokio::sync::Mutex;
@@ -127,7 +128,7 @@ impl Default for LazyRegistryConfig {
             lazy_load_timeout: Duration::from_secs(30),
             max_result_bytes: 16 * 1024 * 1024,
             tool_invoke_timeout: Duration::from_secs(5),
-            tool_fuel_per_call: None,
+            tool_fuel_per_call: Some(DEFAULT_TOOL_FUEL_PER_CALL),
             bring_up_describe_timeout: Duration::from_secs(2),
             tool_invoke_max_retries: 0,
         }
@@ -331,6 +332,7 @@ struct RegistryInner {
 pub struct LazyToolRegistry {
     config: LazyRegistryConfig,
     tool_engine: Option<ToolEngineHandle>,
+    turn_cancel: std::sync::RwLock<Option<Arc<dyn TurnCancelPort>>>,
     inner: Mutex<RegistryInner>,
 }
 
@@ -340,6 +342,7 @@ impl LazyToolRegistry {
         Self {
             config,
             tool_engine: None,
+            turn_cancel: std::sync::RwLock::new(None),
             inner: Mutex::new(RegistryInner {
                 cache: LruCache::new(cap),
                 registry: HashMap::new(),
@@ -360,6 +363,7 @@ impl LazyToolRegistry {
         Self {
             config,
             tool_engine: Some(engine),
+            turn_cancel: std::sync::RwLock::new(None),
             inner: Mutex::new(RegistryInner {
                 cache: LruCache::new(cap),
                 registry: HashMap::new(),
@@ -369,6 +373,28 @@ impl LazyToolRegistry {
                 host: HashMap::new(),
             }),
         }
+    }
+
+    /// Wire the cycle-free [`TurnCancelPort`] so mid-turn `:stop` aborts active
+    /// host-tool waits and in-WASM guest execution promptly (`CONTRACT-259`).
+    pub fn with_turn_cancel_port(self, port: Arc<dyn TurnCancelPort>) -> Self {
+        self.set_turn_cancel_port(port);
+        self
+    }
+
+    /// Late-bind a [`TurnCancelPort`] on an already-constructed registry.
+    pub fn set_turn_cancel_port(&self, port: Arc<dyn TurnCancelPort>) {
+        *self
+            .turn_cancel
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(port);
+    }
+
+    fn turn_cancel_port(&self) -> Option<Arc<dyn TurnCancelPort>> {
+        self.turn_cancel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Register a tool binary under `id`. Slice B does NOT perform
@@ -523,15 +549,36 @@ impl LazyToolRegistry {
             GateSide::Input,
         )
         .await?;
+        if let (Some(agent), Some(port)) = (agent_id, self.turn_cancel_port()) {
+            if port.is_turn_cancelled(agent, None) {
+                return Err(ToolError::InvocationFailed("invoke cancelled".into()));
+            }
+        }
+        let cancel_rx = agent_id
+            .zip(self.turn_cancel_port())
+            .and_then(|(agent, port)| port.subscribe_turn_cancel(agent, None));
         let call = async {
             match agent_id {
                 Some(agent) => entry.tool.execute_as(agent, method, params).await,
                 None => entry.tool.execute(method, params).await,
             }
         };
-        let bytes = tokio::time::timeout(timeout, call)
-            .await
-            .map_err(|_| ToolError::InvocationFailed("invoke timeout".into()))??;
+        let bytes = match cancel_rx {
+            Some(mut rx) => {
+                tokio::select! {
+                    biased;
+                    _ = rx.wait_for(|cancelled| *cancelled) => {
+                        return Err(ToolError::InvocationFailed("invoke cancelled".into()));
+                    }
+                    res = tokio::time::timeout(timeout, call) => {
+                        res.map_err(|_| ToolError::InvocationFailed("invoke timeout".into()))??
+                    }
+                }
+            }
+            None => tokio::time::timeout(timeout, call)
+                .await
+                .map_err(|_| ToolError::InvocationFailed("invoke timeout".into()))??,
+        };
         validate_schema_gate(
             &entry.output_schemas,
             method,
@@ -592,13 +639,15 @@ impl LazyToolRegistry {
         let bytes = tokio::time::timeout(
             timeout,
             execute_in_wasm_with(
-                engine.engine().clone(),
+                engine.clone(),
                 component,
                 method.to_string(),
                 params.to_vec(),
+                timeout,
                 fuel,
                 max_result,
                 Some(ctx),
+                None,
             ),
         )
         .await
@@ -650,14 +699,15 @@ impl ToolRegistry for LazyToolRegistry {
         method: &str,
         params: &[u8],
     ) -> Result<Vec<u8>, ToolError> {
-        // Entity-data lane E1: host tools receive the caller; the WASM path is
-        // identity-agnostic (a tool component links only WASI).
+        // Entity-data lane E1: host tools receive the caller; WASM tools also thread
+        // caller identity into the mid-turn cancellation check (`CONTRACT-259`).
         if let Some(entry) = self.host_entry(tool_id).await {
             return self
                 .invoke_host_as(&entry, Some(agent_id), method, params)
                 .await;
         }
-        self.invoke(tool_id, method, params).await
+        self.invoke_wasm_for_caller(Some(agent_id), tool_id, method, params)
+            .await
     }
 
     async fn invoke(
@@ -671,106 +721,8 @@ impl ToolRegistry for LazyToolRegistry {
         if let Some(entry) = self.host_entry(tool_id).await {
             return self.invoke_host(&entry, method, params).await;
         }
-        let loaded = load_inner(self, tool_id).await?;
-
-        // Slice B preservation: when no tool_engine was supplied, `invoke`
-        // short-circuits to the SB-21 fail-explicit contract verbatim.
-        // SB-21 / SB-09 regression tests live here.
-        let engine = match self.tool_engine.as_ref() {
-            Some(h) => h,
-            None => {
-                return Err(ToolError::InvocationFailed(
-                    "slice-B: in-WASM execute deferred — see MODULE-017 §2.7 scope reduction"
-                        .into(),
-                ));
-            }
-        };
-
-        // Slice C in-WASM execute path. The compiled Component is cached
-        // by `bring_up_tool` on the `new_with_engine` path; if it's absent
-        // here, the bring-up succeeded structurally (validator) but did
-        // NOT cache a component — defensive bail-out per the invariant
-        // "Some(engine) implies Some(component) after load_inner returns Ok".
-        let component = loaded
-            .component
-            .as_ref()
-            .ok_or_else(|| {
-                ToolError::InvocationFailed(
-                    "tool component absent post-load (Slice C invariant violated)".into(),
-                )
-            })?
-            .clone();
-
-        let timeout = self.config.tool_invoke_timeout;
-        let fuel = self.config.tool_fuel_per_call;
-        let max_result = self.config.max_result_bytes;
-        let max_retries = self.config.tool_invoke_max_retries;
-
-        // Slice F — input-schema gate against the LOAD-TIME-compiled schema
-        // (adversarial round-11 W1/W2 fix: no per-invoke compile). Placed AFTER
-        // the `Some(engine)` match so the Slice B no-engine path keeps its SB-21
-        // short-circuit verbatim (no gate runs there). Validates `params` as JSON
-        // via the cheap cached `is_valid`, run on a blocking thread under a
-        // wall-clock timeout — MODULE-017 §2.7 Slice F.
-        validate_cached_input(&loaded, method, params, timeout).await?;
-
-        // Slice G (MODULE-017-AC-24) — resolve the per-method idempotent
-        // flag from the cached describe() output. Methods absent from
-        // describe() (or describe() not yet wired on this code path)
-        // resolve to None — the gate then returns false, so the loop is
-        // a single-shot attempt regardless of `max_retries`.
-        let method_info: Option<MethodInfo> = loaded
-            .description
-            .methods
-            .iter()
-            .find(|m| m.name == method)
-            .cloned();
-        let should_retry = move |err: &ToolError| -> bool {
-            match method_info.as_ref() {
-                Some(m) => crate::retry::is_retry_allowed(m, err),
-                None => false,
-            }
-        };
-
-        let engine = engine.engine().clone();
-        let method_owned = method.to_string();
-        let params_owned = params.to_vec();
-
-        // Slice G (MODULE-017-AC-24) — dispatch the execute call via the
-        // retry harness. With `tool_invoke_max_retries == 0` (the
-        // default) this runs exactly one attempt — behaviour identical
-        // to pre-Slice-G. Opt-in callers set the field to N > 0 to
-        // allow up to N retries for transient failures on idempotent
-        // methods only. Backoff + `tool.retry` event emission are
-        // deferred per MODULE-017 §3.6 (tt).
-        let bytes = crate::retry::dispatch_with_retry(max_retries, should_retry, || {
-            let engine = engine.clone();
-            let component = component.clone();
-            let method = method_owned.clone();
-            let params = params_owned.clone();
-            async move {
-                tokio::time::timeout(
-                    timeout,
-                    execute_in_wasm(engine, component, method, params, fuel, max_result),
-                )
-                .await
-                .map_err(|_| ToolError::InvocationFailed("invoke timeout".into()))?
-            }
-        })
-        .await?;
-
-        // Slice F — output-schema gate, BEFORE the max_result_bytes check so
-        // both fail-closed paths return OutputValidationFailed.
-        validate_cached_output(&loaded, method, &bytes, timeout).await?;
-
-        if bytes.len() > max_result {
-            return Err(ToolError::OutputValidationFailed(format!(
-                "tool result exceeds max_result_bytes ({} > {})",
-                bytes.len(),
-                max_result
-            )));
-        }
-        Ok(bytes)
+        self.invoke_wasm_for_caller(None, tool_id, method, params)
+            .await
     }
 
     async fn list(&self) -> Vec<ToolInfo> {
@@ -812,6 +764,125 @@ impl ToolRegistry for LazyToolRegistry {
     async fn evict_lru(&self) {
         let mut inner = self.inner.lock().await;
         inner.cache.pop_lru();
+    }
+}
+
+impl LazyToolRegistry {
+    async fn invoke_wasm_for_caller(
+        &self,
+        agent_id: Option<&str>,
+        tool_id: &str,
+        method: &str,
+        params: &[u8],
+    ) -> Result<Vec<u8>, ToolError> {
+        if let (Some(agent), Some(port)) = (agent_id, self.turn_cancel_port()) {
+            if port.is_turn_cancelled(agent, None) {
+                return Err(ToolError::InvocationFailed("invoke cancelled".into()));
+            }
+        }
+        let loaded = load_inner(self, tool_id).await?;
+
+        // Slice B preservation: when no tool_engine was supplied, `invoke`
+        // short-circuits to the SB-21 fail-explicit contract verbatim.
+        // SB-21 / SB-09 regression tests live here.
+        let engine = match self.tool_engine.as_ref() {
+            Some(h) => h,
+            None => {
+                return Err(ToolError::InvocationFailed(
+                    "slice-B: in-WASM execute deferred — see MODULE-017 §2.7 scope reduction"
+                        .into(),
+                ));
+            }
+        };
+
+        let component = loaded
+            .component
+            .as_ref()
+            .ok_or_else(|| {
+                ToolError::InvocationFailed(
+                    "tool component absent post-load (Slice C invariant violated)".into(),
+                )
+            })?
+            .clone();
+
+        let timeout = self.config.tool_invoke_timeout;
+        let fuel = self.config.tool_fuel_per_call;
+        let max_result = self.config.max_result_bytes;
+        let max_retries = self.config.tool_invoke_max_retries;
+
+        validate_cached_input(&loaded, method, params, timeout).await?;
+
+        let method_info: Option<MethodInfo> = loaded
+            .description
+            .methods
+            .iter()
+            .find(|m| m.name == method)
+            .cloned();
+        let should_retry = move |err: &ToolError| -> bool {
+            match method_info.as_ref() {
+                Some(m) => crate::retry::is_retry_allowed(m, err),
+                None => false,
+            }
+        };
+
+        let engine_handle = engine.clone();
+        let method_owned = method.to_string();
+        let params_owned = params.to_vec();
+        let cancel_pair = agent_id
+            .map(str::to_string)
+            .and_then(|aid| self.turn_cancel_port().map(|port| (port, aid)));
+
+        let bytes = crate::retry::dispatch_with_retry(max_retries, should_retry, || {
+            let engine_handle = engine_handle.clone();
+            let component = component.clone();
+            let method = method_owned.clone();
+            let params = params_owned.clone();
+            let cancel_pair = cancel_pair.clone();
+            async move {
+                let cancel_rx = cancel_pair
+                    .as_ref()
+                    .and_then(|(port, aid)| port.subscribe_turn_cancel(aid, None));
+                let fut = execute_in_wasm_with(
+                    engine_handle,
+                    component,
+                    method,
+                    params,
+                    timeout,
+                    fuel,
+                    max_result,
+                    None,
+                    cancel_pair,
+                );
+                match cancel_rx {
+                    Some(mut rx) => {
+                        tokio::select! {
+                            biased;
+                            _ = rx.wait_for(|cancelled| *cancelled) => {
+                                Err(ToolError::InvocationFailed("invoke cancelled".into()))
+                            }
+                            res = tokio::time::timeout(timeout, fut) => {
+                                res.map_err(|_| ToolError::InvocationFailed("invoke timeout".into()))?
+                            }
+                        }
+                    }
+                    None => tokio::time::timeout(timeout, fut)
+                        .await
+                        .map_err(|_| ToolError::InvocationFailed("invoke timeout".into()))?,
+                }
+            }
+        })
+        .await?;
+
+        validate_cached_output(&loaded, method, &bytes, timeout).await?;
+
+        if bytes.len() > max_result {
+            return Err(ToolError::OutputValidationFailed(format!(
+                "tool result exceeds max_result_bytes ({} > {})",
+                bytes.len(),
+                max_result
+            )));
+        }
+        Ok(bytes)
     }
 }
 
@@ -1007,7 +1078,7 @@ async fn bring_up_tool(
 
     let description = tokio::time::timeout(
         describe_timeout,
-        call_describe(engine.engine().clone(), component.clone()),
+        call_describe(engine, component.clone(), describe_timeout),
     )
     .await
     .map_err(|_| ToolError::InvocationFailed("describe timeout".into()))??;
@@ -1058,6 +1129,7 @@ struct ToolStoreData {
     wasi: wasmtime_wasi::WasiCtx,
     table: wasmtime_wasi::ResourceTable,
     limits: wasmtime::StoreLimits,
+    _ticker_keepalive: Option<EpochTickerKeepalive>,
 }
 
 impl wasmtime_wasi::WasiView for ToolStoreData {
@@ -1079,17 +1151,31 @@ impl wasmtime_wasi::WasiView for ToolStoreData {
 /// ToolsConfig if operator tuning is required.
 const TOOL_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
-fn make_tool_store(engine: &wasmtime::Engine) -> wasmtime::Store<ToolStoreData> {
-    make_tool_store_with(engine, None)
+fn make_tool_store(
+    handle: &ToolEngineHandle,
+    timeout: Duration,
+    fuel: Option<u64>,
+) -> wasmtime::Store<ToolStoreData> {
+    make_tool_store_with(handle, None, timeout, fuel, None)
 }
 
 /// Entity-data lane E1: with `Some(ctx)` the WASI context carries a frozen wall clock, a
 /// frozen monotonic clock and seeded randomness, so a pure reducer cannot observe time or
 /// entropy that differs between two runs.
+///
+/// Phase 1 preemption hardening: ensures the shared OS-thread epoch ticker is running on
+/// `tool_engine` even when `instantiate_advance_host_async` is never called, arms finite
+/// per-call fuel when configured, and installs a finite epoch deadline + callback that
+/// cooperatively yields every tick while trapping immediately on wall-clock timeout or
+/// mid-turn cancellation (`CONTRACT-259`).
 fn make_tool_store_with(
-    engine: &wasmtime::Engine,
+    handle: &ToolEngineHandle,
     ctx: Option<&DeterministicCtx>,
+    timeout: Duration,
+    fuel: Option<u64>,
+    cancel_check: Option<(Arc<dyn TurnCancelPort>, String)>,
 ) -> wasmtime::Store<ToolStoreData> {
+    let keepalive = handle.ensure_epoch_ticker();
     let wasi_ctx = match ctx {
         None => wasmtime_wasi::WasiCtxBuilder::new().build(),
         Some(c) => {
@@ -1109,39 +1195,35 @@ fn make_tool_store_with(
         .memory_size(TOOL_MAX_MEMORY_BYTES)
         .build();
     let mut store = wasmtime::Store::new(
-        engine,
+        handle.engine(),
         ToolStoreData {
             wasi: wasi_ctx,
             table: wasmtime_wasi::ResourceTable::new(),
             limits,
+            _ticker_keepalive: Some(keepalive),
         },
     );
-    // Adversarial round 2 fix (C1): install per-Store memory limiter so
-    // a malicious tool cannot grow linear memory to OOM the host. Without
-    // this, `memory.grow` in the guest can climb to wasmtime's default
-    // static-memory ceiling (4 GiB on 32-bit wasm), and the tokio
-    // timeout cannot reclaim allocations until the call returns.
     store.limiter(|data| &mut data.limits);
-    // CRITICAL: tool_engine has epoch_interruption(true) per Decision 16.
-    // Default Store::epoch_deadline = 0 means "already elapsed" — any WASM
-    // execution would trap on first epoch check. Slice C has NO tool_engine
-    // ticker spawn site (host_ticker is host_engine-only); set deadline to
-    // u64::MAX to disable epoch-based interruption entirely.
-    //
-    // **CPU-bound DoS limitation (audit round 3)**: with the deadline
-    // disabled AND `tool_fuel_per_call` defaulting to `None`, the only
-    // bounded-execution mechanism is `tokio::time::timeout` in the caller
-    // — which can only cancel the future at `.await` points. An adversarial
-    // guest with an infinite CPU-bound loop in `execute()` (no I/O, no
-    // syscalls, no yields) will block the tokio task indefinitely; the
-    // timeout drops the future but the underlying `Func::call_async` may
-    // continue holding the OS thread. Operators concerned about adversarial
-    // guests should set `tool_fuel_per_call: Some(N)` AFTER configuring
-    // `consume_fuel(true)` on the tool engine — fuel exhaustion injects a
-    // yield point and will trap the loop. Tracked as MODULE-017 §3.6
-    // known gap (a) + (g); the eventual `tool_ticker` ships in a future
-    // advance-runtime slice.
-    store.set_epoch_deadline(u64::MAX);
+    if let Some(f) = fuel {
+        // Silently ignored when engine.consume_fuel() == false.
+        let _ = store.set_fuel(f);
+    }
+    let epoch_ms = handle.epoch_interruption_ms().max(1);
+    let max_ticks = ((timeout.as_millis() as u64) / epoch_ms).max(1) + 1;
+    let started = std::time::Instant::now();
+    let ticks_seen = std::sync::atomic::AtomicU64::new(0);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        let seen = ticks_seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let cancelled = cancel_check
+            .as_ref()
+            .is_some_and(|(port, aid)| port.is_turn_cancelled(aid, None));
+        if cancelled || started.elapsed() >= timeout || seen >= max_ticks {
+            Ok(wasmtime::UpdateDeadline::Interrupt)
+        } else {
+            Ok(wasmtime::UpdateDeadline::Yield(1))
+        }
+    });
     store
 }
 
@@ -1160,10 +1242,12 @@ fn make_tool_linker(
 
 /// Invoke `tool-exports.describe() -> tool-description` on the guest.
 async fn call_describe(
-    engine: wasmtime::Engine,
+    handle: ToolEngineHandle,
     component: wasmtime::component::Component,
+    timeout: Duration,
 ) -> Result<ToolDescription, ToolError> {
-    let mut store = make_tool_store(&engine);
+    let engine = handle.engine().clone();
+    let mut store = make_tool_store(&handle, timeout, Some(DEFAULT_TOOL_FUEL_PER_CALL));
     let linker = make_tool_linker(&engine)?;
 
     let instance = linker
@@ -1342,46 +1426,28 @@ fn decode_optional_string(val: &wasmtime::component::Val) -> Option<String> {
     }
 }
 
-/// Invoke `tool-exports.execute(method, params) -> result<list<u8>,
-/// string>` on the guest. Returns the result bytes on success; maps the
-/// guest `Err(String)` through [`classify_guest_error`] on failure.
-async fn execute_in_wasm(
-    engine: wasmtime::Engine,
-    component: wasmtime::component::Component,
-    method: String,
-    params: Vec<u8>,
-    fuel: Option<u64>,
-    max_result_bytes: usize,
-) -> Result<Vec<u8>, ToolError> {
-    execute_in_wasm_with(
-        engine,
-        component,
-        method,
-        params,
-        fuel,
-        max_result_bytes,
-        None,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn execute_in_wasm_with(
-    engine: wasmtime::Engine,
+    handle: ToolEngineHandle,
     component: wasmtime::component::Component,
     method: String,
     params: Vec<u8>,
+    timeout: Duration,
     fuel: Option<u64>,
     max_result_bytes: usize,
     deterministic: Option<DeterministicCtx>,
+    cancel_check: Option<(Arc<dyn TurnCancelPort>, String)>,
 ) -> Result<Vec<u8>, ToolError> {
     use wasmtime::component::Val;
 
-    let mut store = make_tool_store_with(&engine, deterministic.as_ref());
-    if let Some(f) = fuel {
-        // Silently ignored when engine.consume_fuel() == false.
-        let _ = store.set_fuel(f);
-    }
+    let engine = handle.engine().clone();
+    let mut store = make_tool_store_with(
+        &handle,
+        deterministic.as_ref(),
+        timeout,
+        fuel,
+        cancel_check,
+    );
 
     let linker = make_tool_linker(&engine)?;
 

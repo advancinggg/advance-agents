@@ -30,6 +30,7 @@ pub mod tick_loop;
 pub mod trigger_bus;
 pub mod trigger_emit;
 pub mod trigger_source;
+pub mod turn_control;
 pub mod types;
 pub mod watcher;
 pub mod webhook_hmac;
@@ -69,6 +70,7 @@ pub use trigger_source::{
     ScheduleTriggerSource, TriggerEventSource, TriggerFireEvent, TriggerSource,
     WebhookTriggerSource,
 };
+pub use turn_control::{ActiveTurnGuard, TurnControlRegistry};
 pub use types::{
     format_rfc3339_ms, now_unix_ms, ComponentConfig, ComponentEvent, ComponentId, ComponentInfo,
     ComponentState, ComponentSubmitConfig, EventType, GrantDraft, RestartPolicy, RetryConfig,

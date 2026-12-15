@@ -1166,3 +1166,102 @@ fn aa06_agents_md_refuses_to_follow_a_symlink() {
         .file_type()
         .is_symlink());
 }
+
+// ── AA-07: real mid-turn stop / pause / resume + live activity projection over production wiring ─
+#[tokio::test(flavor = "multi_thread")]
+async fn aa07_stop_pause_resume_and_activity_over_production_wiring() {
+    use advance_client_api::{ClientAgentActivityState, ClientAgentControlResult};
+    use advance_shared_types::mailbox::{Message, MessageKind};
+    use advance_shared_types::turn_cancel::TurnCancelPort;
+
+    let (_g, ws, cfg) = fresh_workspace("capabilities:\n  fs: true\n");
+    let (_host, handles) = boot(&ws, &cfg).await;
+    let api = handles
+        .client_api_server
+        .as_ref()
+        .expect("Client API bound")
+        .api();
+    mint(&api, "tok", Scope::operator_default());
+
+    // Idle baseline.
+    let env = get(&api, "/client/agents");
+    let agents: Vec<ClientAgentSummary> =
+        serde_json::from_value(env.data.unwrap()["agents"].clone()).unwrap();
+    assert_eq!(agents[0].activity_state, ClientAgentActivityState::Idle);
+    assert_eq!(agents[0].active_turn_id, None);
+    assert_eq!(agents[0].automation_count, 0);
+    assert_eq!(agents[0].service_count, 0);
+    assert_eq!(agents[0].running_service_count, 0);
+
+    // Register an active turn under the colon serve key (`agent:root`) and enqueue 2 messages.
+    let guard = handles.turn_control.begin_turn(
+        &handles.root_mailbox_id,
+        "turn-live-1".to_string(),
+        "msg-live-1".to_string(),
+    );
+    let mb = handles
+        .client_ingress_store
+        .get_or_create(&handles.root_mailbox_id)
+        .unwrap();
+    for i in 0..2 {
+        mb.deliver(Message {
+            id: format!("queued-{i}"),
+            kind: MessageKind::User,
+            from: "user:operator".into(),
+            to: handles.root_mailbox_id.clone(),
+            payload: b"queued".to_vec(),
+            context: None,
+            timestamp: std::time::SystemTime::now(),
+            origin: None,
+        })
+        .unwrap();
+    }
+
+    // Summary reflects live `working` posture + `active_turn_id` across alias resolution.
+    let env = get(&api, "/client/agents");
+    let agents: Vec<ClientAgentSummary> =
+        serde_json::from_value(env.data.unwrap()["agents"].clone()).unwrap();
+    assert_eq!(agents[0].activity_state, ClientAgentActivityState::Working);
+    assert_eq!(agents[0].active_turn_id.as_deref(), Some("turn-live-1"));
+
+    // Stop via handle ("root") cancels the turn token and drains the queued messages.
+    let env = post(
+        &api,
+        "/client/agents/root:stop",
+        json!({ "drain_queue": true, "reason": "user clicked stop" }),
+        "k-aa07-stop",
+    );
+    assert!(env.is_ok(), "{:?}", env.error);
+    let stopped: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
+    assert!(guard.token().is_cancelled(), "active turn token cancelled");
+    assert_eq!(stopped.stopped_turn_id.as_deref(), Some("turn-live-1"));
+    assert_eq!(stopped.drained_messages, 2);
+    assert_eq!(stopped.activity_state, ClientAgentActivityState::Idle);
+    drop(guard);
+
+    // Pause gates turn dispatch across all aliases and updates tree status + activity_state.
+    let env = post(
+        &api,
+        "/client/agents/root:pause",
+        json!({ "reason": "lunch" }),
+        "k-aa07-pause",
+    );
+    assert!(env.is_ok(), "{:?}", env.error);
+    let paused: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
+    assert_eq!(paused.activity_state, ClientAgentActivityState::Paused);
+    assert!(handles.turn_control.is_agent_paused(&handles.root_mailbox_id));
+    assert!(handles.turn_control.is_agent_paused(&handles.root_agent_id));
+
+    let env = get(&api, "/client/agents");
+    let agents: Vec<ClientAgentSummary> =
+        serde_json::from_value(env.data.unwrap()["agents"].clone()).unwrap();
+    assert_eq!(agents[0].activity_state, ClientAgentActivityState::Paused);
+    assert_eq!(agents[0].status, "paused");
+
+    // Resume ungates turn dispatch and restores active/idle state.
+    let env = post(&api, "/client/agents/root:resume", Value::Null, "k-aa07-resume");
+    assert!(env.is_ok(), "{:?}", env.error);
+    let resumed: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
+    assert_eq!(resumed.activity_state, ClientAgentActivityState::Idle);
+    assert!(!handles.turn_control.is_agent_paused(&handles.root_mailbox_id));
+}

@@ -81,6 +81,7 @@ document.querySelector("#login-form").addEventListener("submit", async event => 
   connectDashboard();
   await Promise.allSettled([
     refreshGrants(),
+    refreshAgents(),
     refreshRuns(),
     refreshTools(),
     refreshDevices(),
@@ -126,6 +127,35 @@ async function refreshGrants() {
   }
 }
 document.querySelector("#refresh-grants").addEventListener("click", refreshGrants);
+
+async function controlAgent(agentId, action) {
+  const body = action === "stop" ? { reason: "manual" } : { reason: "manual" };
+  await request(`/client/agents/${encodeURIComponent(agentId)}:${action}`, {
+    method: "POST",
+    body,
+    mutation: true,
+  });
+  await refreshAgents();
+}
+
+async function refreshAgents() {
+  const target = document.querySelector("#agents");
+  if (!target) return;
+  target.replaceChildren();
+  try {
+    const data = await request("/client/agents");
+    for (const agent of data.agents || []) {
+      render(target, agent, [
+        { label: "Stop", run: () => controlAgent(agent.agent_id, "stop") },
+        { label: "Pause", run: () => controlAgent(agent.agent_id, "pause") },
+        { label: "Resume", run: () => controlAgent(agent.agent_id, "resume") },
+      ]);
+    }
+  } catch (error) {
+    render(target, { error: String(error.message || error) });
+  }
+}
+document.querySelector("#refresh-agents")?.addEventListener("click", refreshAgents);
 
 async function mutateRun(runId, action) {
   const body = action === "resume" ? { reason: "manual" } : {};

@@ -55,6 +55,7 @@ use advance_shared_types::mailbox::{
 use advance_shared_types::memory::PostProcessorHook;
 use advance_shared_types::traits::EventBusEmit;
 use advance_shared_types::turn_attribution::TurnMailboxError;
+use advance_shared_types::turn_cancel::TurnCancelPort;
 
 use advance_messaging::{
     AgentActionDispatcherImpl, EventBusRejectionSink, MailboxStore, OutboundActionSink,
@@ -97,16 +98,22 @@ type WasmInstancePair = (AdvanceHostWithCapabilities, Store<ComponentCtx>);
 struct OwnedWasmInstance<'a> {
     pair: Option<WasmInstancePair>,
     store_in_guest_call: &'a AtomicBool,
+    store_poisoned: &'a AtomicBool,
 }
 
 impl<'a> OwnedWasmInstance<'a> {
-    fn new(pair: WasmInstancePair, store_in_guest_call: &'a AtomicBool) -> Result<Self, HookError> {
+    fn new(
+        pair: WasmInstancePair,
+        store_in_guest_call: &'a AtomicBool,
+        store_poisoned: &'a AtomicBool,
+    ) -> Result<Self, HookError> {
         store_in_guest_call
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| HookError::Failure("guest Store already in flight".into()))?;
         Ok(Self {
             pair: Some(pair),
             store_in_guest_call,
+            store_poisoned,
         })
     }
 
@@ -181,7 +188,13 @@ impl Drop for OwnedWasmInstance<'_> {
     fn drop(&mut self) {
         // Explicit ordering is load-bearing: Store is gone before observers can
         // see `store_in_guest_call == false` and issue StoreDestroyed.
-        drop(self.pair.take());
+        // If `pair` is still present here, the call exited without `return_to`
+        // (e.g. outer cancellation / trap): mark `store_poisoned` so `before_next_turn`
+        // revives a fresh Store even on unprotected turns.
+        if let Some(pair) = self.pair.take() {
+            self.store_poisoned.store(true, Ordering::Release);
+            drop(pair);
+        }
         self.store_in_guest_call.store(false, Ordering::Release);
     }
 }
@@ -229,6 +242,8 @@ pub struct WasmMessageHandler {
     /// a minted scope ([`InvocationTranscriptScope`]). `None` on the harness
     /// path that never wires llm.
     llm_gateway: Option<Arc<LlmGateway>>,
+    /// Cycle-free mid-turn cancellation port (`CONTRACT-259`).
+    turn_cancel: Option<Arc<dyn TurnCancelPort>>,
 }
 
 impl WasmMessageHandler {
@@ -258,6 +273,7 @@ impl WasmMessageHandler {
             fresh_instance_due: AtomicBool::new(false),
             log: LogHandle::null(),
             llm_gateway: None,
+            turn_cancel: None,
         }
     }
 
@@ -284,9 +300,27 @@ impl WasmMessageHandler {
         self
     }
 
+    /// Install the mid-turn cancellation port (`CONTRACT-259`), interrupting WASM guest
+    /// epochs and async guest awaits promptly on user Stop.
+    pub fn with_turn_cancel_port(mut self, port: Arc<dyn TurnCancelPort>) -> Self {
+        self.turn_cancel = Some(port);
+        self
+    }
+
     fn drop_transcript(&self, turn_id: &str) {
         if let Some(gw) = &self.llm_gateway {
             gw.end_turn(&self.agent_id, turn_id);
+        }
+    }
+}
+
+async fn wait_turn_cancelled(mut rx: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -328,6 +362,16 @@ impl MessageHandler for WasmMessageHandler {
             )
             .await
             .map_err(|e| HookError::Failure(format!("instantiate: {e:?}")))?;
+        if let Some(port) = self.turn_cancel.clone() {
+            let agent_id = self.agent_id.clone();
+            store.epoch_deadline_callback(move |ctx| {
+                if port.is_turn_cancelled(&agent_id, ctx.data().turn_id.as_deref()) {
+                    Ok(wasmtime::UpdateDeadline::Interrupt)
+                } else {
+                    Ok(wasmtime::UpdateDeadline::Yield(1))
+                }
+            });
+        }
         // scheduler ComponentConfig -> wit ComponentConfig (trigger_context dropped —
         // distinct enums; the agent skeleton's is None).
         let wit_cfg = wit_types::ComponentConfig {
@@ -412,7 +456,8 @@ impl MessageHandler for WasmMessageHandler {
             idle.take()
                 .ok_or_else(|| HookError::Failure("handle_message called before init".into()))?
         };
-        let mut owned = OwnedWasmInstance::new(pair, &self.store_in_guest_call)?;
+        let mut owned =
+            OwnedWasmInstance::new(pair, &self.store_in_guest_call, &self.store_poisoned)?;
         // What this invocation's post-processor logs is this invocation's turn only.
         if let Some(gw) = &self.llm_gateway {
             gw.begin_invocation(&self.agent_id);
@@ -445,19 +490,45 @@ impl MessageHandler for WasmMessageHandler {
                 pair.1.data_mut().stamp_transcript_scope(scope.id.clone());
             }
         }
+        if self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|p| p.is_turn_cancelled(&self.agent_id, trusted_turn_id.as_deref()))
+        {
+            drop(invocation_scope.take());
+            drop(owned);
+            return Err(HookError::Cancelled);
+        }
         let wit_msg = wit_types::Message {
             payload: msg.payload.clone(),
         };
+        let cancel_rx = self
+            .turn_cancel
+            .as_ref()
+            .and_then(|p| p.subscribe_turn_cancel(&self.agent_id, trusted_turn_id.as_deref()));
         let (call_result, trapped_by_contained_panic) = {
             let pair = owned.pair_mut();
-            crate::extension::guest_call::run(
+            let guest_fut = crate::extension::guest_call::run(
                 pair.0.advance_runtime_message_driven().call_handle_message(
                     &mut pair.1,
                     &wit_msg,
                     &state,
                 ),
-            )
-            .await
+            );
+            match cancel_rx {
+                Some(rx) => {
+                    tokio::select! {
+                        biased;
+                        () = wait_turn_cancelled(rx) => {
+                            drop(invocation_scope.take());
+                            drop(owned);
+                            return Err(HookError::Cancelled);
+                        }
+                        res = guest_fut => res,
+                    }
+                }
+                None => guest_fut.await,
+            }
         };
         // The minted scope ends with the call it was minted for, whatever the
         // call returned: clear it from the (possibly reused) Store and drop its
@@ -468,11 +539,18 @@ impl MessageHandler for WasmMessageHandler {
             drop(scope);
         }
 
+        let is_cancelled_now = self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|p| p.is_turn_cancelled(&self.agent_id, trusted_turn_id.as_deref()));
         let wit_result = match call_result {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 self.store_poisoned.store(true, Ordering::Release);
                 drop(owned);
+                if is_cancelled_now {
+                    return Err(HookError::Cancelled);
+                }
                 return Err(HookError::Failure(format!(
                     "handle_message returned err: {error}"
                 )));
@@ -480,6 +558,9 @@ impl MessageHandler for WasmMessageHandler {
             Err(error) => {
                 self.store_poisoned.store(true, Ordering::Release);
                 drop(owned);
+                if is_cancelled_now {
+                    return Err(HookError::Cancelled);
+                }
                 if trapped_by_contained_panic {
                     self.fresh_instance_due.store(true, Ordering::Release);
                 }

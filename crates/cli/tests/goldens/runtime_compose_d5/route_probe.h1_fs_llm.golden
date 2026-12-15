@@ -11,7 +11,7 @@ POST /client/session/login (Origin: http://evil.invalid) -> 403 error origin_not
 POST /client/agents (console Origin + its session + idempotency-key, no x-csrf-token) -> 403 error csrf_required "csrf"
 == GET routes
 GET /client/agent-templates -> 200 data {"templates":[{"description":"Read-only exploration sub-agent (Slice B built-in template).","template_ref":"explorer"},{"description":"Inherits parent's full capabilities (Slice B built-in template).","template_ref":"general-purpose"},{"description":"Plan-decomposition sub-agent (Slice B built-in template).","template_ref":"planner"},{"description":"Critique-and-flag sub-agent (Slice B built-in template).","template_ref":"reviewer"}]}
-GET /client/agents -> 200 data {"agents":[{"agent_id":"root","id":"<ROOT_AGENT_ID>","kind":"root","status":"active","workspace_path":"."}]}
+GET /client/agents -> 200 data {"agents":[{"activity_state":"idle","agent_id":"root","automation_count":0,"id":"<ROOT_AGENT_ID>","kind":"root","running_service_count":0,"service_count":0,"status":"active","workspace_path":"."}]}
 GET /client/agents/{agent_id} -> 404 error not_found "resource not found"
 GET /client/agents/{agent_id}/agents-md -> 404 error not_found "resource not found"
 GET /client/agents/{agent_id}/context -> 404 error not_found "resource not found"
@@ -55,7 +55,10 @@ POST /client/files:write-ticket -> 400 error invalid_request "invalid files requ
 == POST mutations
 POST /client/agents -> 400 error invalid_request "invalid agent request body"
 POST /client/agents/{agent_id}:delete -> 404 error not_found "resource not found"
+POST /client/agents/{agent_id}:pause -> 404 error not_found "resource not found"
+POST /client/agents/{agent_id}:resume -> 404 error not_found "resource not found"
 POST /client/agents/{agent_id}:set-agents-md -> 400 error invalid_request "invalid agent request body"
+POST /client/agents/{agent_id}:stop -> 404 error not_found "resource not found"
 POST /client/agents/{agent_id}:update -> 400 error invalid_request "empty agent update"
 POST /client/entities/{entity_id}:apply -> 400 error invalid_request "invalid entity id"
 POST /client/entities/{entity_id}:demote -> 400 error invalid_request "invalid entity id"
@@ -103,14 +106,14 @@ PUT /client/files/raw/golden-probe-ticket -> 404 error not_found "file ticket no
 GET /golden-probe-unknown (Client API address) -> 404 content-type=<none> body=""
 POST /msg (Client API address) -> 404 content-type=<none> body=""
 == Web Console assets
-GET / -> 200 content-type=text/html; charset=utf-8 len=3680 sha256=c88dc4570deb03d95478eb92202a79d796697114a6cfa66a3d0acc6cf130ca9f
-GET /index.html -> 200 content-type=text/html; charset=utf-8 len=3680 sha256=c88dc4570deb03d95478eb92202a79d796697114a6cfa66a3d0acc6cf130ca9f
-GET /app.js -> 200 content-type=text/javascript; charset=utf-8 len=9225 sha256=b1b18400cde93cb814c7bf9ae543c03202ed84b343bbcbf7d9e151c4123dab36
+GET / -> 200 content-type=text/html; charset=utf-8 len=3910 sha256=50a11d354b6a45f68c23e3978445fbfd04003347641230c121fd3a5ffaa1d632
+GET /index.html -> 200 content-type=text/html; charset=utf-8 len=3910 sha256=50a11d354b6a45f68c23e3978445fbfd04003347641230c121fd3a5ffaa1d632
+GET /app.js -> 200 content-type=text/javascript; charset=utf-8 len=10228 sha256=0ebf6038e1686e073cd5e2ade1627a9e6f62c53541820af6a40d244542c2726d
 GET /styles.css -> 200 content-type=text/css; charset=utf-8 len=3055 sha256=41a8bab16a74c7ffcbaf9d0e0e633691eb0e19c0299e84119613925d9befabc4
 == response headers (all but date, in wire order)
 GET /client/health headers -> content-type: application/json | content-length: 284 | connection: close
 GET /client/golden-probe-unknown headers -> content-type: application/json | content-length: 160 | connection: close
-GET / headers -> content-type: text/html; charset=utf-8 | x-content-type-options: nosniff | content-security-policy: default-src 'self'; connect-src 'self' ws: wss:; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none' | cache-control: no-cache | content-length: 3680 | connection: close
+GET / headers -> content-type: text/html; charset=utf-8 | x-content-type-options: nosniff | content-security-policy: default-src 'self'; connect-src 'self' ws: wss:; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none' | cache-control: no-cache | content-length: 3910 | connection: close
 == WebSocket (protocols: advance.client.2026-09-17, advance.bearer.<session token>; delta subscribe frame {"stream_key":"golden-probe","from_cursor":"golden-probe-cursor"})
 WS /client/events/stream seed -> 503 error module_unavailable "event provider not wired" (no upgrade)
 WS /client/llm/deltas/stream seed -> 101 protocol=advance.client.2026-09-17 data {"subscribed":true}

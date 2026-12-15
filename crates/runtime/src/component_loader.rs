@@ -188,7 +188,8 @@ impl Drop for EpochTickerHandle {
 /// pattern if the panic surface becomes operationally problematic; see MODULE-001
 /// §3.6 "Ticker spawn failure on production dispatch path" entry.
 pub(crate) fn spawn_epoch_ticker(
-    engine: wasmtime::Engine,
+    host_engine: wasmtime::Engine,
+    tool_engine: wasmtime::Engine,
     interval: Duration,
 ) -> EpochTickerHandle {
     // Adversarial R2 fix (symmetric with apply_host_execution_budget W1):
@@ -234,7 +235,8 @@ pub(crate) fn spawn_epoch_ticker(
                 }
                 let now = std::time::Instant::now();
                 if now >= next_tick_at {
-                    engine.increment_epoch();
+                    host_engine.increment_epoch();
+                    tool_engine.increment_epoch();
                     // Anchor the next deadline on `now` (not on the prior
                     // `next_tick_at`) so a single late wakeup doesn't compound
                     // into perpetual lag. Cadence targets interval-from-last-
@@ -320,7 +322,7 @@ pub(crate) fn apply_host_execution_budget(
 pub struct ComponentRuntime {
     host_engine: wasmtime::Engine,
     tool_engine: wasmtime::Engine,
-    host_ticker: OnceLock<Arc<EpochTickerHandle>>,
+    host_ticker: Arc<OnceLock<Arc<EpochTickerHandle>>>,
     max_memory_pages: u32,
     epoch_interruption_ms: u64,
     backend: WasmBackend,
@@ -385,14 +387,45 @@ impl HostEngineHandle {
     }
 }
 
+/// Opaque keepalive guard ensuring the shared OS-thread epoch ticker stays
+/// alive for at least the lifetime of any active tool `wasmtime::Store`.
+#[derive(Clone, Debug)]
+pub struct EpochTickerKeepalive(#[allow(dead_code)] Arc<EpochTickerHandle>);
+
 /// Opaque handle to the `tool_engine`. MODULE-017's `ToolRegistry` is the
-/// intended consumer (tool-WASM Store creation + per-call `Store::set_fuel`).
+/// intended consumer (tool-WASM Store creation + per-call `Store::set_fuel`
+/// + shared OS-thread epoch preemption).
 #[derive(Clone)]
-pub struct ToolEngineHandle(wasmtime::Engine);
+pub struct ToolEngineHandle {
+    engine: wasmtime::Engine,
+    host_engine_for_ticker: wasmtime::Engine,
+    ticker: Arc<OnceLock<Arc<EpochTickerHandle>>>,
+    epoch_interruption_ms: u64,
+}
 
 impl ToolEngineHandle {
     pub fn engine(&self) -> &wasmtime::Engine {
-        &self.0
+        &self.engine
+    }
+
+    /// Configured epoch tick interval in milliseconds (floored at 1ms).
+    pub fn epoch_interruption_ms(&self) -> u64 {
+        self.epoch_interruption_ms.max(1)
+    }
+
+    /// Lazily start (or reuse) the shared OS-thread epoch ticker driving BOTH
+    /// `host_engine` and `tool_engine`, returning a keepalive guard that keeps
+    /// the ticker running for the lifetime of an active tool `Store` even when
+    /// `ComponentRuntime::instantiate_advance_host_async` is never called.
+    pub fn ensure_epoch_ticker(&self) -> EpochTickerKeepalive {
+        let arc = self.ticker.get_or_init(|| {
+            Arc::new(spawn_epoch_ticker(
+                self.host_engine_for_ticker.clone(),
+                self.engine.clone(),
+                Duration::from_millis(self.epoch_interruption_ms),
+            ))
+        });
+        EpochTickerKeepalive(Arc::clone(arc))
     }
 }
 
@@ -575,7 +608,7 @@ impl ComponentRuntime {
         Ok(Self {
             host_engine,
             tool_engine,
-            host_ticker: OnceLock::new(),
+            host_ticker: Arc::new(OnceLock::new()),
             max_memory_pages: wasm_cfg.max_memory_pages,
             epoch_interruption_ms: wasm_cfg.epoch_interruption_ms,
             backend,
@@ -601,7 +634,12 @@ impl ComponentRuntime {
 
     /// Opaque handle to the tool engine (for MODULE-017 consumption).
     pub fn tool_engine_handle(&self) -> ToolEngineHandle {
-        ToolEngineHandle(self.tool_engine.clone())
+        ToolEngineHandle {
+            engine: self.tool_engine.clone(),
+            host_engine_for_ticker: self.host_engine.clone(),
+            ticker: Arc::clone(&self.host_ticker),
+            epoch_interruption_ms: self.epoch_interruption_ms,
+        }
     }
 
     /// Compile a WASM Component binary against the host engine.
@@ -673,6 +711,7 @@ impl ComponentRuntime {
         let ticker_arc = self.host_ticker.get_or_init(|| {
             Arc::new(spawn_epoch_ticker(
                 self.host_engine.clone(),
+                self.tool_engine.clone(),
                 Duration::from_millis(self.epoch_interruption_ms),
             ))
         });
@@ -744,6 +783,7 @@ impl ComponentRuntime {
         let ticker_arc = self.host_ticker.get_or_init(|| {
             Arc::new(spawn_epoch_ticker(
                 self.host_engine.clone(),
+                self.tool_engine.clone(),
                 Duration::from_millis(self.epoch_interruption_ms),
             ))
         });
@@ -973,6 +1013,33 @@ mod tests {
             // Our local clone drops at scope exit → EpochTickerHandle drops → OS
             // thread stops + joins. No panic expected.
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn t_ab_03_tool_engine_handle_starts_shared_ticker_without_host_instantiate() {
+        let cfg = WasmConfig {
+            max_memory_pages: 256,
+            epoch_interruption_ms: 10,
+            fuel_enabled: true,
+        };
+        let runtime = ComponentRuntime::new(&cfg).expect("runtime");
+        assert!(runtime.host_ticker.get().is_none());
+
+        let tool_handle = runtime.tool_engine_handle();
+        let keepalive = tool_handle.ensure_epoch_ticker();
+        let ticker_ptr_from_tool = Arc::as_ptr(runtime.host_ticker.get().expect("shared ticker started"));
+
+        let bytes = empty_component_bytes();
+        let loaded = runtime.load_component(&bytes).expect("load empty component");
+        let _ = runtime.instantiate_advance_host_async(&loaded, ab_ctx()).await;
+        let ticker_ptr_after_host = Arc::as_ptr(runtime.host_ticker.get().unwrap());
+        assert_eq!(
+            ticker_ptr_from_tool, ticker_ptr_after_host,
+            "ToolEngineHandle and ComponentRuntime must share the exact same EpochTickerHandle"
+        );
+        drop(runtime);
+        drop(tool_handle);
+        drop(keepalive);
     }
 }
 

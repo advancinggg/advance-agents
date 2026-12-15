@@ -184,6 +184,7 @@ pub mod test_support;
 pub mod token_estimate;
 pub mod traits;
 pub mod turn_attribution;
+pub mod turn_cancel;
 pub mod turn_log;
 pub mod ui;
 pub mod web_search;
@@ -225,3 +226,4 @@ pub use await_session::{
     AgentAwaitRequest, AwaitMode, AwaitOptions, AwaitRequest, AwaitResult, AwaitSessionStatus,
     ComponentAwaitRequest, ReplyResult, ReplyStatus, TimeoutPolicy,
 };
+pub use turn_cancel::{AgentControlAction, ClientAgentActivityState, TurnCancelPort};

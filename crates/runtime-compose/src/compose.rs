@@ -204,18 +204,32 @@ pub async fn compose(
             };
             let root_agent_id = graph.wiring_handles.root_agent_id.clone();
             let agent_loop_done = graph.agent_loop_done();
+            let turn_control_weak = Arc::downgrade(&graph.wiring_handles.turn_control);
+            let stream_reaper_weak = graph
+                .wiring_handles
+                .llm_stream_reaper
+                .as_ref()
+                .map(Arc::downgrade);
+            let agent_admin_weak = graph
+                .wiring_handles
+                .agent_admin
+                .as_ref()
+                .map(Arc::downgrade);
             let composition =
                 Composition::from_graph(graph, config_watcher, wal_observer, guard, log, ingress);
-            let view = Arc::new(RuntimeView::new(
-                root_agent_id,
-                composition.client_ingress(),
-                agent_loop_done,
-                instance_guard,
-                profile,
-                processes,
-                wasm_engine,
-                exts.board(),
-            ));
+            let view = Arc::new(
+                RuntimeView::new(
+                    root_agent_id,
+                    composition.client_ingress(),
+                    agent_loop_done,
+                    instance_guard,
+                    profile,
+                    processes,
+                    wasm_engine,
+                    exts.board(),
+                )
+                .with_agent_control(turn_control_weak, stream_reaper_weak, agent_admin_weak),
+            );
             // Spawned before the supervisor exists: no trigger can close the tracker first.
             exts.spawn_on_started(started);
             let shutdown = ShutdownHandle::new(exts.route_gate().clone());

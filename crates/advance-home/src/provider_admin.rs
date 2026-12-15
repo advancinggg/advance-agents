@@ -5197,8 +5197,15 @@ database:
         matches!(err, ProviderError::ProcessForbidden(inner) if inner == "agent-cli")
     }
 
+    static COUNTER_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        COUNTER_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn module_001_ac32_provider_admin_refuses_agent_cli_under_forbid() {
+        let _guard = serial();
         let f = Fixture::new();
         f.store.store("keep", "v").unwrap();
         let admin = f
@@ -5296,6 +5303,7 @@ database:
 
     #[test]
     fn am_t19_forbid_get_is_200_without_spawn_or_counter() {
+        let _guard = serial();
         let f = Fixture::new();
         let admin = f
             .admin()

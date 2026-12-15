@@ -271,6 +271,11 @@ pub enum TurnOutcome {
     /// the batch sent before the error); an observer that must know whether a
     /// reply went out tracks deliveries itself.
     Failed,
+    /// The turn was cooperatively cancelled mid-flight (e.g. operator `:stop` or
+    /// pause via `CONTRACT-259`), NOT a crash or guest fault. C216 turn state is
+    /// settled/destroyed cleanly while `CrashCascadeSink` and `WorkspaceRollbackSink`
+    /// are skipped.
+    Cancelled,
 }
 
 /// Optional persistence boundary for live agent turns.

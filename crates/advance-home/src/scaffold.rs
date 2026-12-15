@@ -14,7 +14,7 @@ pub const MINIMAL_STARTER: &str = "\
 wasm:
   max_memory_pages: 1024
   epoch_interruption_ms: 100
-  fuel_enabled: false
+  fuel_enabled: true
 
 llm-providers:
   - id: anthropic

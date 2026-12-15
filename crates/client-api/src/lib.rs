@@ -57,10 +57,11 @@ pub mod transport;
 pub mod version;
 
 pub use agents::{
-    ClientAgentCapability, ClientAgentConfig, ClientAgentDeclaredChild, ClientAgentDeleteResult,
-    ClientAgentDetail, ClientAgentLlm, ClientAgentSummary, ClientAgentTemplate, ClientAgentsMd,
-    ClientCreateAgentRequest, ClientDeleteAgentRequest, ClientSetAgentsMdRequest,
-    ClientUpdateAgentRequest,
+    AgentControlAction, ClientAgentActivityState, ClientAgentCapability, ClientAgentConfig,
+    ClientAgentControlRequest, ClientAgentControlResult, ClientAgentDeclaredChild,
+    ClientAgentDeleteResult, ClientAgentDetail, ClientAgentLlm, ClientAgentSummary,
+    ClientAgentTemplate, ClientAgentsMd, ClientCreateAgentRequest, ClientDeleteAgentRequest,
+    ClientSetAgentsMdRequest, ClientStopAgentRequest, ClientUpdateAgentRequest,
 };
 pub use api::{ClientApi, ClientMutationContext, HandlerCtx, HandlerResponse, HandlerSpec};
 pub use audit::{AuditEvent, AuditSink, NoopSink};

@@ -681,6 +681,9 @@ pub struct WiringHandles {
     pub root_agent_id: String,
     /// The root agent's mailbox / serve key (`agent:<handle>`).
     pub root_mailbox_id: String,
+    /// Cycle-free mid-turn cancellation & pause registry (`CONTRACT-259`), shared across
+    /// root + child serve loops, `LlmGateway`, `LazyToolRegistry`, `RunManager`, and `AgentAdminAdapter`.
+    pub turn_control: Arc<advance_scheduler::TurnControlRegistry>,
     pub cap_grant: CapGrantHandles,
     /// Tee slice T3 (ADR 2026-07-22 D5): the turn-end reap handle over cap-llm's
     /// stream registry. `Some` whenever the LLM gateway was registered. `start.rs`
@@ -2482,9 +2485,19 @@ pub(crate) async fn wire_capabilities_inner(
         (None, None, None)
     };
 
+    let turn_control = Arc::new(advance_scheduler::TurnControlRegistry::new());
+    turn_control.register_aliases(&[
+        root_uid.as_str(),
+        root.handle.as_str(),
+        root_colon.as_str(),
+    ]);
     let run_manager = {
         let mut rm = RunManager::new(event_bus_dyn.clone())
-            .with_cost_tracker(bus_concrete.cost_tracker_query());
+            .with_cost_tracker(bus_concrete.cost_tracker_query())
+            .with_turn_cancel_port(
+                Arc::clone(&turn_control)
+                    as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+            );
         if let Some(driver) = auto_loop_driver.clone() {
             rm = rm.with_round_advancer(crate::auto_wiring::build_auto_round_advancer(driver));
         }
@@ -2673,6 +2686,7 @@ pub(crate) async fn wire_capabilities_inner(
                         .clone(),
                 )
                 .with_crash_sink(crash_sink)
+                .with_turn_control(Arc::clone(&turn_control))
                 .with_log(log.clone()),
             );
             perchild_manager = Some(mgr.clone());
@@ -3699,6 +3713,10 @@ pub(crate) async fn wire_capabilities_inner(
         }
         probe_record!(probe, |record| record.llm_gateway =
             Some(Arc::downgrade(&gateway)));
+        gateway.set_turn_cancel_port(
+            Arc::clone(&turn_control)
+                as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+        );
         #[cfg(feature = "test-support")]
         if let Some(p) = probe.as_ref() {
             p.set_gateway_catalog(Arc::downgrade(&gateway.catalog()));
@@ -3796,6 +3814,10 @@ pub(crate) async fn wire_capabilities_inner(
         // and register the `tool-invoke` host-fn over it.
         let tools_concrete: Arc<LazyToolRegistry> =
             Arc::new(LazyToolRegistry::new_with_engine(tools_cfg, engine));
+        tools_concrete.set_turn_cancel_port(
+            Arc::clone(&turn_control)
+                as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+        );
         probe_record!(probe, |record| record.lazy_tool_registry =
             Some(Arc::downgrade(&tools_concrete)));
         // Wave-14 (SYS-AC-080) — L2 skill→tool-registry bridge. Populate the
@@ -4181,6 +4203,7 @@ pub(crate) async fn wire_capabilities_inner(
                         Arc::new(move |bare: &str, key: &str| mgr.may_flush(bare, key))
                             as crate::client_api_agents::MailboxFlushCheck
                     });
+                let resolver_for_control = Arc::clone(&resolver);
                 let terminator: Arc<dyn cap_lifecycle::TerminateController> =
                     Arc::new(crate::client_api_agents::build_agent_terminate_controller(
                         (**tree).clone(),
@@ -4211,7 +4234,17 @@ pub(crate) async fn wire_capabilities_inner(
                         // (the builder is consumed by `build()` above; the host owns the watcher).
                         host.config_watcher() as Arc<dyn RuntimeConfigProvider>,
                     )
-                    .with_effective_capabilities(effective.clone()),
+                    .with_effective_capabilities(effective.clone())
+                    .with_runtime_control(
+                        crate::client_api_agents::AgentRuntimeControlDeps {
+                            turn_control: Arc::clone(&turn_control),
+                            stream_reaper: llm_stream_reaper.clone(),
+                            mailbox_store: Arc::clone(&client_ingress_store),
+                            mailbox_resolver: resolver_for_control,
+                            run_manager: Arc::clone(&run_manager),
+                            grant_intake: grant_approval_intake.clone(),
+                        },
+                    ),
                 );
                 if declares("lifecycle") {
                     crate::callables::register_lifecycle_callables(
@@ -4570,6 +4603,7 @@ pub(crate) async fn wire_capabilities_inner(
         WiringHandles {
             root_agent_id: root_uid.clone(),
             root_mailbox_id: root_colon.clone(),
+            turn_control,
             cap_grant,
             grant_approval_intake,
             perchild_manager,

@@ -258,6 +258,22 @@ pub fn generate_schema_artifact() -> SchemaArtifact {
             "ClientAgentLlm".to_string(),
             schema_value::<crate::agents::ClientAgentLlm>(),
         );
+        m.insert(
+            "ClientAgentActivityState".to_string(),
+            schema_value::<crate::agents::ClientAgentActivityState>(),
+        );
+        m.insert(
+            "ClientAgentControlResult".to_string(),
+            schema_value::<crate::agents::ClientAgentControlResult>(),
+        );
+        m.insert(
+            "ClientStopAgentRequest".to_string(),
+            schema_value::<crate::agents::ClientStopAgentRequest>(),
+        );
+        m.insert(
+            "ClientAgentControlRequest".to_string(),
+            schema_value::<crate::agents::ClientAgentControlRequest>(),
+        );
         // Costs family (lane cost-attribution: per-agent / per-provider LLM spend) DTOs (additive).
         for (name, schema) in [
             (
@@ -809,6 +825,22 @@ pub fn conformance_vectors() -> Value {
                         "capabilities": ["llm"],
                         "children": [],
                         "driver_present": false
+                    },
+                    "error": null,
+                    "warnings": []
+                }
+            },
+            {
+                "name": "agent_control_stop",
+                "kind": "data",
+                "envelope": {
+                    "api_version": API_VERSION,
+                    "request_id": "req_example_agent_stop",
+                    "data": {
+                        "agent_id": "root",
+                        "activity_state": "idle",
+                        "stopped_turn_id": "turn-01",
+                        "drained_messages": 0
                     },
                     "error": null,
                     "warnings": []

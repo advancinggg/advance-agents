@@ -506,6 +506,7 @@ pub(crate) async fn compose_graph(
             memory_index,
             meta_maintainer: wiring_handles.meta_maintainer.clone(),
             l6: wiring_handles.l6.clone(),
+            turn_control: Some(wiring_handles.turn_control.clone()),
         },
     )
     .await
@@ -1054,6 +1055,11 @@ async fn try_spawn_agent_loop(
         if let Some(gw) = llm_gateway.as_ref() {
             h = h.with_llm_gateway(gw.clone());
         }
+        if let Some(tc) = extras.turn_control.as_ref() {
+            h = h.with_turn_cancel_port(
+                Arc::clone(tc) as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+            );
+        }
         Arc::new(h)
     };
     // Hold the shared store at this scope and clone the Arc into the loop: the
@@ -1195,6 +1201,9 @@ async fn try_spawn_agent_loop(
     // loops per the seam-(f) "attach to BOTH root and child loops" clause.
     if let Some(sink) = crash_cascade_sink {
         driver = driver.with_crash_cascade(sink);
+    }
+    if let Some(tc) = extras.turn_control.clone() {
+        driver = driver.with_turn_control(tc);
     }
     // SAT-B (slice satB-postproc, #1 hazard fix): install the live
     // components-backed PostProcessor — GATED on `memory_store` + `llm_gateway`
@@ -1647,6 +1656,8 @@ pub(crate) struct LoopSpawnExtras {
     /// The home's L6 runs and cursors, shared with the children and rollback-memory.
     /// `None` → the root's L6 runs alone, with its cursor kept in memory.
     pub l6: Option<crate::l6_wiring::L6Home>,
+    /// Cycle-free mid-turn cancellation & pause registry (`CONTRACT-259`).
+    pub turn_control: Option<Arc<advance_scheduler::TurnControlRegistry>>,
 }
 
 /// The root loop's context assembler, behind the turn gate when one is configured.

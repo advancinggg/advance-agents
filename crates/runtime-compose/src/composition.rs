@@ -32,7 +32,7 @@
 //! nothing the rest of the sequence needs), and a startup-failure teardown prints
 //! nothing else.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::client_ingress::{ClientIngress, IngressFromGraph};
@@ -192,6 +192,9 @@ pub(crate) struct RuntimeView {
     processes: ProcessPolicy,
     wasm_engine: WasmEngine,
     extensions: Arc<ExtensionBoard>,
+    turn_control: Weak<advance_scheduler::TurnControlRegistry>,
+    stream_reaper: Option<Weak<cap_llm::AgentStreamReaper>>,
+    agent_admin: Option<Weak<crate::client_api_agents::AgentAdminAdapter>>,
 }
 
 impl RuntimeView {
@@ -215,7 +218,22 @@ impl RuntimeView {
             processes,
             wasm_engine,
             extensions,
+            turn_control: Weak::new(),
+            stream_reaper: None,
+            agent_admin: None,
         }
+    }
+
+    pub(crate) fn with_agent_control(
+        mut self,
+        turn_control: Weak<advance_scheduler::TurnControlRegistry>,
+        stream_reaper: Option<Weak<cap_llm::AgentStreamReaper>>,
+        agent_admin: Option<Weak<crate::client_api_agents::AgentAdminAdapter>>,
+    ) -> Self {
+        self.turn_control = turn_control;
+        self.stream_reaper = stream_reaper;
+        self.agent_admin = agent_admin;
+        self
     }
 
     pub(crate) fn phase(&self) -> RuntimePhase {
@@ -263,6 +281,20 @@ impl RuntimeView {
 
     pub(crate) fn extensions(&self) -> Vec<crate::api::ExtensionHealth> {
         self.extensions.snapshot()
+    }
+
+    pub(crate) fn turn_control(&self) -> Option<Arc<advance_scheduler::TurnControlRegistry>> {
+        self.turn_control.upgrade()
+    }
+
+    pub(crate) fn stream_reaper(&self) -> Option<Arc<cap_llm::AgentStreamReaper>> {
+        self.stream_reaper.as_ref().and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn agent_admin(
+        &self,
+    ) -> Option<Arc<crate::client_api_agents::AgentAdminAdapter>> {
+        self.agent_admin.as_ref().and_then(Weak::upgrade)
     }
 }
 

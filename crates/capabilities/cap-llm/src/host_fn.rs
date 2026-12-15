@@ -1022,6 +1022,31 @@ impl AgentStreamReaper {
         }
     }
 
+    /// Immediately abort every live upstream stream task owned by `agent_id` (zero I/O)
+    /// and schedule budget/event settlement off the runtime thread when a Tokio runtime
+    /// is active (or settle inline otherwise). Used by mid-turn `:stop` / `:pause`
+    /// (`CONTRACT-259`) so SSE streams abort in `< 1ms` without blocking `current_thread`
+    /// executors on `RunBudget::commit` fsyncs. Returns the number of live streams targeted.
+    pub fn cancel_agent_streams(&self, agent_id: &str) -> usize {
+        let batch = self.snapshot_reap(agent_id);
+        let count = batch.len();
+        if count == 0 {
+            return 0;
+        }
+        batch.abort_tasks();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                drop(handle.spawn_blocking(move || {
+                    let _ = batch.settle();
+                }));
+            }
+            Err(_) => {
+                let _ = batch.settle();
+            }
+        }
+        count
+    }
+
     /// Settle every live stream of EVERY agent (abort + settle + evict, as a turn-end
     /// reap does per agent). For an ordered shutdown, after the serve loops stopped: an
     /// aborted turn never reaches its own turn-end reap. Returns the settlements this call
@@ -1069,6 +1094,18 @@ pub struct ReapBatch {
 impl ReapBatch {
     pub fn is_empty(&self) -> bool {
         self.victims.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.victims.len()
+    }
+
+    /// Synchronously abort the upstream async pump tasks for all victims in this batch
+    /// without running settlement fsync I/O.
+    pub fn abort_tasks(&self) {
+        for (_, entry) in &self.victims {
+            entry.task.abort();
+        }
     }
 
     /// Abort + settle + evict the snapshotted victims; returns how many

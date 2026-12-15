@@ -725,7 +725,7 @@ mod tests {
 wasm:
   max_memory_pages: 512
   epoch_interruption_ms: 100
-  fuel_enabled: false
+  fuel_enabled: true
 
 llm-providers: []
 

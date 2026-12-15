@@ -50,6 +50,7 @@ use crate::hook::{
     CrashCascadeSink, HookError, MessageHandler, ProtectedTurnExecutionBoundary, RunBootstrap,
     TurnEnd, TurnObserver, TurnOutcome, TurnPersistenceBoundary, WorkspaceRollbackSink,
 };
+use crate::turn_control::TurnControlRegistry;
 use crate::types::{ComponentConfig, RestartPolicy, TrapError, WasmInstance};
 
 /// Slice C impl. 6 inverted-trait `Arc<dyn ...>` fields:
@@ -180,6 +181,9 @@ pub struct AgentLoopDriverImpl {
     /// legacy reader/handler path; a protected envelope fails closed unless the
     /// CLI composition root installs this boundary.
     pub protected_turn_boundary: Option<Arc<dyn ProtectedTurnExecutionBoundary>>,
+    /// CONTRACT-259 optional per-turn cancellation and agent pause/resume registry.
+    /// `None` preserves byte-identical legacy behaviour for existing harness callers.
+    pub turn_control: Option<Arc<TurnControlRegistry>>,
     /// MODULE-014-AC-25 (029) interior trap stop cell. `handle_trap` (which takes
     /// `&self` per CONTRACT-132) sets it on a `RestartDecision::Stop`; `serve` /
     /// `serve_n_turns` read it after each turn and break when set. Defaults `false`.
@@ -285,6 +289,7 @@ impl AgentLoopDriverImpl {
             workspace_rollback_sink: None,
             turn_persistence_boundary: None,
             protected_turn_boundary: None,
+            turn_control: None,
             stop_requested: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -410,6 +415,13 @@ impl AgentLoopDriverImpl {
         self
     }
 
+    /// Install the shared `CONTRACT-259` [`TurnControlRegistry`] for mid-turn `:stop`
+    /// cancellation and agent `:pause` / `:resume` turn-dispatch gating.
+    pub fn with_turn_control(mut self, turn_control: Arc<TurnControlRegistry>) -> Self {
+        self.turn_control = Some(turn_control);
+        self
+    }
+
     /// Test-only accessor for the `AgentLoopDriver::handle_trap` trait method
     /// (Wave-18 crash-cascade Crash-vs-Cancelled discriminator). `run_turn_once` only
     /// ever surfaces `HookError::Failure` as `TrapError::Crash`, so the `Cancelled`
@@ -482,11 +494,22 @@ impl AgentLoopDriverImpl {
         state: Vec<u8>,
         started: Option<&mut StartedTurn<'_>>,
     ) -> (Vec<u8>, Option<TurnEnd>) {
-        // Step 3: receive the exact mailbox execution envelope. A protected
-        // message keeps its move-only dequeue guard beside its identity until
-        // immediately before guest execution; every pre-start early return lets
-        // the guard's Drop perform exact abandon.
-        let envelope = match self.mailbox_reader.recv_turn(agent_id).await {
+        // Step 3: receive the exact mailbox execution envelope. When a
+        // TurnControlRegistry is wired, pause state gates mailbox dequeue so
+        // messages sent to a paused agent stay queued until `:resume`.
+        let recv_result = if let Some(tc) = self.turn_control.as_ref() {
+            loop {
+                tc.wait_until_unpaused(agent_id).await;
+                tokio::select! {
+                    biased;
+                    () = tc.wait_until_paused(agent_id) => continue,
+                    res = self.mailbox_reader.recv_turn(agent_id) => break res,
+                }
+            }
+        } else {
+            self.mailbox_reader.recv_turn(agent_id).await
+        };
+        let envelope = match recv_result {
             Ok(envelope) => envelope,
             Err(error) => {
                 eprintln!(
@@ -576,6 +599,13 @@ impl AgentLoopDriverImpl {
         };
         // The turn is admitted: every path from here reports how it ended, so the
         // observer learns which message the turn's model calls belong to.
+        let active_turn_id = turn_identity
+            .as_ref()
+            .map(|id| id.turn_id.clone())
+            .unwrap_or_else(|| message_id.clone());
+        let active_turn_guard = self.turn_control.as_ref().map(|tc| {
+            tc.begin_turn(agent_id, active_turn_id, message_id.clone())
+        });
         let mut started = started;
         if let Some(started) = started.as_deref_mut() {
             started.start(&message_id);
@@ -622,9 +652,29 @@ impl AgentLoopDriverImpl {
         // `AssemblyResult.messages` are not read here: the production assembler
         // publishes them for the guest's model calls (§3.8 (b)). On error, keep
         // prior state and continue.
-        let assembled = match self.context_assembler.assemble(ctx).await {
+        let assemble_res = if let Some(guard) = active_turn_guard.as_ref() {
+            tokio::select! {
+                biased;
+                () = guard.token().cancelled() => {
+                    if let Some(active) = protected_turn.as_mut() {
+                        let _ = active.finish_destroyed().await;
+                    }
+                    return (state, ended(TurnOutcome::Cancelled));
+                }
+                res = self.context_assembler.assemble(ctx) => res,
+            }
+        } else {
+            self.context_assembler.assemble(ctx).await
+        };
+        let assembled = match assemble_res {
             Ok(assembled) => assembled,
             Err(e) => {
+                if active_turn_guard.as_ref().is_some_and(|g| g.is_cancelled()) {
+                    if let Some(active) = protected_turn.as_mut() {
+                        let _ = active.finish_destroyed().await;
+                    }
+                    return (state, ended(TurnOutcome::Cancelled));
+                }
                 eprintln!(
                     "AgentLoopDriverImpl::run_turn_once: assemble failed for agent_id={:?}: {:?}",
                     agent_id, e
@@ -664,11 +714,24 @@ impl AgentLoopDriverImpl {
         // Step 5: WIT `handle-message(msg, state)` — EXACTLY 2 WIT-mapped args
         // (structurally enforced by the trait signature). `state.clone()` so the
         // prior value survives a `handle_message` error (the error arms return it).
-        match self
-            .message_handler
-            .handle_message(&msg, state.clone())
-            .await
-        {
+        let handle_result = if let Some(guard) = active_turn_guard.as_ref() {
+            tokio::select! {
+                biased;
+                () = guard.token().cancelled() => Err(HookError::Cancelled),
+                res = self.message_handler.handle_message(&msg, state.clone()) => {
+                    if guard.is_cancelled() && res.is_err() {
+                        Err(HookError::Cancelled)
+                    } else {
+                        res
+                    }
+                }
+            }
+        } else {
+            self.message_handler
+                .handle_message(&msg, state.clone())
+                .await
+        };
+        match handle_result {
             Ok(action_result) => {
                 if let (Some(boundary), Some(lease_id)) =
                     (self.turn_persistence_boundary.as_ref(), turn_lease.as_ref())
@@ -766,14 +829,12 @@ impl AgentLoopDriverImpl {
                 self.handle_trap(agent_id, TrapError::Crash(reason)).await;
                 (state, ended(TurnOutcome::Failed))
             }
-            Err(e) => {
+            Err(HookError::Cancelled) => {
                 self.post_processor.turn_failed(agent_id, &msg).await;
                 if let (Some(boundary), Some(lease_id)) =
                     (self.turn_persistence_boundary.as_ref(), turn_lease.as_ref())
                 {
-                    boundary
-                        .abort_turn(agent_id, lease_id, &e.to_string())
-                        .await;
+                    boundary.abort_turn(agent_id, lease_id, "cancelled").await;
                 }
                 if let Some(active) = protected_turn.as_mut() {
                     if let Err(error) = active.finish_destroyed().await {
@@ -782,11 +843,10 @@ impl AgentLoopDriverImpl {
                         );
                     }
                 }
-                eprintln!(
-                    "AgentLoopDriverImpl::run_turn_once: handle_message error for agent_id={:?}: {}",
-                    agent_id, e
-                );
-                (state, ended(TurnOutcome::Failed))
+                // User `:stop` / cooperative cancellation is NOT a crash: skip
+                // `handle_trap` (`CrashCascadeSink` + `WorkspaceRollbackSink`) and
+                // report `TurnOutcome::Cancelled`.
+                (state, ended(TurnOutcome::Cancelled))
             }
         }
     }

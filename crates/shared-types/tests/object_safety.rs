@@ -119,6 +119,10 @@ fn traits_are_object_safe() {
     assert_send_sync::<Box<dyn MeshInferenceDispatch>>();
     assert_send_sync::<Box<dyn LocalInferenceResolve>>();
 
+    // CONTRACT-259 TurnCancelPort.
+    let _turn_cancel: fn(Box<dyn TurnCancelPort>) = |_| {};
+    assert_send_sync::<Box<dyn TurnCancelPort>>();
+
     // L6RunnableSpec is a Send+Sync struct (trait-object field Arc<dyn L6Handler>
     // is Send+Sync; other fields are String which are Send+Sync).
     assert_send_sync::<advance_shared_types::memory::L6RunnableSpec>();

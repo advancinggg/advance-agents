@@ -171,6 +171,8 @@ pub struct PerChildLoopManager {
     /// from the one activation; legacy witnesses leave them absent.
     action_dispatcher: Option<Arc<dyn AgentActionDispatcher>>,
     protected_turn_boundary: Option<Arc<dyn ProtectedTurnExecutionBoundary>>,
+    /// Shared turn cancellation / pause registry (`CONTRACT-259`).
+    turn_control: Option<Arc<advance_scheduler::TurnControlRegistry>>,
     // Witness discriminator toggles (production default: all off).
     skip_loop: bool,
     skip_routing: bool,
@@ -813,6 +815,7 @@ impl PerChildLoopManager {
             crash_sink: None,
             action_dispatcher: None,
             protected_turn_boundary: None,
+            turn_control: None,
             skip_loop: false,
             skip_routing: false,
             skip_crash: false,
@@ -863,6 +866,16 @@ impl PerChildLoopManager {
     ) -> Self {
         self.action_dispatcher = Some(action_dispatcher);
         self.protected_turn_boundary = Some(protected_turn_boundary);
+        self
+    }
+
+    /// Install the shared turn cancellation & pause registry (`CONTRACT-259`) so
+    /// child serve loops register aliases and respond to `:stop`, `:pause`, `:resume`.
+    pub fn with_turn_control(
+        mut self,
+        turn_control: Arc<advance_scheduler::TurnControlRegistry>,
+    ) -> Self {
+        self.turn_control = Some(turn_control);
         self
     }
 
@@ -1700,6 +1713,13 @@ impl SpawnObserver for PerChildLoopManager {
                 return;
             }
         };
+        if let Some(tc) = self.turn_control.as_ref() {
+            let child_handle = self
+                .tree
+                .handle(&AgentId(child_bare.to_string()))
+                .unwrap_or_else(|| child_bare.to_string());
+            tc.register_aliases(&[child_bare, child_handle.as_str(), child_colon.as_str()]);
+        }
         // BARE cap-id (the L1 grant grantee + `send` `from` body), COLON serve key.
         let handler: Arc<dyn MessageHandler> = {
             let mut h = WasmMessageHandler::new(
@@ -1713,6 +1733,11 @@ impl SpawnObserver for PerChildLoopManager {
             .with_log(self.log.clone());
             if let Some(deps) = lock(&self.context_deps).clone() {
                 h = h.with_llm_gateway(deps.gateway.clone());
+            }
+            if let Some(tc) = self.turn_control.as_ref() {
+                h = h.with_turn_cancel_port(
+                    Arc::clone(tc) as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
+                );
             }
             Arc::new(h)
         };
@@ -1749,6 +1774,9 @@ impl SpawnObserver for PerChildLoopManager {
             _ => build_agent_loop(self.store.clone(), handler, self.event_bus.clone(), None),
         }
         .with_turn_observer(obs);
+        if let Some(tc) = self.turn_control.as_ref() {
+            driver = driver.with_turn_control(Arc::clone(tc));
+        }
         // seam (f): attach the crash-cascade sink so a trapping child turn drives
         // `handle_crash` (child tree status → Failed + parent `component.terminated`;
         // nothing once a terminate has marked the child terminated).

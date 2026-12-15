@@ -58,7 +58,10 @@ async fn sc_52_legacy_invoke_unknown_id_not_found() {
 fn slice_c_default_fields() {
     let cfg = LazyRegistryConfig::default();
     assert_eq!(cfg.tool_invoke_timeout, Duration::from_secs(5));
-    assert_eq!(cfg.tool_fuel_per_call, None);
+    assert_eq!(
+        cfg.tool_fuel_per_call,
+        Some(advance_runtime::config::DEFAULT_TOOL_FUEL_PER_CALL)
+    );
     assert_eq!(cfg.bring_up_describe_timeout, Duration::from_secs(2));
     // Original 3 fields unchanged.
     assert_eq!(cfg.max_tool_instances.get(), 20);

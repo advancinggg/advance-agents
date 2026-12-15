@@ -6,6 +6,9 @@
 //! - `GET  /client/agents/{agent_id}`            read one agent + its config document (`ReadRuns`)
 //! - `POST /client/agents/{agent_id}:update`     update display name / config document / persisted capabilities (`ControlRuns`)
 //! - `POST /client/agents/{agent_id}:delete`     terminate + de-register an agent (`ControlRuns`)
+//! - `POST /client/agents/{agent_id}:stop`       abort the agent's active turn (`ControlRuns`)
+//! - `POST /client/agents/{agent_id}:pause`      pause mailbox dequeue & abort active turn (`ControlRuns`)
+//! - `POST /client/agents/{agent_id}:resume`     resume mailbox dequeue (`ControlRuns`)
 //! - `GET  /client/agents/{agent_id}/agents-md`  read `.agent/AGENTS.md` (`ReadRuns`)
 //! - `POST /client/agents/{agent_id}:set-agents-md` replace `.agent/AGENTS.md` (`ControlRuns`, mutation)
 //! - `GET  /client/agent-templates`              list the templates a create may reference (`ReadRuns`)
@@ -39,6 +42,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use advance_shared_types::turn_cancel::{AgentControlAction, ClientAgentActivityState};
+
 use crate::api::{ClientApi, HandlerCtx, HandlerResponse, HandlerSpec};
 use crate::envelope::{ClientError, ClientErrorCode, ClientWarning};
 use crate::provider::{
@@ -69,6 +74,10 @@ pub const MAX_REQUESTED_CAPABILITIES: usize = 64;
 pub const MAX_LLM_MODEL_BYTES: usize = 128;
 /// Bound on the `<id>` of an `llm.constraint` `device:<id>`.
 pub const MAX_LLM_DEVICE_ID_BYTES: usize = 128;
+/// Bound on an optional `turn_id` filter carried by `:stop`.
+pub const MAX_TURN_ID_BYTES: usize = 128;
+/// Bound on an optional operator control `reason` carried by `:stop`, `:pause`, `:resume`.
+pub const MAX_CONTROL_REASON_BYTES: usize = 256;
 /// Warning code attached when a config document was written (applies at the next daemon start).
 /// Shared with the other administrative families — the constant lives in [`crate::envelope`].
 pub use crate::envelope::WARNING_RESTART_REQUIRED;
@@ -103,6 +112,21 @@ pub struct ClientAgentSummary {
     /// The user-visible name persisted at `<workspace>/.agent/display-name`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Live turn/activity posture (`idle | working | awaiting_approval | awaiting_children | paused | degraded`).
+    #[serde(default)]
+    pub activity_state: ClientAgentActivityState,
+    /// Active turn id when the agent is currently executing a turn, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    /// Number of declared automations in the agent's territory (`0` in Phase 1).
+    #[serde(default)]
+    pub automation_count: u32,
+    /// Number of declared background services in the agent's territory (`0` in Phase 1).
+    #[serde(default)]
+    pub service_count: u32,
+    /// Number of currently running background services in the agent's territory (`0` in Phase 1).
+    #[serde(default)]
+    pub running_service_count: u32,
 }
 
 /// One `capabilities:` entry of `.agent/config.yaml`, typed for display.
@@ -289,6 +313,42 @@ pub struct ClientAgentTemplate {
     pub template_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// The body of `POST /client/agents/{agent_id}:stop` (`null` or `{}` means the defaults).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientStopAgentRequest {
+    /// Optional expected `turn_id` guard; if set and the active turn does not match, the stop
+    /// becomes a safe no-op (`stopped_turn_id: None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// `true`: also drain queued inbound messages from the agent's mailbox.
+    #[serde(default)]
+    pub drain_queue: bool,
+    /// Optional operator reason (bounded, single line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The body of `POST /client/agents/{agent_id}:pause` and `:resume` (`null` or `{}` means the defaults).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientAgentControlRequest {
+    /// Optional operator reason (bounded, single line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The response of `POST /client/agents/{agent_id}:stop`, `:pause`, and `:resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientAgentControlResult {
+    pub agent_id: String,
+    pub activity_state: ClientAgentActivityState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_turn_id: Option<String>,
+    #[serde(default)]
+    pub drained_messages: u32,
 }
 
 // ── Validation (shared by the handlers and reusable by adapters) ─────────────────────────────
@@ -570,6 +630,44 @@ fn update_needs_restart(req: &ClientUpdateAgentRequest) -> bool {
     req.config_yaml.is_some() || req.capabilities.is_some() || req.handle.is_some()
 }
 
+/// Validate an optional `turn_id` carried by `:stop`.
+pub fn validate_turn_id(turn_id: &str) -> Result<(), ClientError> {
+    if turn_id.is_empty()
+        || turn_id.len() > MAX_TURN_ID_BYTES
+        || turn_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid("invalid turn id"));
+    }
+    Ok(())
+}
+
+/// Validate an optional control `reason` carried by `:stop`, `:pause`, or `:resume`.
+pub fn validate_control_reason(reason: &str) -> Result<(), ClientError> {
+    if reason.len() > MAX_CONTROL_REASON_BYTES || reason.chars().any(char::is_control) {
+        return Err(invalid("invalid control reason"));
+    }
+    Ok(())
+}
+
+pub fn validate_stop_request(req: &ClientStopAgentRequest) -> Result<(), ClientError> {
+    if let Some(turn_id) = &req.turn_id {
+        validate_turn_id(turn_id)?;
+    }
+    if let Some(reason) = &req.reason {
+        validate_control_reason(reason)?;
+    }
+    Ok(())
+}
+
+pub fn validate_control_request(req: &ClientAgentControlRequest) -> Result<(), ClientError> {
+    if let Some(reason) = &req.reason {
+        validate_control_reason(reason)?;
+    }
+    Ok(())
+}
+
 // ── Handlers ─────────────────────────────────────────────────────────────────────────────────
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T, ClientError> {
@@ -763,6 +861,78 @@ pub(crate) fn register(api: &mut ClientApi, slot: AgentProviderSlot) {
                 .delete_agent(&agent_id, &req)
                 .map_err(ProviderError::into_client_error)?;
             Ok(serde_json::to_value(result).expect("ClientAgentDeleteResult serializes"))
+        })
+        .with_scopes(vec![Scope::ControlRuns]),
+    );
+
+    // POST /client/agents/{agent_id}:stop — abort active turn without crash cascade / rollback.
+    let s = slot.clone();
+    api.register_templated(
+        Method::Post,
+        routes::TPL_AGENT_STOP,
+        HandlerSpec::mutation(true, move |ctx| {
+            let agent_id = ctx.path_param("agent_id")?;
+            validate_agent_id(&agent_id)?;
+            let req: ClientStopAgentRequest = if ctx.body.is_null() {
+                ClientStopAgentRequest::default()
+            } else {
+                parse_body(&ctx.body)?
+            };
+            validate_stop_request(&req)?;
+            let provider = provider_or_unavailable(&s)?;
+            mark_provider_entry(ctx)?;
+            let result = provider
+                .stop_agent(&agent_id, &req)
+                .map_err(ProviderError::into_client_error)?;
+            Ok(serde_json::to_value(result).expect("ClientAgentControlResult serializes"))
+        })
+        .with_scopes(vec![Scope::ControlRuns]),
+    );
+
+    // POST /client/agents/{agent_id}:pause — gate mailbox dequeue and abort active turn.
+    let s = slot.clone();
+    api.register_templated(
+        Method::Post,
+        routes::TPL_AGENT_PAUSE,
+        HandlerSpec::mutation(true, move |ctx| {
+            let agent_id = ctx.path_param("agent_id")?;
+            validate_agent_id(&agent_id)?;
+            let req: ClientAgentControlRequest = if ctx.body.is_null() {
+                ClientAgentControlRequest::default()
+            } else {
+                parse_body(&ctx.body)?
+            };
+            validate_control_request(&req)?;
+            let provider = provider_or_unavailable(&s)?;
+            mark_provider_entry(ctx)?;
+            let result = provider
+                .pause_agent(&agent_id, &req)
+                .map_err(ProviderError::into_client_error)?;
+            Ok(serde_json::to_value(result).expect("ClientAgentControlResult serializes"))
+        })
+        .with_scopes(vec![Scope::ControlRuns]),
+    );
+
+    // POST /client/agents/{agent_id}:resume — ungate mailbox dequeue.
+    let s = slot;
+    api.register_templated(
+        Method::Post,
+        routes::TPL_AGENT_RESUME,
+        HandlerSpec::mutation(true, move |ctx| {
+            let agent_id = ctx.path_param("agent_id")?;
+            validate_agent_id(&agent_id)?;
+            let req: ClientAgentControlRequest = if ctx.body.is_null() {
+                ClientAgentControlRequest::default()
+            } else {
+                parse_body(&ctx.body)?
+            };
+            validate_control_request(&req)?;
+            let provider = provider_or_unavailable(&s)?;
+            mark_provider_entry(ctx)?;
+            let result = provider
+                .resume_agent(&agent_id, &req)
+                .map_err(ProviderError::into_client_error)?;
+            Ok(serde_json::to_value(result).expect("ClientAgentControlResult serializes"))
         })
         .with_scopes(vec![Scope::ControlRuns]),
     );

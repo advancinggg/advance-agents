@@ -91,10 +91,13 @@ pub const TPL_GRANT_REVOKE: &str = "/client/grants/{grant_id}:revoke";
 pub const TPL_PRESET_APPLY: &str = "/client/presets/{preset}:apply";
 pub const TPL_TASK_HISTORY: &str = "/client/tasks/{task_id}/history";
 pub const TPL_RUN_HISTORY: &str = "/client/runs/{run_id}/history";
-/// Agents family templated routes: read one agent, update it, delete it.
+/// Agents family templated routes: read one agent, update it, delete it, or control its live turn/activity.
 pub const TPL_AGENT_GET: &str = "/client/agents/{agent_id}";
 pub const TPL_AGENT_UPDATE: &str = "/client/agents/{agent_id}:update";
 pub const TPL_AGENT_DELETE: &str = "/client/agents/{agent_id}:delete";
+pub const TPL_AGENT_STOP: &str = "/client/agents/{agent_id}:stop";
+pub const TPL_AGENT_PAUSE: &str = "/client/agents/{agent_id}:pause";
+pub const TPL_AGENT_RESUME: &str = "/client/agents/{agent_id}:resume";
 /// Read the agent's `.agent/AGENTS.md` (GET). Its own template so it cannot collide with
 /// `TPL_AGENT_GET` (segment count differs).
 pub const TPL_AGENT_AGENTS_MD: &str = "/client/agents/{agent_id}/agents-md";

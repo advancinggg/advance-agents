@@ -139,6 +139,112 @@ impl ComposedRuntime {
         self.view.root_agent_id()
     }
 
+    /// Cycle-free mid-turn cancellation port (`CONTRACT-259`), upgraded weakly while the
+    /// composition is running (`None` once shut down).
+    pub fn turn_cancel_port(
+        &self,
+    ) -> Option<Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>> {
+        if self.shutdown.is_triggered() {
+            return None;
+        }
+        self.view
+            .turn_control()
+            .map(|tc| tc as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>)
+    }
+
+    /// Abort the active turn for `agent_id` (handle, immutable UUID, or `agent:<handle>`),
+    /// optionally guarded by `expected_turn_id`, and cancel any in-flight LLM streams (`CONTRACT-259`).
+    pub fn cancel_turn(
+        &self,
+        agent_id: &str,
+        expected_turn_id: Option<&str>,
+        reason: Option<&str>,
+    ) -> Option<String> {
+        use advance_shared_types::turn_cancel::TurnCancelPort;
+        if self.shutdown.is_triggered() {
+            return None;
+        }
+        let tc = self.view.turn_control()?;
+        let why = reason.unwrap_or("cancel_turn");
+        let target_id = self
+            .view
+            .agent_admin()
+            .and_then(|admin| admin.resolve_node(agent_id).ok().map(|n| n.id.0))
+            .unwrap_or_else(|| agent_id.to_string());
+        let stopped = tc.cancel_active_turn(&target_id, expected_turn_id, why);
+        if expected_turn_id.is_none() || stopped.is_some() {
+            if let Some(reaper) = self.view.stream_reaper() {
+                reaper.cancel_agent_streams(&target_id);
+            }
+        }
+        stopped
+    }
+
+    /// Perform live agent control (`Stop`, `Pause`, `Resume`) on `agent_id` (handle, immutable
+    /// UUID, or `agent:<handle>`) (`CONTRACT-259`).
+    pub fn control_agent(
+        &self,
+        agent_id: &str,
+        action: advance_shared_types::turn_cancel::AgentControlAction,
+        reason: Option<&str>,
+    ) -> Result<advance_client_api::ClientAgentControlResult, advance_client_api::ProviderError>
+    {
+        use advance_shared_types::turn_cancel::{
+            AgentControlAction, ClientAgentActivityState, TurnCancelPort,
+        };
+        if self.shutdown.is_triggered() {
+            return Err(advance_client_api::ProviderError::Unavailable(
+                "shutting-down".into(),
+            ));
+        }
+        if let Some(admin) = self.view.agent_admin() {
+            return admin.control_agent_any(agent_id, action, reason);
+        }
+        let tc = self.view.turn_control().ok_or_else(|| {
+            advance_client_api::ProviderError::Unavailable("agent-control".into())
+        })?;
+        match action {
+            AgentControlAction::Stop => {
+                let stopped_turn_id = self.cancel_turn(agent_id, None, reason);
+                let activity_state = if tc.is_agent_paused(agent_id) {
+                    ClientAgentActivityState::Paused
+                } else {
+                    ClientAgentActivityState::Idle
+                };
+                Ok(advance_client_api::ClientAgentControlResult {
+                    agent_id: agent_id.to_string(),
+                    activity_state,
+                    stopped_turn_id,
+                    drained_messages: 0,
+                })
+            }
+            AgentControlAction::Pause => {
+                tc.set_agent_paused(agent_id, true);
+                let stopped_turn_id = self.cancel_turn(agent_id, None, reason);
+                Ok(advance_client_api::ClientAgentControlResult {
+                    agent_id: agent_id.to_string(),
+                    activity_state: ClientAgentActivityState::Paused,
+                    stopped_turn_id,
+                    drained_messages: 0,
+                })
+            }
+            AgentControlAction::Resume => {
+                tc.set_agent_paused(agent_id, false);
+                let activity_state = if tc.active_turn_id(agent_id).is_some() {
+                    ClientAgentActivityState::Working
+                } else {
+                    ClientAgentActivityState::Idle
+                };
+                Ok(advance_client_api::ClientAgentControlResult {
+                    agent_id: agent_id.to_string(),
+                    activity_state,
+                    stopped_turn_id: None,
+                    drained_messages: 0,
+                })
+            }
+        }
+    }
+
     pub fn health(&self) -> RuntimeHealthView {
         let phase = match self.view.phase() {
             RuntimePhase::Running if self.shutdown.is_triggered() => RuntimePhase::ShuttingDown,

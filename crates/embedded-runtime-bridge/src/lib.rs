@@ -28,12 +28,15 @@ pub(crate) mod v2;
 pub(crate) mod workspace;
 
 pub use advance_runtime_compose::{
-    ClientApiCheck, ComposeExtension, ComposeLog, ComposedRuntime, HostPlatform, MasterKeyInput,
-    NullComposeLog, ProcessPolicy, WasmEngine, Zeroizing,
+    AgentControlAction, ClientAgentActivityState, ClientAgentControlResult, ClientApiCheck,
+    ComposeExtension, ComposeLog, ComposedRuntime, HostPlatform, MasterKeyInput, NullComposeLog,
+    ProcessPolicy, TurnCancelPort, WasmEngine, Zeroizing,
 };
 pub use config::BridgeConfig;
 pub use error::BridgeError;
 pub use handle::BridgeHandle;
+/// Canonical alias for native shells (`CONTRACT-210` / `CONTRACT-259`).
+pub type EmbeddedRuntimeHandle = BridgeHandle;
 pub use options::{BridgeClientApi, BridgeOptions};
 pub use types::{
     BridgeHealth, BridgeHealthV2, BridgeLifecycleInput, BridgePlatform, CompositionMode,
@@ -238,4 +241,24 @@ pub async fn on_lifecycle_async(
     input: BridgeLifecycleInput,
 ) -> Result<(), BridgeError> {
     handle.on_lifecycle_async(input).await
+}
+
+/// Abort the active turn for `agent_id` on a running v2 `full` composed handle (`CONTRACT-259`).
+pub fn cancel_turn(
+    handle: &BridgeHandle,
+    agent_id: &str,
+    expected_turn_id: Option<&str>,
+    reason: Option<&str>,
+) -> Result<Option<String>, BridgeError> {
+    handle.cancel_turn(agent_id, expected_turn_id, reason)
+}
+
+/// Perform live agent control (`Stop`, `Pause`, `Resume`) on `agent_id` (`CONTRACT-259`).
+pub fn control_agent(
+    handle: &BridgeHandle,
+    agent_id: &str,
+    action: AgentControlAction,
+    reason: Option<&str>,
+) -> Result<ClientAgentControlResult, BridgeError> {
+    handle.control_agent(agent_id, action, reason)
 }
