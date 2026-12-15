@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 use crate::model::{DeliverableImportReceipt, InputFilePreview, StagedDeliverableFile};
 
 const MAX_TEXT_SCAN_BYTES: u64 = 512 * 1024;
-const MAX_OUTBOX_FILES: usize = 64;
+const MAX_OUTBOX_FILES: usize = 256;
+const MAX_OUTBOX_DEPTH: usize = 12;
 const MAX_SINGLE_OUTBOX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_OUTBOX_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -171,9 +172,11 @@ fn copy_clean_tree(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
     out_f.flush().map_err(|e| e.to_string())
 }
 
-/// Stage regular files from `<workspace>/outbox/` into `<staging_dir>` AFTER all job processes
-/// have exited (`D8 step 4`, `W6`). Refuses/skips symlinks, hard links (`nlink > 1`), FIFOs,
-/// devices, hidden/dot files, invalid names, and oversized files.
+/// Stage regular files (including nested subdirectories such as `css/styles.css` or
+/// `assets/images/logo.svg`) from `<workspace>/outbox/` into `<staging_dir>` AFTER all job
+/// processes have exited (`D8 step 4`, `W6`). Refuses symlinks, hard links (`nlink > 1`), FIFOs,
+/// devices, hidden/dot files & folders (silently ignoring `.DS_Store`), invalid names, and
+/// oversized files.
 pub fn stage_outbox_deliverables(
     workspace: &Path,
     staging_dir: &Path,
@@ -198,53 +201,118 @@ pub fn stage_outbox_deliverables(
         return Err("outbox_not_regular_directory: outbox/ is a symlink or non-directory".into());
     }
 
-    let mut staged = Vec::new();
-    let mut seen_folded = BTreeSet::new();
-    let mut total_bytes = 0u64;
+    let mut ctx = OutboxStageWalk {
+        staged: Vec::new(),
+        seen_folded_files: BTreeSet::new(),
+        seen_folded_dirs: BTreeSet::new(),
+        total_bytes: 0,
+    };
+    stage_outbox_dir_recursive(&outbox, staging_dir, "", 1, &mut ctx)?;
 
-    for entry in fs::read_dir(&outbox).map_err(|e| e.to_string())? {
+    ctx.staged.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((ctx.staged, staging_id))
+}
+
+struct OutboxStageWalk {
+    staged: Vec<StagedDeliverableFile>,
+    seen_folded_files: BTreeSet<String>,
+    seen_folded_dirs: BTreeSet<String>,
+    total_bytes: u64,
+}
+
+fn stage_outbox_dir_recursive(
+    cur_outbox: &Path,
+    cur_staging: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    ctx: &mut OutboxStageWalk,
+) -> Result<(), String> {
+    if depth > MAX_OUTBOX_DEPTH {
+        return Err(format!(
+            "outbox_depth_exceeded: directory nesting exceeds {MAX_OUTBOX_DEPTH} levels"
+        ));
+    }
+
+    for entry in fs::read_dir(cur_outbox).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if staged.len() >= MAX_OUTBOX_FILES {
-            return Err("outbox_count_exceeded: more than 64 files in outbox/".into());
-        }
         let raw_name = entry.file_name();
-        let Some(name) = raw_name.to_str() else {
+        let Some(seg_name) = raw_name.to_str() else {
             return Err("outbox_invalid_name: non-UTF-8 filename in outbox/".into());
         };
-        validate_deliverable_filename(name)?;
-        let folded = fold_filename(name);
-        if !seen_folded.insert(folded) {
-            return Err(format!(
-                "outbox_name_collision: case-folding collision on {name:?}"
-            ));
+        if seg_name == ".DS_Store" {
+            continue;
         }
 
         let src_path = entry.path();
+        let smeta = fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
+        if smeta.file_type().is_symlink() {
+            return Err(format!(
+                "outbox_symlink_refused: {} is a symbolic link",
+                src_path.display()
+            ));
+        }
+
+        validate_deliverable_segment(seg_name)?;
+        let rel_name = if rel_prefix.is_empty() {
+            seg_name.to_owned()
+        } else {
+            format!("{rel_prefix}/{seg_name}")
+        };
+        validate_deliverable_filename(&rel_name)?;
+        let folded = fold_filename(&rel_name);
+
+        if smeta.is_dir() {
+            if ctx.seen_folded_files.contains(&folded) {
+                return Err(format!(
+                    "outbox_name_collision: directory {rel_name:?} collides with a file"
+                ));
+            }
+            ctx.seen_folded_dirs.insert(folded);
+            let dst_sub = cur_staging.join(seg_name);
+            ensure_real_dir_nofollow_mode(&dst_sub, 0o700)?;
+            stage_outbox_dir_recursive(&src_path, &dst_sub, &rel_name, depth + 1, ctx)?;
+            continue;
+        }
+
+        if ctx.staged.len() >= MAX_OUTBOX_FILES {
+            return Err(format!(
+                "outbox_count_exceeded: more than {MAX_OUTBOX_FILES} files in outbox/"
+            ));
+        }
+        if ctx.seen_folded_dirs.contains(&folded) || !ctx.seen_folded_files.insert(folded) {
+            return Err(format!(
+                "outbox_name_collision: case-folding collision on {rel_name:?}"
+            ));
+        }
+
         let mut src_file = open_regular_nofollow_ro(&src_path)?;
         let meta = src_file.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
-            return Err(format!("outbox_non_regular_file: {name:?}"));
+            return Err(format!("outbox_non_regular_file: {rel_name:?}"));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.nlink() != 1 {
                 return Err(format!(
-                    "outbox_hardlink_refused: {name:?} has nlink={}",
+                    "outbox_hardlink_refused: {rel_name:?} has nlink={}",
                     meta.nlink()
                 ));
             }
         }
         let size = meta.len();
         if size > MAX_SINGLE_OUTBOX_BYTES {
-            return Err(format!("outbox_file_too_large: {name:?} ({size} bytes)"));
+            return Err(format!(
+                "outbox_file_too_large: {rel_name:?} ({size} bytes)"
+            ));
         }
-        total_bytes = total_bytes.saturating_add(size);
-        if total_bytes > MAX_TOTAL_OUTBOX_BYTES {
+        ctx.total_bytes = ctx.total_bytes.saturating_add(size);
+        if ctx.total_bytes > MAX_TOTAL_OUTBOX_BYTES {
             return Err("outbox_total_size_exceeded: exceeds 128 MiB".into());
         }
 
-        let dst_path = staging_dir.join(name);
+        let dst_path = cur_staging.join(seg_name);
         let mut dst_file = create_regular_nofollow_0644(&dst_path, 0o600)?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 32 * 1024];
@@ -256,23 +324,21 @@ pub fn stage_outbox_deliverables(
             }
             copied += n as u64;
             if copied > size {
-                return Err(format!("outbox_race_size_changed: {name:?}"));
+                return Err(format!("outbox_race_size_changed: {rel_name:?}"));
             }
             hasher.update(&buf[..n]);
             dst_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         }
         dst_file.flush().map_err(|e| e.to_string())?;
 
-        staged.push(StagedDeliverableFile {
-            name: name.to_owned(),
+        ctx.staged.push(StagedDeliverableFile {
+            name: rel_name,
             size_bytes: copied,
             sha256: hex::encode(hasher.finalize()),
             imported: false,
         });
     }
-
-    staged.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok((staged, staging_id))
+    Ok(())
 }
 
 /// Descriptor-verified import of staged deliverables into `<vault>/contractors/<job_id>/`
@@ -308,13 +374,15 @@ pub async fn import_staged_deliverables_to_vault(
     let target_dir = contractors_dir.join(job_id);
     ensure_real_dir_nofollow(&target_dir)?;
 
-    let mut existing_folded: BTreeSet<String> = BTreeSet::new();
-    for entry in fs::read_dir(&target_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if let Some(s) = entry.file_name().to_str() {
-            existing_folded.insert(fold_filename(s));
-        }
-    }
+    let mut existing_folded_files: BTreeSet<String> = BTreeSet::new();
+    let mut existing_folded_dirs: BTreeSet<String> = BTreeSet::new();
+    collect_existing_target_entries(
+        &target_dir,
+        "",
+        0,
+        &mut existing_folded_files,
+        &mut existing_folded_dirs,
+    )?;
 
     let to_import: Vec<&StagedDeliverableFile> = match selected_names {
         Some(names) => {
@@ -338,15 +406,42 @@ pub async fn import_staged_deliverables_to_vault(
     let mut imported_rel_paths = Vec::new();
     for item in to_import {
         validate_deliverable_filename(&item.name)?;
+
+        let segments: Vec<&str> = item.name.split('/').collect();
+        let mut cur_staging_dir = staging_dir.to_path_buf();
+        let mut cur_target_dir = target_dir.clone();
+        let mut prefix_acc = String::new();
+        for dir_seg in &segments[..segments.len().saturating_sub(1)] {
+            if !prefix_acc.is_empty() {
+                prefix_acc.push('/');
+            }
+            prefix_acc.push_str(dir_seg);
+            let folded_dir = fold_filename(&prefix_acc);
+            if existing_folded_files.contains(&folded_dir) {
+                return Err(format!(
+                    "import_name_collision: parent folder {:?} collides with an existing file in contractors/{job_id}/",
+                    prefix_acc
+                ));
+            }
+            existing_folded_dirs.insert(folded_dir);
+
+            cur_staging_dir.push(dir_seg);
+            verify_existing_real_dir_nofollow(&cur_staging_dir)?;
+
+            cur_target_dir.push(dir_seg);
+            ensure_real_dir_nofollow(&cur_target_dir)?;
+        }
+
         let folded = fold_filename(&item.name);
-        if !existing_folded.insert(folded) {
+        if existing_folded_dirs.contains(&folded) || !existing_folded_files.insert(folded) {
             return Err(format!(
-                "import_name_collision: {:?} collides with an existing file in contractors/{job_id}/",
+                "import_name_collision: {:?} collides with an existing entry in contractors/{job_id}/",
                 item.name
             ));
         }
 
-        let staged_path = staging_dir.join(&item.name);
+        let leaf_name = segments.last().copied().unwrap_or(&item.name);
+        let staged_path = cur_staging_dir.join(leaf_name);
         let mut src = open_regular_nofollow_ro(&staged_path)?;
         let meta = src.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
@@ -383,7 +478,7 @@ pub async fn import_staged_deliverables_to_vault(
             ));
         }
 
-        let dst_path = target_dir.join(&item.name);
+        let dst_path = cur_target_dir.join(leaf_name);
         let mut dst = create_regular_nofollow_0644(&dst_path, 0o644)?;
         dst.write_all(&bytes).map_err(|e| e.to_string())?;
         dst.flush().map_err(|e| e.to_string())?;
@@ -450,23 +545,85 @@ async fn commit_imported_files_if_git_repo(
     Ok(Some(oid.to_string()))
 }
 
+fn validate_deliverable_segment(seg: &str) -> Result<(), String> {
+    if seg.is_empty()
+        || seg.len() > 120
+        || seg.starts_with('.')
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+        || seg.chars().any(|c| c.is_control())
+    {
+        return Err(format!("invalid_deliverable_name: {seg:?}"));
+    }
+    let lower = seg.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".git" | ".gitignore" | ".gitattributes" | ".gitmodules" | "claude.md" | "agents.md"
+    ) {
+        return Err(format!("reserved_deliverable_name: {seg:?}"));
+    }
+    Ok(())
+}
+
 pub fn validate_deliverable_filename(name: &str) -> Result<(), String> {
     if name.is_empty()
-        || name.len() > 200
-        || name.starts_with('.')
-        || name.contains('/')
+        || name.len() > 240
+        || name.starts_with('/')
+        || name.ends_with('/')
         || name.contains('\\')
         || name.contains('\0')
         || name.chars().any(|c| c.is_control())
     {
         return Err(format!("invalid_deliverable_name: {name:?}"));
     }
-    let lower = name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        ".git" | ".gitignore" | ".gitattributes" | ".gitmodules" | "claude.md" | "agents.md"
-    ) {
-        return Err(format!("reserved_deliverable_name: {name:?}"));
+    let mut count = 0usize;
+    for seg in name.split('/') {
+        count += 1;
+        if count > MAX_OUTBOX_DEPTH {
+            return Err(format!(
+                "outbox_depth_exceeded: {name:?} exceeds {MAX_OUTBOX_DEPTH} path segments"
+            ));
+        }
+        validate_deliverable_segment(seg)?;
+    }
+    Ok(())
+}
+
+fn collect_existing_target_entries(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    files: &mut BTreeSet<String>,
+    dirs: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > MAX_OUTBOX_DEPTH + 1 {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(seg) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "target_dir_symlink_refused: {} is a symbolic link",
+                p.display()
+            ));
+        }
+        let rel = if rel_prefix.is_empty() {
+            seg
+        } else {
+            format!("{rel_prefix}/{seg}")
+        };
+        if meta.is_dir() {
+            dirs.insert(fold_filename(&rel));
+            collect_existing_target_entries(&p, &rel, depth + 1, files, dirs)?;
+        } else {
+            files.insert(fold_filename(&rel));
+        }
     }
     Ok(())
 }
@@ -487,7 +644,18 @@ fn fold_filename(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-fn ensure_real_dir_nofollow(dir: &Path) -> Result<(), String> {
+fn verify_existing_real_dir_nofollow(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "target_dir_symlink_refused: {} is not a real directory",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_real_dir_nofollow_mode(dir: &Path, mode: u32) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -499,10 +667,22 @@ fn ensure_real_dir_nofollow(dir: &Path) -> Result<(), String> {
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(dir).map_err(|e| e.to_string())
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(mode);
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            builder.create(dir).map_err(|e| e.to_string())
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn ensure_real_dir_nofollow(dir: &Path) -> Result<(), String> {
+    ensure_real_dir_nofollow_mode(dir, 0o755)
 }
 
 fn dir_dev_ino(dir: &Path) -> Result<(u64, u64), String> {

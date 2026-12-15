@@ -1472,3 +1472,140 @@ for raw in sys.stdin:
         Some("NVM_PNPM_SANDBOX_OK:SIBLING_PKG_OK")
     );
 }
+
+#[tokio::test]
+async fn t14_nested_outbox_subdirectories_staged_and_imported_with_quarantine_and_coalesced_message_events() {
+    let h = TestHarness::build(true, Some(RelayReport::none()));
+
+    let nested_writer = write_executable_python(
+        &h.toolchain_dir,
+        "mock-nested-web-writer",
+        r##"
+import json, os, sys
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"s-web"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        os.makedirs("outbox/css", exist_ok=True)
+        os.makedirs("outbox/js", exist_ok=True)
+        os.makedirs("outbox/assets/images", exist_ok=True)
+        with open("outbox/.DS_Store", "wb") as f:
+            f.write(b"\x00\x00\x00\x01Bud1")
+        with open("outbox/index.html", "w") as f:
+            f.write("<!doctype html><link rel='stylesheet' href='css/styles.css'>")
+        with open("outbox/css/styles.css", "w") as f:
+            f.write(":root { --bg: #111; }")
+        with open("outbox/js/main.js", "w") as f:
+            f.write("console.log('studio ready');")
+        os.chmod("outbox/js/main.js", 0o755)
+        with open("outbox/assets/images/favicon.svg", "w") as f:
+            f.write("<svg xmlns='http://www.w3.org/2000/svg'/>")
+
+        for chunk in ["Built ", "multi-file ", "site ", "in outbox/"]:
+            sys.stdout.write(json.dumps({
+                "jsonrpc":"2.0","method":"session/update",
+                "params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":chunk}}}
+            }) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+        break
+"##,
+    );
+
+    h.manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "nested-web".into(),
+            display_name: "Nested Web".into(),
+            vendor: ContractorVendor::CustomAcp,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec![nested_writer.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    let pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "nested-web".into(),
+            brief: "Build multi-file website in outbox/".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = h
+        .manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "nested outbox job failed: {:?}",
+        done.summary.error
+    );
+
+    let staged_names: Vec<&str> = done.staged_files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        staged_names,
+        vec![
+            "assets/images/favicon.svg",
+            "css/styles.css",
+            "index.html",
+            "js/main.js",
+        ]
+    );
+
+    // 4 streaming `agent_message_chunk` deltas coalesce into a single `message` event!
+    let msg_events: Vec<&str> = done
+        .events
+        .iter()
+        .filter(|e| e.kind == "message")
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(msg_events, vec!["Built multi-file site in outbox/"]);
+
+    // Import all nested deliverables into git-backed Vault and verify `0644` + git commit!
+    let receipt = h
+        .manager
+        .import_deliverables(&pending.job_id, None)
+        .await
+        .unwrap();
+    assert_eq!(receipt.imported_files.len(), 4);
+    assert!(receipt.commit_oid.is_some());
+
+    for rel in [
+        "assets/images/favicon.svg",
+        "css/styles.css",
+        "index.html",
+        "js/main.js",
+    ] {
+        let imported_p = h
+            .vault_home
+            .join("contractors")
+            .join(&pending.job_id)
+            .join(rel);
+        assert!(imported_p.is_file(), "missing imported {rel}");
+        let mode = fs::metadata(&imported_p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "expected 0644 on {rel}, got {mode:o}");
+    }
+}

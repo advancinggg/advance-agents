@@ -1657,12 +1657,24 @@ fn sweep_orphans_on_boot(root: &Path, jobs: &mut BTreeMap<String, StoredJobRecor
 }
 
 fn push_job_event(detail: &mut ContractorJobDetail, kind: &str, text: &str) {
+    let escaped = escape_untrusted_display_text(text);
+    // Coalesce consecutive streaming `message` token chunks so the event log renders coherent
+    // message blocks instead of splitting mid-word / mid-path across hundreds of tiny rows.
+    if kind == "message" {
+        if let Some(last) = detail.events.last_mut() {
+            if last.kind == "message" && last.text.len() + escaped.len() <= 16 * 1024 {
+                last.text.push_str(&escaped);
+                last.timestamp_ms = now_ms();
+                return;
+            }
+        }
+    }
     let seq = detail.events.len() as u64 + 1;
     detail.events.push(JobEventView {
         seq,
         timestamp_ms: now_ms(),
         kind: kind.to_owned(),
-        text: escape_untrusted_display_text(text),
+        text: escaped,
     });
 }
 
