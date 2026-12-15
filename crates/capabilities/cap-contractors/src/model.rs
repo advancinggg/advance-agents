@@ -195,6 +195,8 @@ pub struct ContractorRecipeView {
     #[serde(default)]
     pub uses_isolated_keychain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ContractorUsageView>,

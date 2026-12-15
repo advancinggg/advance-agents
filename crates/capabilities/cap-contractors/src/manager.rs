@@ -42,7 +42,8 @@ use crate::model::{
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
-    collect_binary_read_roots, prepare_job_home_and_symlinks, recipe_status_note,
+    collect_binary_path_dirs, collect_binary_read_roots_with_extras,
+    prepare_job_home_and_symlinks, recipe_install_command, recipe_status_note,
     resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark, unlock_isolated_keychain,
     verify_antigravity_cli_version,
 };
@@ -327,6 +328,7 @@ impl ContractorsManager {
                     &guard.settings.approved_toolchain_roots,
                 );
                 let status_note = recipe_status_note(&r, resolved_path.as_deref());
+                let install_command = recipe_install_command(r.vendor).map(str::to_owned);
                 let resolved = resolved_path.map(|p| p.to_string_lossy().into_owned());
                 let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
                 let jobs_today = guard
@@ -360,6 +362,7 @@ impl ContractorsManager {
                     jobs_today,
                     daily_limit: guard.settings.daily_limit_per_vendor,
                     uses_isolated_keychain: r.uses_isolated_keychain,
+                    install_command,
                     status_note,
                     usage,
                 }
@@ -1231,10 +1234,11 @@ impl ContractorsManager {
         let job_ports = allocate_ephemeral_port_pair();
 
         let mut ro_roots = toolchains.clone();
-        for br in collect_binary_read_roots(
+        for br in collect_binary_read_roots_with_extras(
             &binary,
             &self.cfg.along_homes,
             self.cfg.real_user_home.as_deref(),
+            &toolchains,
         ) {
             if !ro_roots.contains(&br) {
                 ro_roots.push(br);
@@ -1291,12 +1295,20 @@ impl ContractorsManager {
         .map_err(|e| e.to_string())?;
 
         let mut env_map = build_contractor_env(&recipe, &job_home, &toolchains, proxy_port);
-        if let Some(bin_dir) = binary.parent() {
-            if let Some(existing_path) = env_map.get("PATH").cloned() {
-                env_map.insert(
-                    "PATH".into(),
-                    format!("{}:{existing_path}", bin_dir.to_string_lossy()),
-                );
+        {
+            let mut prepend: Vec<String> = collect_binary_path_dirs(
+                &binary,
+                self.cfg.real_user_home.as_deref(),
+                &toolchains,
+            )
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+            if !prepend.is_empty() {
+                if let Some(existing_path) = env_map.get("PATH").cloned() {
+                    prepend.push(existing_path);
+                    env_map.insert("PATH".into(), prepend.join(":"));
+                }
             }
         }
         if recipe.uses_isolated_keychain {

@@ -1266,3 +1266,209 @@ for raw in sys.stdin:
     assert_eq!(kept_before, kept_after);
     drop(host_api);
 }
+
+#[tokio::test]
+async fn t13_nvm_and_pnpm_style_node_wrapped_cli_auto_discovered_and_runs_inside_seatbelt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let contractor_root = base.join("contractor-root");
+    let fake_user_home = base.join("fake-user-home");
+
+    fs::create_dir_all(vault_home.join(".advance")).unwrap();
+    fs::write(vault_home.join("secret_vault_note.md"), b"TOP_SECRET_VAULT").unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+
+    // Host credential files that MUST remain unreadable inside Seatbelt even when nvm/pnpm roots are mounted.
+    fs::write(fake_user_home.join(".npmrc"), b"//registry.npmjs.org/:_authToken=SECRET").unwrap();
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    fs::write(fake_user_home.join(".codex/auth.json"), b"{\"token\":\"HOST_CODEX\"}").unwrap();
+    fs::create_dir_all(fake_user_home.join(".grok")).unwrap();
+    fs::write(
+        fake_user_home.join(".grok/credentials.json"),
+        b"{\"token\":\"HOST_GROK\"}",
+    )
+    .unwrap();
+
+    // Older nvm version (v20.10.0) that fails if chosen, plus default alias pointing to 22 (v22.14.0).
+    let nvm_v20_bin = fake_user_home.join(".nvm/versions/node/v20.10.0/bin");
+    let nvm_v22_root = fake_user_home.join(".nvm/versions/node/v22.14.0");
+    let nvm_v22_bin = nvm_v22_root.join("bin");
+    fs::create_dir_all(&nvm_v20_bin).unwrap();
+    fs::create_dir_all(&nvm_v22_bin).unwrap();
+    fs::create_dir_all(fake_user_home.join(".nvm/alias")).unwrap();
+    fs::write(fake_user_home.join(".nvm/alias/default"), b"22\n").unwrap();
+    // Masked credential inside the mounted nvm root (`CREDENTIAL_DENY_NAMES`).
+    fs::write(nvm_v22_root.join(".npmrc"), b"NVM_INTERNAL_NPMRC_SECRET").unwrap();
+
+    write_executable_python(
+        &nvm_v20_bin,
+        "node",
+        "import sys\nsys.stderr.write('wrong node v20 selected\\n')\nsys.exit(99)\n",
+    );
+    let py = find_python3();
+    write_executable_python(
+        &nvm_v22_bin,
+        "node",
+        &format!(
+            "import os, sys\nos.execv({py:?}, [{py:?}, '-I'] + sys.argv[1:])\n"
+        ),
+    );
+
+    // pnpm-style global wrapper in `~/Library/pnpm/mock-pnpm-codex` invoking `node` (from nvm!)
+    // and reading a sibling platform package under `~/Library/pnpm/global/5/node_modules/...`.
+    let pnpm_root = fake_user_home.join("Library/pnpm");
+    let pkg_bin_dir = pnpm_root.join("global/5/node_modules/@test/acp/bin");
+    let sibling_pkg_dir = pnpm_root.join("global/5/node_modules/@test/acp-darwin-arm64");
+    fs::create_dir_all(&pkg_bin_dir).unwrap();
+    fs::create_dir_all(&sibling_pkg_dir).unwrap();
+    fs::write(sibling_pkg_dir.join("payload.txt"), b"SIBLING_PKG_OK").unwrap();
+
+    let cli_js = pkg_bin_dir.join("cli.js");
+    let host_npmrc = fake_user_home.join(".npmrc");
+    let nvm_npmrc = nvm_v22_root.join(".npmrc");
+    let host_codex_auth = fake_user_home.join(".codex/auth.json");
+    let vault_secret = vault_home.join("secret_vault_note.md");
+    fs::write(
+        &cli_js,
+        format!(
+            r#"import json, os, sys
+
+sibling = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "acp-darwin-arm64", "payload.txt"))
+with open(sibling, "r") as f:
+    sib = f.read().strip()
+
+for forbidden in [{host_npmrc:?}, {nvm_npmrc:?}, {host_codex_auth:?}, {vault_secret:?}]:
+    try:
+        open(forbidden, "r").read()
+        sys.stderr.write(f"SECURITY VIOLATION: read {{forbidden}}\n")
+        sys.exit(88)
+    except PermissionError:
+        pass
+    except FileNotFoundError:
+        pass
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":1}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"sessionId":"s-nvm-pnpm"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"NVM_PNPM_SANDBOX_OK:{{sib}}"}}}}}}
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"stopReason":"end_turn"}}}}) + "\n")
+        sys.stdout.flush()
+        break
+"#
+        ),
+    )
+    .unwrap();
+
+    let wrapper = pnpm_root.join("mock-pnpm-codex");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec node \"$basedir/global/5/node_modules/@test/acp/bin/cli.js\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    // Notice: ZERO `approved_toolchain_roots` configured!
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(vec![]),
+            job_deadline_secs: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Built-in recipes all expose their official one-line `install_command`.
+    let builtins = manager.list_recipes();
+    for (id, expected_substr) in [
+        ("claude", "claude.ai/install.sh"),
+        ("codex", "@openai/codex"),
+        ("grok", "x.ai/cli/install.sh"),
+        ("antigravity", "antigravity.google/install.sh"),
+    ] {
+        let rv = builtins.iter().find(|r| r.id == id).expect(id);
+        let cmd = rv.install_command.as_deref().expect("install_command");
+        assert!(cmd.contains(expected_substr), "{id}: {cmd}");
+    }
+
+    // Register a recipe with bare binary candidate `"mock-pnpm-codex"` (not an absolute path!) so
+    // `resolve_recipe_binary` must auto-discover `~/Library/pnpm/mock-pnpm-codex` AND companion
+    // `~/.nvm/versions/node/v22.14.0/bin/node`.
+    manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "pnpm-nvm-acp".into(),
+            display_name: "PNPM+NVM ACP".into(),
+            vendor: ContractorVendor::CustomAcp,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec!["mock-pnpm-codex".into()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    let after = manager.list_recipes();
+    let custom_view = after.iter().find(|r| r.id == "pnpm-nvm-acp").unwrap();
+    assert_eq!(
+        custom_view.resolved_binary.as_deref(),
+        Some(wrapper.to_string_lossy().as_ref())
+    );
+
+    let pending = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "pnpm-nvm-acp".into(),
+            brief: "test zero-config nvm + pnpm execution".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "job failed: {:?}",
+        done.summary.error
+    );
+    assert_eq!(
+        done.final_answer_plain.as_deref(),
+        Some("NVM_PNPM_SANDBOX_OK:SIBLING_PKG_OK")
+    );
+}
