@@ -53,6 +53,22 @@ impl Entry {
             modified,
         }
     }
+
+    /// Build an `Entry` directly from `statat(AT_SYMLINK_NOFOLLOW)` attributes.
+    pub fn from_stat_parts(
+        name: String,
+        is_dir: bool,
+        is_file: bool,
+        size: u64,
+        mtime: Option<SystemTime>,
+    ) -> Self {
+        Self {
+            name,
+            is_dir,
+            size: if is_file { Some(size) } else { None },
+            modified: mtime.map(|t| DateTime::<Utc>::from(t).to_rfc3339()),
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

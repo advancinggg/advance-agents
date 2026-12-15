@@ -49,7 +49,6 @@ use advance_scheduler::hook::{
     FileWatchSource, HookError, RunnableHookFactory, RuntimeReadiness, WebhookSource,
 };
 use advance_scheduler::registry::ComponentRegistry;
-use advance_scheduler::trigger_bus::TriggerBusDispatchImpl;
 use advance_scheduler::trigger_source::TriggerFireEvent;
 use advance_scheduler::types::WebhookConfig;
 use advance_shared_types::traits::{CallableInventoryReader, EventBusEmit};
@@ -645,10 +644,15 @@ pub(crate) async fn compose_graph(
             crate::auto_tick_extension::AutoTickExtension::new(driver, coordinator)
                 .with_log(log.clone()),
         );
-        let mut scheduler = advance_scheduler::Scheduler::new(Arc::new(
-            advance_scheduler::TriggerBusDispatchImpl::new(),
-        ));
+        let mut scheduler =
+            advance_scheduler::Scheduler::new(Arc::clone(&wiring_handles.trigger_bus));
         scheduler.register_extension(extension);
+        scheduler.register_extension(Arc::new(
+            advance_scheduler::execution_reconciler::ExecutionSleepJumpExtension::new(
+                Arc::clone(&wiring_handles.execution_reconciler),
+                AUTO_TICK_INTERVAL.as_millis() as i64,
+            ),
+        ));
         let scheduler = Arc::new(scheduler);
         let cancel = tokio_util::sync::CancellationToken::new();
         let loop_cancel = cancel.clone();
@@ -743,7 +747,7 @@ pub(crate) async fn compose_graph(
                     )
                     .with_event_bus(Arc::clone(&wiring_handles.event_bus_dyn)),
                 );
-                let dispatcher = Arc::new(TriggerBusDispatchImpl::new());
+                let dispatcher = Arc::clone(&wiring_handles.trigger_bus);
                 let probe: Arc<dyn RuntimeReadiness> = Arc::new(BootReadyProbe);
                 let file_source: Arc<dyn FileWatchSource> = Arc::new(BootNoopFileWatchSource);
                 let webhook_source: Arc<dyn WebhookSource> = Arc::new(BootNoopWebhookSource);

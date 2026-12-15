@@ -146,13 +146,18 @@ impl Drop for HomeReservation {
     }
 }
 
-/// Every reserved home, sorted.
-#[cfg(feature = "test-support")]
-pub fn reserved_homes_for_test() -> Vec<PathBuf> {
+/// Snapshot of every currently reserved home in this process, sorted.
+pub(crate) fn reserved_homes_snapshot() -> Vec<PathBuf> {
     let reserved = registry().lock().unwrap_or_else(|p| p.into_inner());
     let mut homes: Vec<PathBuf> = reserved.homes.keys().cloned().collect();
     homes.sort();
     homes
+}
+
+/// Every reserved home, sorted.
+#[cfg(feature = "test-support")]
+pub fn reserved_homes_for_test() -> Vec<PathBuf> {
+    reserved_homes_snapshot()
 }
 
 /// Every in-memory launch claim, sorted.

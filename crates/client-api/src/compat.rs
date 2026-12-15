@@ -148,6 +148,10 @@ pub const RESPONSE_COMPONENTS: &[&str] = &[
     "ClientFileWriteResult",
     "ClientFileMutationResult",
     "ClientFileVersionResult",
+    "ClientExecutionSummary",
+    "ClientExecutionDetail",
+    "ClientExecutionList",
+    "ClientExecutionDeleteResult",
 ];
 
 /// Request / filter bodies — not a response-field bag.
@@ -204,6 +208,10 @@ pub const EXCLUDED_COMPONENTS: &[&str] = &[
     "ClientFileCommitExternalRequest",
     "ClientFileCopyItem",
     "ClientFileCopyRequest",
+    "ClientCreateExecutionRequest",
+    "ClientUpdateExecutionRequest",
+    "ClientExecutionQueryRequest",
+    "ClientExecutionControlRequest",
 ];
 
 /// Git path of the on-disk honesty baseline, relative to the repo root.

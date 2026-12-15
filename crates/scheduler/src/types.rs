@@ -806,6 +806,20 @@ pub enum SpawnError {
     SubsetViolation(String),
 }
 
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapabilityDenied(s) => write!(f, "capability denied: {s}"),
+            Self::InvalidConfig(s) => write!(f, "invalid config: {s}"),
+            Self::ResourceLimit(s) => write!(f, "resource limit: {s}"),
+            Self::AlreadyExists(s) => write!(f, "already exists: {s}"),
+            Self::SubsetViolation(s) => write!(f, "subset violation: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {}
+
 /// PRD §9.5 `component-info`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]

@@ -52,13 +52,16 @@ use std::sync::RwLock;
 
 use advance_shared_types::cost::RunCost;
 use advance_shared_types::event::Event;
+use advance_shared_types::execution::ExecutionId;
 use advance_shared_types::traits::CostTrackerQuery;
 
-/// CostTracker — MODULE-019 §1.3.4 implementation of CONTRACT-181.
+/// CostTracker — MODULE-019 §1.3.4 implementation of CONTRACT-181 + CONTRACT-261
+/// per-`(owner_agent_id, Option<ExecutionId>)` attribution.
 #[derive(Debug, Default)]
 pub struct CostTracker {
     by_run: RwLock<HashMap<String, RunCost>>,
     by_run_iteration: RwLock<HashMap<(String, u32), RunCost>>,
+    by_execution: RwLock<HashMap<(String, Option<ExecutionId>), RunCost>>,
 }
 
 impl CostTracker {
@@ -141,6 +144,68 @@ impl CostTracker {
             entry.cost_usd = if next.is_finite() { next } else { f64::MAX };
             entry.request_count = entry.request_count.saturating_add(1);
         }
+        if !event.agent_id.is_empty() {
+            let exec_id = event
+                .execution_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    event
+                        .payload
+                        .get("execution_id")
+                        .or_else(|| event.payload.get("origin_execution_id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                })
+                .map(ExecutionId::from);
+            let mut ex = match self.by_execution.write() {
+                Ok(g) => g,
+                Err(poison) => poison.into_inner(),
+            };
+            let entry = ex.entry((event.agent_id.clone(), exec_id)).or_default();
+            entry.tokens_in = entry.tokens_in.saturating_add(tokens_in);
+            entry.tokens_out = entry.tokens_out.saturating_add(tokens_out);
+            let next = entry.cost_usd + cost;
+            entry.cost_usd = if next.is_finite() { next } else { f64::MAX };
+            entry.request_count = entry.request_count.saturating_add(1);
+        }
+    }
+
+    /// Query accumulated LLM cost attributed to `(owner_agent_id, Option<ExecutionId>)`.
+    /// Passing `None` returns unscheduled/interactive turn spend for `owner_agent_id`;
+    /// passing `Some(&exec_id)` returns spend triggered by that specific execution.
+    pub fn query_execution(
+        &self,
+        owner_agent_id: &str,
+        execution_id: Option<&ExecutionId>,
+    ) -> Option<RunCost> {
+        if owner_agent_id.is_empty() {
+            return None;
+        }
+        let g = match self.by_execution.read() {
+            Ok(g) => g,
+            Err(poison) => poison.into_inner(),
+        };
+        g.get(&(owner_agent_id.to_owned(), execution_id.cloned()))
+            .cloned()
+    }
+
+    /// Snapshot all `(owner_agent_id, Option<ExecutionId>)` cost buckets for `owner_agent_id`.
+    pub fn list_executions_for_agent(
+        &self,
+        owner_agent_id: &str,
+    ) -> Vec<(Option<ExecutionId>, RunCost)> {
+        if owner_agent_id.is_empty() {
+            return Vec::new();
+        }
+        let g = match self.by_execution.read() {
+            Ok(g) => g,
+            Err(poison) => poison.into_inner(),
+        };
+        g.iter()
+            .filter(|((agent, _), _)| agent == owner_agent_id)
+            .map(|((_, exec), cost)| (exec.clone(), cost.clone()))
+            .collect()
     }
 }
 
@@ -165,5 +230,59 @@ impl CostTrackerQuery for CostTracker {
             Err(poison) => poison.into_inner(),
         };
         g.get(&(run_id.to_string(), iteration)).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn attributes_llm_spend_by_owner_agent_and_optional_execution_id() {
+        let tracker = CostTracker::new();
+
+        // Interactive turn (execution_id = None).
+        let mut ev1 = Event::observability(
+            "llm.response",
+            "agent-root",
+            json!({
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cost_usd": 0.015
+            }),
+            None,
+        );
+        ev1.run_id = Some("run-1".into());
+        tracker.observe(&ev1);
+
+        // Triggered execution turn (`execution_id = Some("daily-digest")`).
+        let mut ev2 = Event::observability(
+            "llm.response",
+            "agent-root",
+            json!({
+                "input_tokens": 400,
+                "output_tokens": 200,
+                "cost_usd": 0.060
+            }),
+            None,
+        );
+        ev2.run_id = Some("run-2".into());
+        ev2.execution_id = Some("daily-digest".into());
+        tracker.observe(&ev2);
+
+        let interactive = tracker.query_execution("agent-root", None).unwrap();
+        assert_eq!(interactive.tokens_in, 100);
+        assert_eq!(interactive.tokens_out, 50);
+        assert_eq!(interactive.request_count, 1);
+
+        let exec_id = ExecutionId::new("daily-digest");
+        let automated = tracker
+            .query_execution("agent-root", Some(&exec_id))
+            .unwrap();
+        assert_eq!(automated.tokens_in, 400);
+        assert_eq!(automated.tokens_out, 200);
+        assert!((automated.cost_usd - 0.060).abs() < 1e-9);
+        assert_eq!(automated.request_count, 1);
     }
 }

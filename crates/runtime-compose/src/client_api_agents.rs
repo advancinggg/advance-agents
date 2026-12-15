@@ -136,6 +136,10 @@ pub struct AgentAdminAdapter {
     capabilities: EffectiveCapabilities,
     /// Optional live turn/pause/activity wiring (`Some` in full daemon/composed runtimes).
     runtime_control: Option<AgentRuntimeControlDeps>,
+    /// Optional live executions reconciler for `automation_count` / `service_count` /
+    /// `running_service_count` projections (`CONTRACT-260`).
+    execution_reconciler:
+        Option<Arc<advance_scheduler::execution_reconciler::ExecutionReconciler>>,
 }
 
 impl AgentAdminAdapter {
@@ -159,6 +163,7 @@ impl AgentAdminAdapter {
             mutation: Mutex::new(()),
             capabilities: EffectiveCapabilities::default(),
             runtime_control: None,
+            execution_reconciler: None,
         }
     }
 
@@ -174,6 +179,17 @@ impl AgentAdminAdapter {
     /// `:stop` / `:pause` / `:resume` operate directly on the live runtime (`CONTRACT-259`).
     pub fn with_runtime_control(mut self, deps: AgentRuntimeControlDeps) -> Self {
         self.runtime_control = Some(deps);
+        self
+    }
+
+    /// Attach the live [`advance_scheduler::execution_reconciler::ExecutionReconciler`] so
+    /// `ClientAgentSummary` reports real `automation_count`, `service_count`, and
+    /// `running_service_count` (`CONTRACT-260`).
+    pub fn with_execution_reconciler(
+        mut self,
+        reconciler: Arc<advance_scheduler::execution_reconciler::ExecutionReconciler>,
+    ) -> Self {
+        self.execution_reconciler = Some(reconciler);
         self
     }
 
@@ -282,6 +298,11 @@ impl AgentAdminAdapter {
     fn summary(&self, node: &AgentNode) -> ClientAgentSummary {
         let handle = self.handle_of(&node.id);
         let (activity_state, active_turn_id) = self.project_activity(node, &handle);
+        let counts = self
+            .execution_reconciler
+            .as_ref()
+            .map(|rec| rec.counts_for_agent_keys(&[node.id.0.as_str(), handle.as_str()]))
+            .unwrap_or_default();
         ClientAgentSummary {
             agent_id: handle,
             id: node.id.0.clone(),
@@ -293,9 +314,9 @@ impl AgentAdminAdapter {
             display_name: TopLevelDisplayName::get(&node.workspace_path),
             activity_state,
             active_turn_id,
-            automation_count: 0,
-            service_count: 0,
-            running_service_count: 0,
+            automation_count: counts.automation_count,
+            service_count: counts.service_count,
+            running_service_count: counts.running_service_count,
         }
     }
 
@@ -1457,15 +1478,44 @@ pub fn build_agent_terminate_controller(
     loop_cascade: Option<Arc<dyn LoopCascade>>,
     flush_check: Option<MailboxFlushCheck>,
 ) -> DefaultTerminateController {
+    build_agent_terminate_controller_with_executions(
+        tree,
+        grant_store,
+        mailbox_store,
+        run_manager,
+        workspace_root,
+        resolver,
+        loop_cascade,
+        flush_check,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_agent_terminate_controller_with_executions(
+    tree: AgentTreeStore,
+    grant_store: Arc<GrantStore>,
+    mailbox_store: Arc<MailboxStore>,
+    run_manager: Arc<RunManager>,
+    workspace_root: PathBuf,
+    resolver: MailboxKeyResolver,
+    loop_cascade: Option<Arc<dyn LoopCascade>>,
+    flush_check: Option<MailboxFlushCheck>,
+    execution_cascade: Option<Arc<cap_lifecycle::ExecutionTerminateCascade>>,
+) -> DefaultTerminateController {
     let mut mailboxes = ColonMailboxCascade::new(mailbox_store, resolver);
     if let Some(check) = flush_check {
         mailboxes = mailboxes.with_flush_check(check);
+    }
+    let mut run_cascade = RunManagerCascade::new(run_manager);
+    if let Some(exec) = execution_cascade {
+        run_cascade = run_cascade.with_execution_cascade(exec);
     }
     let mut controller = DefaultTerminateController::new(
         tree,
         Arc::new(GrantRevokeCascade::new(grant_store)),
         Arc::new(mailboxes),
-        Arc::new(RunManagerCascade::new(run_manager)),
+        Arc::new(run_cascade),
         Arc::new(FsWorkspaceCleanup::new(workspace_root)),
     )
     .with_memory_archiver(Arc::new(AdoptingArchiver(FsMemoryArchiver::new())));

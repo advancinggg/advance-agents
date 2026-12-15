@@ -15,9 +15,14 @@ pub mod contracts;
 pub mod cron;
 pub mod cycle_detection;
 pub mod daemon;
+pub mod execution_admission;
+pub mod execution_cron;
+pub mod execution_reconciler;
+pub mod execution_store;
 pub mod extension;
 pub mod hook;
 pub mod materializer;
+pub mod notify_file_watch;
 pub mod observation_anchor;
 pub mod output;
 pub mod registry;
@@ -84,4 +89,33 @@ pub use types::{
 pub use webhook_hmac::{
     compute_signature_hex, verify_webhook, WebhookRejection, MIN_WEBHOOK_SECRET_BYTES,
     WEBHOOK_MAX_BODY_BYTES,
+};
+
+// ── Phase 2 Orthogonal Agent-Owned Executions (`CONTRACT-260`) ───────────────
+pub use advance_shared_types::execution::{
+    self, BehaviorSessionMode, EnvSecretBinding, Environment, EventSource, EventTrigger,
+    ExecutionControlAction, ExecutionFireRecord, ExecutionId, ExecutionLimits,
+    ExecutionPauseReason, ExecutionRuntimeStatus, ExecutionSpec, ExecutionTerminatePort,
+    ExecutionsDocument, Lifecycle, MisfirePolicy, ProgramEntrypoint, Target, TimeTrigger, Trigger,
+    TriggerCardinality,
+};
+pub use execution_admission::{
+    compute_next_fire_ms, ExecutionAdmissionEngine, ExecutionAuthorityGate,
+    FirstPartyNativeCatalog, StaticNativeCatalog, SubsetGateAuthorityAdapter,
+    DEFAULT_MAX_EXECUTIONS_PER_AGENT,
+};
+pub use execution_cron::ParsedCron;
+pub use execution_reconciler::{
+    AgentWorkspaceLookup, BehaviorExecutionDispatcher, ExecutionFireContext, ExecutionReconciler,
+    ExecutionReconcilerCascadeHandle, ExecutionSleepJumpExtension, OneShotProgramDispatcher,
+    PersistentProgramSupervisor, SensitiveParamsUpdateSink, SingleWorkspaceLookup,
+    WebhookRouteRegistrar, EXECUTION_MAX_TRIGGER_CHAIN_DEPTH, WALL_CLOCK_SLEEP_JUMP_THRESHOLD_MS,
+};
+pub use execution_store::{
+    read_agent_executions_yaml, read_workspace_owner_device_id, write_agent_executions_yaml,
+    AgentExecutionCounts, ExecutionRuntimeRow, ExecutionStateStore, ExecutionStoreError,
+    MisfireDecision, EXECUTIONS_DB_REL_PATH, EXECUTIONS_YAML_REL_PATH,
+};
+pub use notify_file_watch::{
+    compile_watch_glob, is_excluded_internal_churn_path, NotifyFileWatchSource,
 };

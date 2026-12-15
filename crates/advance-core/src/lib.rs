@@ -31,6 +31,13 @@
 
 // ── seam layer (dependency-inversion home; ships OSS wholesale per IRON LAW §2) ──
 pub use advance_shared_types as shared_types;
+pub use advance_shared_types::execution::{
+    BehaviorSessionMode, EnvSecretBinding, Environment, EventSource, EventTrigger,
+    ExecutionControlAction, ExecutionFireRecord, ExecutionId, ExecutionLimits,
+    ExecutionPauseReason, ExecutionRuntimeStatus, ExecutionSpec, ExecutionsDocument, Lifecycle,
+    MisfirePolicy, ProgramEntrypoint, RestartBackoffConfig, RestartPolicy, Target, TimeTrigger,
+    Trigger, TriggerCardinality, TriggerFilter,
+};
 
 // ── runtime host (Wasmtime host, L0 injection, breaker bus) ──────────────────────
 pub use advance_home as workspace_home;

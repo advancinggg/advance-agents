@@ -389,6 +389,7 @@ impl Composition {
                 .l6
                 .as_ref()
                 .map(|home| Arc::clone(&home.runs)),
+            execution_reconciler: Some(Arc::clone(&wiring_handles.execution_reconciler)),
         };
         let extension_holds = std::mem::take(&mut wiring_handles.extension_holds);
         let client_ingress = wiring_handles.client_api_server.take().map(|server| {
@@ -607,6 +608,9 @@ impl Composition {
                 );
             }
         }
+        if let Some(reconciler) = self.stoppers.execution_reconciler.take() {
+            reconciler.shutdown().await;
+        }
         if let Some(manager) = self.stoppers.perchild_manager.as_ref() {
             manager.shutdown().await;
             self.steps.record("loops.perchild");
@@ -783,6 +787,7 @@ impl HoldStoppers {
             claimed_preflight,
             mcp,
             l6_runs,
+            execution_reconciler,
         } = self;
         event_bus.is_none()
             && cap_grant_sweeper_handle.is_none()
@@ -800,6 +805,7 @@ impl HoldStoppers {
             && claimed_preflight.is_none()
             && mcp.is_none()
             && l6_runs.is_none()
+            && execution_reconciler.is_none()
     }
 
     /// Stop what a failed wiring had started (no ingress and no loop exist yet): the

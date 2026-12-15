@@ -15,6 +15,7 @@
 //! Every type in this module is verified canonical against a specific line in a downstream
 //! MODULE spec. No invented shapes, no stub types, no forward references.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Canonical source: `docs/modules/MODULE-001-runtime-host.md` line 762
@@ -109,7 +110,7 @@ pub struct McpToolsShown {
 ///
 /// Canonical source: `docs/modules/MODULE-001-runtime-host.md` §3.2
 /// (line 1100) and §1.4.1 pseudocode line 202.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct CapabilityId(String);
 
@@ -180,7 +181,7 @@ pub struct CapRequest {
 ///
 /// Canonical source: `docs/modules/MODULE-001-runtime-host.md` line 805 +
 /// MODULE-013 line 432.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct CapParams(pub serde_json::Value);
 

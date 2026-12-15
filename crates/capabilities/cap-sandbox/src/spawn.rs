@@ -145,6 +145,133 @@ pub fn spawn_sandboxed(
     }
 }
 
+/// Spawn an Agent-owned `Environment::OsSandbox` program inside `profile` (`SandboxKind::AgentProgram`)
+/// via `/usr/bin/sandbox-exec` under `SpawnSite::OsSandboxProgram` (`CONTRACT-261`).
+pub fn spawn_program_sandboxed(
+    policy: ProcessPolicy,
+    profile: &GeneratedProfile,
+    program: &Path,
+    args: &[String],
+    env_map: &BTreeMap<String, String>,
+    cwd: &Path,
+    stdin_mode: StdioMode,
+    stdout_mode: StdioMode,
+    stderr_mode: StdioMode,
+) -> Result<SpawnedChild, SandboxError> {
+    policy.check(SpawnSite::OsSandboxProgram)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            profile,
+            program,
+            args,
+            env_map,
+            cwd,
+            stdin_mode,
+            stdout_mode,
+            stderr_mode,
+        );
+        Err(SandboxError::UnsupportedPlatform)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut tmp = tempfile::Builder::new()
+            .prefix("along-prog-sb-")
+            .suffix(".sb")
+            .tempfile()?;
+        tmp.write_all(profile.sbpl.as_bytes())?;
+        tmp.flush()?;
+
+        let sandbox_exec = PathBuf::from("/usr/bin/sandbox-exec");
+        let mut full_args: Vec<String> =
+            Vec::with_capacity(4 + profile.params.len() * 2 + args.len());
+        full_args.push("-f".into());
+        full_args.push(
+            tmp.path()
+                .to_str()
+                .ok_or_else(|| SandboxError::InvalidParameter("temp profile UTF-8".into()))?
+                .to_owned(),
+        );
+        for (k, v) in &profile.params {
+            full_args.push("-D".into());
+            full_args.push(format!("{k}={v}"));
+        }
+        full_args.push("--".into());
+        full_args.push(
+            program
+                .to_str()
+                .ok_or_else(|| SandboxError::InvalidParameter("program path UTF-8".into()))?
+                .to_owned(),
+        );
+        full_args.extend(args.iter().cloned());
+
+        let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let mut child = macos::spawn_agent_program_tree(
+            policy,
+            &sandbox_exec,
+            &full_args,
+            env_map,
+            Some(&canonical_cwd),
+            stdin_mode,
+            stdout_mode,
+            stderr_mode,
+        )?;
+        child.profile_temp = Some(tmp);
+        Ok(child)
+    }
+}
+
+/// Send `SIGTERM` (or `SIGKILL`) to the spawned child's process group (`-pid` and `pid`).
+pub fn signal_spawned_process_group(pid: i32, sig: i32) {
+    #[cfg(unix)]
+    if pid > 0 {
+        // SAFETY: `kill` on a positive pid / negative process-group id has no memory unsafety.
+        unsafe {
+            let _ = libc::kill(-pid, sig);
+            let _ = libc::kill(pid, sig);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, sig);
+}
+
+/// Non-blocking check of whether `pid` has exited (`WNOHANG`), returning `Some(exit_code)` when
+/// reaped or `None` if still running.
+pub fn try_wait_nonblocking(pid: i32) -> std::io::Result<Option<i32>> {
+    #[cfg(unix)]
+    {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `waitpid` with `WNOHANG` writes `status` without blocking.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == 0 {
+            return Ok(None);
+        }
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                return Ok(Some(0));
+            }
+            return Err(err);
+        }
+        if libc::WIFEXITED(status) {
+            return Ok(Some(libc::WEXITSTATUS(status)));
+        }
+        if libc::WIFSIGNALED(status) {
+            return Ok(Some(128 + libc::WTERMSIG(status)));
+        }
+        Ok(Some(1))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unix required",
+        ))
+    }
+}
+
 /// Spawn a detached daemon helper (`SpawnSite::DaemonLauncher`) with `/dev/null` stdio, new
 /// process group, and TCC responsibility disclaimed on macOS (`D3 G2`).
 pub fn spawn_disclaimed_null_stdio(
@@ -560,5 +687,156 @@ mod macos {
         dev_null_r.close_now();
         dev_null_w.close_now();
         Ok(pid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_agent_program_tree(
+        policy: ProcessPolicy,
+        program: &Path,
+        args: &[String],
+        env_map: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+        stdin_mode: StdioMode,
+        stdout_mode: StdioMode,
+        stderr_mode: StdioMode,
+    ) -> Result<SpawnedChild, SandboxError> {
+        policy.admit(SpawnSite::OsSandboxProgram)?;
+
+        let prog_str = program
+            .to_str()
+            .ok_or_else(|| SandboxError::InvalidParameter("program UTF-8".into()))?;
+        let prog_c = CString::new(prog_str)
+            .map_err(|_| SandboxError::InvalidParameter("program NUL".into()))?;
+
+        let mut argv_c: Vec<CString> = Vec::with_capacity(1 + args.len());
+        argv_c.push(prog_c.clone());
+        for a in args {
+            argv_c.push(
+                CString::new(a.as_str())
+                    .map_err(|_| SandboxError::InvalidParameter("arg NUL".into()))?,
+            );
+        }
+        let mut argv_ptrs: Vec<*mut libc::c_char> =
+            argv_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+        argv_ptrs.push(std::ptr::null_mut());
+
+        let mut env_c: Vec<CString> = Vec::with_capacity(env_map.len());
+        for (k, v) in env_map {
+            env_c.push(
+                CString::new(format!("{k}={v}"))
+                    .map_err(|_| SandboxError::InvalidParameter("env NUL".into()))?,
+            );
+        }
+        let mut env_ptrs: Vec<*mut libc::c_char> =
+            env_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+        env_ptrs.push(std::ptr::null_mut());
+
+        let cwd_c = match cwd {
+            Some(p) => Some(
+                CString::new(
+                    p.to_str()
+                        .ok_or_else(|| SandboxError::InvalidParameter("cwd UTF-8".into()))?,
+                )
+                .map_err(|_| SandboxError::InvalidParameter("cwd NUL".into()))?,
+            ),
+            None => None,
+        };
+
+        let (child_in, mut parent_in) = match stdin_mode {
+            StdioMode::Null => (FdGuard(Some(open_dev_null(libc::O_RDONLY)?)), None),
+            StdioMode::Piped => {
+                let (r, w) = make_pipe_cloexec()?;
+                (FdGuard(Some(r)), Some(FdGuard(Some(w))))
+            }
+        };
+        let (mut parent_out, child_out) = match stdout_mode {
+            StdioMode::Null => (None, FdGuard(Some(open_dev_null(libc::O_WRONLY)?))),
+            StdioMode::Piped => {
+                let (r, w) = make_pipe_cloexec()?;
+                (Some(FdGuard(Some(r))), FdGuard(Some(w)))
+            }
+        };
+        let (mut parent_err, child_err) = match stderr_mode {
+            StdioMode::Null => (None, FdGuard(Some(open_dev_null(libc::O_WRONLY)?))),
+            StdioMode::Piped => {
+                let (r, w) = make_pipe_cloexec()?;
+                (Some(FdGuard(Some(r))), FdGuard(Some(w)))
+            }
+        };
+
+        let mut child_in = child_in;
+        let mut child_out = child_out;
+        let mut child_err = child_err;
+
+        // SAFETY: Darwin posix_spawn attribute and file-action lifecycle with explicit destroy.
+        let pid = unsafe {
+            let mut attr: SpawnAttr = std::ptr::null_mut();
+            let mut acts: SpawnActions = std::ptr::null_mut();
+            if sa_init(&mut attr) != 0 {
+                return Err(SandboxError::SpawnFailed("spawnattr_init".into()));
+            }
+            if fa_init(&mut acts) != 0 {
+                let _ = sa_destroy(&mut attr);
+                return Err(SandboxError::SpawnFailed("file_actions_init".into()));
+            }
+
+            let setup_res = (|| -> Result<libc::pid_t, SandboxError> {
+                let flags = DARWIN_SPAWN_CLOEXEC_DEFAULT | DARWIN_SPAWN_SETSID;
+                if sa_setflags(&mut attr, flags) != 0 {
+                    return Err(SandboxError::SpawnFailed("spawnattr_setflags".into()));
+                }
+                if sa_setdisclaim(&mut attr, 1) != 0 {
+                    return Err(SandboxError::SpawnFailed(
+                        "responsibility_spawnattrs_setdisclaim".into(),
+                    ));
+                }
+                if fa_adddup2(&mut acts, child_in.0.expect("in"), libc::STDIN_FILENO) != 0
+                    || fa_adddup2(&mut acts, child_out.0.expect("out"), libc::STDOUT_FILENO) != 0
+                    || fa_adddup2(&mut acts, child_err.0.expect("err"), libc::STDERR_FILENO) != 0
+                {
+                    return Err(SandboxError::SpawnFailed("file_actions_adddup2".into()));
+                }
+                if let Some(ref c) = cwd_c {
+                    if fa_addchdir_np(&mut acts, c.as_ptr()) != 0 {
+                        return Err(SandboxError::SpawnFailed("addchdir_np".into()));
+                    }
+                }
+                let mut pid: libc::pid_t = 0;
+                let rc = libc::posix_spawn(
+                    &mut pid,
+                    prog_c.as_ptr(),
+                    (&acts as *const SpawnActions).cast(),
+                    (&attr as *const SpawnAttr).cast(),
+                    argv_ptrs.as_mut_ptr(),
+                    env_ptrs.as_mut_ptr(),
+                );
+                if rc != 0 {
+                    return Err(SandboxError::SpawnFailed(format!(
+                        "posix_spawn {}: {}",
+                        prog_str,
+                        std::io::Error::from_raw_os_error(rc)
+                    )));
+                }
+                Ok(pid)
+            })();
+
+            let _ = fa_destroy(&mut acts);
+            let _ = sa_destroy(&mut attr);
+            setup_res?
+        };
+
+        child_in.close_now();
+        child_out.close_now();
+        child_err.close_now();
+
+        Ok(SpawnedChild {
+            pid,
+            pipes: SpawnedPipes {
+                stdin: parent_in.take().map(FdGuard::into_file),
+                stdout: parent_out.take().map(FdGuard::into_file),
+                stderr: parent_err.take().map(FdGuard::into_file),
+            },
+            profile_temp: None,
+        })
     }
 }

@@ -204,6 +204,29 @@ impl CallableDispatcher {
         project_for_caps(host, wasm, mcp, &caps)
     }
 
+    pub fn project_for_capability_subset(
+        &self,
+        agent_id: &str,
+        allowed_caps: &[String],
+    ) -> ProjectedCatalog {
+        let owner_caps = self.caps.capabilities(agent_id);
+        let effective: Vec<String> = owner_caps
+            .into_iter()
+            .filter(|c| allowed_caps.contains(c))
+            .collect();
+        let host = self.host.list_for_capabilities(&effective);
+        let (wasm, mcp) = self.inventories(agent_id, &effective);
+        project_for_caps(host, wasm, mcp, &effective)
+    }
+
+    pub fn host_callable_capability(&self, name: &str) -> Option<String> {
+        let norm = normalize_callable_name(name);
+        self.host
+            .lookup(&norm)
+            .or_else(|| self.host.lookup(name))
+            .map(|spec| spec.capability)
+    }
+
     pub fn list(&self, agent_id: &str) -> Result<Vec<CallableDefinition>, CallableError> {
         Ok(self.project(agent_id).entries)
     }
@@ -316,6 +339,13 @@ impl CallableDispatcher {
         entry: Option<&CallableDefinition>,
     ) -> Result<CallableOutcome, CallableError> {
         let entry = entry.ok_or_else(|| CallableError::NotFound(name.to_string()))?;
+        if crate::program_executor::current_program_call_depth() >= 1
+            && (entry.source == CallableSource::WasmTool || entry.name.starts_with("execution__"))
+        {
+            return Err(CallableError::PermissionDenied(
+                "program_call_depth_exceeded: Target::Program cannot recursively invoke WasmTool or execution__*".into(),
+            ));
+        }
         let args = parse_arguments(arguments)?;
         validate_schema(&entry.parameters, &args)?;
         if let Some(scope) = ctx.transcript_scope.as_deref().or(ctx.turn_id.as_deref()) {

@@ -130,9 +130,17 @@ fn truncate_for_log(s: &str, cap: usize) -> String {
     out
 }
 
+/// Phase 2 `execution.*` equivalents accepted by `is_event_whitelisted` alongside the
+/// frozen 12-entry `WHITELIST` array.
+pub const EXECUTION_WHITELIST_ALIASES: &[&str] = &[
+    "execution.started",
+    "execution.finished",
+    "execution.error",
+];
+
 /// Pure whitelist check.
 pub fn is_event_whitelisted(event_type: &str) -> bool {
-    WHITELIST.contains(&event_type)
+    WHITELIST.contains(&event_type) || EXECUTION_WHITELIST_ALIASES.contains(&event_type)
 }
 
 /// INTEGRATED R4: skip Trigger Bus fan-out for `git.commit` when
@@ -405,6 +413,8 @@ pub struct TriggerBusDispatchImpl {
     rejection_counts: RejectionCounters,
     /// Slice B addition: configurable max chain depth (default 10 per PRD §3.8).
     max_chain_depth: u32,
+    /// Wake notification fired whenever `dispatch()` enqueues at least one entry.
+    dispatch_notify: tokio::sync::Notify,
 }
 
 impl Default for TriggerBusDispatchImpl {
@@ -419,6 +429,7 @@ impl Default for TriggerBusDispatchImpl {
             rejection_counts: RejectionCounters::default(),
             // Round-4 Critical-1 fix: explicit non-zero default.
             max_chain_depth: DEFAULT_MAX_CHAIN_DEPTH,
+            dispatch_notify: tokio::sync::Notify::new(),
         }
     }
 }
@@ -435,6 +446,11 @@ impl TriggerBusDispatchImpl {
     pub fn with_max_chain_depth(mut self, d: u32) -> Self {
         self.max_chain_depth = d.min(MAX_CHAIN_DEPTH_HARD_CAP);
         self
+    }
+
+    /// Await the next `dispatch()` notification (used by `ExecutionReconciler` event loops).
+    pub async fn notified(&self) {
+        self.dispatch_notify.notified().await;
     }
 
     /// Test/debug accessor — number of distinct event types currently
@@ -1164,6 +1180,9 @@ impl TriggerBusDispatch for TriggerBusDispatchImpl {
                         chain_id: chain_id.clone(),
                         next_depth,
                     });
+                    drop(pending);
+                    drop(subs);
+                    self.dispatch_notify.notify_waiters();
                 }
             }
         }

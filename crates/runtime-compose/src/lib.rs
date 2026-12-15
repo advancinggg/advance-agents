@@ -105,6 +105,7 @@ pub mod client_api_agents;
 pub mod client_api_contractors;
 pub mod client_api_costs;
 pub mod client_api_entities;
+pub mod client_api_executions;
 pub mod client_api_files;
 pub mod client_api_git;
 pub mod client_api_packs;
@@ -195,6 +196,7 @@ pub mod epoch_generator;
 // `mcp-client` host functions, composed by `wiring.rs`.
 pub mod mcp_wiring;
 pub mod perchild_daemon;
+pub mod program_executor;
 pub(crate) mod progress_lifecycle_activation;
 pub(crate) mod progress_lifecycle_bootstrap;
 pub mod reply;

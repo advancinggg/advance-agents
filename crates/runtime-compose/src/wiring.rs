@@ -923,6 +923,12 @@ pub struct WiringHandles {
     /// Stopper for claimed-entry preflight tasks. `Composition::from_graph`
     /// takes it onto `HoldStoppers` so step 1 can drain it.
     pub(crate) claimed_preflight: Option<crate::inference::ClaimedPreflightStopper>,
+    /// Orthogonal 4-axis Agent-owned executions reconciler (`CONTRACT-260` / `CONTRACT-261`).
+    pub execution_reconciler: Arc<advance_scheduler::execution_reconciler::ExecutionReconciler>,
+    /// Shared EventBus -> TriggerBus dispatcher (`CONTRACT-131` / `CONTRACT-260`).
+    pub trigger_bus: Arc<advance_scheduler::TriggerBusDispatchImpl>,
+    /// Multiplexed webhook router (`/webhooks/{execution_id}`).
+    pub webhook_router: Arc<crate::webhook_listener::WebhookRouter>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1542,6 +1548,9 @@ pub(crate) struct HoldStoppers {
     pub mcp: Option<Arc<crate::mcp_wiring::McpRuntime>>,
     /// The home's L6 runs, cancelled with the loops that start them.
     pub l6_runs: Option<Arc<crate::l6_wiring::L6Runs>>,
+    /// The orthogonal executions reconciler, shut down with the loops before EventBus teardown.
+    pub execution_reconciler:
+        Option<Arc<advance_scheduler::execution_reconciler::ExecutionReconciler>>,
 }
 
 /// An error inside wiring: either an existing CLI wiring failure or a
@@ -2175,6 +2184,26 @@ pub(crate) async fn wire_capabilities_inner(
         None => None,
     };
 
+    // Step 2d — lazy runtime state & fire ledger (`<home>/.runtime/executions.db`, materialized
+    // only when an execution exists) + shared EventBus -> TriggerBus dispatcher (`CONTRACT-260`).
+    let execution_store = Arc::new(
+        advance_scheduler::execution_store::ExecutionStateStore::open_lazy_for_home(workspace)
+            .map_err(|error| {
+                CliWiringError::ConfigTree(format!("open execution state store: {error}"))
+            })?,
+    );
+    if let Ok(exec_sensitive) = execution_store.sensitive_params_by_owner() {
+        if !exec_sensitive.is_empty() {
+            sensitive_params_source.hydrate_execution_unions(
+                exec_sensitive
+                    .into_iter()
+                    .map(|(owner, set)| (owner, set.into_iter().collect()))
+                    .collect(),
+            );
+        }
+    }
+    let trigger_bus = Arc::new(advance_scheduler::TriggerBusDispatchImpl::new());
+
     // Step 3 — EventBus production.
     let event_jsonl_dir = workspace.join(".runtime/events/jsonl");
     let event_db_path = workspace.join(".runtime/events.db");
@@ -2184,6 +2213,9 @@ pub(crate) async fn wire_capabilities_inner(
     event_cfg.websocket_addr = "127.0.0.1:0".parse().expect("hard-coded literal");
     let public_leak_detector: Arc<dyn LeakDetector> = Arc::new(DefaultLeakDetector::new());
     event_cfg.leak_detector = Some(Arc::clone(&public_leak_detector));
+    event_cfg.trigger_bus_dispatch = Some(
+        Arc::clone(&trigger_bus) as Arc<dyn advance_scheduler::contracts::TriggerBusDispatch>,
+    );
     // CONTRACT-217 activation: this source is seeded from durable declarations
     // and dynamically updated by the scheduler bridge after admission.
     event_cfg.sensitive_params_source = Some(sensitive_params_source.clone());
@@ -3804,6 +3836,7 @@ pub(crate) async fn wire_capabilities_inner(
     // when the agent declares no `tools` cap (nothing to late-bind).
     let mut repetition_guard_handle: Option<Arc<RepetitionGuard>> = None;
     let mut tool_registry_handle: Option<Arc<dyn ToolRegistry>> = None;
+    let mut lazy_tools_concrete: Option<Arc<LazyToolRegistry>> = None;
     let mut web_grant_handle: Option<Arc<dyn GrantCheck>> = None;
     if declares_tools {
         let tools_cfg = LazyRegistryConfig::from(&host.config().tools);
@@ -3814,6 +3847,7 @@ pub(crate) async fn wire_capabilities_inner(
         // and register the `tool-invoke` host-fn over it.
         let tools_concrete: Arc<LazyToolRegistry> =
             Arc::new(LazyToolRegistry::new_with_engine(tools_cfg, engine));
+        lazy_tools_concrete = Some(Arc::clone(&tools_concrete));
         tools_concrete.set_turn_cancel_port(
             Arc::clone(&turn_control)
                 as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
@@ -4177,6 +4211,95 @@ pub(crate) async fn wire_capabilities_inner(
         advance_messaging::BreakerSubscriber::spawn(host.circuit_breaker_bus(), store.clone())
     });
 
+    // Orthogonal 4-axis Agent-owned Executions Engine (`CONTRACT-260` / `CONTRACT-261`).
+    let native_services = Arc::new(crate::program_executor::NativeServiceRegistry::with_builtins());
+    let native_catalog = Arc::new(crate::program_executor::RuntimeNativeCatalog::new(
+        host.callable_registry(),
+        Arc::clone(&native_services),
+    ));
+    let root_declared_cap_names: Vec<String> =
+        crate::agent_config::active_capabilities_with(yaml, &effective)
+            .into_iter()
+            .map(|r| r.capability.as_str().to_owned())
+            .collect();
+    let execution_authority_gate = Arc::new(
+        crate::program_executor::RuntimeExecutionAuthorityGate::new(
+            root_uid.clone(),
+            root_declared_cap_names,
+            agent_tree.clone(),
+            Arc::clone(&cap_grant.store),
+        ),
+    );
+    let execution_admission = Arc::new(
+        advance_scheduler::execution_admission::ExecutionAdmissionEngine::new()
+            .with_process_policy(processes)
+            .with_native_catalog(native_catalog)
+            .with_authority_gate(execution_authority_gate),
+    );
+    let workspace_lookup = Arc::new(crate::program_executor::TreeWorkspaceLookup::new(
+        root_uid.clone(),
+        root.handle.clone(),
+        workspace.to_path_buf(),
+        agent_tree.clone(),
+    ));
+    let behavior_dispatcher = Arc::new(crate::program_executor::RuntimeBehaviorDispatcher::new(
+        Arc::clone(&workspace_lookup),
+        root_colon.clone(),
+        Arc::clone(&client_ingress_store),
+        progress_lifecycle
+            .as_ref()
+            .map(|activation| activation.execution_ingress.clone()),
+    ));
+    behavior_dispatcher.bind_llm(llm_gateway.clone(), callable_dispatcher.clone());
+    let exec_secret_policy = build_secrets_dependency_policy(&host.config().secrets);
+    let program_executor = Arc::new(crate::program_executor::ProgramExecutor::new(
+        workspace.to_path_buf(),
+        processes,
+        Arc::clone(&native_services),
+        Arc::clone(&cap_grant.store),
+        secret_store.clone(),
+        exec_secret_policy.clone(),
+        Arc::clone(&public_leak_detector),
+    ));
+    program_executor.bind_callable_dispatcher(callable_dispatcher.clone());
+    program_executor.bind_lazy_tools(lazy_tools_concrete);
+    let webhook_router = Arc::new(
+        crate::webhook_listener::WebhookRouter::new()
+            .with_secret_store(secret_store.clone())
+            .with_secret_policy(exec_secret_policy)
+            .with_log(log.clone()),
+    );
+    let execution_reconciler = Arc::new(
+        advance_scheduler::execution_reconciler::ExecutionReconciler::new(
+            execution_admission,
+            execution_store,
+            workspace_lookup,
+            Arc::clone(&trigger_bus),
+            behavior_dispatcher,
+            Arc::clone(&program_executor)
+                as Arc<dyn advance_scheduler::execution_reconciler::OneShotProgramDispatcher>,
+            program_executor
+                as Arc<dyn advance_scheduler::execution_reconciler::PersistentProgramSupervisor>,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .with_event_bus(event_bus_dyn.clone())
+        .with_webhook_registrar(
+            Arc::clone(&webhook_router)
+                as Arc<dyn advance_scheduler::execution_reconciler::WebhookRouteRegistrar>,
+        )
+        .with_sensitive_params_sink(
+            Arc::clone(&sensitive_params_source)
+                as Arc<dyn advance_scheduler::execution_reconciler::SensitiveParamsUpdateSink>,
+        ),
+    );
+    started.execution_reconciler = Some(Arc::clone(&execution_reconciler));
+    if let Err(err) = execution_reconciler.reconcile_boot().await {
+        log.err(
+            log_keys::READINESS_WALK_SKIPPED,
+            format!("advance: WARN execution boot reconciliation skipped: {err}"),
+        );
+    }
+
     // Agents family (CONTRACT-190 agent CRUD): compose the production adapter over the SAME
     // tree + spawner the guest spawn path uses, and a terminate controller carrying the real
     // grant/run/mailbox/workspace cascades (+ the per-child serve-loop cascade when messaging
@@ -4204,8 +4327,15 @@ pub(crate) async fn wire_capabilities_inner(
                             as crate::client_api_agents::MailboxFlushCheck
                     });
                 let resolver_for_control = Arc::clone(&resolver);
-                let terminator: Arc<dyn cap_lifecycle::TerminateController> =
-                    Arc::new(crate::client_api_agents::build_agent_terminate_controller(
+                let exec_cascade = Arc::new(cap_lifecycle::ExecutionTerminateCascade::new(
+                    Arc::new(
+                        advance_scheduler::execution_reconciler::ExecutionReconcilerCascadeHandle::new(
+                            Arc::clone(&execution_reconciler),
+                        ),
+                    ),
+                ));
+                let terminator: Arc<dyn cap_lifecycle::TerminateController> = Arc::new(
+                    crate::client_api_agents::build_agent_terminate_controller_with_executions(
                         (**tree).clone(),
                         Arc::clone(&cap_grant.store),
                         Arc::clone(&client_ingress_store),
@@ -4214,7 +4344,9 @@ pub(crate) async fn wire_capabilities_inner(
                         resolver,
                         loop_cascade,
                         flush_check,
-                    ));
+                        Some(exec_cascade),
+                    ),
+                );
                 // Pack lane P2: the pack workflow executor compensates a
                 // spawn through this SAME cascade (loop abort, run cancel, mailbox flush,
                 // grant revoke, tree removal), not a bare tree removal.
@@ -4235,6 +4367,7 @@ pub(crate) async fn wire_capabilities_inner(
                         host.config_watcher() as Arc<dyn RuntimeConfigProvider>,
                     )
                     .with_effective_capabilities(effective.clone())
+                    .with_execution_reconciler(Arc::clone(&execution_reconciler))
                     .with_runtime_control(
                         crate::client_api_agents::AgentRuntimeControlDeps {
                             turn_control: Arc::clone(&turn_control),
@@ -4252,6 +4385,15 @@ pub(crate) async fn wire_capabilities_inner(
                         crate::callables::LifecycleCallableDeps {
                             admin: Arc::clone(&adapter),
                             perchild: perchild_manager.as_ref().map(Arc::downgrade),
+                        },
+                    );
+                    crate::callables::register_execution_callables(
+                        &*host.callable_registry(),
+                        crate::callables::ExecutionCallableDeps {
+                            reconciler: Arc::clone(&execution_reconciler),
+                            root_agent_id: root_uid.clone(),
+                            root_handle: root.handle.clone(),
+                            agent_tree: agent_tree.clone(),
                         },
                     );
                 }
@@ -4442,7 +4584,12 @@ pub(crate) async fn wire_capabilities_inner(
                     )) as Arc<dyn advance_client_api::FilesProvider>
                 });
             let tree_for_api = agent_tree_snapshot.clone();
+            let tree_store_for_api = agent_tree.clone();
             let root_colon_for_api = root_colon.clone();
+            let root_uid_for_api = root_uid.clone();
+            let root_handle_for_api = root.handle.clone();
+            let reconciler_for_api = Arc::clone(&execution_reconciler);
+            let webhook_router_for_api = Arc::clone(&webhook_router);
             // The factory runs inside the bind and moves its captures, so the run-control
             // worker it starts is registered through a shared list read after the bind.
             let run_control_workers: Arc<
@@ -4513,6 +4660,19 @@ pub(crate) async fn wire_capabilities_inner(
                     entities: entities_for_api.clone(),
                     git: Some(git_for_api.clone()),
                     files: files_for_api.clone(),
+                    executions: Some(Arc::new(
+                        crate::client_api_executions::WiredExecutionsAdminProvider::new_tracked(
+                            reconciler_for_api,
+                            root_uid_for_api,
+                            root_handle_for_api,
+                            tree_store_for_api,
+                            &mut workers,
+                        ),
+                    )),
+                    webhook_dispatch: Some(
+                        webhook_router_for_api
+                            as Arc<dyn advance_client_api::WebhookDispatchPort>,
+                    ),
                     ..Default::default()
                 };
                 if let Some(projector) = projector_for_api.as_ref() {
@@ -4665,6 +4825,9 @@ pub(crate) async fn wire_capabilities_inner(
             packs_watcher: started.packs_watcher.take(),
             extension_holds: std::mem::take(&mut started.extension_holds),
             claimed_preflight: started.claimed_preflight.take(),
+            execution_reconciler,
+            trigger_bus,
+            webhook_router,
         },
     ))
 }

@@ -737,6 +737,43 @@ pub fn generate_schema_artifact() -> SchemaArtifact {
             "GenUiError".to_string(),
             schema_value::<advance_genui::GenUiError>(),
         );
+        // Executions family (`CONTRACT-262` orthogonal 4-axis Automations & Services) DTOs.
+        for (name, schema) in [
+            (
+                "ClientExecutionSummary",
+                schema_value::<crate::executions::ClientExecutionSummary>(),
+            ),
+            (
+                "ClientExecutionDetail",
+                schema_value::<crate::executions::ClientExecutionDetail>(),
+            ),
+            (
+                "ClientExecutionList",
+                schema_value::<crate::executions::ClientExecutionList>(),
+            ),
+            (
+                "ClientExecutionDeleteResult",
+                schema_value::<crate::executions::ClientExecutionDeleteResult>(),
+            ),
+            (
+                "ClientCreateExecutionRequest",
+                schema_value::<crate::executions::ClientCreateExecutionRequest>(),
+            ),
+            (
+                "ClientUpdateExecutionRequest",
+                schema_value::<crate::executions::ClientUpdateExecutionRequest>(),
+            ),
+            (
+                "ClientExecutionQueryRequest",
+                schema_value::<crate::executions::ClientExecutionQueryRequest>(),
+            ),
+            (
+                "ClientExecutionControlRequest",
+                schema_value::<crate::executions::ClientExecutionControlRequest>(),
+            ),
+        ] {
+            m.insert(name.to_string(), schema);
+        }
     }
 
     let schema = json!({

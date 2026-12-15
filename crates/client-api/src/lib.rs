@@ -31,6 +31,7 @@ pub mod durable_idempotency;
 pub mod entities;
 pub mod envelope;
 pub mod events;
+pub mod executions;
 pub mod families;
 pub mod file_ticket;
 pub mod files;
@@ -111,6 +112,11 @@ pub use events::{
     ClientEventPriority, ClientEventProvider, ClientEventStreamRequest, ClientEventsRequest,
     ClientScalar, EventConcurrency, NormalizedEventFilter, RawEventRow,
 };
+pub use executions::{
+    ClientCreateExecutionRequest, ClientExecutionControlRequest, ClientExecutionDeleteResult,
+    ClientExecutionDetail, ClientExecutionList, ClientExecutionQueryRequest,
+    ClientExecutionSummary, ClientUpdateExecutionRequest,
+};
 pub use families::{
     ClientFamilyRegistrar, DuplicateOf, ExtensionBudgetStats, ExtensionCursorCodec,
     ExtensionFamilies, ExtensionRouteEvent, ExtensionRouteGate, ExtensionRouteHooks,
@@ -145,9 +151,10 @@ pub use packs::{
 };
 pub use pagination::{Cursor, Page};
 pub use provider::{
-    provider_or_unavailable, AgentAdminProvider, CostProvider, EntityProvider, FilesProvider,
-    GitHistoryProvider, MessagingProvider, PackAdminProvider, ProviderAdminProvider, ProviderError,
-    RunControlProvider, SecretsAdminProvider, ToolsProvider, AUTH_SOURCE_MISMATCH_DETAIL,
+    provider_or_unavailable, AgentAdminProvider, CostProvider, EntityProvider,
+    ExecutionsAdminProvider, FilesProvider, GitHistoryProvider, MessagingProvider,
+    PackAdminProvider, ProviderAdminProvider, ProviderError, RunControlProvider,
+    SecretsAdminProvider, ToolsProvider, WebhookDispatchPort, AUTH_SOURCE_MISMATCH_DETAIL,
     GENERATE_TIMEOUT_UNSUPPORTED_DETAIL, INVALID_GENERATE_TIMEOUT_DETAIL,
     INVALID_REASONING_EFFORT_DETAIL, INVALID_SYSTEM_MESSAGES_DETAIL, PROCESS_FORBIDDEN_DETAIL,
     PROVIDER_SETTING_DETAILS, REASONING_EFFORT_UNSUPPORTED_DETAIL,

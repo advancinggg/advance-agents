@@ -34,11 +34,13 @@ pub enum SpawnSite {
     PidLockProbe,
     /// CONTRACT-251 / CONTRACT-253 sandboxed contractor jobs, vendor sign-ins, probes & brokers.
     Contractor,
+    /// CONTRACT-260 / CONTRACT-261 Agent-owned `Environment::OsSandbox` program executions.
+    OsSandboxProgram,
 }
 
 impl SpawnSite {
-    /// The seven, in declaration order; `ALL[i].index() == i` (pinned by the const assert below).
-    pub const ALL: [SpawnSite; 7] = [
+    /// The eight, in declaration order; `ALL[i].index() == i` (pinned by the const assert below).
+    pub const ALL: [SpawnSite; 8] = [
         SpawnSite::LocalSidecar,
         SpawnSite::AgentCli,
         SpawnSite::McpStdio,
@@ -46,9 +48,10 @@ impl SpawnSite {
         SpawnSite::DaemonLauncher,
         SpawnSite::PidLockProbe,
         SpawnSite::Contractor,
+        SpawnSite::OsSandboxProgram,
     ];
 
-    /// "local sidecar" | "agent-cli" | "MCP stdio server" | "git pack source" | "daemon launcher" | "pid-lock probe" | "contractor"
+    /// "local sidecar" | "agent-cli" | "MCP stdio server" | "git pack source" | "daemon launcher" | "pid-lock probe" | "contractor" | "os-sandbox program"
     pub const fn name(self) -> &'static str {
         match self {
             SpawnSite::LocalSidecar => "local sidecar",
@@ -58,6 +61,7 @@ impl SpawnSite {
             SpawnSite::DaemonLauncher => "daemon launcher",
             SpawnSite::PidLockProbe => "pid-lock probe",
             SpawnSite::Contractor => "contractor",
+            SpawnSite::OsSandboxProgram => "os-sandbox program",
         }
     }
 
@@ -70,6 +74,7 @@ impl SpawnSite {
             SpawnSite::DaemonLauncher => 4,
             SpawnSite::PidLockProbe => 5,
             SpawnSite::Contractor => 6,
+            SpawnSite::OsSandboxProgram => 7,
         }
     }
 }
@@ -134,13 +139,13 @@ pub mod spawn_counter {
     use super::SpawnSite;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static ADMITTED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-    static REFUSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static ADMITTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static REFUSED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct SpawnCounts {
-        admitted: [u64; 7],
-        refused: [u64; 7],
+        admitted: [u64; 8],
+        refused: [u64; 8],
     }
 
     impl SpawnCounts {
@@ -162,9 +167,9 @@ pub mod spawn_counter {
 
         /// Per-site `self - earlier` (saturating).
         pub fn since(&self, earlier: &SpawnCounts) -> SpawnCounts {
-            let mut admitted = [0u64; 7];
-            let mut refused = [0u64; 7];
-            for i in 0..7 {
+            let mut admitted = [0u64; 8];
+            let mut refused = [0u64; 8];
+            for i in 0..8 {
                 admitted[i] = self.admitted[i].saturating_sub(earlier.admitted[i]);
                 refused[i] = self.refused[i].saturating_sub(earlier.refused[i]);
             }
@@ -174,17 +179,17 @@ pub mod spawn_counter {
         #[cfg(test)]
         pub(super) fn all_max() -> Self {
             Self {
-                admitted: [u64::MAX; 7],
-                refused: [u64::MAX; 7],
+                admitted: [u64::MAX; 8],
+                refused: [u64::MAX; 8],
             }
         }
     }
 
     /// A copy of the counters now (`Relaxed` loads). Monotonic; never reset.
     pub fn snapshot() -> SpawnCounts {
-        let mut admitted = [0u64; 7];
-        let mut refused = [0u64; 7];
-        for i in 0..7 {
+        let mut admitted = [0u64; 8];
+        let mut refused = [0u64; 8];
+        for i in 0..8 {
             admitted[i] = ADMITTED[i].load(Ordering::Relaxed);
             refused[i] = REFUSED[i].load(Ordering::Relaxed);
         }
@@ -207,7 +212,7 @@ mod module_001_ac32_tests {
 
     #[test]
     fn module_001_ac32_process_policy_check_admit_and_counter() {
-        assert_eq!(SpawnSite::ALL.len(), 7);
+        assert_eq!(SpawnSite::ALL.len(), 8);
         let mut names = std::collections::HashSet::new();
         for (i, site) in SpawnSite::ALL.iter().copied().enumerate() {
             assert_eq!(site.index(), i);

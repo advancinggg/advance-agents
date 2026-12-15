@@ -249,6 +249,16 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "fs.mkdir",
     // Per-call context-window fit / overflow-refit telemetry (`taxonomy::extensions::LLM_TURN_FIT`).
     "llm.turn_fit",
+    // Orthogonal Agent-owned execution lifecycle events (`CONTRACT-260`, `taxonomy::execution::*`).
+    "execution.created",
+    "execution.updated",
+    "execution.started",
+    "execution.finished",
+    "execution.error",
+    "execution.paused",
+    "execution.resumed",
+    "execution.deleted",
+    "execution.misfired",
 ];
 
 /// Events whose concrete strings are formed at the call site (not enumerated in

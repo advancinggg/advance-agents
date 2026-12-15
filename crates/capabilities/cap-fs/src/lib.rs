@@ -41,6 +41,7 @@ pub mod history_provider;
 pub mod host_fn;
 pub mod meta_maintainer;
 pub mod meta_schema;
+pub mod nofollow_io;
 pub mod operator;
 pub mod read_page;
 pub mod reconcile;
@@ -49,7 +50,9 @@ pub mod schema_v2;
 pub mod sqlite_sync;
 
 pub use advance_git::GitFileHistoryProvider;
-pub use atomic::{atomic_write, AtomicWriter, DefaultAtomicWriter, MAX_WRITE_BYTES};
+pub use atomic::{
+    atomic_write, atomic_write_in_territory, AtomicWriter, DefaultAtomicWriter, MAX_WRITE_BYTES,
+};
 pub use entity_projection::{dir_of_index, project_bytes, project_entities, SchemaEntityProjector};
 pub use entry::{
     child_meta_to_val, entry_to_val, scan_result_to_val, scope_meta_to_val, version_entry_to_val,

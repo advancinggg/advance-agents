@@ -68,7 +68,7 @@ impl<J: Send + 'static> AdapterWorker<J> {
 
     /// As [`Self::spawn`]; when no thread can be started, a worker that refuses every job
     /// (each submit takes the adapter's existing send-failure answer).
-    fn spawn_or_closed(
+    pub(crate) fn spawn_or_closed(
         name: &'static str,
         body: impl FnOnce(mpsc::Receiver<J>) + Send + 'static,
     ) -> Arc<Self> {
@@ -82,7 +82,7 @@ impl<J: Send + 'static> AdapterWorker<J> {
     }
 
     /// Queue `job`; `Err(job)` once the queue is closed or the thread is gone.
-    fn submit(&self, job: J) -> Result<(), J> {
+    pub(crate) fn submit(&self, job: J) -> Result<(), J> {
         let sender = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match sender {
             Some(sender) => sender.send(job).map_err(|mpsc::SendError(job)| job),
@@ -127,7 +127,7 @@ impl<J: Send + 'static> WorkerControl for AdapterWorker<J> {
 }
 
 /// Registers `worker` with an owner's tracked list.
-fn track<J: Send + 'static>(
+pub(crate) fn track<J: Send + 'static>(
     worker: &Arc<AdapterWorker<J>>,
     workers: &mut Vec<Arc<dyn WorkerControl>>,
 ) {
@@ -827,6 +827,10 @@ pub struct FirstPartyClientCompose {
     pub git: Option<Arc<dyn GitHistoryProvider>>,
     /// CONTRACT-246 files family over `OperatorFiles`.
     pub files: Option<Arc<dyn FilesProvider>>,
+    /// CONTRACT-262 Agent-owned executions family over `ExecutionReconciler`.
+    pub executions: Option<Arc<dyn advance_client_api::ExecutionsAdminProvider>>,
+    /// CONTRACT-260 multiplexed webhook authentication & trigger dispatch port.
+    pub webhook_dispatch: Option<Arc<dyn advance_client_api::WebhookDispatchPort>>,
     /// MODULE-020-AC-18: history of a home without CONTRACT-219.
     pub unbound_history: Option<Arc<dyn UnboundHistoryReadPort>>,
     /// MODULE-020-AC-18: the list-only pending-grant port of a home without a grant intake.
@@ -899,6 +903,12 @@ pub fn compose_first_party_client(mut api: ClientApi, parts: FirstPartyClientCom
     }
     if let Some(files) = parts.files {
         api = api.with_files_provider(files);
+    }
+    if let Some(executions) = parts.executions {
+        api = api.with_executions_provider(executions);
+    }
+    if let Some(wh) = parts.webhook_dispatch {
+        api = api.with_webhook_dispatch(wh);
     }
     api
 }

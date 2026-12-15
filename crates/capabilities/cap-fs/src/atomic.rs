@@ -17,92 +17,44 @@
 
 use std::path::Path;
 
-use tokio::io::AsyncWriteExt;
-
-use crate::error::{sanitize_io_error, FsError};
+use crate::error::FsError;
 
 /// Maximum bytes accepted by `atomic_write`. 64 MiB pin matches MAX_READ_BYTES;
 /// configurable via RuntimeConfig in a later slice.
 pub const MAX_WRITE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Write `data` to `path` atomically: writes to a temp file in the target's parent
-/// directory, fsyncs, then `persist`-renames into place. On error, the partial temp
-/// file is dropped automatically (NamedTempFile's Drop impl unlinks).
+/// Write `data` to `path` atomically using fd-relative `O_NOFOLLOW` temp file creation + `renameat`
+/// (`CONTRACT-261`): writes to a temp file in the target's `O_NOFOLLOW`-opened parent directory,
+/// fsyncs, verifies the target leaf is not a symlink, then atomically renames into place.
 pub async fn atomic_write(path: &Path, data: &[u8]) -> Result<(), FsError> {
+    atomic_write_in_territory(None, path, data).await
+}
+
+/// Same as [`atomic_write`], walking every directory component inside `territory_root` via
+/// `openat(..., O_DIRECTORY | O_NOFOLLOW)` so concurrent workspace directory-to-symlink swaps
+/// (`Environment::OsSandbox` TOCTOU) are refused fail-closed.
+pub async fn atomic_write_in_territory(
+    territory_root: Option<&Path>,
+    path: &Path,
+    data: &[u8],
+) -> Result<(), FsError> {
     if data.len() > MAX_WRITE_BYTES {
         return Err(FsError::IoError(format!(
             "payload exceeds MAX_WRITE_BYTES ({MAX_WRITE_BYTES} bytes)"
         )));
     }
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| FsError::IoError("no parent component in target path".to_string()))?;
-
-    // SLICE A: parent dir MUST already exist. We do NOT call `create_dir_all`
-    // here because that would silently follow a symlink injected at any missing
-    // intermediate component (TOCTOU race against the resolver's pre-walk),
-    // potentially escaping the agent's territory. Auto-creation of nested
-    // directories is deferred to slice B+ which will use rustix's openat2 with
-    // RESOLVE_NO_SYMLINKS for symlink-safe path traversal. For now, the agent's
-    // territory layout is set up by MODULE-005 spawn-child / init-child-workspace;
-    // intra-territory dirs must be created by an explicit (future) host fn.
-    match tokio::fs::symlink_metadata(parent).await {
-        Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => return Err(FsError::IoError("parent is not a directory".into())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FsError::IoError(
-                "parent directory does not exist (auto-creation deferred to slice B)".into(),
-            ));
-        }
-        Err(e) => return Err(FsError::IoError(sanitize_io_error(&e))),
-    }
-
-    // tempfile is a sync API; building the NamedTempFile is cheap (just opens a
-    // temp inode in the same parent dir). The actual write happens via tokio's
-    // async writer below, then we hand back to tempfile for atomic persist.
-    let temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| FsError::IoError(sanitize_io_error(&e)))?;
-
-    // Write data + fsync via tokio. We move the std::fs::File out of NamedTempFile,
-    // wrap in tokio::fs::File for async writes, then reattach via persist.
-    let temp_path = temp.path().to_path_buf();
-    {
-        // Open by path so we don't have to share the temp file handle across the
-        // sync/async boundary — NamedTempFile keeps the unlink-on-drop guard alive.
-        let mut writer = tokio::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&temp_path)
-            .await
-            .map_err(|e| FsError::IoError(sanitize_io_error(&e)))?;
-        writer
-            .write_all(data)
-            .await
-            .map_err(|e| FsError::IoError(sanitize_io_error(&e)))?;
-        writer
-            .flush()
-            .await
-            .map_err(|e| FsError::IoError(sanitize_io_error(&e)))?;
-        writer
-            .sync_all()
-            .await
-            .map_err(|e| FsError::IoError(sanitize_io_error(&e)))?;
-    }
-
-    // Atomic rename — runs sync, but it's a single syscall on POSIX.
-    temp.persist(path)
-        .map_err(|e| FsError::IoError(sanitize_io_error(&e.error)))?;
-
-    // Parent-dir fsync — closes the post-rename durability gap on filesystems
-    // where directory entries aren't transactionally durable (e.g. xfs without
-    // explicit dir-fsync). On Linux ext4 default `data=ordered` and macOS APFS
-    // this is implicit, but POSIX doesn't guarantee it. Best-effort: if open
-    // or sync fails, the rename has already succeeded so we silently continue.
-    if let Ok(dir_handle) = tokio::fs::File::open(parent).await {
-        let _ = dir_handle.sync_all().await;
-    }
-    Ok(())
+    let root_owned = territory_root.map(Path::to_path_buf);
+    let path_owned = path.to_path_buf();
+    let data_owned = data.to_vec();
+    tokio::task::spawn_blocking(move || {
+        crate::nofollow_io::atomic_write_nofollow(
+            root_owned.as_deref(),
+            &path_owned,
+            &data_owned,
+        )
+    })
+    .await
+    .map_err(|e| FsError::IoError(format!("atomic_write join error: {e}")))?
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -118,15 +70,33 @@ pub async fn atomic_write(path: &Path, data: &[u8]) -> Result<(), FsError> {
 #[async_trait::async_trait]
 pub trait AtomicWriter: Send + Sync {
     async fn write(&self, path: &Path, data: &[u8]) -> Result<(), FsError>;
+
+    async fn write_in_territory(
+        &self,
+        _territory_root: Option<&Path>,
+        path: &Path,
+        data: &[u8],
+    ) -> Result<(), FsError> {
+        self.write(path, data).await
+    }
 }
 
-/// Production impl — forwards to `atomic_write`.
+/// Production impl — forwards to `atomic_write_in_territory`.
 pub struct DefaultAtomicWriter;
 
 #[async_trait::async_trait]
 impl AtomicWriter for DefaultAtomicWriter {
     async fn write(&self, path: &Path, data: &[u8]) -> Result<(), FsError> {
         atomic_write(path, data).await
+    }
+
+    async fn write_in_territory(
+        &self,
+        territory_root: Option<&Path>,
+        path: &Path,
+        data: &[u8],
+    ) -> Result<(), FsError> {
+        atomic_write_in_territory(territory_root, path, data).await
     }
 }
 

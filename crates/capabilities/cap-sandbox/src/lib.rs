@@ -21,7 +21,8 @@ pub use profile::{
 };
 pub use relay::{detect_local_relay, is_fake_ip_v4, RelayReport, RelaySign};
 pub use spawn::{
-    spawn_disclaimed_null_stdio, spawn_sandboxed, SpawnedChild, SpawnedPipes, StdioMode,
+    signal_spawned_process_group, spawn_disclaimed_null_stdio, spawn_program_sandboxed,
+    spawn_sandboxed, try_wait_nonblocking, SpawnedChild, SpawnedPipes, StdioMode,
 };
 
 #[derive(Debug, thiserror::Error)]

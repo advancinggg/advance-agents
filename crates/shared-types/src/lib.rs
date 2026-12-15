@@ -159,6 +159,7 @@ pub mod contract218_previsible;
 pub mod cost;
 pub mod entity;
 pub mod event;
+pub mod execution;
 pub mod file_identity;
 pub mod inference;
 pub mod mailbox;
@@ -225,5 +226,12 @@ pub use outbound::{
 pub use await_session::{
     AgentAwaitRequest, AwaitMode, AwaitOptions, AwaitRequest, AwaitResult, AwaitSessionStatus,
     ComponentAwaitRequest, ReplyResult, ReplyStatus, TimeoutPolicy,
+};
+pub use execution::{
+    BehaviorSessionMode, EnvSecretBinding, Environment, EventSource, EventTrigger,
+    ExecutionControlAction, ExecutionFireRecord, ExecutionId, ExecutionLimits,
+    ExecutionPauseReason, ExecutionRuntimeStatus, ExecutionSpec, ExecutionTerminatePort,
+    ExecutionsDocument, Lifecycle, MisfirePolicy, ProgramEntrypoint, RestartBackoffConfig,
+    RestartPolicy, Target, TimeTrigger, Trigger, TriggerCardinality, TriggerFilter,
 };
 pub use turn_cancel::{AgentControlAction, ClientAgentActivityState, TurnCancelPort};

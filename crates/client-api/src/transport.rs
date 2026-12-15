@@ -19,7 +19,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Map, Value};
 use tokio::net::TcpListener;
@@ -158,9 +158,14 @@ fn router_with(
                 .head(crate::files_raw::raw_head)
                 .put(crate::files_raw::raw_put),
         )
+        .route("/webhooks/{execution_id}", post(webhook_transport))
+        .route("/client/webhooks/{execution_id}", post(webhook_transport))
         .route(
             "/client/{*path}",
-            get(http_client_request).post(http_client_request),
+            get(http_client_request)
+                .post(http_client_request)
+                .patch(http_client_request)
+                .delete(http_client_request),
         )
         .with_state(state)
 }
@@ -969,6 +974,35 @@ fn write_json_pointer(doc: &mut Value, pointer: &str, value: Value) {
 /// HTTP transport site. Same spawn_blocking rule as
 /// [`event_stream_transport`] — never `Handle::block_on` on this
 /// async worker.
+async fn webhook_transport(
+    State(state): State<TransportState>,
+    Path(execution_id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> StatusCode {
+    const MAX_WEBHOOK_BYTES: usize = 1024 * 1024;
+    let Some(port) = state.api.webhook_dispatch() else {
+        return StatusCode::NOT_FOUND;
+    };
+    let bytes = match to_bytes(body, MAX_WEBHOOK_BYTES + 1).await {
+        Ok(b) if b.len() <= MAX_WEBHOOK_BYTES => b,
+        _ => return StatusCode::PAYLOAD_TOO_LARGE,
+    };
+    let sig = headers
+        .get("x-signature")
+        .or_else(|| headers.get("x-hub-signature-256"))
+        .and_then(|v| v.to_str().ok());
+    let code = port.handle_webhook(&execution_id, sig, &bytes).await;
+    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn is_execution_item_path(path: &str) -> bool {
+    match path.strip_prefix("/client/executions/") {
+        Some(rest) => !rest.is_empty() && !rest.contains('/') && !rest.contains(':'),
+        None => false,
+    }
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "blessed transport: spawn_blocking around sync handle(); never Handle::block_on on the async worker"
@@ -980,9 +1014,11 @@ async fn handle_http(
     request: Request<Body>,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let method = match parts.method.as_str() {
-        "GET" => Method::Get,
-        "POST" => Method::Post,
+    let (method, path) = match parts.method.as_str() {
+        "GET" => (Method::Get, path),
+        "POST" => (Method::Post, path),
+        "PATCH" if is_execution_item_path(&path) => (Method::Post, format!("{path}:update")),
+        "DELETE" if is_execution_item_path(&path) => (Method::Post, format!("{path}:delete")),
         _ => {
             return envelope_response(transport_error(
                 ClientErrorCode::UnknownRoute,

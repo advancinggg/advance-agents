@@ -376,7 +376,7 @@ impl EmitPipeline {
         // `emit()` return. Mirror invariant: T15 verifies whitelisted →
         // dispatch fires; non-whitelisted → dispatch skipped.
         if let Some(ref dispatch) = self.trigger_bus_dispatch {
-            if taxonomy::TRIGGER_BUS_WHITELIST.contains(&arc_event.event_type.as_str()) {
+            if advance_scheduler::is_event_whitelisted(arc_event.event_type.as_str()) {
                 // Event is cloned because TriggerBusDispatch::dispatch takes
                 // Event by value (MODULE-014 §2.3:62 signature). Payload bounded
                 // by validate_event_size (≤ 64 KiB); single clone per whitelisted

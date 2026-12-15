@@ -180,6 +180,18 @@ pub const TPL_ENTITY_PATCH: &str = "/client/entities/{entity_id}:patch";
 pub const TPL_ENTITY_APPLY: &str = "/client/entities/{entity_id}:apply";
 pub const TPL_ENTITY_PROMOTE: &str = "/client/entities/{entity_id}:promote";
 pub const TPL_ENTITY_DEMOTE: &str = "/client/entities/{entity_id}:demote";
+/// Executions family (`CONTRACT-262` orthogonal 4-axis Agent-owned Automations & Services).
+pub const PATH_EXECUTIONS: &str = "/client/executions";
+pub const PATH_EXECUTIONS_QUERY: &str = "/client/executions:query";
+pub const TPL_AGENT_EXECUTIONS: &str = "/client/agents/{agent_id}/executions";
+pub const TPL_EXECUTION_GET: &str = "/client/executions/{execution_id}";
+pub const TPL_EXECUTION_UPDATE: &str = "/client/executions/{execution_id}:update";
+pub const TPL_EXECUTION_DELETE: &str = "/client/executions/{execution_id}:delete";
+pub const TPL_EXECUTION_PAUSE: &str = "/client/executions/{execution_id}:pause";
+pub const TPL_EXECUTION_RESUME: &str = "/client/executions/{execution_id}:resume";
+pub const TPL_EXECUTION_RUN: &str = "/client/executions/{execution_id}:run";
+pub const TPL_EXECUTION_STOP: &str = "/client/executions/{execution_id}:stop";
+pub const TPL_EXECUTION_RESTART: &str = "/client/executions/{execution_id}:restart";
 /// One segment of a templated route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seg {

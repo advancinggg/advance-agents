@@ -42,6 +42,7 @@
 //!   Slice AC v2 downstream implementer encounters.
 
 use crate::capability::{CapParams, CapabilityId};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -99,7 +100,7 @@ pub enum AgentStatus {
 /// MODULE-005 §2.3:456-459. Narrow read-only view over MODULE-013's full
 /// Grant record (which adds provenance, issuer, TTL, delegation chain,
 /// revocation metadata not needed by tree consumers).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Capability {
     pub id: CapabilityId,

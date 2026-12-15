@@ -68,7 +68,7 @@ fn envelope(ctx: &LlmRequestContext, event_type: &str) -> Event {
         agent_id: ctx.agent_id.clone(),
         task_id: ctx.task_id.clone(),
         run_id: ctx.run_id.clone(),
-        execution_id: None,
+        execution_id: ctx.execution_id.clone(),
         trace_id: resolve_trace_id(ctx),
         span_id: Uuid::new_v4().to_string(),
         parent_span_id: None,

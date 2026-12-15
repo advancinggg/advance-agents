@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use advance_event_bus::SensitiveParamsSource;
+use advance_scheduler::execution_reconciler::SensitiveParamsUpdateSink;
 use advance_scheduler::registry::{ComponentRegistry, RegistryError};
 
 /// Open the lifecycle registry inside a symlink-confined `.triggers` root.
@@ -44,10 +45,34 @@ pub async fn open_component_registry(workspace: &Path) -> Result<Arc<ComponentRe
         .map_err(|error| format!("open component registry: {error}"))
 }
 
-/// In-memory `sensitive_params` source keyed by emitting `agent_id` (the
-/// component id the scheduler emitters stamp as `Event.agent_id`).
+#[derive(Default)]
+struct SensitiveParamsInner {
+    components: HashMap<String, HashSet<String>>,
+    executions: HashMap<String, HashSet<String>>,
+    effective: HashMap<String, Arc<HashSet<String>>>,
+}
+
+impl SensitiveParamsInner {
+    fn recompute_for(&mut self, id: &str) {
+        let mut union = HashSet::new();
+        if let Some(comp) = self.components.get(id) {
+            union.extend(comp.iter().cloned());
+        }
+        if let Some(exec) = self.executions.get(id) {
+            union.extend(exec.iter().cloned());
+        }
+        if union.is_empty() {
+            self.effective.remove(id);
+        } else {
+            self.effective.insert(id.to_owned(), Arc::new(union));
+        }
+    }
+}
+
+/// In-memory `sensitive_params` source keyed by emitting `agent_id` (legacy component id OR
+/// owning Agent UUID for Phase-2 `ExecutionSpec.sensitive_params` unions).
 pub struct RegistrySensitiveParamsSource {
-    map: RwLock<HashMap<String, Arc<HashSet<String>>>>,
+    inner: RwLock<SensitiveParamsInner>,
 }
 
 impl RegistrySensitiveParamsSource {
@@ -55,39 +80,70 @@ impl RegistrySensitiveParamsSource {
     /// [`ComponentRegistry::sensitive_params_snapshot`]). Empty per-component
     /// lists are dropped (they would redact nothing).
     pub fn from_map(snapshot: HashMap<String, Vec<String>>) -> Self {
-        let map = snapshot
-            .into_iter()
-            .filter(|(_, names)| !names.is_empty())
-            .map(|(id, names)| (id, Arc::new(names.into_iter().collect::<HashSet<String>>())))
-            .collect();
+        let mut inner = SensitiveParamsInner::default();
+        for (id, names) in snapshot {
+            let set: HashSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+            if !set.is_empty() {
+                inner.effective.insert(id.clone(), Arc::new(set.clone()));
+                inner.components.insert(id, set);
+            }
+        }
         Self {
-            map: RwLock::new(map),
+            inner: RwLock::new(inner),
         }
     }
 
     /// An empty source — redacts nothing until boot hydration or a committed v0.2 submit.
     pub fn empty() -> Self {
         Self {
-            map: RwLock::new(HashMap::new()),
+            inner: RwLock::new(SensitiveParamsInner::default()),
         }
     }
 
     /// Publish a just-committed CONTRACT-217 declaration to the EventBus hot
     /// path. The scheduler bridge calls this only after durable admission.
     pub fn publish_component(&self, id: String, names: Vec<String>) {
-        let mut map = self.map.write().unwrap_or_else(|error| error.into_inner());
-        if names.is_empty() {
-            map.remove(&id);
+        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let set: HashSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+        if set.is_empty() {
+            inner.components.remove(&id);
         } else {
-            map.insert(id, Arc::new(names.into_iter().collect()));
+            inner.components.insert(id.clone(), set);
         }
+        inner.recompute_for(&id);
     }
 
     pub fn remove_component(&self, id: &str) {
-        self.map
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(id);
+        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        inner.components.remove(id);
+        inner.recompute_for(id);
+    }
+
+    /// Publish the union of `ExecutionSpec.sensitive_params` owned by `owner_agent_id`
+    /// (`CONTRACT-261` C219 continuity with zero `OBSERVATION_SCHEMA_FINGERPRINT` churn).
+    pub fn publish_execution_union(&self, owner_agent_id: String, names: Vec<String>) {
+        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let set: HashSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+        if set.is_empty() {
+            inner.executions.remove(&owner_agent_id);
+        } else {
+            inner.executions.insert(owner_agent_id.clone(), set);
+        }
+        inner.recompute_for(&owner_agent_id);
+    }
+
+    /// Bulk-hydrate per-owner execution sensitive-parameter unions at boot.
+    pub fn hydrate_execution_unions(&self, snapshot: HashMap<String, Vec<String>>) {
+        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        for (owner, names) in snapshot {
+            let set: HashSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+            if set.is_empty() {
+                inner.executions.remove(&owner);
+            } else {
+                inner.executions.insert(owner.clone(), set);
+            }
+            inner.recompute_for(&owner);
+        }
     }
 
     /// Read the durable declarations used to hydrate the production hot path.
@@ -98,11 +154,18 @@ impl RegistrySensitiveParamsSource {
 
 impl SensitiveParamsSource for RegistrySensitiveParamsSource {
     fn names_for(&self, agent_id: &str) -> Option<Arc<HashSet<String>>> {
-        self.map
+        self.inner
             .read()
             .unwrap_or_else(|error| error.into_inner())
+            .effective
             .get(agent_id)
             .cloned()
+    }
+}
+
+impl SensitiveParamsUpdateSink for RegistrySensitiveParamsSource {
+    fn update_agent_sensitive_params(&self, owner_agent_id: &str, union_names: Vec<String>) {
+        self.publish_execution_union(owner_agent_id.to_owned(), union_names);
     }
 }
 
@@ -191,5 +254,25 @@ mod tests {
             .unwrap();
         let names = src.names_for("comp-secretful").expect("present");
         assert!(names.contains("api_key") && names.contains("password"));
+    }
+
+    #[test]
+    fn execution_sensitive_params_union_coexists_with_component_declarations() {
+        let src = RegistrySensitiveParamsSource::empty();
+        src.publish_component("agent-uuid-1".to_owned(), vec!["comp_secret".to_owned()]);
+        src.update_agent_sensitive_params(
+            "agent-uuid-1",
+            vec!["webhook_token".to_owned(), "bearer_secret".to_owned()],
+        );
+        let union = src.names_for("agent-uuid-1").expect("union present");
+        assert!(union.contains("comp_secret"));
+        assert!(union.contains("webhook_token"));
+        assert!(union.contains("bearer_secret"));
+
+        // Clearing execution union preserves component declaration.
+        src.update_agent_sensitive_params("agent-uuid-1", Vec::new());
+        let after = src.names_for("agent-uuid-1").expect("comp still present");
+        assert!(after.contains("comp_secret"));
+        assert!(!after.contains("webhook_token"));
     }
 }

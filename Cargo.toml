@@ -132,6 +132,7 @@ assert_cmd = "=2.0.16"
 # refactor — no call-site changes required.
 async-trait = "=0.1.89"
 chrono = { version = "=0.4.38", default-features = false, features = ["serde", "std"] }
+chrono-tz = "=0.9.0"
 clap = { version = "=4.5.28", features = ["derive"] }
 # git2 — libgit2 Rust bindings for MODULE-003 (Slice A). Features explicit:
 #   default-features = false drops `ssh` and `https` — MODULE-003 §1.7 security

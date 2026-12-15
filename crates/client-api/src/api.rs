@@ -336,6 +336,10 @@ pub struct ClientApi {
     git_provider: crate::provider::GitProviderSlot,
     /// Files family (vault working tree) provider slot.
     files_provider: FilesProviderSlot,
+    /// Executions family (`CONTRACT-262`) provider slot.
+    executions_provider: crate::provider::ExecutionsProviderSlot,
+    /// Transport-owned inbound webhook dispatcher (`/webhooks/{execution_id}`).
+    webhook_dispatch: crate::provider::WebhookDispatchSlot,
     /// Dedicated write-ticket store (TTL 120 s, cap 4096). Separate from the JSON-mutation store.
     files_raw_idempotency: IdempotencyStore,
     /// Raw GET/PUT slot table.
@@ -419,6 +423,8 @@ impl ClientApi {
             entity_provider: Arc::new(RwLock::new(None)),
             git_provider: Arc::new(RwLock::new(None)),
             files_provider: Arc::new(RwLock::new(None)),
+            executions_provider: Arc::new(RwLock::new(None)),
+            webhook_dispatch: Arc::new(RwLock::new(None)),
             files_raw_idempotency: IdempotencyStore::new(files_raw_ttl, files_raw_cap),
             raw_slots,
             event_provider: Arc::new(RwLock::new(None)),
@@ -486,6 +492,9 @@ impl ClientApi {
         // Agents family (agent CRUD + template listing) over the AgentAdminProvider slot.
         let agent_slot = Arc::clone(&self.agent_provider);
         crate::agents::register(self, agent_slot);
+        // Executions family (`CONTRACT-262` Agent-owned Automations & Services).
+        let executions_slot = Arc::clone(&self.executions_provider);
+        crate::executions::register(self, executions_slot);
         // Costs family (per-agent / per-provider LLM spend) over the CostProvider slot.
         let cost_slot = Arc::clone(&self.cost_provider);
         crate::costs::register(self, cost_slot);
@@ -626,6 +635,44 @@ impl ClientApi {
     /// Late-install the agents-family provider into an already-bound `Arc<ClientApi>`.
     pub fn install_agent_provider(&self, provider: Arc<dyn AgentAdminProvider>) {
         *self.agent_provider.write().unwrap() = Some(provider);
+    }
+
+    /// Inject the executions-family provider (`CONTRACT-262`).
+    pub fn with_executions_provider(
+        self,
+        provider: Arc<dyn crate::provider::ExecutionsAdminProvider>,
+    ) -> Self {
+        *self.executions_provider.write().unwrap() = Some(provider);
+        self
+    }
+
+    /// Late-install the executions-family provider into an already-bound `Arc<ClientApi>`.
+    pub fn install_executions_provider(
+        &self,
+        provider: Arc<dyn crate::provider::ExecutionsAdminProvider>,
+    ) {
+        *self.executions_provider.write().unwrap() = Some(provider);
+    }
+
+    /// Inject the transport-owned inbound webhook dispatcher (`/webhooks/{execution_id}`).
+    pub fn with_webhook_dispatch(
+        self,
+        port: Arc<dyn crate::provider::WebhookDispatchPort>,
+    ) -> Self {
+        *self.webhook_dispatch.write().unwrap() = Some(port);
+        self
+    }
+
+    /// Late-install the inbound webhook dispatcher into an already-bound `Arc<ClientApi>`.
+    pub fn install_webhook_dispatch(&self, port: Arc<dyn crate::provider::WebhookDispatchPort>) {
+        *self.webhook_dispatch.write().unwrap() = Some(port);
+    }
+
+    pub(crate) fn webhook_dispatch(&self) -> Option<Arc<dyn crate::provider::WebhookDispatchPort>> {
+        self.webhook_dispatch
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Inject the costs-family provider (composition root / witness). Overwrites the slot the
@@ -787,6 +834,8 @@ impl ClientApi {
         clear(&self.run_provider);
         clear(&self.context_provider);
         clear(&self.files_provider);
+        clear(&self.executions_provider);
+        clear(&self.webhook_dispatch);
         clear(&self.messaging_provider);
         clear(&self.tools_provider);
         clear(&self.agent_provider);

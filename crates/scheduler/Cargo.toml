@@ -32,6 +32,11 @@ rusqlite = { workspace = true }
 # std::time::SystemTime directly). The dev dep below keeps `clock` for
 # existing Slice C test helpers.
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
+notify = { workspace = true }
+regex = { workspace = true }
+serde_yml = { workspace = true }
+uuid = { workspace = true }
 # sched-triggers (trigger-chain product pre-build): webhook HMAC-SHA256 verify
 # core in webhook_hmac.rs. All four are workspace-pinned and already resolved in
 # Cargo.lock (via cap-secrets/cap-channel/cap-http); root Cargo.toml is untouched.

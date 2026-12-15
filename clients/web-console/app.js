@@ -82,6 +82,7 @@ document.querySelector("#login-form").addEventListener("submit", async event => 
   await Promise.allSettled([
     refreshGrants(),
     refreshAgents(),
+    refreshExecutions(),
     refreshRuns(),
     refreshTools(),
     refreshDevices(),
@@ -156,6 +157,51 @@ async function refreshAgents() {
   }
 }
 document.querySelector("#refresh-agents")?.addEventListener("click", refreshAgents);
+
+async function controlExecution(executionId, action) {
+  const encoded = encodeURIComponent(executionId);
+  if (action === "delete") {
+    await request(`/client/executions/${encoded}`, {
+      method: "DELETE",
+      mutation: true,
+    });
+  } else {
+    await request(`/client/executions/${encoded}:${action}`, {
+      method: "POST",
+      body: { reason: "manual" },
+      mutation: true,
+    });
+  }
+  await Promise.allSettled([refreshExecutions(), refreshAgents()]);
+}
+
+async function refreshExecutions() {
+  const target = document.querySelector("#executions");
+  if (!target) return;
+  target.replaceChildren();
+  const viewSelect = document.querySelector("#executions-view");
+  const lifecycleKind = viewSelect?.value || undefined;
+  try {
+    const data = await request("/client/executions:query", {
+      method: "POST",
+      body: lifecycleKind ? { lifecycle_kind: lifecycleKind } : {},
+    });
+    for (const item of data.executions || []) {
+      render(target, item, [
+        { label: "Run", run: () => controlExecution(item.execution_id, "run") },
+        { label: "Pause", run: () => controlExecution(item.execution_id, "pause") },
+        { label: "Resume", run: () => controlExecution(item.execution_id, "resume") },
+        { label: "Stop", run: () => controlExecution(item.execution_id, "stop") },
+        { label: "Restart", run: () => controlExecution(item.execution_id, "restart") },
+        { label: "Delete", run: () => controlExecution(item.execution_id, "delete") },
+      ]);
+    }
+  } catch (error) {
+    render(target, { error: String(error.message || error) });
+  }
+}
+document.querySelector("#refresh-executions")?.addEventListener("click", refreshExecutions);
+document.querySelector("#executions-view")?.addEventListener("change", refreshExecutions);
 
 async function mutateRun(runId, action) {
   const body = action === "resume" ? { reason: "manual" } : {};

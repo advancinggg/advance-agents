@@ -47,6 +47,7 @@ pub const RESERVED_FAMILY_FLOOR: &[&str] = &[
     "llm",
     "agents",
     "agent-templates",
+    "executions",
     "packs",
     "costs",
     "providers",
@@ -1712,7 +1713,7 @@ mod tests {
         from_oss.dedup();
         let mut floor: Vec<&str> = RESERVED_FAMILY_FLOOR.to_vec();
         floor.sort();
-        assert_eq!(floor.len(), 20);
+        assert_eq!(floor.len(), 21);
         assert_eq!(
             floor,
             from_oss.iter().map(String::as_str).collect::<Vec<_>>()

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod dispatch;
+pub mod executions;
 pub mod fs_read;
 pub mod host_fn;
 pub mod layer3;
@@ -13,6 +14,7 @@ pub use dispatch::{
     mcp_invoke_grant_parts, AgentCapsLookup, CallableDispatcher, StaticCaps, TreeCapsLookup,
     INVOKE_MCP_TOOL_FUNCTION, TOOL_INVOKE_FUNCTION,
 };
+pub use executions::{register_execution_callables, ExecutionCallableDeps};
 pub use fs_read::{read_page_tokens, FsReadPaging, ReadPageTokens};
 pub use host_fn::register_agent_callables;
 pub use layer3::HomeLayer3Caps;

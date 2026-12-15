@@ -188,6 +188,12 @@ pub trait VirtualPathResolver: Send + Sync {
     /// Like `resolve_write` but allows the territory root (used by
     /// update-scope/update-entry-meta on the workspace `.meta.yaml`'s `_scope`).
     fn resolve_dir_write(&self, agent_id: &str, vpath: &str) -> Result<PathBuf, FsError>;
+
+    /// Optional owning Agent territory root used by `nofollow_io` fd-relative directory walks
+    /// to eliminate post-resolve TOCTOU symlink escapes (`CONTRACT-261`).
+    fn territory_root(&self, _agent_id: &str) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Default `VirtualPathResolver` impl backed by an `AgentTreeSnapshot` provider for
@@ -220,6 +226,10 @@ impl DefaultVirtualPathResolver {
 }
 
 impl VirtualPathResolver for DefaultVirtualPathResolver {
+    fn territory_root(&self, agent_id: &str) -> Option<PathBuf> {
+        self.agent_workspace(agent_id).ok()
+    }
+
     fn resolve_read(&self, agent_id: &str, vpath: &str) -> Result<PathBuf, FsError> {
         // Step 1: component-based traversal/absolute rejection + depth cap.
         let p = Path::new(vpath);

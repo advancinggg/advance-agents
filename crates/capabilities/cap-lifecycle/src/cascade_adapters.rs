@@ -32,6 +32,7 @@ use std::time::SystemTime;
 
 use advance_messaging::MailboxStore;
 use advance_run_manager::{RunConfig, RunManager};
+use advance_shared_types::execution::ExecutionTerminatePort;
 use advance_shared_types::mailbox::{Message, MessageKind};
 use cap_grant::GrantStore;
 
@@ -142,11 +143,42 @@ impl MailboxCascade for MailboxFlushCascade {
 /// 1-agent==1-live-run precondition.
 pub struct RunManagerCascade {
     rm: Arc<RunManager>,
+    execution_cascade: Option<Arc<dyn ExecutionTerminatePort>>,
 }
 
 impl RunManagerCascade {
     pub fn new(rm: Arc<RunManager>) -> Self {
-        Self { rm }
+        Self {
+            rm,
+            execution_cascade: None,
+        }
+    }
+
+    pub fn with_execution_cascade(mut self, cascade: Arc<dyn ExecutionTerminatePort>) -> Self {
+        self.execution_cascade = Some(cascade);
+        self
+    }
+}
+
+/// Standalone `ExecutionTerminateCascade` cancelling and disarming all owned `ExecutionSpec`s
+/// whenever a Child or Sub Agent terminates (`CONTRACT-260`).
+pub struct ExecutionTerminateCascade {
+    port: Arc<dyn ExecutionTerminatePort>,
+}
+
+impl ExecutionTerminateCascade {
+    pub fn new(port: Arc<dyn ExecutionTerminatePort>) -> Self {
+        Self { port }
+    }
+
+    pub fn terminate_for_agent(&self, agent_id: &str) {
+        self.port.terminate_executions_for_agent(agent_id);
+    }
+}
+
+impl ExecutionTerminatePort for ExecutionTerminateCascade {
+    fn terminate_executions_for_agent(&self, agent_id: &str) {
+        self.terminate_for_agent(agent_id);
     }
 }
 
@@ -179,6 +211,9 @@ impl RunCascade for RunManagerCascade {
                 "cap-lifecycle: cancel_all_runs_for_agent failed for {agent_id}; \
                  continuing terminate teardown: {e:?}"
             );
+        }
+        if let Some(ref exec_cascade) = self.execution_cascade {
+            exec_cascade.terminate_executions_for_agent(agent_id);
         }
         Ok(())
     }

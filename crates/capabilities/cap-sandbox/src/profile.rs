@@ -72,6 +72,19 @@ pub enum SandboxKind {
         listen_port: u16,
         scratch_dir: PathBuf,
     },
+    /// Agent-owned `Environment::OsSandbox` program execution (`CONTRACT-261`).
+    ///
+    /// Permits reads/writes strictly within the owning Agent's `workspace` (and optional
+    /// `output_dir`), plus explicit `read_only_roots`, while appending trailing last-match
+    /// `(deny ...)` rules on `.advance`, `.runtime`, `.triggers`, `.agent`, `.git`, and all
+    /// Vault/Along control roots, and confining network access to the owning Agent's active
+    /// network grant subset.
+    AgentProgram {
+        workspace: PathBuf,
+        output_dir: Option<PathBuf>,
+        read_only_roots: Vec<PathBuf>,
+        network: SandboxNetworkRule,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +398,57 @@ pub fn generate_profile(
                  (allow network-bind (local tcp \"localhost:{listen_port}\"))\n"
             ));
         }
+        SandboxKind::AgentProgram {
+            workspace,
+            output_dir,
+            read_only_roots,
+            network,
+        } => {
+            params.insert(
+                "WORKSPACE".into(),
+                validate_param_path("workspace", workspace)?,
+            );
+            collect_ancestors(workspace, &mut ancestors);
+
+            if let Some(out_dir) = output_dir {
+                params.insert(
+                    "OUTPUT_DIR".into(),
+                    validate_param_path("output_dir", out_dir)?,
+                );
+                collect_ancestors(out_dir, &mut ancestors);
+            }
+
+            for (idx, root) in read_only_roots.iter().enumerate() {
+                let key = format!("RO_ROOT_{idx}");
+                params.insert(key.clone(), validate_param_path("read_only_root", root)?);
+                collect_ancestors(root, &mut ancestors);
+                sb.push_str(&format!(
+                    "(allow file-read* file-test-existence (subpath (param \"{key}\")))\n"
+                ));
+            }
+            if !read_only_roots.is_empty() {
+                sb.push_str(
+                    "(deny file-read* (regex #\"/(credentials\\.toml|\\.npmrc|\\.netrc|\\.pypirc|auth\\.json)$\"))\n",
+                );
+            }
+
+            sb.push_str(
+                "(allow file-read* file-write* file-test-existence (subpath (param \"WORKSPACE\")))\n",
+            );
+            if params.contains_key("OUTPUT_DIR") {
+                sb.push_str(
+                    "(allow file-read* file-write* file-test-existence (subpath (param \"OUTPUT_DIR\")))\n",
+                );
+            }
+
+            emit_network_rules(
+                &mut sb,
+                network,
+                None,
+                &mut needs_tls_services,
+                &mut needs_dns_services,
+            )?;
+        }
     }
 
     // Ancestor metadata literals so realpath/getcwd succeed for the job's deep folders without
@@ -429,7 +493,11 @@ pub fn generate_profile(
     sb.push_str("  (global-name (param \"MARK_ALLOW\")))\n\n");
 
     // Trailing unconditional deny for every registered Along home (D2 rule 8: Seatbelt applies
-    // the last matching rule).
+    // the last matching rule). For `SandboxKind::AgentProgram`, `<workspace>` legitimately lives
+    // inside its owning Home, so after denying all registered `along_homes` (closing sibling
+    // Agents, parent Home territory, and foreign Vaults), we re-allow ONLY the owning Agent's
+    // `WORKSPACE` (and `OUTPUT_DIR`) and then append unconditional trailing denies on `.advance`,
+    // `.runtime`, `.triggers`, `.agent`, and `.git` control roots!
     if !along_homes.is_empty() {
         sb.push_str("; every registered Along home/vault, unconditionally last\n");
         for (idx, home) in along_homes.iter().enumerate() {
@@ -450,6 +518,55 @@ pub fn generate_profile(
                         "(deny file-read* file-write* file-test-existence (subpath (param \"{ckey}\")))\n"
                     ));
                 }
+            }
+        }
+    }
+
+    if let SandboxKind::AgentProgram {
+        workspace,
+        output_dir,
+        ..
+    } = kind
+    {
+        // Re-open ONLY owning Agent's territory if an enclosing `along_home` rule above covered it,
+        // while keeping foreign Vaults and parent/sibling Agent territories denied.
+        let ws_canon = canonical_or_self(workspace);
+        if along_homes
+            .iter()
+            .any(|h| ws_canon.starts_with(canonical_or_self(h)))
+        {
+            sb.push_str(
+                "(allow file-read* file-write* file-test-existence (subpath (param \"WORKSPACE\")))\n",
+            );
+            if let Some(out) = output_dir {
+                let out_canon = canonical_or_self(out);
+                if out_canon.starts_with(&ws_canon) {
+                    sb.push_str(
+                        "(allow file-read* file-write* file-test-existence (subpath (param \"OUTPUT_DIR\")))\n",
+                    );
+                }
+            }
+        }
+
+        // Trailing last-match control-plane denies inside `<workspace>` (`.advance`, `.runtime`,
+        // `.triggers`, `.agent`, `.git`) — Seatbelt last-match guarantees no earlier allow can
+        // permit writes to these control roots.
+        sb.push_str("; trailing AgentProgram control-plane protection (CONTRACT-261)\n");
+        for (tag, sub, deny_reads_too) in [
+            ("WS_CTRL_ADVANCE", ".advance", true),
+            ("WS_CTRL_RUNTIME", ".runtime", true),
+            ("WS_CTRL_TRIGGERS", ".triggers", true),
+            ("WS_CTRL_AGENT", ".agent", false),
+            ("WS_CTRL_GIT", ".git", false),
+        ] {
+            let p = ws_canon.join(sub);
+            params.insert(tag.into(), validate_param_path(tag, &p)?);
+            if deny_reads_too {
+                sb.push_str(&format!(
+                    "(deny file-read* file-write* file-test-existence (subpath (param \"{tag}\")))\n"
+                ));
+            } else {
+                sb.push_str(&format!("(deny file-write* (subpath (param \"{tag}\")))\n"));
             }
         }
     }

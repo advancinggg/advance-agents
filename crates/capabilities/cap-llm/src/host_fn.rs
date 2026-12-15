@@ -702,6 +702,7 @@ impl HostFunctionHandler for AgentLlmGenerateHandler {
                 callables_selected,
                 // The agent's own request: where it is served is where the agent chats.
                 caller: crate::gateway::Caller::AgentGuest,
+                execution_id: None,
             };
             // MODULE-010 S6: a request the provider refuses as too long is sent once more,
             // fitted to 80 % of its size; a second refusal goes back to the guest.
@@ -813,6 +814,7 @@ impl HostFunctionHandler for AgentLlmStreamHandler {
                 callables_selected,
                 // The agent's own request: where it is served is where the agent chats.
                 caller: crate::gateway::Caller::AgentGuest,
+                execution_id: None,
             };
             // S4 final: a WIRED gateway takes the live path ONLY — no silent
             // buffered fallback on any live error (plan §1). An UNWIRED gateway

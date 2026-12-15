@@ -36,6 +36,10 @@ use crate::entities::{
 };
 use crate::envelope::{ClientError, ClientErrorCode};
 use crate::events::ClientEventProvider;
+use crate::executions::{
+    ClientCreateExecutionRequest, ClientExecutionDeleteResult, ClientExecutionDetail,
+    ClientExecutionList, ClientExecutionQueryRequest, ClientUpdateExecutionRequest,
+};
 use crate::files::{
     ClientFileMutationResult, ClientFileSearchResult, ClientFileStat, ClientFileVersionResult,
     ClientFileWriteResult, FileReadSource, FileReadVersion, FileUploadHandle, FileUploadSink,
@@ -688,6 +692,50 @@ pub type ProviderAdminSlot = ProviderSlot<dyn ProviderAdminProvider>;
 pub type SecretsProviderSlot = ProviderSlot<dyn SecretsAdminProvider>;
 pub type GitProviderSlot = ProviderSlot<dyn GitHistoryProvider>;
 pub type FilesProviderSlot = ProviderSlot<dyn FilesProvider>;
+pub type ExecutionsProviderSlot = ProviderSlot<dyn ExecutionsAdminProvider>;
+pub type WebhookDispatchSlot = ProviderSlot<dyn WebhookDispatchPort>;
+
+/// Orthogonal 4-axis Agent-owned executions provider (`CONTRACT-262`).
+pub trait ExecutionsAdminProvider: Send + Sync {
+    fn list_agent_executions(&self, agent_id: &str) -> Result<ClientExecutionList, ProviderError>;
+    fn query_executions(
+        &self,
+        query: &ClientExecutionQueryRequest,
+    ) -> Result<ClientExecutionList, ProviderError>;
+    fn get_execution(&self, execution_id: &str) -> Result<ClientExecutionDetail, ProviderError>;
+    fn create_execution(
+        &self,
+        agent_id: &str,
+        request: &ClientCreateExecutionRequest,
+    ) -> Result<ClientExecutionDetail, ProviderError>;
+    fn update_execution(
+        &self,
+        execution_id: &str,
+        request: &ClientUpdateExecutionRequest,
+    ) -> Result<ClientExecutionDetail, ProviderError>;
+    fn control_execution(
+        &self,
+        execution_id: &str,
+        action: advance_shared_types::execution::ExecutionControlAction,
+        reason: Option<&str>,
+    ) -> Result<ClientExecutionDetail, ProviderError>;
+    fn delete_execution(
+        &self,
+        execution_id: &str,
+    ) -> Result<ClientExecutionDeleteResult, ProviderError>;
+}
+
+/// Transport-level inbound webhook authentication & trigger dispatch port (`/webhooks/{execution_id}`
+/// and `/client/webhooks/{execution_id}`). External webhook senders authenticate via HMAC-SHA256
+/// `x-signature` resolved against `cap-secrets` `secret_ref`, without a Client API browser session.
+pub trait WebhookDispatchPort: Send + Sync {
+    fn handle_webhook<'a>(
+        &'a self,
+        execution_id: &'a str,
+        signature_header: Option<&'a str>,
+        body: &'a [u8],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = u16> + Send + 'a>>;
+}
 /// m020-s3: event provider / leak detector / cursor codec slots.
 pub type EventProviderSlot = ProviderSlot<dyn ClientEventProvider>;
 pub type LeakDetectorSlot = ProviderSlot<dyn LeakDetector>;

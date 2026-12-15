@@ -427,6 +427,7 @@ pub(crate) struct LlmRequestContext {
     pub agent_id: String,
     pub task_id: Option<String>,
     pub run_id: Option<String>,
+    pub execution_id: Option<String>,
     pub iteration: Option<u32>,
     /// Round-4 W5 fix: sourced from `HostCallContext.trace_id` on the WIT path.
     pub trace_id: Option<String>,
@@ -5130,6 +5131,30 @@ impl LlmGateway {
     ) -> Result<ChatResponse, LlmError> {
         self.chat_as(Caller::HostForAgent, agent_id, messages, params)
             .await
+    }
+
+    /// Execute an isolated sub-context chat turn (`BehaviorSessionMode::IsolatedSubTurn`) under
+    /// `agent_id`'s identity, `llm:` policy, and optional `run_id` budget, stamping
+    /// `Event.execution_id = execution_id` for `(owner_agent_id, Option<ExecutionId>)` cost
+    /// attribution without recording into the Agent's main conversation transcript.
+    pub async fn chat_for_execution(
+        &self,
+        agent_id: &str,
+        execution_id: Option<String>,
+        run_id: Option<String>,
+        messages: Vec<ChatMessage>,
+        params: ChatParams,
+    ) -> Result<ChatResponse, LlmError> {
+        self.generate(LlmRequestContext {
+            agent_id: agent_id.to_string(),
+            run_id,
+            execution_id,
+            messages,
+            params,
+            caller: Caller::Host,
+            ..Default::default()
+        })
+        .await
     }
 
     async fn chat_as(

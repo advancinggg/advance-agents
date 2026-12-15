@@ -500,6 +500,20 @@ pub mod files {
     pub const CHANGED: &str = "files.changed";
 }
 
+/// Orthogonal Agent-owned `execution.*` lifecycle events (`CONTRACT-260` / `CONTRACT-261`).
+/// Emitted with `Event.agent_id = owner_agent_uuid` and `Event.execution_id = Some(id)`.
+pub mod execution {
+    pub const CREATED: &str = "execution.created";
+    pub const UPDATED: &str = "execution.updated";
+    pub const STARTED: &str = "execution.started";
+    pub const FINISHED: &str = "execution.finished";
+    pub const ERROR: &str = "execution.error";
+    pub const PAUSED: &str = "execution.paused";
+    pub const RESUMED: &str = "execution.resumed";
+    pub const DELETED: &str = "execution.deleted";
+    pub const MISFIRED: &str = "execution.misfired";
+}
+
 // ─────────────────────────────────────────────────────────────────────────
 // 12-event Trigger Bus whitelist (MODULE-019 §1.3.2a / PRD §15.4).
 // Locked by `whitelist_has_12_entries` regression test.
@@ -710,6 +724,16 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     extensions::FS_MKDIR,
     // Per-call context-window fit / overflow-refit telemetry. Documented EXTENSION; never a trigger.
     extensions::LLM_TURN_FIT,
+    // Orthogonal Agent-owned execution lifecycle events (`CONTRACT-260`).
+    execution::CREATED,
+    execution::UPDATED,
+    execution::STARTED,
+    execution::FINISHED,
+    execution::ERROR,
+    execution::PAUSED,
+    execution::RESUMED,
+    execution::DELETED,
+    execution::MISFIRED,
     // NOTE: extensions::RUNTIME_DEGRADED_PREFIX is intentionally NOT enumerated —
     // concrete strings are dynamic (`runtime.degraded.{reason}`); T72 prefix-exempts.
 ];

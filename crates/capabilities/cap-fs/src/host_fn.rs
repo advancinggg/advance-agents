@@ -729,6 +729,7 @@ impl HostFunctionHandler for FsReadHandler {
                 HostCallError::HandlerError("fs.read concurrency semaphore closed".into())
             })?;
 
+            let territory_root = resolver.territory_root(&ctx.agent_id);
             let physical =
                 match resolve_via_blocking(resolver, ctx.agent_id.clone(), path.clone(), false)
                     .await
@@ -737,37 +738,36 @@ impl HostFunctionHandler for FsReadHandler {
                     Err(e) => return Ok(ok_err_variant(&e)),
                 };
 
-            // Read-size pre-check via metadata (fail fast on obviously-large
-            // files when in non-preview mode). In preview mode, a large file
-            // is fine — we'll only sample the first `preview_max_bytes` bytes
-            // via the take() limiter below — so do NOT reject on size here.
-            let metadata = match tokio::fs::metadata(&physical).await {
-                Ok(m) => m,
-                Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
+            let (std_file, file_len) = {
+                let root_owned = territory_root.clone();
+                let phys_owned = physical.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::nofollow_io::open_file_read_nofollow(root_owned.as_deref(), &phys_owned)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return Ok(ok_err_variant(&e)),
+                    Err(e) => {
+                        return Ok(ok_err_variant(&FsError::IoError(format!(
+                            "read open join error: {e}"
+                        ))))
+                    }
+                }
             };
-            if preview_budget.is_none() && u64::from(metadata.len()) > MAX_READ_BYTES as u64 {
+            if preview_budget.is_none() && file_len > MAX_READ_BYTES as u64 {
                 return Ok(ok_err_variant(&FsError::IoError(format!(
-                    "file size {} exceeds MAX_READ_BYTES ({MAX_READ_BYTES})",
-                    metadata.len()
+                    "file size {file_len} exceeds MAX_READ_BYTES ({MAX_READ_BYTES})"
                 ))));
             }
 
-            // Bounded read using AsyncReadExt::take — closes the metadata-then-
-            // read TOCTOU. The cap is the EFFECTIVE cap: when an L1 preview
-            // budget is set, only read up to budget bytes (not MAX_READ_BYTES).
-            // Otherwise the preview "budget" would be a post-read truncation
-            // that didn't actually limit disk I/O or heap growth — defeating
-            // the AC-05 L1 progressive-loading promise.
             let effective_cap = match preview_budget {
                 Some(b) => b,
                 None => MAX_READ_BYTES,
             };
-            let file = match tokio::fs::File::open(&physical).await {
-                Ok(f) => f,
-                Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
-            };
+            let file = tokio::fs::File::from_std(std_file);
             let mut limited = file.take((effective_cap as u64) + 1);
-            let mut data = Vec::with_capacity(metadata.len().min(effective_cap as u64) as usize);
+            let mut data = Vec::with_capacity(file_len.min(effective_cap as u64) as usize);
             if let Err(e) = limited.read_to_end(&mut data).await {
                 return Ok(ok_err_variant(&map_io_error(&e)));
             }
@@ -910,6 +910,7 @@ impl HostFunctionHandler for FsWriteHandler {
                 _ => unreachable!(),
             };
 
+            let territory_root = resolver.territory_root(&ctx.agent_id);
             let physical = match resolve_via_blocking(
                 resolver,
                 ctx.agent_id.clone(),
@@ -953,13 +954,24 @@ impl HostFunctionHandler for FsWriteHandler {
             // rejects the whole write and nothing on disk changes.
             let schema = maintainer.schema();
             if crate::meta_schema::is_markdown_name(&file_name) {
-                let previous = match tokio::fs::read(&physical).await {
-                    Ok(bytes) => crate::frontmatter::parse_frontmatter(&bytes)
+                let root_owned = territory_root.clone();
+                let phys_owned = physical.clone();
+                let prev_bytes = tokio::task::spawn_blocking(move || {
+                    crate::nofollow_io::read_bytes_nofollow(
+                        root_owned.as_deref(),
+                        &phys_owned,
+                        MAX_READ_BYTES,
+                    )
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                let previous = prev_bytes.and_then(|bytes| {
+                    crate::frontmatter::parse_frontmatter(&bytes)
                         .ok()
                         .flatten()
-                        .map(|(doc, _)| doc),
-                    Err(_) => None,
-                };
+                        .map(|(doc, _)| doc)
+                });
                 let mut ids = crate::frontmatter::UlidIdSource;
                 match crate::frontmatter::normalize(
                     &data,
@@ -1022,8 +1034,11 @@ impl HostFunctionHandler for FsWriteHandler {
                 }),
             };
 
-            // Step 6: data second.
-            if let Err(data_err) = writer.write(&physical, &data).await {
+            // Step 6: data second (fd-relative `O_NOFOLLOW` inside territory_root).
+            if let Err(data_err) = writer
+                .write_in_territory(territory_root.as_deref(), &physical, &data)
+                .await
+            {
                 // Inline rollback (sync with the error response). Keep the
                 // guard armed during the rollback await so cancellation
                 // mid-await still triggers the detached Drop path. The
@@ -1201,6 +1216,7 @@ impl HostFunctionHandler for FsListHandler {
                 HostCallError::HandlerError("fs.list concurrency semaphore closed".into())
             })?;
 
+            let territory_root = resolver.territory_root(&ctx.agent_id);
             let physical =
                 match resolve_via_blocking(resolver, ctx.agent_id.clone(), path.clone(), false)
                     .await
@@ -1209,59 +1225,26 @@ impl HostFunctionHandler for FsListHandler {
                     Err(e) => return Ok(ok_err_variant(&e)),
                 };
 
-            let mut rd = match tokio::fs::read_dir(&physical).await {
-                Ok(rd) => rd,
-                Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
-            };
             let target_is_agent_dir = is_agent_dir(&physical);
-            let mut entries: Vec<Entry> = Vec::new();
-            loop {
-                let de = match rd.next_entry().await {
-                    Ok(Some(de)) => de,
-                    Ok(None) => break,
-                    Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
-                };
-                let name = de.file_name().to_string_lossy().into_owned();
-                // Filter workspace-scope hidden entries — keeps `fs.list`
-                // honoring the same policy as `resolve_read` Step 6, so a
-                // guest can't fingerprint hidden paths via enumeration.
-                if is_workspace_hidden_name(&name) {
-                    continue;
+            let phys_owned = physical.clone();
+            let entries: Vec<Entry> = match tokio::task::spawn_blocking(move || {
+                crate::nofollow_io::list_dir_nofollow(
+                    territory_root.as_deref(),
+                    &phys_owned,
+                    target_is_agent_dir,
+                    max_entries,
+                )
+            })
+            .await
+            {
+                Ok(Ok(e)) => e,
+                Ok(Err(e)) => return Ok(ok_err_variant(&e)),
+                Err(e) => {
+                    return Ok(ok_err_variant(&FsError::IoError(format!(
+                        "list join error: {e}"
+                    ))))
                 }
-                // Also skip non-ASCII filenames (slice A surface reduction —
-                // matches the resolver's Step 1 policy so `fs.list` doesn't
-                // surface entries the agent could not subsequently `fs.read`).
-                if !name.is_ascii() {
-                    continue;
-                }
-                // .agent/_* hidden subset filter at enumeration time —
-                // when listing an .agent/ dir, skip _-prefixed entries.
-                if target_is_agent_dir && name.starts_with('_') {
-                    continue;
-                }
-                if entries.len() >= max_entries {
-                    return Ok(ok_err_variant(&FsError::IoError(list_over_limit_msg(
-                        max_entries,
-                    ))));
-                }
-                // Use file_type() (lstat under the hood) to AVOID following
-                // symlinks. For symlinks, we skip the entry rather than
-                // disclose target metadata or abort the whole list on a
-                // broken link.
-                let file_type = match de.file_type().await {
-                    Ok(ft) => ft,
-                    Err(_) => continue, // skip entries whose lstat fails
-                };
-                if file_type.is_symlink() {
-                    continue;
-                }
-                let meta = match de.metadata().await {
-                    Ok(m) => m,
-                    Err(_) => continue, // skip entries whose metadata fails
-                };
-                entries.push(Entry::from_metadata(name, &meta));
-            }
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            };
 
             let count = entries.len();
             emit_fs_event(
@@ -1336,6 +1319,7 @@ impl HostFunctionHandler for FsDeleteHandler {
                 HostCallError::HandlerError("fs.delete concurrency semaphore closed".into())
             })?;
 
+            let territory_root = resolver.territory_root(&ctx.agent_id);
             let physical = match resolve_via_blocking(
                 resolver,
                 ctx.agent_id.clone(),
@@ -1416,11 +1400,20 @@ impl HostFunctionHandler for FsDeleteHandler {
                 },
             };
 
-            // Now remove the data file.
-            if let Err(e) = tokio::fs::remove_file(&physical).await {
-                // Inline rollback. Keep guard armed during the await; the
-                // detached Drop path is idempotent via byte-compare. Disarm
-                // only AFTER the rollback completes.
+            // Now remove the data file using fd-relative `O_NOFOLLOW` unlinkat.
+            let del_res = {
+                let root_owned = territory_root.clone();
+                let phys_owned = physical.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::nofollow_io::unlink_file_nofollow(root_owned.as_deref(), &phys_owned)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => Err(FsError::IoError(format!("delete join error: {e}"))),
+                }
+            };
+            if let Err(fs_err) = del_res {
                 if emit_meta_updated {
                     if let Some(ref m_pre) = meta_pre {
                         if let Err(rb_err) = maintainer.write(&parent_dir, m_pre).await {
@@ -1431,7 +1424,7 @@ impl HostFunctionHandler for FsDeleteHandler {
                                 "fs_delete_meta_rollback_failed",
                                 serde_json::json!({
                                     "vpath": path,
-                                    "remove_error": format!("{:?}", e),
+                                    "remove_error": format!("{:?}", fs_err),
                                     "rollback_error": format!("{:?}", rb_err),
                                 }),
                             );
@@ -1439,7 +1432,7 @@ impl HostFunctionHandler for FsDeleteHandler {
                     }
                 }
                 rollback_guard.disarm();
-                return Ok(ok_err_variant(&map_io_error(&e)));
+                return Ok(ok_err_variant(&fs_err));
             }
 
             // Data delete succeeded — disarm the cancellation guard.
@@ -1789,22 +1782,31 @@ impl HostFunctionHandler for FsReadSlugHandler {
                 Ok(p) => p,
                 Err(e) => return Ok(ok_err_variant(&e)),
             };
-            let metadata = match tokio::fs::metadata(&physical).await {
-                Ok(m) => m,
-                Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
+            let peer_root = resolver.territory_root(&peer_id);
+            let (std_file, file_len) = {
+                let phys_owned = physical.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::nofollow_io::open_file_read_nofollow(peer_root.as_deref(), &phys_owned)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return Ok(ok_err_variant(&e)),
+                    Err(e) => {
+                        return Ok(ok_err_variant(&FsError::IoError(format!(
+                            "read-slug join error: {e}"
+                        ))))
+                    }
+                }
             };
-            if u64::from(metadata.len()) > MAX_READ_BYTES as u64 {
+            if file_len > MAX_READ_BYTES as u64 {
                 return Ok(ok_err_variant(&FsError::IoError(format!(
-                    "file size {} exceeds MAX_READ_BYTES",
-                    metadata.len()
+                    "file size {file_len} exceeds MAX_READ_BYTES"
                 ))));
             }
-            let file_handle = match tokio::fs::File::open(&physical).await {
-                Ok(f) => f,
-                Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
-            };
+            let file_handle = tokio::fs::File::from_std(std_file);
             let mut limited = file_handle.take((MAX_READ_BYTES as u64) + 1);
-            let mut data = Vec::with_capacity(metadata.len().min(MAX_READ_BYTES as u64) as usize);
+            let mut data = Vec::with_capacity(file_len.min(MAX_READ_BYTES as u64) as usize);
             if let Err(e) = limited.read_to_end(&mut data).await {
                 return Ok(ok_err_variant(&map_io_error(&e)));
             }
@@ -2045,22 +2047,31 @@ impl HostFunctionHandler for FsReadChildHandler {
                 Ok(p) => p,
                 Err(e) => return Ok(ok_err_variant(&e)),
             };
-            let metadata = match tokio::fs::metadata(&physical).await {
-                Ok(m) => m,
-                Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
+            let child_root = resolver.territory_root(&child_id);
+            let (std_file, file_len) = {
+                let phys_owned = physical.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::nofollow_io::open_file_read_nofollow(child_root.as_deref(), &phys_owned)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return Ok(ok_err_variant(&e)),
+                    Err(e) => {
+                        return Ok(ok_err_variant(&FsError::IoError(format!(
+                            "read-child join error: {e}"
+                        ))))
+                    }
+                }
             };
-            if u64::from(metadata.len()) > MAX_READ_BYTES as u64 {
+            if file_len > MAX_READ_BYTES as u64 {
                 return Ok(ok_err_variant(&FsError::IoError(format!(
-                    "file size {} exceeds MAX_READ_BYTES",
-                    metadata.len()
+                    "file size {file_len} exceeds MAX_READ_BYTES"
                 ))));
             }
-            let file_handle = match tokio::fs::File::open(&physical).await {
-                Ok(f) => f,
-                Err(e) => return Ok(ok_err_variant(&map_io_error(&e))),
-            };
+            let file_handle = tokio::fs::File::from_std(std_file);
             let mut limited = file_handle.take((MAX_READ_BYTES as u64) + 1);
-            let mut data = Vec::with_capacity(metadata.len().min(MAX_READ_BYTES as u64) as usize);
+            let mut data = Vec::with_capacity(file_len.min(MAX_READ_BYTES as u64) as usize);
             if let Err(e) = limited.read_to_end(&mut data).await {
                 return Ok(ok_err_variant(&map_io_error(&e)));
             }
@@ -3103,39 +3114,6 @@ fn mkdir_prefixes(vpath: &str) -> Result<Vec<String>, FsError> {
     Ok(prefixes)
 }
 
-fn mkdir_classify_existing(meta: std::fs::Metadata) -> Result<(), FsError> {
-    if meta.file_type().is_symlink() {
-        Err(FsError::PermissionDenied(
-            "mkdir refuses symlink component".into(),
-        ))
-    } else if meta.is_dir() {
-        Ok(())
-    } else {
-        Err(FsError::InvalidPath(
-            "mkdir target exists and is not a directory".into(),
-        ))
-    }
-}
-
-async fn mkdir_ensure_dir(physical: &Path) -> Result<(), FsError> {
-    match tokio::fs::symlink_metadata(physical).await {
-        Ok(meta) => mkdir_classify_existing(meta),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match tokio::fs::create_dir(physical).await {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match tokio::fs::symlink_metadata(physical).await {
-                        Ok(meta) => mkdir_classify_existing(meta),
-                        Err(e) => Err(map_io_error(&e)),
-                    }
-                }
-                Err(e) => Err(map_io_error(&e)),
-            }
-        }
-        Err(e) => Err(map_io_error(&e)),
-    }
-}
-
 impl HostFunctionHandler for FsMkdirHandler {
     fn call(
         &self,
@@ -3170,6 +3148,7 @@ impl HostFunctionHandler for FsMkdirHandler {
                 HostCallError::HandlerError("fs.mkdir concurrency semaphore closed".into())
             })?;
 
+            let territory_root = resolver.territory_root(&ctx.agent_id);
             for prefix in &prefixes {
                 let physical = match resolve_via_blocking(
                     Arc::clone(&resolver),
@@ -3182,7 +3161,18 @@ impl HostFunctionHandler for FsMkdirHandler {
                     Ok(p) => p,
                     Err(e) => return Ok(ok_err_variant(&e)),
                 };
-                if let Err(e) = mkdir_ensure_dir(&physical).await {
+                let root_owned = territory_root.clone();
+                let phys_owned = physical.clone();
+                let mkdir_res = tokio::task::spawn_blocking(move || {
+                    crate::nofollow_io::mkdir_ensure_dir_nofollow(
+                        root_owned.as_deref(),
+                        &phys_owned,
+                    )
+                })
+                .await
+                .map_err(|e| FsError::IoError(format!("mkdir join error: {e}")))
+                .and_then(|r| r);
+                if let Err(e) = mkdir_res {
                     return Ok(ok_err_variant(&e));
                 }
             }
