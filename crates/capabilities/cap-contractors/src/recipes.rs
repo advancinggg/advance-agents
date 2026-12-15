@@ -149,12 +149,25 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
                 ISOLATED_KEYCHAIN_MARKER.into(),
                 ".config/antigravity/credentials.json".into(),
                 ".gemini/antigravity/credentials.json".into(),
+                ".gemini/antigravity-cli/cache/acp-auth-state.json".into(),
+                ".gemini/antigravity-cli/cache/onboarding.json".into(),
+                ".gemini/antigravity-cli/jetski_state.pbtxt".into(),
+                ".gemini/antigravity-cli/installation_id".into(),
+                ".gemini/antigravity-cli/settings.json".into(),
+                ".gemini/config/.migrated".into(),
+                ".gemini/config/config.json".into(),
             ],
-            sign_in_hosts: vec!["accounts.google.com".into(), "antigravity.google".into()],
+            sign_in_hosts: vec![
+                "accounts.google.com".into(),
+                "antigravity.google".into(),
+                "auth.cloud.google".into(),
+            ],
             allowed_hosts: with_common_hosts(&[
                 "*.googleapis.com",
                 "*.google.com",
                 "antigravity.google",
+                "auth.cloud.google",
+                "*.cloud.google",
             ]),
             default_network: ContractorNetworkMode::Pinned,
             uses_isolated_keychain: true,
@@ -382,9 +395,52 @@ pub fn prepare_job_home_and_symlinks(
         .filter(|r| *r != ISOLATED_KEYCHAIN_MARKER)
         .cloned()
         .collect();
-    if recipe.uses_isolated_keychain && !rel_targets.iter().any(|r| r == ISOLATED_KEYCHAIN_REL_PATH)
-    {
-        rel_targets.push(ISOLATED_KEYCHAIN_REL_PATH.to_owned());
+    if recipe.uses_isolated_keychain {
+        for extra in [
+            ISOLATED_KEYCHAIN_REL_PATH,
+            "Library/Preferences/com.apple.security.plist",
+        ] {
+            if !rel_targets.iter().any(|r| r == extra) {
+                rel_targets.push(extra.to_owned());
+            }
+        }
+    }
+
+    // For `uses_isolated_keychain` recipes (`O13`, Antigravity `agy acp`), stage ephemeral `0600`
+    // regular-file copies into `job_home` via `O_NOFOLLOW` instead of read-only symlinks:
+    // 1. `<contractor_root>/sign-ins/<vendor>/` remains completely unmounted/unreachable from
+    //    `SandboxKind::Job` (`target_files` is empty), so the kept sign-in files cannot be mutated;
+    // 2. Inside `job_home`, `/usr/bin/security add-generic-password -U` (used by `agy` when
+    //    refreshing an expired 1-hour Google OAuth access token) and `jetski_state.pbtxt` updates
+    //    succeed without `EPERM`, and `job_home` is wiped immediately on job exit.
+    if recipe.uses_isolated_keychain {
+        let mut copied_keychain = false;
+        for rel in &rel_targets {
+            if !is_safe_rel_path(rel) {
+                continue;
+            }
+            let src = sign_in_root.join(rel);
+            let dst = job_home.join(rel);
+            if copy_signin_file_nofollow_0600(&src, &dst)? && rel == ISOLATED_KEYCHAIN_REL_PATH {
+                copied_keychain = true;
+            }
+        }
+        if recipe.vendor == ContractorVendor::Antigravity && copied_keychain {
+            let auth_state_path =
+                job_home.join(".gemini/antigravity-cli/cache/acp-auth-state.json");
+            if !auth_state_path.exists() {
+                if let Some(parent) = auth_state_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let method = recipe.acp_auth_method.as_deref().unwrap_or("oauth-personal");
+                fs::write(
+                    &auth_state_path,
+                    serde_json::to_vec(&json!({ "methodId": method })).unwrap_or_default(),
+                )?;
+                set_file_mode_0600(&auth_state_path);
+            }
+        }
+        return Ok(Vec::new());
     }
 
     let mut target_files = Vec::new();
@@ -414,6 +470,54 @@ pub fn prepare_job_home_and_symlinks(
         target_files.push(canon_target);
     }
     Ok(target_files)
+}
+
+const MAX_ISOLATED_SIGNIN_COPY_BYTES: u64 = 16 * 1024 * 1024;
+
+fn copy_signin_file_nofollow_0600(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() > MAX_ISOLATED_SIGNIN_COPY_BYTES {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(src)
+        {
+            Ok(f) => f,
+            Err(_) => return Ok(false),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = match fs::File::open(src) {
+        Ok(f) => f,
+        Err(_) => return Ok(false),
+    };
+
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_ISOLATED_SIGNIN_COPY_BYTES)
+        .read_to_end(&mut bytes)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dst, &bytes)?;
+    set_file_mode_0600(dst);
+    Ok(true)
+}
+
+fn set_file_mode_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Build the clean allowlisted environment for a sandboxed contractor or vendor-login process
@@ -493,6 +597,8 @@ pub fn build_contractor_env(
         env.insert("http_proxy".into(), p.clone());
         env.insert("https_proxy".into(), p.clone());
         env.insert("all_proxy".into(), p);
+        env.insert("NO_PROXY".into(), "127.0.0.1,localhost,::1".into());
+        env.insert("no_proxy".into(), "127.0.0.1,localhost,::1".into());
     }
 
     env
@@ -632,6 +738,66 @@ fn ensure_isolated_keychain_initialized(
         let _ = ch2.wait_blocking();
     }
     Ok(())
+}
+
+/// Unlock an isolated empty-password contractor keychain (`<home_dir>/Library/Keychains/login.keychain-db`)
+/// inside `profile` so both ephemeral per-job `0600` keychain copies and post-reboot `SecurityServer`
+/// sessions never block waiting on an interactive unlock prompt.
+pub fn unlock_isolated_keychain(
+    policy: ProcessPolicy,
+    profile: &GeneratedProfile,
+    home_dir: &Path,
+    env_map: &BTreeMap<String, String>,
+    work_dir: &Path,
+) {
+    let kc_path = home_dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+    if !kc_path.is_file() {
+        return;
+    }
+    let sec_bin = PathBuf::from("/usr/bin/security");
+    if !sec_bin.exists() {
+        return;
+    }
+    let kc_str = kc_path.to_string_lossy().into_owned();
+    let unlock_args = vec![
+        "unlock-keychain".to_owned(),
+        "-p".to_owned(),
+        String::new(),
+        kc_str.clone(),
+    ];
+    if let Ok(ch) = spawn_sandboxed(
+        policy,
+        profile,
+        &sec_bin,
+        &unlock_args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Null,
+        StdioMode::Null,
+    ) {
+        let _ = ch.wait_blocking();
+    }
+    let list_args = vec![
+        "list-keychains".to_owned(),
+        "-d".to_owned(),
+        "user".to_owned(),
+        "-s".to_owned(),
+        kc_str,
+    ];
+    if let Ok(ch2) = spawn_sandboxed(
+        policy,
+        profile,
+        &sec_bin,
+        &list_args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Null,
+        StdioMode::Null,
+    ) {
+        let _ = ch2.wait_blocking();
+    }
 }
 
 fn write_open_url_capture_shim(work_dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {

@@ -1127,3 +1127,142 @@ sys.exit(1)
         None
     );
 }
+
+#[tokio::test]
+async fn t12_antigravity_job_allows_ephemeral_loopback_bind_and_token_refresh_while_blocking_host_loopback(
+) {
+    let h = TestHarness::build(false, Some(RelayReport::none()));
+
+    // Host loopback listener standing in for Along's Client API — MUST remain unreachable!
+    let host_api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_api_port = host_api.local_addr().unwrap().port();
+
+    // Seed an isolated Antigravity keychain via sandboxed `VendorSignIn`, then test inside
+    // `SandboxKind::Job` (`Pinned`) that:
+    // 1. `bind("127.0.0.1", 0)` AND `bind("localhost", 0)` succeed (as `agy acp` language server requires);
+    // 2. `connect("127.0.0.1", host_api_port)` is still strictly refused by Seatbelt (`W1`);
+    // 3. `.gemini/antigravity-cli/cache/acp-auth-state.json` is automatically staged in `job_home`;
+    // 4. `/usr/bin/security add-generic-password -U ...` (1h OAuth token refresh) succeeds inside
+    //    `job_home` without mutating the kept `<contractor_root>/sign-ins/antigravity` keychain;
+    // 5. `NO_PROXY` includes `127.0.0.1,localhost,::1`.
+    write_executable_python(
+        &h.toolchain_dir.join("bin"),
+        "agy",
+        &format!(
+            r#"
+import json, os, socket, subprocess, sys
+if "--version" in sys.argv:
+    print("agy version 1.5.31", flush=True)
+    sys.exit(0)
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "authMethods": [{{"id": "oauth-personal"}}]}} }}), flush=True)
+    elif method == "authenticate":
+        kc = os.path.expanduser("~/Library/Keychains/login.keychain-db")
+        subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "agy-refresh-test", "-a", "oauth", "-w", "INITIAL_TOK", kc], check=True)
+        open(os.path.expanduser("~/.along-signed-in"), "w").write("ok")
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+        break
+    elif method == "session/new":
+        # 1. Bind two random ephemeral loopback ports (127.0.0.1:0 and localhost:0):
+        s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s1.bind(("127.0.0.1", 0))
+        s1.listen(2)
+        p1 = s1.getsockname()[1]
+
+        infos = socket.getaddrinfo("localhost", 0, socket.AF_INET, socket.SOCK_STREAM)
+        s2 = socket.socket(infos[0][0], infos[0][1])
+        s2.bind(infos[0][4])
+        s2.listen(2)
+        p2 = s2.getsockname()[1]
+
+        # 2. Outbound connection to host Client API port MUST fail!
+        blocked = False
+        sc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sc.settimeout(0.3)
+        try:
+            sc.connect(("127.0.0.1", {host_api_port}))
+        except Exception:
+            blocked = True
+        finally:
+            sc.close()
+        s1.close()
+        s2.close()
+        if not blocked:
+            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32603, "message": "host_api_not_blocked"}}}}), flush=True)
+            break
+
+        # 3. Verify acp-auth-state.json & NO_PROXY & OAuth keychain refresh write (`add-generic-password -U`):
+        auth_state = json.load(open(os.path.expanduser("~/.gemini/antigravity-cli/cache/acp-auth-state.json")))
+        assert auth_state.get("methodId") == "oauth-personal"
+        assert "127.0.0.1" in os.environ.get("NO_PROXY", "")
+        kc = os.path.expanduser("~/Library/Keychains/login.keychain-db")
+        r_init = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "agy-refresh-test", "-a", "oauth", "-w", kc], capture_output=True, text=True, check=True)
+        assert r_init.stdout.strip() == "INITIAL_TOK"
+        subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "agy-refresh-test", "-a", "oauth", "-w", "REFRESHED_TOK", kc], check=True)
+        r_ref = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "agy-refresh-test", "-a", "oauth", "-w", kc], capture_output=True, text=True, check=True)
+        assert r_ref.stdout.strip() == "REFRESHED_TOK"
+
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": f"s_{{p1}}_{{p2}}"}}}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "AGY_LOOPBACK_AND_REFRESH_OK"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        break
+"#
+        ),
+    );
+
+    let _session = h.manager.vendor_sign_in("antigravity").await.unwrap();
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        if h.manager.vendor_status("antigravity").unwrap().signed_in {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(h.manager.vendor_status("antigravity").unwrap().signed_in);
+
+    let kept_kc =
+        vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity).join("Library/Keychains/login.keychain-db");
+    let kept_before = fs::read(&kept_kc).unwrap();
+
+    let pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "antigravity".into(),
+            brief: "verify ephemeral bind & token refresh".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = h
+        .manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "job failed: {:?}",
+        done.summary.error
+    );
+    assert_eq!(
+        done.final_answer_plain.as_deref(),
+        Some("AGY_LOOPBACK_AND_REFRESH_OK")
+    );
+
+    // Kept keychain outside the wall must remain byte-for-byte unmodified by the job's refresh write!
+    let kept_after = fs::read(&kept_kc).unwrap();
+    assert_eq!(kept_before, kept_after);
+    drop(host_api);
+}

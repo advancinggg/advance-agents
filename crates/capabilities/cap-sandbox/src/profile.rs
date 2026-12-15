@@ -203,7 +203,7 @@ pub fn generate_profile(
     sb.push_str("(allow file-read-metadata file-test-existence (literal \"/System/Volumes\") (literal \"/System/Volumes/Preboot\"))\n");
     sb.push_str(
         "(allow file-read-metadata\n  \
-         (literal \"/private\") (literal \"/private/tmp\") (literal \"/private/var\") (literal \"/private/var/db\")\n  \
+         (literal \"/private\") (literal \"/private/tmp\") (literal \"/private/var\") (literal \"/private/var/db\") (literal \"/private/var/run\")\n  \
          (literal \"/tmp\") (literal \"/var\") (literal \"/etc\")\n  \
          (literal \"/Users\") (literal \"/Volumes\") (literal \"/opt\") (literal \"/opt/homebrew\") (literal \"/opt/homebrew/etc\")\n  \
          (literal \"/Library\") (literal \"/Library/Developer\"))\n",
@@ -274,6 +274,16 @@ pub fn generate_profile(
                 &mut needs_tls_services,
                 &mut needs_dns_services,
             )?;
+            if *isolated_keychain {
+                // Antigravity `agy acp` boots an in-process Go language server that binds two
+                // random ephemeral loopback listeners (`127.0.0.1:0` / `localhost:0` for gRPC &
+                // HTTP). Permit local loopback bind/inbound while keeping `network-outbound` to
+                // host `localhost:*` strictly denied (`W1`).
+                sb.push_str(
+                    "(allow network-inbound (local tcp \"localhost:*\"))\n\
+                     (allow network-bind (local tcp \"localhost:*\"))\n",
+                );
+            }
         }
         SandboxKind::VendorSignIn {
             sign_in_dir,

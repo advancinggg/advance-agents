@@ -27,7 +27,8 @@ use crate::model::{
     VendorPlanOverride,
 };
 use crate::recipes::{
-    build_contractor_env, collect_binary_read_roots, resolve_recipe_binary, vendor_sign_in_dir,
+    build_contractor_env, collect_binary_read_roots, resolve_recipe_binary,
+    unlock_isolated_keychain, vendor_sign_in_dir,
 };
 
 const MAX_CREDENTIAL_FILE_BYTES: usize = 256 * 1024;
@@ -246,6 +247,10 @@ fn probe_antigravity_usage(
                 format!("{}:{existing_path}", bin_dir.to_string_lossy()),
             );
         }
+    }
+
+    if recipe.uses_isolated_keychain {
+        unlock_isolated_keychain(policy, &profile, &sign_in_dir, &env_map, &work_dir);
     }
 
     let log_path = work_dir.join("agy-usage.log");

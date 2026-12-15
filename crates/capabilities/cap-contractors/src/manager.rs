@@ -43,7 +43,7 @@ use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_pr
 use crate::recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
     collect_binary_read_roots, prepare_job_home_and_symlinks, recipe_status_note,
-    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark,
+    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark, unlock_isolated_keychain,
     verify_antigravity_cli_version,
 };
 use crate::usage::{
@@ -1114,8 +1114,16 @@ impl ContractorsManager {
                     if rec.detail.summary.state != ContractorJobState::Cancelled {
                         rec.detail.summary.state = ContractorJobState::Failed;
                         rec.detail.summary.finished_at_ms = Some(now_ms());
-                        rec.detail.summary.error = Some(escape_untrusted_display_text(&err_msg));
-                        push_job_event(&mut rec.detail, "failed", &err_msg);
+                        let escaped_err = escape_untrusted_display_text(&err_msg);
+                        let already_logged = rec
+                            .detail
+                            .events
+                            .last()
+                            .is_some_and(|ev| ev.kind == "failed" && ev.text == escaped_err);
+                        rec.detail.summary.error = Some(escaped_err);
+                        if !already_logged {
+                            push_job_event(&mut rec.detail, "failed", &err_msg);
+                        }
                     }
                     let _ = persist_job_record(&root, rec);
                 }
@@ -1290,6 +1298,15 @@ impl ContractorsManager {
                     format!("{}:{existing_path}", bin_dir.to_string_lossy()),
                 );
             }
+        }
+        if recipe.uses_isolated_keychain {
+            unlock_isolated_keychain(
+                self.cfg.process_policy,
+                &profile,
+                &job_home,
+                &env_map,
+                &workspace,
+            );
         }
         if recipe.vendor == ContractorVendor::Antigravity {
             verify_antigravity_cli_version(
