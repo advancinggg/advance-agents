@@ -1,6 +1,6 @@
 //! The PRODUCTION `WorkflowExecutor` end to end: `SchedulerWorkflowExecutor` over
 //! a real template-resolving `DefaultSpawner` (cap-lifecycle agent tree + pack
-//! template), the real scheduler `InMemoryComponentSubmitApi`, the trust-gated MCP
+//! template), the real scheduler `ExecutionReconciler`, the trust-gated MCP
 //! bridge and the control-plane MCP sink (`ControlPlaneMcpSink`, writing server
 //! files into the workspace's `.advance/mcp-servers`, with no MCP runtime bound),
 //! driven by `DefaultMaterializer::apply_workflow`.
@@ -22,14 +22,24 @@ use advance_pack_manager::{
     AutoApprove, DefaultMaterializer, InMemoryPackRegistry, Installer, MaterializeAction,
     PackError, PackRegistry, SecretStore, WorkflowContext, WorkflowExecutor,
 };
-use advance_scheduler::{ComponentSubmitApi, InMemoryComponentSubmitApi};
+use advance_scheduler::execution_admission::ExecutionAdmissionEngine;
+use advance_scheduler::execution_reconciler::{
+    BehaviorExecutionDispatcher, ExecutionFireContext, ExecutionReconciler,
+    OneShotProgramDispatcher, PersistentProgramSupervisor, SingleWorkspaceLookup,
+};
+use advance_scheduler::execution_store::ExecutionStateStore;
+use advance_scheduler::hook::HookError;
+use advance_scheduler::TriggerBusDispatchImpl;
 use advance_shared_types::agent_tree::{AgentId, AgentKind, AgentNode, AgentStatus};
+use advance_shared_types::execution::{BehaviorSessionMode, ExecutionSpec, ProgramEntrypoint};
+use async_trait::async_trait;
 use cap_lifecycle::pack_template_resolver::PackTemplateResolver;
 use cap_lifecycle::templates::TemplateResolver;
 use cap_lifecycle::{
     AgentTreeStore, CapGrantSubsetAdapter, DefaultSpawner, LifecycleError, Spawner,
     TerminateController,
 };
+use tokio_util::sync::CancellationToken;
 
 const TEMPLATE_YAML: &str = "name: researcher\nversion: 1.0.0\ndescription: Research template\nbehavior:\n  type: embedded\n  binary: behavior.wasm\ndefault-model: sonnet\n";
 const COMPONENT_YAML: &str = "component-type: task\nbinary: ./nightly.wasm\ncapabilities: []\n";
@@ -64,9 +74,55 @@ fn write_pack(root: &Path) -> PathBuf {
     dir
 }
 
+struct NoopDispatch;
+
+#[async_trait]
+impl BehaviorExecutionDispatcher for NoopDispatch {
+    async fn dispatch_behavior(
+        &self,
+        _spec: &ExecutionSpec,
+        _prompt: &str,
+        _session_mode: BehaviorSessionMode,
+        _fire_ctx: &ExecutionFireContext,
+        _cancel: CancellationToken,
+    ) -> Result<serde_json::Value, HookError> {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+#[async_trait]
+impl OneShotProgramDispatcher for NoopDispatch {
+    async fn dispatch_oneshot_program(
+        &self,
+        _spec: &ExecutionSpec,
+        _entrypoint: &ProgramEntrypoint,
+        _agent_workspace: &Path,
+        _fire_ctx: &ExecutionFireContext,
+        _cancel: CancellationToken,
+    ) -> Result<serde_json::Value, HookError> {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+#[async_trait]
+impl PersistentProgramSupervisor for NoopDispatch {
+    async fn run_persistent_program(
+        &self,
+        _spec: &ExecutionSpec,
+        _entrypoint: &ProgramEntrypoint,
+        _agent_workspace: &Path,
+        _shutdown_grace_ms: u64,
+        cancel: CancellationToken,
+    ) -> Result<(), HookError> {
+        cancel.cancelled().await;
+        Ok(())
+    }
+}
+
 struct Rig {
     tree: Arc<AgentTreeStore>,
-    submit: Arc<InMemoryComponentSubmitApi>,
+    reconciler: Arc<ExecutionReconciler>,
+    _cancel: CancellationToken,
     servers_dir: PathBuf,
     executor: Arc<SchedulerWorkflowExecutor>,
     materializer: DefaultMaterializer,
@@ -102,7 +158,22 @@ async fn rig(tmp: &Path) -> Rig {
         Arc::new(CapGrantSubsetAdapter::new()),
         resolver,
     ));
-    let submit = Arc::new(InMemoryComponentSubmitApi::new());
+    let store = Arc::new(ExecutionStateStore::open_for_home(&workspace).unwrap());
+    let cancel = CancellationToken::new();
+    let noop = Arc::new(NoopDispatch);
+    let reconciler = Arc::new(ExecutionReconciler::new(
+        Arc::new(ExecutionAdmissionEngine::new()),
+        store,
+        Arc::new(SingleWorkspaceLookup {
+            owner_agent_id: "root".into(),
+            workspace_path: workspace.canonicalize().unwrap(),
+        }),
+        Arc::new(TriggerBusDispatchImpl::new()),
+        Arc::clone(&noop) as Arc<dyn BehaviorExecutionDispatcher>,
+        Arc::clone(&noop) as Arc<dyn OneShotProgramDispatcher>,
+        noop as Arc<dyn PersistentProgramSupervisor>,
+        cancel.clone(),
+    ));
     let servers_dir = workspace.join(".advance/mcp-servers");
     std::fs::create_dir_all(&servers_dir).unwrap();
     let plane = McpControlPlane::new(&workspace, &advance_runtime::config::McpConfig::default());
@@ -112,7 +183,7 @@ async fn rig(tmp: &Path) -> Rig {
         spawner,
         Arc::clone(&tree),
         AgentId("root".into()),
-        Arc::clone(&submit) as Arc<dyn ComponentSubmitApi>,
+        Arc::clone(&reconciler),
         "root",
         registry_dyn.clone(),
         Arc::clone(&secrets),
@@ -125,7 +196,8 @@ async fn rig(tmp: &Path) -> Rig {
     );
     Rig {
         tree,
-        submit,
+        reconciler,
+        _cancel: cancel,
         servers_dir,
         executor,
         materializer,
@@ -201,10 +273,14 @@ async fn pe_01_success_path_spawns_submits_and_registers() {
     );
     assert!(child.workspace_path.join(".agent/AGENTS.md").is_file());
 
-    // submit-component: admitted under the FQ ref as the scheduler id.
-    let listed = r.submit.list_components().await;
+    // submit-component: admitted as a 4-axis ExecutionSpec onto ExecutionReconciler.
+    let listed = r.reconciler.list_executions(None).unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id.as_str(), "p@1.0.0/components/nightly");
+    assert_eq!(listed[0].spec.id.as_str(), "p_1_0_0_components_nightly");
+    assert_eq!(
+        listed[0].spec.display_name.as_deref(),
+        Some("p@1.0.0/components/nightly")
+    );
 
     // register-mcp-server: the http entry is a server file with origin.
     let file = r.servers_dir.join("remote-tools.yaml");
@@ -259,7 +335,7 @@ async fn pe_02_trust_refusal_compensates_the_real_spawn() {
         !r.servers_dir.join("local-tools.yaml").exists(),
         "a refused register writes no server file"
     );
-    assert!(r.submit.list_components().await.is_empty());
+    assert!(r.reconciler.list_executions(None).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -290,7 +366,7 @@ async fn pe_03_spawn_config_and_filter_strings_are_refused_not_dropped() {
         )
         .unwrap_err();
     assert!(matches!(err, PackError::InvalidWorkflow(m) if m.contains("filter")));
-    assert!(r.submit.list_components().await.is_empty());
+    assert!(r.reconciler.list_executions(None).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

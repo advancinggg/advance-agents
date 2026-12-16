@@ -2,9 +2,9 @@
 //!
 //! `wasmtime::component::bindgen!` emits `AdvanceHost` + `AdvanceHostPre<T>` at this
 //! module's top level along with the typed-export accessors under
-//! `exports::advance::runtime::{message_driven, runnable}`. The `exports:` config
+//! `exports::advance::runtime::message_driven`. The `exports:` config
 //! sets `default: async` so all guest-export call methods (`call_init`,
-//! `call_handle_message`, `call_run`) return `impl Future` and require an async
+//! `call_handle_message`) return `impl Future` and require an async
 //! Wasmtime store.
 //!
 //! No `imports:` block — the `advance-host` world declares no imports.
@@ -24,7 +24,7 @@
 //! canonical `Val` the existing reply-tracker decoder consumes. Every other
 //! capability's host fn still wires dynamically via `func_new_async`. The
 //! generated `AdvanceHostWithCapabilities` typed handle provides the typed
-//! `call_init` / `call_handle_message` / `call_run` accessors over guests
+//! `call_init` / `call_handle_message` accessors over guests
 //! that target the new world. Bindings are isolated in a nested module to
 //! avoid top-level type-name collisions with `AdvanceHost` /
 //! `AdvanceHostPre`.
@@ -40,14 +40,14 @@ wasmtime::component::bindgen!({
 // AdvanceHost / AdvanceHostPre — the macro already emits them at this module's
 // top level; an additional `pub use` would trigger E0255 "name defined multiple
 // times".
-pub use exports::advance::runtime::{message_driven, runnable};
+pub use exports::advance::runtime::message_driven;
 
 /// Slice m001-slice-bootstrap sibling bindgen for `world advance-host-with-capabilities`.
 ///
 /// Isolated module to avoid AdvanceHost / AdvanceHostPre type-name collisions
 /// with the top-level `advance-host` world bindings above. Emits
 /// `AdvanceHostWithCapabilities` + `AdvanceHostWithCapabilitiesPre<T>` plus
-/// the same `exports::advance::runtime::{message_driven, runnable}` accessor
+/// the same `exports::advance::runtime::message_driven` accessor
 /// hierarchy nested inside this module.
 ///
 /// The new world imports `agent-messaging` (declared in the same package

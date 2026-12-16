@@ -30,6 +30,7 @@ use std::time::{Duration, SystemTime};
 
 use advance_runtime::config::RuntimeConfigProvider;
 use advance_runtime::{RuntimeHost, RuntimeHostBuilder};
+use async_trait::async_trait;
 
 // Slice BS-3 (2026-06-03) — CLI-composition-root agent-loop wiring (D12).
 // WS-A (2026-06-04) — Message/MessageKind for the `POST /msg` inbound source.
@@ -37,22 +38,11 @@ use advance_messaging::{
     MailboxStore, Message, MessageKind, MsgError, OutboundActionSink, MAX_PAYLOAD_BYTES,
 };
 use advance_scheduler::hook::{
-    MessageHandler, ProtectedTurnExecutionBoundary, TurnObserver, TurnPersistenceBoundary,
+    HookError, MessageHandler, ProtectedTurnExecutionBoundary, TurnObserver,
+    TurnPersistenceBoundary,
 };
 use advance_scheduler::types::{ComponentConfig, ComponentId, WasmInstance};
-
-// Wave-13 Lane B (SYS-AC-228): drive the readiness-gated registry walk at boot,
-// installing the component-type breaker gate over the runtime's shared bus.
-use crate::runnable_hook_factory::WasmRunnableHookFactory;
-use crate::runnable_walk::start_continuous_readiness_gated_walk_with_breaker_gate_with_log;
-use advance_scheduler::hook::{
-    FileWatchSource, HookError, RunnableHookFactory, RuntimeReadiness, WebhookSource,
-};
-use advance_scheduler::registry::ComponentRegistry;
-use advance_scheduler::trigger_source::TriggerFireEvent;
-use advance_scheduler::types::WebhookConfig;
 use advance_shared_types::traits::{CallableInventoryReader, EventBusEmit};
-use async_trait::async_trait;
 // SAT-B (slice satB-postproc): the live components-backed PostProcessor is
 // chained onto the driver via `AgentLoopDriverImpl::with_post_processor`.
 use advance_shared_types::mailbox::AgentActionDispatcher;
@@ -68,8 +58,8 @@ use tokio::sync::watch;
 
 use crate::agent_loop::{
     build_agent_loop_with_action_limit, build_agent_loop_with_prebuilt_dispatcher,
-    PublishingContextAssembler, RunManagerBootstrap, RunSession, SessionRunCell,
-    WasmMessageHandler,
+    NativeMessageHandler, PublishingContextAssembler, RunManagerBootstrap, RunSession,
+    SessionRunCell, WasmMessageHandler,
 };
 // Backbone Step 2 (2026-06-07): the cap-llm gateway type for the assembled-context
 // seam (the gateway Arc comes from `WiringHandles.llm_gateway`).
@@ -128,75 +118,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// over zero live auto sessions (the production state today).
 const AUTO_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Wave-13 Lane B (SYS-AC-228): hard bound on the boot-path registry setup. The
-/// ops THIS block issues — `tokio::fs` symlink check + `create_dir_all` +
-/// `canonicalize` — all offload to the blocking pool, so they do NOT occupy the
-/// single-threaded boot executor and the timer keeps being driven (a bare
-/// `std::fs` call would block the sole thread and defeat the bound — audit r4).
-/// On a hung/stuck `.triggers` mount the offloaded `symlink_metadata`/
-/// `canonicalize` of that path stall FIRST and the timeout fires before
-/// `ComponentRegistry::open_in` is even reached. Caveat (adversarial r7): once
-/// reached, `open_in` re-`canonicalize()`s + `is_dir()`s its root SYNCHRONOUSLY
-/// on the caller thread (only its SQLite `Connection::open` is `spawn_blocking`)
-/// — but on the SAME `.triggers` path our preceding bounded `canonicalize`
-/// already resolved, so it adds no new unbounded wait in practice (barring an
-/// extreme TOCTOU mount-swap between the two canonicalizes — a privileged/operator
-/// scenario). On timeout the walk is SKIPPED (non-fatal, like an open error) so
-/// the daemon still reaches the park. (Orphaned blocking ops are bounded to one
-/// task each and reaped when the FS unblocks or the process exits.)
-const BOOT_REGISTRY_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Wave-13 Lane B (SYS-AC-228) — boot-path readiness probe for
-/// [`run_readiness_gated_walk_with_breaker_gate`]. Always-ready: at this boot
-/// point `wire_capabilities` has already returned, so the runtime IS ready. The
-/// real `HostRegistry`-backed `scheduler.boot` probe is a separate documented
-/// (waived) wiring slice; this placeholder keeps the readiness leg honest for a
-/// post-wiring boot without pulling that slice in.
-struct BootReadyProbe;
-#[async_trait]
-impl RuntimeReadiness for BootReadyProbe {
-    async fn is_ready(&self) -> bool {
-        true
-    }
-}
-
-/// Wave-13 Lane B (SYS-AC-228) — boot-path file-watch source placeholder. No
-/// production `FileWatchSource` impl exists yet (a real notify-backed source is a
-/// documented follow-up); a persisted FileWatch-triggered Watcher row therefore
-/// parks here until cancel (inert) rather than watching files. Never invoked on a
-/// fresh production workspace (empty registry).
-struct BootNoopFileWatchSource;
-#[async_trait]
-impl FileWatchSource for BootNoopFileWatchSource {
-    async fn run(
-        &self,
-        _glob: String,
-        _tx: tokio::sync::mpsc::Sender<TriggerFireEvent>,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<(), HookError> {
-        cancel.cancelled().await;
-        Ok(())
-    }
-}
-
-/// Wave-13 Lane B (SYS-AC-228) — boot-path webhook source placeholder. The
-/// production `WebhookListener` (MODULE-014 §3.7) exists but is not bound here (it
-/// needs a configured addr; binding a second listener at boot is out of this
-/// slice's scope). Parks until cancel; never invoked on a fresh workspace.
-struct BootNoopWebhookSource;
-#[async_trait]
-impl WebhookSource for BootNoopWebhookSource {
-    async fn run(
-        &self,
-        _cfg: WebhookConfig,
-        _tx: tokio::sync::mpsc::Sender<TriggerFireEvent>,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<(), HookError> {
-        cancel.cancelled().await;
-        Ok(())
-    }
-}
-
 /// Render a `Path` for safe stderr emission. Adversarial R1 W4 fix: a path
 /// sourced from user input (e.g. `--workspace`, `$ADVANCE_WORKSPACE`, or
 /// pulled from a tampered config file) may carry ANSI escapes, terminal
@@ -230,7 +151,6 @@ pub(crate) struct ComposedGraph {
     pub agent_loop: Option<SpawnedAgentLoop>,
     pub msg_listener: Option<Listener>,
     pub auto_tick: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
-    pub readiness_walk: Option<crate::runnable_walk::ContinuousReadinessWalk>,
 }
 
 impl ComposedGraph {
@@ -359,7 +279,6 @@ pub(crate) async fn compose_graph(
                 agent_loop: None,
                 msg_listener: None,
                 auto_tick: None,
-                readiness_walk: None,
             })),
         });
     }
@@ -425,6 +344,13 @@ pub(crate) async fn compose_graph(
             host_registry: host.host_registry(),
             callable_registry: host.callable_registry(),
             callable_dispatcher: wiring_handles.callable_dispatcher.clone(),
+            grant_check: wiring_handles.cap_grant.grant_check.clone()
+                as Arc<dyn advance_shared_types::traits::GrantCheck>,
+            breaker: host.circuit_breaker_bus(),
+            turn_cost: wiring_handles
+                .progress_lifecycle
+                .as_ref()
+                .map(|a| a.cost_attribution.clone()),
             assembler_model,
             llm_provider,
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -506,6 +432,12 @@ pub(crate) async fn compose_graph(
             meta_maintainer: wiring_handles.meta_maintainer.clone(),
             l6: wiring_handles.l6.clone(),
             turn_control: Some(wiring_handles.turn_control.clone()),
+            grant_check: Some(wiring_handles.cap_grant.grant_check.clone()
+                as Arc<dyn advance_shared_types::traits::GrantCheck>),
+            turn_cost: wiring_handles
+                .progress_lifecycle
+                .as_ref()
+                .map(|a| a.cost_attribution.clone()),
         },
     )
     .await
@@ -521,7 +453,6 @@ pub(crate) async fn compose_graph(
                     agent_loop: None,
                     msg_listener: None,
                     auto_tick: None,
-                    readiness_walk: None,
                 })),
             })
         }
@@ -615,7 +546,6 @@ pub(crate) async fn compose_graph(
                     agent_loop,
                     msg_listener: None,
                     auto_tick: None,
-                    readiness_walk: None,
                 })),
             })
         }
@@ -682,122 +612,10 @@ pub(crate) async fn compose_graph(
         None
     };
 
-    // Drive the continuous readiness-gated registry reconciliation over a
-    // live ComponentRegistry, installing the component-type breaker gate over the
-    // SAME shared CircuitBreakerBus the runtime consults — making the gate WIRED +
-    // reachable on a production dispatch path. Boot rows and later CONTRACT-217
-    // submissions are materialized exactly once per daemon lifetime. Entirely
-    // non-fatal — any failure/timeout logs + skips, never blocks the daemon.
-    //
-    // Gate scope (adversarial r7): this is the "block NEW dispatch" layer — the
-    // gate is consulted once per newly discovered row at `materialize`-time (before the per-type
-    // match), exactly matching SYS-AC-228's criterion ("new dispatch to components
-    // of that type is blocked while other types continue"). It does NOT stop an
-    // already-running Cron/Watcher/Daemon driver loop (that "handle running
-    // instances" layer, REQ-111, is a separate breaker concern, not this slice).
-    // A breaker opened after boot governs later submitted rows.
-    let readiness_walk = {
-        let triggers_root = workspace.join(".triggers");
-        // ALL boot-path FS ops run INSIDE the single timeout and use `tokio::fs`
-        // (each delegates to `spawn_blocking`, so they DON'T occupy the
-        // single-threaded boot executor and the timeout can actually fire).
-        // Ordered STRICTLY before `open_in` — which canonicalizes the root
-        // FOLLOWING symlinks then creates the DB, so a post-open check is too late.
-        let opened = tokio::time::timeout(BOOT_REGISTRY_OPEN_TIMEOUT, async {
-            // (1) reject a pre-existing symlinked `.triggers` root (lstat, no follow).
-            if let Ok(meta) = tokio::fs::symlink_metadata(&triggers_root).await {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "{} is a symlink (path-confinement)",
-                        safe_path(&triggers_root)
-                    ));
-                }
-            }
-            // (2) create the dir, then (3) confine the canonical root under the
-            // canonical workspace BEFORE opening the DB.
-            tokio::fs::create_dir_all(&triggers_root)
-                .await
-                .map_err(|e| format!("create_dir_all .triggers: {e}"))?;
-            let canon = tokio::fs::canonicalize(&triggers_root)
-                .await
-                .map_err(|e| format!("canonicalize .triggers: {e}"))?;
-            if !canon.starts_with(&workspace) {
-                return Err(format!(
-                    "{} escapes workspace (path-confinement)",
-                    safe_path(&canon)
-                ));
-            }
-            ComponentRegistry::open_in(&triggers_root, "components.db")
-                .await
-                // `RegistryError` Display embeds raw `path.display()`; escape it
-                // (matches the `safe_path` Debug/escape_debug discipline) so a
-                // terminal-escape-laden `.triggers`-resolved name can't inject into
-                // the operator's terminal via this skip-path message (adversarial r7).
-                .map_err(|e| format!("open registry: {}", e.to_string().escape_debug()))
-        })
-        .await;
-
-        match opened {
-            Ok(Ok(registry)) => {
-                let registry = Arc::new(registry);
-                let factory: Arc<dyn RunnableHookFactory> = Arc::new(
-                    WasmRunnableHookFactory::new(
-                        host.component_runtime(),
-                        host.capability_injector(),
-                    )
-                    .with_event_bus(Arc::clone(&wiring_handles.event_bus_dyn)),
-                );
-                let dispatcher = Arc::clone(&wiring_handles.trigger_bus);
-                let probe: Arc<dyn RuntimeReadiness> = Arc::new(BootReadyProbe);
-                let file_source: Arc<dyn FileWatchSource> = Arc::new(BootNoopFileWatchSource);
-                let webhook_source: Arc<dyn WebhookSource> = Arc::new(BootNoopWebhookSource);
-                let breaker_bus = host.circuit_breaker_bus();
-                match start_continuous_readiness_gated_walk_with_breaker_gate_with_log(
-                    registry,
-                    probe,
-                    factory,
-                    dispatcher,
-                    file_source,
-                    webhook_source,
-                    breaker_bus,
-                    log.clone(),
-                )
-                .await
-                {
-                    Ok(walk) => {
-                        log.out(
-                            log_keys::RECONCILIATION_WIRED,
-                            "advance: continuous component reconciliation wired (component-type breaker gate active)",
-                        );
-                        Some(walk)
-                    }
-                    Err(e) => {
-                        log.err(
-                            log_keys::READINESS_WALK_FAILED,
-                            format!("advance: readiness walk did not run: {e}"),
-                        );
-                        None
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                log.err(
-                    log_keys::READINESS_WALK_SKIPPED,
-                    format!("advance: skipping readiness walk — {e}"),
-                );
-                None
-            }
-            Err(_elapsed) => {
-                log.err(
-                    log_keys::READINESS_WALK_TIMEOUT,
-                    format!(
-                        "advance: skipping readiness walk — registry open timed out after {BOOT_REGISTRY_OPEN_TIMEOUT:?}"
-                    ),
-                );
-                None
-            }
-        }
-    };
+    log.out(
+        log_keys::RECONCILIATION_WIRED,
+        "advance: continuous execution reconciliation wired (execution-kind breaker gate active)",
+    );
 
     Ok(ComposedGraph {
         host,
@@ -806,7 +624,6 @@ pub(crate) async fn compose_graph(
         agent_loop,
         msg_listener,
         auto_tick,
-        readiness_walk,
     })
 }
 
@@ -829,6 +646,102 @@ pub(crate) fn is_core_module(bytes: &[u8]) -> bool {
 /// `build_agent::encode_core_to_component`; an already-encoded Component is returned
 /// as-is. `Ok(None)` = neither artifact present (caller parks). `Err` = present but
 /// unreadable / un-encodable. Pure (no `RuntimeHost`) so it is unit-testable.
+pub(crate) enum ResolvedAgentBehavior {
+    Parked,
+    Native,
+    Wasm { path: PathBuf, bytes: Vec<u8> },
+}
+
+fn load_confined_custom_wasm(workspace: &Path, rel: &str) -> Result<(PathBuf, Vec<u8>), String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err(format!(
+            "custom behavior wasm path {rel:?} must be relative to .agent/"
+        ));
+    }
+    let rel_path = Path::new(trimmed);
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => {
+                return Err(format!(
+                    "custom behavior wasm path {rel:?} contains disallowed traversal component"
+                ))
+            }
+        }
+    }
+    let agent_dir = workspace.join(".agent");
+    let meta_dir = std::fs::symlink_metadata(&agent_dir)
+        .map_err(|e| format!("stat {}: {e}", safe_path(&agent_dir)))?;
+    if meta_dir.file_type().is_symlink() || !meta_dir.is_dir() {
+        return Err(format!("{} is not a real directory", safe_path(&agent_dir)));
+    }
+    let target = agent_dir.join(rel_path);
+    let mut cur = agent_dir.clone();
+    for comp in rel_path.components() {
+        cur.push(comp);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|e| format!("deployed component {} unreadable: {e}", safe_path(&target)))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "deployed component {} traverses a symlink",
+                safe_path(&target)
+            ));
+        }
+    }
+    let raw = std::fs::read(&target).map_err(|e| {
+        format!(
+            "deployed component {} is present but unreadable: {e}",
+            safe_path(&target)
+        )
+    })?;
+    if is_core_module(&raw) {
+        let encoded = build_agent::encode_core_to_component(&raw).map_err(|e| {
+            format!(
+                "deployed component {} is a core module that failed to encode: {e:?}",
+                safe_path(&target)
+            )
+        })?;
+        Ok((target, encoded))
+    } else {
+        Ok((target, raw))
+    }
+}
+
+pub(crate) fn resolve_agent_behavior(
+    workspace: &Path,
+    agent_yaml: Option<&[u8]>,
+) -> Result<ResolvedAgentBehavior, String> {
+    match crate::agent_config::parse_agent_behavior_mode(agent_yaml)? {
+        crate::agent_config::AgentBehaviorMode::Disabled => Ok(ResolvedAgentBehavior::Parked),
+        crate::agent_config::AgentBehaviorMode::Native => Ok(ResolvedAgentBehavior::Native),
+        crate::agent_config::AgentBehaviorMode::Wasm { path: Some(rel) } => {
+            let (path, bytes) = load_confined_custom_wasm(workspace, &rel)?;
+            Ok(ResolvedAgentBehavior::Wasm { path, bytes })
+        }
+        crate::agent_config::AgentBehaviorMode::Wasm { path: None } => {
+            match resolve_driver_component_bytes(workspace)? {
+                Some((path, bytes)) => Ok(ResolvedAgentBehavior::Wasm { path, bytes }),
+                None => Err(format!(
+                    "agent {} configured `behavior: wasm` without a deployed .agent/behavior[.component].wasm",
+                    safe_path(workspace)
+                )),
+            }
+        }
+        crate::agent_config::AgentBehaviorMode::Auto => {
+            match resolve_driver_component_bytes(workspace)? {
+                Some((path, bytes)) => Ok(ResolvedAgentBehavior::Wasm { path, bytes }),
+                None if agent_yaml.is_some() => Ok(ResolvedAgentBehavior::Native),
+                None => Ok(ResolvedAgentBehavior::Parked),
+            }
+        }
+    }
+}
+
 pub(crate) fn resolve_driver_component_bytes(
     workspace: &Path,
 ) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
@@ -990,46 +903,16 @@ async fn try_spawn_agent_loop(
     extras: LoopSpawnExtras,
 ) -> Result<Option<SpawnedAgentLoop>, SpawnLoopError> {
     let log = &extras.log;
-    // MODULE-001-AC-20 (024): resolve the canonical materialized name + (if a core
-    // module) encode it to a Component on the fly. `None` → no driver deployed → park.
-    let (driver_path, bytes) =
-        match resolve_driver_component_bytes(workspace).map_err(SpawnLoopError::AgentLoop)? {
-            Some(pair) => pair,
-            None => return Ok(None),
-        };
-    let runtime = host.component_runtime();
-    let loaded = runtime.load_component(&bytes).map_err(|e| {
-        SpawnLoopError::AgentLoop(format!(
-            "deployed component {} failed to load: {e:?}",
-            safe_path(&driver_path)
-        ))
-    })?;
-    let injector = host.capability_injector();
-    // TWO agent ids — the two id grammars are incompatible (see DEFAULT_MSG_AGENT_ID):
-    // - cap_agent_id (bare): cap-fs resolver-tree root + cap-grant grantee,
-    //   resolved via ComponentCtx at host-fn time. MUST match wiring.rs
-    //   DEFAULT_AGENT_ID ("root") or the deployed agent's fs + grant
-    //   resolution fails (lookup by exact id string). cap-grant/cap-lifecycle
-    //   reject a colon, so this stays bare.
-    let cap_agent_id = root_agent_id;
-    // - msg_agent_id (canonical, colon-prefixed): the MailboxStore key + the
-    //   run_agent/dispatch id + the reply-registry key + the POST /msg target.
-    //   messaging is_safe_id requires the prefix; the mailbox store does not
-    //   validate key grammar, so deliver/recv stay consistent on it.
-    let msg_agent_id = root_mailbox_id;
-    // WS-A: source the guest's capability set from `.agent/config.yaml` (was a
-    // hardcoded `vec![fs]`). The SAME `.agent/config.yaml` gates which host fns
-    // `wiring::wire_capabilities` registered, so the requested caps and the
-    // registered host fns line up exactly (via the shared `agent_config`
-    // helper). No config (or none active) → empty set, consistent with wiring
-    // registering no host fns in that case.
     let agent_yaml = crate::agent_config::read_agent_yaml(workspace);
+    let resolved_behavior = resolve_agent_behavior(workspace, agent_yaml.as_deref())
+        .map_err(SpawnLoopError::AgentLoop)?;
+    if matches!(resolved_behavior, ResolvedAgentBehavior::Parked) {
+        return Ok(None);
+    }
+    let cap_agent_id = root_agent_id;
+    let msg_agent_id = root_mailbox_id;
     let caps =
         crate::agent_config::active_capabilities_with(agent_yaml.as_deref(), &extras.capabilities);
-    // Backbone Step 2 (adversarial r9 W2): snapshot the agent's DECLARED cap names
-    // here, BEFORE `caps` is moved into `WasmMessageHandler::new`, so the
-    // context-assembler host-fn probe can scope `# Available Tools` to this agent's
-    // own capability set (not a process-wide allowlist).
     let declared_cap_names: Vec<String> = caps
         .iter()
         .map(|c| c.capability.as_str().to_string())
@@ -1037,35 +920,91 @@ async fn try_spawn_agent_loop(
     probe_record!(extras.probe, |record| {
         record.root_request_set = Some(declared_cap_names.clone());
     });
-    // Phase-3 kickoff: one shared cell carries the session RunId from the
-    // driver-side `RunManagerBootstrap` to the handler's `init`. Both use the
-    // SAME bare `cap_agent_id`, so the bootstrap's run is exactly the run the
-    // producer sets on `ComponentCtx`.
     let session_cell: SessionRunCell = Arc::new(std::sync::OnceLock::new());
-    let handler: Arc<dyn MessageHandler> = {
-        let mut h = WasmMessageHandler::new(
-            runtime,
-            loaded,
-            injector,
-            caps,
-            cap_agent_id.clone(),
-            "trace-boot".to_string(),
-        )
-        .with_run_session(RunSession {
-            run_manager: run_manager.clone(),
-            cell: session_cell.clone(),
-        })
-        .with_log(log.clone());
-        if let Some(gw) = llm_gateway.as_ref() {
-            h = h.with_llm_gateway(gw.clone());
-        }
-        if let Some(tc) = extras.turn_control.as_ref() {
-            h = h.with_turn_cancel_port(
-                Arc::clone(tc) as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
-            );
-        }
-        Arc::new(h)
-    };
+    let handler: Arc<dyn MessageHandler> =
+        match resolved_behavior {
+            ResolvedAgentBehavior::Parked => unreachable!("handled above"),
+            ResolvedAgentBehavior::Wasm {
+                path: driver_path,
+                bytes,
+            } => {
+                let runtime = host.component_runtime();
+                let loaded = runtime.load_component(&bytes).map_err(|e| {
+                    SpawnLoopError::AgentLoop(format!(
+                        "deployed component {} failed to load: {e:?}",
+                        safe_path(&driver_path)
+                    ))
+                })?;
+                let injector = host.capability_injector();
+                let mut h = WasmMessageHandler::new(
+                    runtime,
+                    loaded,
+                    injector,
+                    caps,
+                    cap_agent_id.clone(),
+                    "trace-boot".to_string(),
+                )
+                .with_run_session(RunSession {
+                    run_manager: run_manager.clone(),
+                    cell: session_cell.clone(),
+                })
+                .with_log(log.clone());
+                if let Some(gw) = llm_gateway.as_ref() {
+                    h = h.with_llm_gateway(gw.clone());
+                }
+                if let Some(tc) = extras.turn_control.as_ref() {
+                    h = h.with_turn_cancel_port(Arc::clone(tc)
+                        as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>);
+                }
+                Arc::new(h)
+            }
+            ResolvedAgentBehavior::Native => {
+                struct DenyAllGrants;
+                impl advance_shared_types::traits::GrantCheck for DenyAllGrants {
+                    fn check(
+                        &self,
+                        _: &str,
+                        _: &str,
+                        _: &str,
+                        _: &advance_shared_types::capability::CapParams,
+                    ) -> advance_shared_types::capability::GrantDecision {
+                        advance_shared_types::capability::GrantDecision::Deny(
+                            "grant check not wired".into(),
+                        )
+                    }
+                }
+                let grant_check = extras
+                    .grant_check
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(DenyAllGrants));
+                let mut h = NativeMessageHandler::new(
+                    grant_check,
+                    host.circuit_breaker_bus(),
+                    caps,
+                    cap_agent_id.clone(),
+                    "trace-boot".to_string(),
+                )
+                .with_run_session(RunSession {
+                    run_manager: run_manager.clone(),
+                    cell: session_cell.clone(),
+                })
+                .with_log(log.clone());
+                if let Some(gw) = llm_gateway.as_ref() {
+                    h = h.with_llm_gateway(gw.clone());
+                }
+                if let Some(tc) = extras.turn_cost.as_ref() {
+                    h = h.with_turn_cost(tc.clone());
+                }
+                if let Some(disp) = callable_dispatcher.as_ref() {
+                    h = h.with_callable_dispatcher(disp.clone());
+                }
+                if let Some(tc) = extras.turn_control.as_ref() {
+                    h = h.with_turn_cancel_port(Arc::clone(tc)
+                        as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>);
+                }
+                Arc::new(h)
+            }
+        };
     // Hold the shared store at this scope and clone the Arc into the loop: the
     // SAME store is returned to `run_async`, which hands it to the `POST /msg`
     // listener. `Mailbox::deliver` (listener side) → `notify_one` wakes the
@@ -1662,6 +1601,11 @@ pub(crate) struct LoopSpawnExtras {
     pub l6: Option<crate::l6_wiring::L6Home>,
     /// Cycle-free mid-turn cancellation & pause registry (`CONTRACT-259`).
     pub turn_control: Option<Arc<advance_scheduler::TurnControlRegistry>>,
+    /// L1 grant checker for direct-JSON `Environment::Native` turns (`CONTRACT-261`).
+    pub grant_check: Option<Arc<dyn advance_shared_types::traits::GrantCheck>>,
+    /// C216 turn cost attribution read port for `Environment::Native` turns.
+    pub turn_cost:
+        Option<Arc<dyn advance_shared_types::turn_attribution::TurnCostAttributionReadPort>>,
 }
 
 /// The root loop's context assembler, behind the turn gate when one is configured.
@@ -1872,6 +1816,13 @@ pub async fn spawn_test_agent_loop(
             host_registry: host.host_registry(),
             callable_registry: host.callable_registry(),
             callable_dispatcher: handles.callable_dispatcher.clone(),
+            grant_check: handles.cap_grant.grant_check.clone()
+                as Arc<dyn advance_shared_types::traits::GrantCheck>,
+            breaker: host.circuit_breaker_bus(),
+            turn_cost: handles
+                .progress_lifecycle
+                .as_ref()
+                .map(|a| a.cost_attribution.clone()),
             assembler_model,
             llm_provider,
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1918,6 +1869,12 @@ pub async fn spawn_test_agent_loop(
             context_store: Some(context_store),
             memory_index,
             l6: handles.l6.clone(),
+            grant_check: Some(handles.cap_grant.grant_check.clone()
+                as Arc<dyn advance_shared_types::traits::GrantCheck>),
+            turn_cost: handles
+                .progress_lifecycle
+                .as_ref()
+                .map(|a| a.cost_attribution.clone()),
             ..LoopSpawnExtras::default()
         },
     )
@@ -2007,7 +1964,7 @@ struct SkillTurnBoundary {
     runtime: Arc<cap_skills::SkillTurnRuntime>,
 }
 
-#[async_trait]
+#[async_trait::async_trait]
 impl TurnPersistenceBoundary for SkillTurnBoundary {
     async fn begin_turn(&self, _agent_id: &str, _msg: &Message) -> Result<String, HookError> {
         self.runtime
@@ -2864,7 +2821,10 @@ mod tests_024 {
     //! MODULE-001-AC-20 (024) — deploy-component loader resolution (T-024a/T-024b):
     //! the production loader resolves the canonical materialized name and encodes a
     //! core module to a Component on the fly so a template-materialized child loads.
-    use super::{is_core_module, resolve_driver_component_bytes};
+    use super::{
+        is_core_module, resolve_agent_behavior, resolve_driver_component_bytes,
+        ResolvedAgentBehavior,
+    };
     use advance_home::{HostWorkspaceHome, WorkspaceHomeFirstOpen};
     use advance_runtime::config::WasmConfig;
     use advance_runtime::ComponentRuntime;
@@ -2932,23 +2892,24 @@ mod tests_024 {
     }
 
     #[test]
-    fn t109_create_home_resolves_and_loads() {
+    fn t109_create_home_resolves_driverless_native_behavior() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = HostWorkspaceHome::production()
             .create(tmp.path(), "home-t109")
             .expect("create");
-        let (path, bytes) = resolve_driver_component_bytes(home.path())
-            .expect("resolve ok")
-            .expect("create wrote a driver");
-        assert!(
-            path.ends_with("behavior.wasm"),
-            "resolved the AC-20 fallback name"
+        assert_eq!(
+            resolve_driver_component_bytes(home.path()).expect("resolve ok"),
+            None,
+            "default newly created home materializes zero .agent/behavior.wasm"
         );
-        assert_eq!(bytes[4], 0x0d, "resolved bytes are an encoded Component");
-        ComponentRuntime::new(&wasm_cfg())
-            .expect("runtime")
-            .load_component(&bytes)
-            .expect("create-home behavior.wasm loads");
+        let yaml = crate::agent_config::read_agent_yaml(home.path());
+        assert!(
+            matches!(
+                resolve_agent_behavior(home.path(), yaml.as_deref()),
+                Ok(ResolvedAgentBehavior::Native)
+            ),
+            "default newly created home resolves straight to Environment::Native"
+        );
     }
 
     #[test]

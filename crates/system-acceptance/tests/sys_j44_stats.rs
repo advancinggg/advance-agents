@@ -46,13 +46,12 @@ use advance_shared_types::event::Event;
 use advance_shared_types::traits::{EventBusEmit, RunBudget};
 use cap_lifecycle::templates::BuiltinTemplateRegistry;
 use cap_lifecycle::{
-    register_agent_lifecycle, AgentLifecycleBundle, AgentTreeStore, CheckpointEntry, ComponentInfo,
-    ComponentState, ComponentSubmitConfig, ComponentSubmitGate, DecompositionError,
-    DecompositionPlan, DecompositionReceipt, DecompositionState, DecompositionStore,
-    DefaultCheckpointController, DefaultRollbackController, DefaultSpawner, DefaultStatsController,
-    DefaultTerminateController, GrantCascadeRevoke, LifecycleError, MailboxCascade,
-    NamedCheckpointGate, RollbackModeSpec, RollbackTargetSpec, RunCascade, SpawnError,
-    SpawnerSubsetGate, SqliteAgentStatsReader, SubtaskStatus, WorkspaceCleanup,
+    register_agent_lifecycle, AgentLifecycleBundle, AgentTreeStore, CheckpointEntry,
+    DecompositionError, DecompositionPlan, DecompositionReceipt, DecompositionState,
+    DecompositionStore, DefaultCheckpointController, DefaultRollbackController, DefaultSpawner,
+    DefaultStatsController, DefaultTerminateController, GrantCascadeRevoke, LifecycleError,
+    MailboxCascade, NamedCheckpointGate, RollbackModeSpec, RollbackTargetSpec, RunCascade,
+    SpawnError, SpawnerSubsetGate, SqliteAgentStatsReader, SubtaskStatus, WorkspaceCleanup,
     WorkspaceRollbackGate, AGENT_LIFECYCLE_CAPABILITY,
 };
 use cap_llm::{ChatMessage, ChatParams, ChatRole, LlmGatewayInternal};
@@ -124,26 +123,6 @@ impl NamedCheckpointGate for OkCkptGate {
     }
     fn list(&self, _: &str) -> Result<Vec<CheckpointEntry>, LifecycleError> {
         Ok(vec![])
-    }
-}
-struct StubSubmit;
-#[async_trait::async_trait]
-impl ComponentSubmitGate for StubSubmit {
-    async fn submit_component(
-        &self,
-        _: &str,
-        _: ComponentSubmitConfig,
-    ) -> Result<cap_lifecycle::ComponentId, SpawnError> {
-        Err(SpawnError::InvalidConfig("not wired".into()))
-    }
-    async fn kill_component(&self, _: &str) -> Result<(), SpawnError> {
-        Ok(())
-    }
-    async fn component_status(&self, _: &str) -> Result<ComponentState, SpawnError> {
-        Ok(ComponentState::Pending)
-    }
-    async fn list_components(&self) -> Vec<ComponentInfo> {
-        vec![]
     }
 }
 struct NoopDecomp;
@@ -340,7 +319,6 @@ fn bundle(tree: AgentTreeStore, stats: Arc<DefaultStatsController>) -> AgentLife
         decomposition: Arc::new(NoopDecomp),
         stats,
         templates: Arc::new(BuiltinTemplateRegistry::new()),
-        submit_gate: Arc::new(StubSubmit),
         event_bus: Arc::new(NoopBus),
     }
 }

@@ -102,7 +102,7 @@ impl T111Home {
         }
         std::fs::write(home.join(".advance/runtime-config.yaml"), runtime_yaml())
             .expect("write runtime config");
-        std::fs::write(home.join(".agent/config.yaml"), agent_yaml(caps))
+        std::fs::write(home.join(".agent/config.yaml"), agent_yaml(caps, driver))
             .expect("write agent config");
         if driver {
             std::fs::write(
@@ -191,11 +191,16 @@ database:
     )
 }
 
-fn agent_yaml(caps: &[&str]) -> String {
-    if caps.is_empty() {
-        return "capabilities: {}\n".to_owned();
+fn agent_yaml(caps: &[&str], driver: bool) -> String {
+    let mut yaml = String::new();
+    if !driver {
+        yaml.push_str("behavior: none\n");
     }
-    let mut yaml = String::from("capabilities:\n");
+    if caps.is_empty() {
+        yaml.push_str("capabilities: {}\n");
+        return yaml;
+    }
+    yaml.push_str("capabilities:\n");
     for cap in caps {
         yaml.push_str(&format!("  {cap}: true\n"));
     }
@@ -390,7 +395,7 @@ pub const D1_ORDER: &[&str] = &[
     "loops.perchild",
     "loops.mcp",
     "loops.auto_tick",
-    "loops.readiness_walk",
+    "loops.execution_reconciler",
     "loops.llm_stream_reaper",
     "extensions.hooks",
     "extensions.tasks",

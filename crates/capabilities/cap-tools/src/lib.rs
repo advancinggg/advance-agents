@@ -46,9 +46,7 @@ pub use registry::{
     InMemoryToolRegistry, MethodInfo, ToolDescription, ToolError, ToolInfo, ToolInstance,
     ToolRegistry,
 };
-pub use validator::{
-    validate_runnable_component, validate_tool_component, ExportSource, ValidationOutcome,
-};
+pub use validator::{validate_tool_component, ExportSource, ValidationOutcome};
 
 // Slice J (V1-b) — production CONTRACT-165 CallableInventoryReader + WASM
 // mapping/gather helpers.

@@ -30,7 +30,7 @@ use advance_shared_types::traits::EventBusEmit;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::json;
-use tokio::sync::{mpsc, broadcast, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::contracts::{SchedulerExtension, TriggerBusDispatch};
@@ -41,7 +41,7 @@ use crate::execution_store::{
     read_agent_executions_yaml, write_agent_executions_yaml, AgentExecutionCounts,
     ExecutionRuntimeRow, ExecutionStateStore, ExecutionStoreError, MisfireDecision,
 };
-use crate::hook::HookError;
+use crate::hook::{ExecutionBreakerGate, HookError};
 use crate::notify_file_watch::NotifyFileWatchSource;
 use crate::output::write_result_to_dir;
 use crate::trigger_bus::{DispatchedEntry, TriggerBusDispatchImpl};
@@ -187,6 +187,7 @@ pub struct ExecutionReconciler {
     persistent_supervisor: Arc<dyn PersistentProgramSupervisor>,
     webhook_registrar: Option<Arc<dyn WebhookRouteRegistrar>>,
     sensitive_params_sink: Option<Arc<dyn SensitiveParamsUpdateSink>>,
+    breaker_gate: Option<Arc<dyn ExecutionBreakerGate>>,
     mailbox_tx: broadcast::Sender<(String, Option<String>)>,
     root_cancel: CancellationToken,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -218,6 +219,7 @@ impl ExecutionReconciler {
             persistent_supervisor,
             webhook_registrar: None,
             sensitive_params_sink: None,
+            breaker_gate: None,
             mailbox_tx,
             root_cancel,
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -238,6 +240,11 @@ impl ExecutionReconciler {
 
     pub fn with_sensitive_params_sink(mut self, sink: Arc<dyn SensitiveParamsUpdateSink>) -> Self {
         self.sensitive_params_sink = Some(sink);
+        self
+    }
+
+    pub fn with_execution_breaker_gate(mut self, gate: Arc<dyn ExecutionBreakerGate>) -> Self {
+        self.breaker_gate = Some(gate);
         self
     }
 
@@ -381,7 +388,10 @@ impl ExecutionReconciler {
             .workspaces
             .resolve_agent_workspace(&spec.owner_agent_id)
             .ok_or_else(|| {
-                SpawnError::InvalidConfig(format!("unknown owner_agent_id {:?}", spec.owner_agent_id))
+                SpawnError::InvalidConfig(format!(
+                    "unknown owner_agent_id {:?}",
+                    spec.owner_agent_id
+                ))
             })?;
         spec.owner_agent_id = canonical_owner.clone();
 
@@ -423,14 +433,7 @@ impl ExecutionReconciler {
 
         let row = self
             .store
-            .upsert_execution(
-                &spec,
-                initial_status,
-                pause_reason,
-                next_fire,
-                now_ms,
-                true,
-            )
+            .upsert_execution(&spec, initial_status, pause_reason, next_fire, now_ms, true)
             .map_err(store_err_to_spawn)?;
 
         yaml_doc.executions.retain(|e| e.id != spec.id);
@@ -571,8 +574,9 @@ impl ExecutionReconciler {
                 let mut spec = row.spec.clone();
                 if !spec.enabled {
                     spec.enabled = true;
-                    if let Some((_, ws_path)) =
-                        self.workspaces.resolve_agent_workspace(&spec.owner_agent_id)
+                    if let Some((_, ws_path)) = self
+                        .workspaces
+                        .resolve_agent_workspace(&spec.owner_agent_id)
                     {
                         if let Ok(mut doc) = read_agent_executions_yaml(&ws_path) {
                             doc.executions.retain(|e| e.id != spec.id);
@@ -652,8 +656,9 @@ impl ExecutionReconciler {
                     {
                         let guard = self.active.lock().await;
                         if let Some(h) = guard.get(&spec.id) {
-                            *h.current_fire_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(fire_cancel.clone());
+                            *h.current_fire_cancel
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(fire_cancel.clone());
                         }
                     }
                     self.spawn_task(async move {
@@ -1103,8 +1108,9 @@ impl ExecutionReconciler {
                         .unwrap_or(false);
                     if claimed {
                         let fire_cancel = exec_cancel.child_token();
-                        *current_fire_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(fire_cancel.clone());
+                        *current_fire_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(fire_cancel.clone());
                         let fire_ctx = ExecutionFireContext {
                             execution_id: spec.id.clone(),
                             owner_agent_id: spec.owner_agent_id.clone(),
@@ -1145,8 +1151,9 @@ impl ExecutionReconciler {
                         .unwrap_or(false);
                     if claimed {
                         let fire_cancel = exec_cancel.child_token();
-                        *current_fire_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(fire_cancel.clone());
+                        *current_fire_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(fire_cancel.clone());
                         let fire_ctx = ExecutionFireContext {
                             execution_id: spec.id.clone(),
                             owner_agent_id: spec.owner_agent_id.clone(),
@@ -1162,7 +1169,7 @@ impl ExecutionReconciler {
                 }
             }
             Trigger::Time(_) | Trigger::Event(_) | Trigger::AnyOf { .. } => {
-                let (tx, mut rx) = mpsc::channel::< InternalTriggerSignal >(64);
+                let (tx, mut rx) = mpsc::channel::<InternalTriggerSignal>(64);
                 let fanin_cancel = exec_cancel.child_token();
                 self.spawn_trigger_sources(&spec, &spec.trigger, tx, fanin_cancel.clone());
 
@@ -1245,8 +1252,9 @@ impl ExecutionReconciler {
                         break;
                     } else {
                         let fire_cancel = exec_cancel.child_token();
-                        *current_fire_cancel.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(fire_cancel.clone());
+                        *current_fire_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(fire_cancel.clone());
                         let fire_ctx = ExecutionFireContext {
                             execution_id: spec.id.clone(),
                             owner_agent_id: spec.owner_agent_id.clone(),
@@ -1304,8 +1312,9 @@ impl ExecutionReconciler {
                         glob,
                         debounce_ms,
                     } => {
-                        let Some((_, ws_path)) =
-                            self.workspaces.resolve_agent_workspace(&spec.owner_agent_id)
+                        let Some((_, ws_path)) = self
+                            .workspaces
+                            .resolve_agent_workspace(&spec.owner_agent_id)
                         else {
                             return;
                         };
@@ -1453,7 +1462,10 @@ impl ExecutionReconciler {
 
                                     let now_ms = now_unix_ms();
                                     let sig = InternalTriggerSignal {
-                                        slot_key: format!("event_bus:{}:{sub_id:?}", entry.event.id),
+                                        slot_key: format!(
+                                            "event_bus:{}:{sub_id:?}",
+                                            entry.event.id
+                                        ),
                                         trigger_kind: "event:event_bus".into(),
                                         scheduled_at_ms: now_ms,
                                         cas_next_fire: None,
@@ -1645,7 +1657,9 @@ impl ExecutionReconciler {
             Lifecycle::Persistent { .. } => (None, None),
         };
 
-        let max_attempts = retry_cfg.map(|r| r.max_retries.saturating_add(1)).unwrap_or(1);
+        let max_attempts = retry_cfg
+            .map(|r| r.max_retries.saturating_add(1))
+            .unwrap_or(1);
         let mut attempt = 0u32;
         let final_res = loop {
             attempt += 1;
@@ -1688,8 +1702,9 @@ impl ExecutionReconciler {
                     ..
                 } = spec.target
                 {
-                    if let Some((_, ws_path)) =
-                        self.workspaces.resolve_agent_workspace(&spec.owner_agent_id)
+                    if let Some((_, ws_path)) = self
+                        .workspaces
+                        .resolve_agent_workspace(&spec.owner_agent_id)
                     {
                         let target_dir = ws_path.join(rel_dir);
                         let bytes = serde_json::to_vec_pretty(&output_val).unwrap_or_default();
@@ -1783,6 +1798,26 @@ impl ExecutionReconciler {
         }
     }
 
+    fn check_breaker_gate(&self, spec: &ExecutionSpec) -> Result<(), HookError> {
+        if let Some(ref gate) = self.breaker_gate {
+            let kind = spec.breaker_execution_kind();
+            if let Some(reason) = gate.is_open_execution_kind(kind) {
+                return Err(HookError::Failure(format!(
+                    "execution {:?} ({kind}) dispatch blocked by execution-kind breaker: {reason}",
+                    spec.id.as_str()
+                )));
+            }
+            if let Some(reason) = gate.is_open_agent(&spec.owner_agent_id) {
+                return Err(HookError::Failure(format!(
+                    "execution {:?} dispatch blocked by agent breaker for {:?}: {reason}",
+                    spec.id.as_str(),
+                    spec.owner_agent_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn run_single_oneshot_attempt(
         &self,
         spec: &ExecutionSpec,
@@ -1790,6 +1825,7 @@ impl ExecutionReconciler {
         timeout_ms: Option<u64>,
         cancel: CancellationToken,
     ) -> Result<serde_json::Value, HookError> {
+        self.check_breaker_gate(spec)?;
         let fut = async {
             match &spec.target {
                 Target::Behavior {
@@ -1838,11 +1874,7 @@ impl ExecutionReconciler {
         }
     }
 
-    async fn run_persistent_loop(
-        &self,
-        spec: ExecutionSpec,
-        exec_cancel: CancellationToken,
-    ) {
+    async fn run_persistent_loop(&self, spec: ExecutionSpec, exec_cancel: CancellationToken) {
         let (restart_policy, backoff_cfg, shutdown_grace_ms) = match &spec.lifecycle {
             Lifecycle::Persistent {
                 restart_policy,
@@ -1854,7 +1886,9 @@ impl ExecutionReconciler {
         let Target::Program { ref entrypoint, .. } = spec.target else {
             return;
         };
-        let Some((_, ws_path)) = self.workspaces.resolve_agent_workspace(&spec.owner_agent_id)
+        let Some((_, ws_path)) = self
+            .workspaces
+            .resolve_agent_workspace(&spec.owner_agent_id)
         else {
             return;
         };
@@ -1862,6 +1896,26 @@ impl ExecutionReconciler {
         let mut consecutive_restarts = 0u32;
         loop {
             if exec_cancel.is_cancelled() {
+                break;
+            }
+            if let Err(err) = self.check_breaker_gate(&spec) {
+                let msg = err.to_string();
+                let now_ms = now_unix_ms();
+                let _ = self.store.update_status(
+                    spec.id.as_str(),
+                    ExecutionRuntimeStatus::Degraded,
+                    None,
+                    Some(None),
+                    Some(Some(&msg)),
+                    now_ms,
+                );
+                self.emit_lifecycle_event(
+                    "execution.error",
+                    &spec,
+                    ExecutionRuntimeStatus::Degraded,
+                    Some(&msg),
+                    None,
+                );
                 break;
             }
             let start_ms = now_unix_ms();
@@ -2174,9 +2228,7 @@ async fn run_time_trigger_source(
                     _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
                 }
                 let scheduled = next_slot;
-                let following = now_unix_ms()
-                    .max(scheduled)
-                    .saturating_add(every_ms as i64);
+                let following = now_unix_ms().max(scheduled).saturating_add(every_ms as i64);
                 next_slot = following;
                 let sig = InternalTriggerSignal {
                     slot_key: format!("slot:{scheduled}"),
@@ -2323,13 +2375,11 @@ fn to_legacy_filter(f: &TriggerFilter) -> LegacyTriggerFilter {
         id: f.id.clone(),
         parent_id: f.parent_id.clone(),
         child_id: f.child_id.clone(),
-        component_type: None,
         component_id: f.execution_id.clone(),
         agent_id: f.agent_id.clone(),
         run_id: f.run_id.clone(),
         capability: f.capability.clone(),
         trigger_type: f.trigger_type.clone(),
-        spawned_kind: None,
         affected_paths: f.affected_paths.clone(),
     }
 }
@@ -2631,6 +2681,9 @@ mod tests {
 
         let removed = reconciler.terminate_all_for_agent("child-1").await;
         assert_eq!(removed, 2);
-        assert!(reconciler.list_executions(Some("child-1")).unwrap().is_empty());
+        assert!(reconciler
+            .list_executions(Some("child-1"))
+            .unwrap()
+            .is_empty());
     }
 }

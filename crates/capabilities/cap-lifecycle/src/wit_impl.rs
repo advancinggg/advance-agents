@@ -41,9 +41,6 @@ use advance_shared_types::traits::EventBusEmit;
 use wasmtime::component::Val;
 
 use crate::checkpoint::CheckpointController;
-use crate::component_submit::{
-    ComponentSubmitConfigV2, ComponentSubmitGate, MAX_SUBMIT_COMPONENT_BYTES,
-};
 use crate::decomposition::{
     DecompositionPlan, DecompositionState, DecompositionStore, DecompositionStrategy,
     DelegationTarget, SubtaskSpec, SubtaskState, SubtaskStatus,
@@ -101,16 +98,14 @@ pub struct AgentLifecycleBundle {
     pub decomposition: Arc<dyn DecompositionStore>,
     pub stats: Arc<dyn StatsController>,
     pub templates: Arc<dyn TemplateResolver>,
-    pub submit_gate: Arc<dyn ComponentSubmitGate>,
     pub event_bus: Arc<dyn EventBusEmit>,
 }
 
-/// Register all 22 `agent-lifecycle` host functions.
+/// Register all 18 `agent-lifecycle` host functions.
 ///
-/// 8 read-only methods are `idempotent: true`
-/// (component-status, list-components, list-child-checkpoints,
-/// list-checkpoints, self-stats, child-stats, list-agent-templates,
-/// get-decomposition); the other 14 are `false`.
+/// 6 read-only methods are `idempotent: true`
+/// (list-child-checkpoints, list-checkpoints, self-stats, child-stats,
+/// list-agent-templates, get-decomposition); the other 12 are `false`.
 pub fn register_agent_lifecycle(registry: &dyn HostRegistry, bundle: AgentLifecycleBundle) {
     let cap = AGENT_LIFECYCLE_CAPABILITY.to_string();
     let ns = AGENT_LIFECYCLE_NAMESPACE.to_string();
@@ -136,10 +131,6 @@ pub fn register_agent_lifecycle(registry: &dyn HostRegistry, bundle: AgentLifecy
     reg("rollback-child-to-checkpoint", false);
     reg("list-child-checkpoints", true);
     reg("terminate-child", false);
-    reg("submit-component", false);
-    reg("component-status", true);
-    reg("kill-component", false);
-    reg("list-components", true);
     reg("checkpoint", false);
     reg("rollback-to-checkpoint", false);
     reg("list-checkpoints", true);
@@ -402,59 +393,6 @@ pub fn register_agent_decomposition(
     }
 }
 
-/// Register only CONTRACT-217's four component lifecycle operations. This is
-/// safe beside [`register_agent_spawn`] and [`register_agent_decomposition`]
-/// because their operation names are disjoint.
-pub fn register_agent_component_submit(
-    registry: &dyn HostRegistry,
-    submit_gate: Arc<dyn ComponentSubmitGate>,
-) {
-    let cap = AGENT_LIFECYCLE_CAPABILITY.to_string();
-    let ns = AGENT_LIFECYCLE_NAMESPACE.to_string();
-    for (name, idempotent) in [
-        ("submit-component", false),
-        ("component-status", true),
-        ("kill-component", false),
-        ("list-components", true),
-    ] {
-        registry.register(HostFunctionSpec {
-            capability: cap.clone(),
-            namespace: ns.clone(),
-            name: name.to_owned(),
-            handler: Arc::new(ComponentSubmitHandler {
-                op: name.to_owned(),
-                submit_gate: Arc::clone(&submit_gate),
-            }),
-            idempotent,
-        });
-    }
-}
-
-struct ComponentSubmitHandler {
-    op: String,
-    submit_gate: Arc<dyn ComponentSubmitGate>,
-}
-
-impl HostFunctionHandler for ComponentSubmitHandler {
-    fn call(
-        &self,
-        ctx: HostCallContext,
-        params: Vec<Val>,
-        results_len: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Val>, HostCallError>> + Send + 'static>> {
-        let op = self.op.clone();
-        let submit_gate = Arc::clone(&self.submit_gate);
-        Box::pin(async move {
-            check_results_len(&op, results_len, 1)?;
-            let caller_id = ctx.agent_id;
-            cap_str(&op, &caller_id, MAX_AGENT_ID_BYTES)?;
-            let value =
-                dispatch_component_submit(&op, submit_gate.as_ref(), &caller_id, &params).await?;
-            Ok(vec![value])
-        })
-    }
-}
-
 /// Narrow decomposition-only handler (Wave-12 Lane C): dispatches
 /// `submit-decomposition` / `update-subtask-status` / `get-decomposition` over a
 /// [`DecompositionStore`] + [`EventBusEmit`] via the shared [`dispatch_decomposition`],
@@ -662,134 +600,6 @@ fn lift_cap_request_list(v: Option<&Val>) -> Vec<Capability> {
 /// Find a named field value in a WIT `Val::Record`'s field list.
 fn record_field<'a>(fields: &'a [(String, Val)], name: &str) -> Option<&'a Val> {
     fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
-}
-
-/// Lossless WIT-value projection used only at the CONTRACT-217 boundary. WIT
-/// variants use serde's externally-tagged enum shape, records preserve their
-/// kebab-case field names, and options become JSON null/value. Unsupported
-/// component-model resources/flags fail closed rather than being stringified.
-fn val_to_json(value: &Val, depth: usize) -> Result<serde_json::Value, HostCallError> {
-    const MAX_DEPTH: usize = 32;
-    const MAX_NODES: usize = 16_384;
-    if depth > MAX_DEPTH {
-        return Err(HostCallError::HandlerError(
-            "submit-component: value exceeds depth bound".to_owned(),
-        ));
-    }
-    fn inner(
-        value: &Val,
-        depth: usize,
-        nodes: &mut usize,
-    ) -> Result<serde_json::Value, HostCallError> {
-        *nodes = nodes.checked_add(1).ok_or_else(|| {
-            HostCallError::HandlerError("submit-component: value node overflow".to_owned())
-        })?;
-        if *nodes > MAX_NODES || depth > MAX_DEPTH {
-            return Err(HostCallError::HandlerError(
-                "submit-component: value exceeds structural bounds".to_owned(),
-            ));
-        }
-        Ok(match value {
-            Val::Bool(value) => serde_json::Value::Bool(*value),
-            Val::U8(value) => serde_json::json!(*value),
-            Val::U16(value) => serde_json::json!(*value),
-            Val::U32(value) => serde_json::json!(*value),
-            Val::U64(value) => serde_json::json!(*value),
-            Val::S8(value) => serde_json::json!(*value),
-            Val::S16(value) => serde_json::json!(*value),
-            Val::S32(value) => serde_json::json!(*value),
-            Val::S64(value) => serde_json::json!(*value),
-            Val::Float32(value) => serde_json::json!(*value),
-            Val::Float64(value) => serde_json::json!(*value),
-            Val::Char(value) => serde_json::Value::String(value.to_string()),
-            Val::String(value) => serde_json::Value::String(value.clone()),
-            Val::Option(None) => serde_json::Value::Null,
-            Val::Option(Some(value)) => inner(value, depth + 1, nodes)?,
-            Val::List(values) | Val::Tuple(values) => serde_json::Value::Array(
-                values
-                    .iter()
-                    .map(|value| inner(value, depth + 1, nodes))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            Val::Record(fields) => {
-                let mut object = serde_json::Map::new();
-                for (name, value) in fields {
-                    // The top-level `binary` field has its own explicit 256 MiB
-                    // admission bound. Counting every byte as a structural node
-                    // would accidentally impose the generic 16,384-node limit
-                    // on otherwise valid components. Treat the byte vector as
-                    // one bounded scalar carrier while still rejecting any
-                    // non-u8 element before the canonical projection allocates.
-                    let projected = if depth == 0 && name == "binary" {
-                        match value {
-                            Val::List(values) => {
-                                if values.len() > MAX_SUBMIT_COMPONENT_BYTES {
-                                    return Err(HostCallError::HandlerError(
-                                        "submit-component: binary exceeds the admission bound"
-                                            .to_owned(),
-                                    ));
-                                }
-                                serde_json::Value::Array(
-                                    values
-                                        .iter()
-                                        .map(|value| match value {
-                                            Val::U8(byte) => Ok(serde_json::json!(*byte)),
-                                            _ => Err(HostCallError::HandlerError(
-                                                "submit-component: binary must be a list<u8>"
-                                                    .to_owned(),
-                                            )),
-                                        })
-                                        .collect::<Result<Vec<_>, _>>()?,
-                                )
-                            }
-                            _ => inner(value, depth + 1, nodes)?,
-                        }
-                    } else {
-                        inner(value, depth + 1, nodes)?
-                    };
-                    if object.insert(name.clone(), projected).is_some() {
-                        return Err(HostCallError::HandlerError(
-                            "submit-component: duplicate record field".to_owned(),
-                        ));
-                    }
-                }
-                serde_json::Value::Object(object)
-            }
-            Val::Variant(tag, None) | Val::Enum(tag) => serde_json::Value::String(tag.clone()),
-            Val::Variant(tag, Some(payload)) => {
-                let mut object = serde_json::Map::new();
-                object.insert(tag.clone(), inner(payload, depth + 1, nodes)?);
-                serde_json::Value::Object(object)
-            }
-            _ => {
-                return Err(HostCallError::HandlerError(
-                    "submit-component: unsupported component value".to_owned(),
-                ))
-            }
-        })
-    }
-    let mut nodes = 0;
-    inner(value, depth, &mut nodes)
-}
-
-fn lift_component_submit_v2(params: &[Val]) -> Result<ComponentSubmitConfigV2, HostCallError> {
-    if params.len() != 1 {
-        return Err(HostCallError::HandlerError(
-            "submit-component: expected one component-submit-config record".to_owned(),
-        ));
-    }
-    let canonical = val_to_json(&params[0], 0)?;
-    if canonical
-        .get("binary")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|bytes| bytes.len() > MAX_SUBMIT_COMPONENT_BYTES)
-    {
-        return Err(HostCallError::HandlerError(
-            "submit-component: binary exceeds the admission bound".to_owned(),
-        ));
-    }
-    ComponentSubmitConfigV2::from_canonical_json(canonical)
-        .map_err(|error| HostCallError::HandlerError(format!("submit-component: {error}")))
 }
 
 /// Read an `option<string>` field by name from a WIT `Val::Record`'s field list.
@@ -1235,9 +1045,6 @@ async fn dispatch(
                 Err(e) => lower_lifecycle_err(e),
             }
         }
-        "submit-component" | "component-status" | "kill-component" | "list-components" => {
-            dispatch_component_submit(op, b.submit_gate.as_ref(), &caller_id, params).await?
-        }
         // Wave-12 Lane C: the 3 decomposition arms are extracted into the shared
         // `dispatch_decomposition` so the narrow production
         // `register_agent_decomposition` (decomposition-only, no full
@@ -1262,53 +1069,6 @@ async fn dispatch(
         }
     };
     Ok(vec![v])
-}
-
-async fn dispatch_component_submit(
-    op: &str,
-    submit_gate: &dyn ComponentSubmitGate,
-    caller_id: &str,
-    params: &[Val],
-) -> Result<Val, HostCallError> {
-    Ok(match op {
-        "submit-component" => {
-            let config = lift_component_submit_v2(params)?;
-            match submit_gate.submit_component_v2(caller_id, config).await {
-                Ok(cid) => ok_string(cid.0),
-                Err(error) => lower_spawn_err(error),
-            }
-        }
-        "component-status" => {
-            let id = arg_str(params, 0, op)?;
-            cap_str(op, &id, MAX_TARGET_BYTES)?;
-            match submit_gate.component_status(&id).await {
-                Ok(_) => ok_unit(),
-                Err(error) => lower_spawn_err(error),
-            }
-        }
-        "kill-component" => {
-            let id = arg_str(params, 0, op)?;
-            cap_str(op, &id, MAX_TARGET_BYTES)?;
-            match submit_gate.kill_component(&id).await {
-                Ok(()) => ok_unit(),
-                Err(error) => lower_spawn_err(error),
-            }
-        }
-        "list-components" => {
-            let infos = submit_gate.list_components().await;
-            Val::Result(Ok(Some(Box::new(Val::List(
-                infos
-                    .into_iter()
-                    .map(|info| Val::String(info.id.0))
-                    .collect(),
-            )))))
-        }
-        _ => {
-            return Err(HostCallError::HandlerError(format!(
-                "unknown component lifecycle op: {op}"
-            )))
-        }
-    })
 }
 
 /// Shared decomposition dispatch for `submit-decomposition` /
@@ -1884,35 +1644,6 @@ mod cap_lift_tests {
         assert_eq!(
             record_opt_str(&fields2, "template-ref"),
             Some("tmpl".to_string())
-        );
-    }
-
-    #[test]
-    fn submit_v2_binary_uses_its_byte_bound_not_the_generic_node_bound() {
-        let config = Val::Record(vec![
-            ("id".into(), Val::String("large-valid-carrier".into())),
-            ("component-type".into(), Val::Variant("task".into(), None)),
-            ("binary".into(), Val::List(vec![Val::U8(0); 16_385])),
-            ("capabilities".into(), Val::List(Vec::new())),
-            ("output-dir".into(), Val::Option(None)),
-            ("trigger".into(), Val::Option(None)),
-            ("restart-policy".into(), Val::Option(None)),
-            ("delay".into(), Val::Option(None)),
-            ("initial-grants".into(), Val::Option(None)),
-            ("preset".into(), Val::Option(None)),
-            ("retry".into(), Val::Option(None)),
-            ("sensitive-params".into(), Val::List(Vec::new())),
-        ]);
-
-        let lifted = lift_component_submit_v2(&[config])
-            .expect("a bounded byte carrier must not consume structural nodes");
-        assert_eq!(
-            lifted
-                .canonical_json()
-                .get("binary")
-                .and_then(serde_json::Value::as_array)
-                .map(Vec::len),
-            Some(16_385)
         );
     }
 }

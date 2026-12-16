@@ -24,30 +24,31 @@ use crate::wit_impl::{
 pub const CAPABILITY: &str = "memory";
 pub const NAMESPACE: &str = "advance:runtime/agent-memory@0.1.0";
 
+/// Direct non-Wasmtime handles for model-facing memory operations.
+#[derive(Clone)]
+pub struct DirectMemoryHandlers {
+    pub remember: Arc<RememberHandler>,
+    pub recall: Arc<RecallHandler>,
+    pub forget: Arc<ForgetHandler>,
+    pub complete_task: Arc<CompleteTaskHandler>,
+}
+
 pub fn register_agent_memory(
     registry: &dyn HostRegistry,
     store: Arc<MemoryStore>,
     event_bus: Arc<dyn EventBusEmit + Send + Sync>,
     cursor_store: Arc<L6CursorStore>,
-) {
+) -> DirectMemoryHandlers {
     register_agent_memory_with_git(registry, store, event_bus, cursor_store, None)
 }
 
-/// rollback-memory slice (2026-06-12): additive sibling threading the
-/// [`MemoryGitRestore`] seam into `rollback-memory` (AC-18 git half —
-/// `_knowledge_map.yaml` + `syntheses/*.md` restored from history; the store
-/// owns knowledge.jsonl in-process). `None` ⇒ identical to
-/// [`register_agent_memory`] (the pre-slice surface, byte-compatible).
-///
-/// Delegates to [`register_agent_memory_with_git_and_policy`] with `policy = None`
-/// (byte-identical — no producer-boundary guard).
 pub fn register_agent_memory_with_git(
     registry: &dyn HostRegistry,
     store: Arc<MemoryStore>,
     event_bus: Arc<dyn EventBusEmit + Send + Sync>,
     cursor_store: Arc<L6CursorStore>,
     git_restore: Option<Arc<dyn MemoryGitRestore>>,
-) {
+) -> DirectMemoryHandlers {
     register_agent_memory_with_git_and_policy(
         registry,
         store,
@@ -58,13 +59,6 @@ pub fn register_agent_memory_with_git(
     )
 }
 
-/// Wave-23 m005-knowledge (MODULE-005-AC-29): the superset registration threading
-/// the producer-boundary [`RememberContentPolicy`] (CONTRACT-214) into the
-/// `remember` handler ONLY. `policy = None` ⇒ byte-identical to
-/// [`register_agent_memory_with_git`]; `Some(p)` makes the live `remember()` path
-/// reject content detected as raw file-resident bytes. The other 4 handlers are
-/// unaffected. Production supplies `Some(WorkspaceFileResidentPolicy)` at the cli
-/// composition root (`crates/cli/src/wiring.rs`).
 pub fn register_agent_memory_with_git_and_policy(
     registry: &dyn HostRegistry,
     store: Arc<MemoryStore>,
@@ -72,7 +66,7 @@ pub fn register_agent_memory_with_git_and_policy(
     cursor_store: Arc<L6CursorStore>,
     git_restore: Option<Arc<dyn MemoryGitRestore>>,
     policy: Option<Arc<dyn RememberContentPolicy>>,
-) {
+) -> DirectMemoryHandlers {
     register_agent_memory_with_rollback(
         registry,
         store,
@@ -96,34 +90,39 @@ pub fn register_agent_memory_with_rollback(
     cursor_store: Arc<L6CursorStore>,
     rollback: RollbackPorts,
     policy: Option<Arc<dyn RememberContentPolicy>>,
-) {
+) -> DirectMemoryHandlers {
     let cap = CAPABILITY.to_string();
     let ns = NAMESPACE.to_string();
+
+    let remember_handler = Arc::new(RememberHandler::with_policy(
+        store.clone(),
+        event_bus.clone(),
+        policy,
+    ));
+    let recall_handler = Arc::new(RecallHandler::new(store.clone(), event_bus.clone()));
+    let forget_handler = Arc::new(ForgetHandler::new(store.clone(), event_bus.clone()));
+    let complete_task_handler = Arc::new(CompleteTaskHandler::new(cursor_store.clone()));
 
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "remember".into(),
         idempotent: false,
-        handler: Arc::new(RememberHandler::with_policy(
-            store.clone(),
-            event_bus.clone(),
-            policy,
-        )),
+        handler: Arc::clone(&remember_handler) as _,
     });
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "recall".into(),
         idempotent: true,
-        handler: Arc::new(RecallHandler::new(store.clone(), event_bus.clone())),
+        handler: Arc::clone(&recall_handler) as _,
     });
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "forget".into(),
         idempotent: false,
-        handler: Arc::new(ForgetHandler::new(store.clone(), event_bus.clone())),
+        handler: Arc::clone(&forget_handler) as _,
     });
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
@@ -140,7 +139,7 @@ pub fn register_agent_memory_with_rollback(
         handler: Arc::new(RollbackMemoryHandler::with_ports(
             store,
             event_bus,
-            cursor_store.clone(),
+            cursor_store,
             rollback,
         )),
     });
@@ -149,8 +148,15 @@ pub fn register_agent_memory_with_rollback(
         namespace: ns,
         name: "complete-task".into(),
         idempotent: true,
-        handler: Arc::new(CompleteTaskHandler::new(cursor_store)),
+        handler: Arc::clone(&complete_task_handler) as _,
     });
+
+    DirectMemoryHandlers {
+        remember: remember_handler,
+        recall: recall_handler,
+        forget: forget_handler,
+        complete_task: complete_task_handler,
+    }
 }
 
 #[cfg(test)]

@@ -28,9 +28,15 @@ use advance_shared_types::execution::{
 use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
 
 use crate::execution_cron::ParsedCron;
-use crate::submit::SubmitSubsetGate;
 use crate::trigger_bus::is_event_whitelisted;
 use crate::types::{SpawnError, MAX_DEBOUNCE_MS, MAX_EVENT_TYPE_LEN};
+
+/// Capability-subset authority check port (`requested ⊆ owner_agent.active_grants`).
+pub trait SubmitSubsetGate: Send + Sync {
+    /// Returns `Err(SpawnError::SubsetViolation)` when `requested` is not covered by
+    /// `submitter`'s active grant set.
+    fn check(&self, submitter: &str, requested: &[Capability]) -> Result<(), SpawnError>;
+}
 
 /// Default per-agent execution ceiling.
 pub const DEFAULT_MAX_EXECUTIONS_PER_AGENT: usize = 32;
@@ -742,7 +748,9 @@ mod tests {
             backoff: None,
             shutdown_grace_ms: 5_000,
         };
-        let err = engine.validate(&spec, None, None, 0, 1_700_000_000_000).unwrap_err();
+        let err = engine
+            .validate(&spec, None, None, 0, 1_700_000_000_000)
+            .unwrap_err();
         assert!(matches!(err, SpawnError::InvalidConfig(_)), "{err:?}");
     }
 

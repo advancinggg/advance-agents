@@ -39,7 +39,6 @@ use advance_runtime::host_registry::{
 use advance_shared_types::capability::{
     CapParams, CapRequest, CapabilityId, GrantDecision, McpToolEntry, ToolEntry,
 };
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::traits::{CallableInventoryReader, GrantCheck};
 use wasmtime::component::Val;
 
@@ -75,7 +74,7 @@ impl CircuitBreakerBus for MockBreakerClosed {
     fn is_open_capability(&self, _cap: &str) -> Option<String> {
         None
     }
-    fn is_open_component_type(&self, _kind: ComponentType) -> Option<String> {
+    fn is_open_execution_kind(&self, _kind: &str) -> Option<String> {
         None
     }
     fn is_open_agent(&self, _agent_id: &str) -> Option<String> {

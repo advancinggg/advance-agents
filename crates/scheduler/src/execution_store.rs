@@ -860,8 +860,7 @@ fn open_and_init_connection(db_path: &Path) -> Result<Connection, ExecutionStore
             )));
         }
     }
-    let conn =
-        Connection::open(db_path).map_err(|e| ExecutionStoreError::Sql(e.to_string()))?;
+    let conn = Connection::open(db_path).map_err(|e| ExecutionStoreError::Sql(e.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1081,11 +1080,9 @@ pub fn write_agent_executions_yaml(
     }
 
     let mut normalized = doc.clone();
-    normalized
-        .executions
-        .sort_by(|a, b| a.id.0.cmp(&b.id.0));
-    let rendered = serde_yml::to_string(&normalized)
-        .map_err(|e| ExecutionStoreError::Serde(e.to_string()))?;
+    normalized.executions.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+    let rendered =
+        serde_yml::to_string(&normalized).map_err(|e| ExecutionStoreError::Serde(e.to_string()))?;
 
     let tmp_path = agent_dir.join(format!(
         ".executions.yaml.tmp.{}",
@@ -1176,7 +1173,11 @@ mod tests {
         // Simulate laptop sleeping 8 hours (480 missed 1-minute slots).
         let wake_ms = t0 + 8 * 3_600_000 + 15_000;
         let decisions = store.reconcile_misfires(wake_ms).unwrap();
-        assert_eq!(decisions.len(), 1, "480 missed slots coalesce to 1 catchup fire");
+        assert_eq!(
+            decisions.len(),
+            1,
+            "480 missed slots coalesce to 1 catchup fire"
+        );
         match &decisions[0] {
             MisfireDecision::CatchUp {
                 slot_key,

@@ -33,11 +33,10 @@ use advance_shared_types::traits::EventBusEmit;
 use cap_lifecycle::templates::{BuiltinTemplateRegistry, TemplateResolver};
 use cap_lifecycle::{
     register_agent_lifecycle, AgentLifecycleBundle, AgentStats, AgentStatsReader, AgentTreeStore,
-    CheckpointEntry, ComponentInfo, ComponentState, ComponentSubmitConfig, ComponentSubmitGate,
-    DefaultCheckpointController, DefaultDecompositionStore, DefaultRollbackController,
-    DefaultSpawner, DefaultStatsController, DefaultTerminateController, LifecycleError,
-    NamedCheckpointGate, RollbackModeSpec, RollbackTargetSpec, SpawnError, SpawnerSubsetGate,
-    WorkspaceCleanup, WorkspaceRollbackGate, AGENT_LIFECYCLE_CAPABILITY,
+    CheckpointEntry, DefaultCheckpointController, DefaultDecompositionStore,
+    DefaultRollbackController, DefaultSpawner, DefaultStatsController, DefaultTerminateController,
+    LifecycleError, NamedCheckpointGate, RollbackModeSpec, RollbackTargetSpec, SpawnError,
+    SpawnerSubsetGate, WorkspaceCleanup, WorkspaceRollbackGate, AGENT_LIFECYCLE_CAPABILITY,
 };
 use cap_lifecycle::{GrantCascadeRevoke, MailboxCascade, RunCascade};
 use tempfile::TempDir;
@@ -122,27 +121,6 @@ impl AgentStatsReader for OkStats {
             error_count_24h: 0,
             last_active: "x".into(),
         })
-    }
-}
-
-struct StubSubmit;
-#[async_trait::async_trait]
-impl ComponentSubmitGate for StubSubmit {
-    async fn submit_component(
-        &self,
-        _: &str,
-        _: ComponentSubmitConfig,
-    ) -> Result<cap_lifecycle::ComponentId, SpawnError> {
-        Err(SpawnError::InvalidConfig("not wired".into()))
-    }
-    async fn kill_component(&self, _: &str) -> Result<(), SpawnError> {
-        Ok(())
-    }
-    async fn component_status(&self, _: &str) -> Result<ComponentState, SpawnError> {
-        Ok(ComponentState::Pending)
-    }
-    async fn list_components(&self) -> Vec<ComponentInfo> {
-        vec![]
     }
 }
 
@@ -239,7 +217,6 @@ impl LifecycleFixture {
             decomposition,
             stats: Arc::new(DefaultStatsController::new(tree.clone(), Arc::new(OkStats))),
             templates: Arc::new(BuiltinTemplateRegistry::new()),
-            submit_gate: Arc::new(StubSubmit),
             event_bus: Arc::new(CapturingBus(events.clone())),
         };
         let registry = InMemoryHostRegistry::new();

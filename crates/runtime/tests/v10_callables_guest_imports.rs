@@ -1,9 +1,8 @@
-//! V10 — `guest-rust-callables` import table, size, regen README, CREATE_DRIVER copy.
+//! V10 — `guest-rust-callables` import table, size, and regen README.
 
 use wasmtime::{Engine, ExternType, Module};
 
 const CORE: &[u8] = include_bytes!("fixtures/guest-rust-callables.core.wasm");
-const DRIVER: &[u8] = include_bytes!("../../advance-home/src/fixtures/behavior.core.wasm");
 const README: &str = include_str!("fixtures/guest-rust-callables/README.md");
 
 #[test]
@@ -14,10 +13,6 @@ fn v10_callables_guest_imports_size_and_regen() {
         CORE.len()
     );
     assert_eq!(&CORE[0..4], b"\0asm", "committed artifact is a wasm binary");
-    assert_eq!(
-        CORE, DRIVER,
-        "CREATE_DRIVER bytes must match guest-rust-callables.core.wasm"
-    );
 
     let engine = Engine::default();
     let module = Module::from_binary(&engine, CORE).expect("core module parses");
@@ -52,10 +47,6 @@ fn v10_callables_guest_imports_size_and_regen() {
         "fixture README names the guest world"
     );
     assert!(
-        README.contains("behavior.core.wasm"),
-        "fixture README copies the artifact onto CREATE_DRIVER"
-    );
-    assert!(
         README.contains("wasm-tools print"),
         "fixture README shows the wasm-tools import check"
     );
@@ -81,11 +72,6 @@ fn v10_callables_guest_imports_size_and_regen() {
     assert_eq!(
         hash, actual,
         "README-documented hash equals the committed CORE artifact"
-    );
-    assert_eq!(
-        sha256_hex(DRIVER),
-        actual,
-        "CREATE_DRIVER hash equals the committed CORE artifact"
     );
 }
 

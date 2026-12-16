@@ -160,18 +160,20 @@ async fn restart_harness(harness: Harness) -> Harness {
     }
 }
 
-async fn publish_component(harness: &Harness, operation: &str, id: &str, names: Vec<String>) {
-    let receipt = harness
+async fn publish_agent_with_params(
+    harness: &Harness,
+    operation: &str,
+    id: &str,
+    names: Vec<String>,
+) {
+    harness
         .provider
-        .commit_component_unpublished(
-            operation.to_owned(),
-            "test".to_owned(),
-            component(id, names),
-            None,
-        )
-        .await
+        .begin_agent_registration_with_sensitive_params(operation, id, names)
         .unwrap();
-    let activation = harness.provider.issue_component_source(&receipt).unwrap();
+    let activation = harness
+        .provider
+        .activate_agent_unpublished(operation)
+        .unwrap();
     let ready = harness
         .issuer
         .issue_ready_proof(
@@ -180,8 +182,8 @@ async fn publish_component(harness: &Harness, operation: &str, id: &str, names: 
         )
         .unwrap();
     assert!(matches!(
-        harness.provider.publish_component_source(activation, ready),
-        ComponentPublicationResult::Published(_)
+        harness.provider.publish_agent_activation(activation, ready),
+        AgentPublicationResult::Published(_)
     ));
 }
 
@@ -327,17 +329,17 @@ fn gc_owner_projections(
     ]
 }
 
-fn recover_component_prepare(
+fn recover_agent_prepare(
     provider: &RegistrySensitiveParamProvider,
     result: Result<TerminationPrepareCommitAck, TerminationPrepareFailure>,
 ) -> TerminationPrepareCommitAck {
     match result {
         Ok(prepared) => prepared,
         Err(TerminationPrepareFailure::OutcomeUnknown(recovery)) => provider
-            .recover_component_termination_prepare(recovery)
+            .recover_agent_termination_prepare(recovery)
             .unwrap(),
         Err(TerminationPrepareFailure::Rejected(_)) => {
-            panic!("exact component termination prepare was rejected")
+            panic!("exact agent termination prepare was rejected")
         }
     }
 }
@@ -381,7 +383,7 @@ fn failpoint_crosses_anchor_prepare(stage: ObservationMutationFailpointStage) ->
 }
 
 #[cfg(feature = "test-support")]
-async fn assert_component_commit_failpoint(stage: ObservationMutationFailpointStage, seed: u8) {
+async fn assert_agent_params_commit_failpoint(stage: ObservationMutationFailpointStage, seed: u8) {
     let harness = harness(seed).await;
     harness
         .provider
@@ -389,65 +391,47 @@ async fn assert_component_commit_failpoint(stage: ObservationMutationFailpointSt
         .unwrap();
     assert!(harness
         .provider
-        .commit_component_unpublished(
-            "fail-component-admit".to_owned(),
-            "test".to_owned(),
-            component("fail-component", vec!["token".to_owned()]),
-            None,
+        .begin_agent_registration_with_sensitive_params(
+            "fail-component-admit",
+            "fail-component",
+            vec!["token".to_owned()],
         )
-        .await
         .is_err());
-    assert!(harness
-        .registry
-        .get("fail-component")
-        .await
-        .unwrap()
-        .is_none());
     let harness = restart_harness(harness).await;
     assert!(harness.provider.is_ready());
     assert_eq!(
         harness.provider.lookup("fail-component"),
         Err(SensitiveParamCatalogError::UnknownIdentity)
     );
-    assert!(harness
-        .registry
-        .get("fail-component")
-        .await
-        .unwrap()
-        .is_none());
     let retry = harness
         .provider
-        .commit_component_unpublished(
-            "fail-component-retry".to_owned(),
-            "test".to_owned(),
-            component("fail-component", vec!["token".to_owned()]),
-            None,
-        )
-        .await;
+        .begin_agent_registration_with_sensitive_params(
+            "fail-component-retry",
+            "fail-component",
+            vec!["token".to_owned()],
+        );
     if failpoint_commits_database(stage) {
-        assert!(matches!(
-            retry,
-            Err(ObservationProviderError::IdentityConflict)
-        ));
+        assert_eq!(retry, Err(SensitiveParamCatalogError::InvalidIdentity));
     } else {
         assert!(retry.is_ok());
     }
 }
 
 #[cfg(feature = "test-support")]
-async fn assert_component_publish_failpoint(stage: ObservationMutationFailpointStage, seed: u8) {
+async fn assert_agent_params_publish_failpoint(stage: ObservationMutationFailpointStage, seed: u8) {
     let harness = harness(seed).await;
-    let receipt = harness
+    harness
         .provider
-        .commit_component_unpublished(
-            "fail-component-publish".to_owned(),
-            "test".to_owned(),
-            component("fail-publish", vec!["credential".to_owned()]),
-            None,
+        .begin_agent_registration_with_sensitive_params(
+            "fail-component-publish",
+            "fail-publish",
+            vec!["credential".to_owned()],
         )
-        .await
         .unwrap();
-    let activation = harness.provider.issue_component_source(&receipt).unwrap();
+    let activation = harness
+        .provider
+        .activate_agent_unpublished("fail-component-publish")
+        .unwrap();
     let ready = harness
         .issuer
         .issue_ready_proof(
@@ -459,42 +443,30 @@ async fn assert_component_publish_failpoint(stage: ObservationMutationFailpointS
         .provider
         .inject_next_observation_mutation_failpoint(stage)
         .unwrap();
-    let outcome = harness.provider.publish_component_source(activation, ready);
+    let outcome = harness.provider.publish_agent_activation(activation, ready);
     if !failpoint_crosses_anchor_prepare(stage) {
-        assert!(matches!(&outcome, ComponentPublicationResult::Rejected(_)));
+        assert!(matches!(&outcome, AgentPublicationResult::Rejected(_)));
         let harness = restart_harness(harness).await;
         assert_eq!(
             harness.provider.lookup("fail-publish"),
             Err(SensitiveParamCatalogError::UnknownIdentity)
         );
-        assert!(harness
-            .registry
-            .get("fail-publish")
-            .await
-            .unwrap()
-            .is_none());
         return;
     }
     let recovery = match outcome {
-        ComponentPublicationResult::OutcomeUnknown(recovery) => recovery,
-        ComponentPublicationResult::Published(_) => {
+        AgentPublicationResult::OutcomeUnknown(recovery) => recovery,
+        AgentPublicationResult::Published(_) => {
             panic!("armed failpoint returned a synchronous publication acknowledgement")
         }
-        ComponentPublicationResult::Rejected(_) => {
+        AgentPublicationResult::Rejected(_) => {
             panic!("closed crash boundary was misclassified as a proven rejection")
         }
     };
     let harness = restart_harness(harness).await;
     assert!(matches!(
-        harness.provider.recover_component_publication(recovery),
-        ComponentPublicationResult::Published(_)
+        harness.provider.recover_agent_publication(recovery),
+        AgentPublicationResult::Published(_)
     ));
-    assert!(harness
-        .registry
-        .get("fail-publish")
-        .await
-        .unwrap()
-        .is_some());
     assert_eq!(
         harness
             .provider
@@ -919,12 +891,8 @@ async fn assert_agent_publish_failpoint(stage: ObservationMutationFailpointStage
                     previsible_abort_receipts(&harness.issuer, &activation).unwrap(),
                 )
                 .unwrap();
-            let clean = match verifier.verify_abort_proof(activation, proof).unwrap() {
-                PrevisibleAbortBundle::Agent(clean) => clean,
-                PrevisibleAbortBundle::Component(_) => {
-                    panic!("agent rejection produced a component abort bundle")
-                }
-            };
+            let PrevisibleAbortBundle::Agent(clean) =
+                verifier.verify_abort_proof(activation, proof).unwrap();
             harness
                 .provider
                 .abort_agent_registration(clean, i64::MAX as u64)
@@ -952,19 +920,20 @@ async fn one_arc_hydrates_one_view_and_one_watch_revision() {
     let mut revision = harness.provider.subscribe();
     let before = *revision.borrow_and_update();
 
-    let receipt = harness
+    harness
         .provider
-        .commit_component_unpublished(
-            "one-view-admit".to_owned(),
-            "test".to_owned(),
-            component("one-view", vec!["token".to_owned()]),
-            None,
+        .begin_agent_registration_with_sensitive_params(
+            "one-view-admit",
+            "one-view",
+            vec!["token".to_owned()],
         )
-        .await
         .unwrap();
     assert_eq!(*revision.borrow(), before);
     assert!(!revision.has_changed().unwrap());
-    let activation = harness.provider.issue_component_source(&receipt).unwrap();
+    let activation = harness
+        .provider
+        .activate_agent_unpublished("one-view-admit")
+        .unwrap();
     assert_eq!(*revision.borrow(), before);
     let ready = harness
         .issuer
@@ -974,13 +943,12 @@ async fn one_arc_hydrates_one_view_and_one_watch_revision() {
         )
         .unwrap();
     assert!(matches!(
-        harness.provider.publish_component_source(activation, ready),
-        ComponentPublicationResult::Published(_)
+        harness.provider.publish_agent_activation(activation, ready),
+        AgentPublicationResult::Published(_)
     ));
     assert!(revision.changed().await.is_ok());
     assert_eq!(*revision.borrow_and_update(), before + 1);
     assert!(!revision.has_changed().unwrap());
-    assert_eq!(harness.registry.list().await.unwrap().len(), 1);
     assert_eq!(
         harness.provider.lookup("one-view").unwrap().names.as_ref(),
         &["token".to_owned()]
@@ -992,35 +960,24 @@ async fn pending_rows_are_invisible_until_anchored_publish() {
     let harness = harness(0x32).await;
     let mut revision = harness.provider.subscribe();
     let before = *revision.borrow_and_update();
-    let receipt = harness
+    harness
         .provider
-        .commit_component_unpublished(
-            "pending-admit".to_owned(),
-            "test".to_owned(),
-            component("pending-component", vec!["secret".to_owned()]),
-            None,
+        .begin_agent_registration_with_sensitive_params(
+            "pending-admit",
+            "pending-component",
+            vec!["secret".to_owned()],
         )
-        .await
         .unwrap();
-    assert!(harness
-        .registry
-        .get("pending-component")
-        .await
-        .unwrap()
-        .is_none());
     assert_eq!(
         harness.provider.lookup("pending-component"),
         Err(SensitiveParamCatalogError::UnknownIdentity)
     );
     assert_eq!(*revision.borrow(), before);
 
-    let activation = harness.provider.issue_component_source(&receipt).unwrap();
-    assert!(harness
-        .registry
-        .get("pending-component")
-        .await
-        .unwrap()
-        .is_none());
+    let activation = harness
+        .provider
+        .activate_agent_unpublished("pending-admit")
+        .unwrap();
     assert_eq!(*revision.borrow(), before);
     let ready = harness
         .issuer
@@ -1030,22 +987,17 @@ async fn pending_rows_are_invisible_until_anchored_publish() {
         )
         .unwrap();
     assert!(matches!(
-        harness.provider.publish_component_source(activation, ready),
-        ComponentPublicationResult::Published(_)
+        harness.provider.publish_agent_activation(activation, ready),
+        AgentPublicationResult::Published(_)
     ));
-    assert!(harness
-        .registry
-        .get("pending-component")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(harness.provider.lookup("pending-component").is_ok());
     assert_eq!(*revision.borrow(), before + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_reconciles_before_first_read() {
     let harness = harness(0x33).await;
-    publish_component(
+    publish_agent_with_params(
         &harness,
         "restart-admit",
         "restart-component",
@@ -1079,19 +1031,13 @@ async fn restart_reconciles_before_first_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn component_pending_hidden_publish_and_tombstone_transactions() {
     let mut harness = harness(0x34).await;
-    publish_component(
+    publish_agent_with_params(
         &harness,
         "component-lifecycle",
         "component-lifecycle",
         vec!["token".to_owned()],
     )
     .await;
-    assert!(harness
-        .registry
-        .get("component-lifecycle")
-        .await
-        .unwrap()
-        .is_some());
     let visible = harness.provider.lookup("component-lifecycle").unwrap();
     let source = reissued_source(&harness.provider, "component-lifecycle").await;
     let live = harness
@@ -1116,22 +1062,16 @@ async fn component_pending_hidden_publish_and_tombstone_transactions() {
         22,
     )
     .unwrap();
-    let prepared = recover_component_prepare(
+    let prepared = recover_agent_prepare(
         &harness.provider,
-        harness.provider.prepare_component_termination(
+        harness.provider.prepare_agent_termination(
             "terminate-component-lifecycle",
-            &live,
+            &["component-lifecycle".to_owned()],
             i64::MAX as u64,
             grants,
             emissions,
         ),
     );
-    assert!(harness
-        .registry
-        .get("component-lifecycle")
-        .await
-        .unwrap()
-        .is_none());
     let terminating = harness.provider.lookup("component-lifecycle").unwrap();
     assert_eq!(terminating.claims(), claims);
     assert_eq!(terminating.names, visible.names);
@@ -1150,22 +1090,12 @@ async fn component_pending_hidden_publish_and_tombstone_transactions() {
     assert!(matches!(
         harness
             .provider
-            .finalize_component_termination(prepared, cleanup),
+            .finalize_agent_termination(prepared, cleanup),
         TerminationFinalizeResult::Committed(_)
     ));
-    assert!(harness
-        .registry
-        .get("component-lifecycle")
-        .await
-        .unwrap()
-        .is_none());
     let tombstoned = harness.provider.lookup("component-lifecycle").unwrap();
     assert_eq!(tombstoned.claims(), claims);
     assert_eq!(tombstoned.names, visible.names);
-    assert!(matches!(
-        harness.registry.delete("component-lifecycle").await,
-        Err(advance_scheduler::RegistryError::ObservationState(_))
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1174,24 +1104,21 @@ async fn component_commit_register_table_lifecycle_publish_failpoints() {
     let tags_before = harness.anchor.operation_tags();
     assert!(harness
         .provider
-        .commit_component_unpublished(
-            "invalid-component".to_owned(),
-            "test".to_owned(),
-            component("__sys:forged", vec!["token".to_owned()]),
-            None,
+        .begin_agent_registration_with_sensitive_params(
+            "invalid-component",
+            "__sys:forged",
+            vec!["token".to_owned()],
         )
-        .await
         .is_err());
     assert_eq!(harness.anchor.operation_tags(), tags_before);
 
-    publish_component(
+    publish_agent_with_params(
         &harness,
         "complete-component",
         "complete-component",
         vec!["token".to_owned()],
     )
     .await;
-    assert_eq!(harness.registry.list().await.unwrap().len(), 1);
     let snapshot = harness.provider.lookup("complete-component").unwrap();
     let claims = snapshot.claims();
     let source = reissued_source(&harness.provider, "complete-component").await;
@@ -1206,21 +1133,15 @@ async fn component_commit_register_table_lifecycle_publish_failpoints() {
 
     assert!(harness
         .provider
-        .prepare_component_termination(
+        .prepare_agent_termination(
             "component-missing-receipts",
-            &live,
+            &["complete-component".to_owned()],
             i64::MAX as u64,
             Vec::new(),
             Vec::new(),
         )
         .is_err());
     assert!(harness.provider.verify(&live).is_ok());
-    assert!(harness
-        .registry
-        .get("complete-component")
-        .await
-        .unwrap()
-        .is_some());
 
     let cross_record =
         termination_record(&harness, "component-receipt-operation-a", &[claims.clone()]).await;
@@ -1235,9 +1156,9 @@ async fn component_commit_register_table_lifecycle_publish_failpoints() {
     .unwrap();
     assert!(harness
         .provider
-        .prepare_component_termination(
+        .prepare_agent_termination(
             "component-receipt-operation-b",
-            &live,
+            &["complete-component".to_owned()],
             i64::MAX as u64,
             grants,
             emissions,
@@ -1259,9 +1180,9 @@ async fn component_commit_register_table_lifecycle_publish_failpoints() {
     .unwrap();
     assert!(harness
         .provider
-        .prepare_component_termination(
+        .prepare_agent_termination(
             "component-duplicate-receipts",
-            &live,
+            &["complete-component".to_owned()],
             i64::MAX as u64,
             grants,
             emissions,
@@ -1292,9 +1213,9 @@ async fn component_commit_register_table_lifecycle_publish_failpoints() {
     .unwrap();
     assert!(harness
         .provider
-        .prepare_component_termination(
+        .prepare_agent_termination(
             "component-old-boot-receipts",
-            &live,
+            &["complete-component".to_owned()],
             i64::MAX as u64,
             grants,
             emissions,
@@ -1313,11 +1234,11 @@ async fn component_commit_register_table_lifecycle_publish_failpoints() {
         34,
     )
     .unwrap();
-    let prepared = recover_component_prepare(
+    let prepared = recover_agent_prepare(
         &harness.provider,
-        harness.provider.prepare_component_termination(
+        harness.provider.prepare_agent_termination(
             "component-exact-termination",
-            &live,
+            &["complete-component".to_owned()],
             i64::MAX as u64,
             grants,
             emissions,
@@ -1336,28 +1257,21 @@ async fn component_commit_register_table_lifecycle_publish_failpoints() {
     assert!(matches!(
         harness
             .provider
-            .finalize_component_termination(prepared, cleanup),
+            .finalize_agent_termination(prepared, cleanup),
         TerminationFinalizeResult::Committed(_)
-    ));
-    assert!(matches!(
-        harness
-            .registry
-            .insert("raw", &component("raw", vec![]), None)
-            .await,
-        Err(advance_scheduler::RegistryError::ObservationState(_))
     ));
 
     #[cfg(feature = "test-support")]
     for (index, stage) in MUTATION_FAILPOINT_STAGES.into_iter().enumerate() {
-        assert_component_commit_failpoint(stage, 0x60 + index as u8).await;
-        assert_component_publish_failpoint(stage, 0x70 + index as u8).await;
+        assert_agent_params_commit_failpoint(stage, 0x60 + index as u8).await;
+        assert_agent_params_publish_failpoint(stage, 0x70 + index as u8).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn declaration_empty_duplicate_malformed_and_plus_one_reject_before_mutation() {
     let harness = harness(0x36).await;
-    publish_component(&harness, "empty-declaration", "empty-declaration", vec![]).await;
+    publish_agent_with_params(&harness, "empty-declaration", "empty-declaration", vec![]).await;
     assert!(harness
         .provider
         .lookup("empty-declaration")
@@ -1392,13 +1306,7 @@ async fn declaration_empty_duplicate_malformed_and_plus_one_reject_before_mutati
         let tags_before = harness.anchor.operation_tags();
         assert!(harness
             .provider
-            .commit_component_unpublished(
-                operation.to_owned(),
-                "test".to_owned(),
-                component(id, names),
-                None,
-            )
-            .await
+            .begin_agent_registration_with_sensitive_params(operation, id, names)
             .is_err());
         assert_eq!(harness.anchor.operation_tags(), tags_before);
         assert_eq!(
@@ -1462,16 +1370,16 @@ async fn agent_and_three_hosts_known_empty_unknown_rejects() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reserved_namespace_class_collision_and_string_mint_reject() {
     let harness = harness(0x38).await;
-    assert!(harness
-        .provider
-        .commit_component_unpublished(
-            "reserved-component".to_owned(),
-            "test".to_owned(),
-            component("__sys:reserved", vec![]),
-            None,
-        )
-        .await
-        .is_err());
+    assert_eq!(
+        harness
+            .provider
+            .begin_agent_registration_with_sensitive_params(
+                "reserved-component",
+                "__sys:reserved",
+                vec![],
+            ),
+        Err(SensitiveParamCatalogError::InvalidIdentity)
+    );
     assert_eq!(
         harness
             .provider
@@ -1480,18 +1388,16 @@ async fn reserved_namespace_class_collision_and_string_mint_reject() {
     );
 
     publish_agent(&harness, "collision-agent", "collision-id");
-    assert!(matches!(
+    assert_eq!(
         harness
             .provider
-            .commit_component_unpublished(
-                "collision-component".to_owned(),
-                "test".to_owned(),
-                component("collision-id", vec![]),
-                None,
-            )
-            .await,
-        Err(ObservationProviderError::IdentityConflict)
-    ));
+            .begin_agent_registration_with_sensitive_params(
+                "collision-component",
+                "collision-id",
+                vec![],
+            ),
+        Err(SensitiveParamCatalogError::InvalidIdentity)
+    );
     let snapshot = harness.provider.lookup("collision-id").unwrap();
     assert_eq!(snapshot.identity_class, ObservationIdentityClass::Agent);
     let source = reissued_source(&harness.provider, "collision-id").await;
@@ -1521,7 +1427,7 @@ async fn cross_registry_stale_and_component_downgrade_authority_reject() {
             | Err(SensitiveParamCatalogError::UnknownIdentity)
     ));
 
-    publish_component(
+    publish_agent_with_params(
         &first,
         "no-downgrade",
         "no-downgrade",
@@ -1535,7 +1441,7 @@ async fn cross_registry_stale_and_component_downgrade_authority_reject() {
     let source = reissued_source(&first.provider, "no-downgrade").await;
     let identity = first.provider.mint_live_identity(source.handle()).unwrap();
     let snapshot = first.provider.verify(&identity).unwrap();
-    assert_eq!(snapshot.identity_class, ObservationIdentityClass::Component);
+    assert_eq!(snapshot.identity_class, ObservationIdentityClass::Agent);
     assert_eq!(snapshot.names.as_ref(), &["token".to_owned()]);
 }
 
@@ -2161,13 +2067,11 @@ async fn legacy_raw_host_aliases_and_manifest_conflicts_reject() {
         let tags_before = harness.anchor.operation_tags();
         assert!(harness
             .provider
-            .commit_component_unpublished(
-                format!("legacy-component-{alias}"),
-                "test".to_owned(),
-                component(alias, vec![]),
-                None,
+            .begin_agent_registration_with_sensitive_params(
+                &format!("legacy-component-{alias}"),
+                alias,
+                vec![],
             )
-            .await
             .is_err());
         assert!(harness
             .provider
@@ -2185,20 +2089,18 @@ async fn legacy_raw_host_aliases_and_manifest_conflicts_reject() {
         .is_err());
     assert!(harness
         .provider
-        .commit_component_unpublished(
-            "host-component-conflict".to_owned(),
-            "test".to_owned(),
-            component("__sys:runtime", vec![]),
-            None,
+        .begin_agent_registration_with_sensitive_params(
+            "host-component-conflict",
+            "__sys:runtime",
+            vec!["token".to_owned()],
         )
-        .await
         .is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_preserves_incarnation_digest_and_ignores_watch_revision() {
     let harness = harness(0x3c).await;
-    publish_component(
+    publish_agent_with_params(
         &harness,
         "restart-authority",
         "restart-authority",
@@ -2451,15 +2353,13 @@ async fn tag_one_and_tag_two_reserve_real_previsible_row_and_bytes_before_tag_th
             PrevisibleAdmissionCapacityBoundary::OneRowRemaining,
         )
         .unwrap();
-    let receipt = component_harness
+    component_harness
         .provider
-        .commit_component_unpublished(
-            "row-cap-component".to_owned(),
-            "test".to_owned(),
-            component("row-cap-component-id", vec![]),
-            None,
+        .begin_agent_registration_with_sensitive_params(
+            "row-cap-component",
+            "row-cap-component-id",
+            vec!["token".to_owned()],
         )
-        .await
         .unwrap();
     let component_reserved = component_harness
         .provider
@@ -2482,18 +2382,16 @@ async fn tag_one_and_tag_two_reserve_real_previsible_row_and_bytes_before_tag_th
         .current_anchor_tuple()
         .await
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         component_harness
             .provider
-            .commit_component_unpublished(
-                "row-cap-rejected".to_owned(),
-                "test".to_owned(),
-                component("row-cap-rejected-id", vec![]),
-                None,
-            )
-            .await,
-        Err(ObservationProviderError::CapacityExceeded(_))
-    ));
+            .begin_agent_registration_with_sensitive_params(
+                "row-cap-rejected",
+                "row-cap-rejected-id",
+                vec![],
+            ),
+        Err(SensitiveParamCatalogError::CapacityExceeded)
+    );
     assert_eq!(
         component_harness
             .provider
@@ -2527,7 +2425,7 @@ async fn tag_one_and_tag_two_reserve_real_previsible_row_and_bytes_before_tag_th
     );
     let activation = component_harness
         .provider
-        .issue_component_source(&receipt)
+        .activate_agent_unpublished("row-cap-component")
         .unwrap();
     let component_tag_three = component_harness
         .provider
@@ -2554,8 +2452,8 @@ async fn tag_one_and_tag_two_reserve_real_previsible_row_and_bytes_before_tag_th
     assert!(matches!(
         component_harness
             .provider
-            .publish_component_source(activation, ready),
-        ComponentPublicationResult::Published(_)
+            .publish_agent_activation(activation, ready),
+        AgentPublicationResult::Published(_)
     ));
     assert_eq!(
         component_harness
@@ -2749,12 +2647,8 @@ async fn tag_three_consumes_one_reservation_across_every_restart_boundary_and_ab
             )
             .unwrap();
         let verifier = fixture_verifier(&failed);
-        let clean = match verifier.verify_abort_proof(activation, proof).unwrap() {
-            PrevisibleAbortBundle::Agent(clean) => clean,
-            PrevisibleAbortBundle::Component(_) => {
-                panic!("agent activation produced a component abort bundle")
-            }
-        };
+        let PrevisibleAbortBundle::Agent(clean) =
+            verifier.verify_abort_proof(activation, proof).unwrap();
         failed
             .provider
             .abort_agent_registration(clean, i64::MAX as u64)

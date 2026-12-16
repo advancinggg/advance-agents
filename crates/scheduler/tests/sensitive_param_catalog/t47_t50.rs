@@ -46,7 +46,7 @@ const CARRIER_MAC_DOMAIN: &[u8] = b"advance.contract218.persisted-identity.v1\0"
 const ROLE_ALLOCATION_ROOT_DOMAIN: &[u8] = b"advance.contract218.role-allocation-file.v1\0";
 const LEGACY_INVENTORY_DOMAIN: &[u8] = b"advance.contract218.legacy-registry-inventory.v1\0";
 const LEGACY_PROJECTION_DOMAIN: &[u8] = b"advance.contract218.legacy-registry-projection.v1\0";
-const REGISTRY_STATE_ROOT_DOMAIN: &[u8] = b"advance.contract218.registry-state-root.v1\0";
+const REGISTRY_STATE_ROOT_DOMAIN: &[u8] = b"advance.contract218.registry-state-root.v2\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FixtureKeyStatus {
@@ -990,37 +990,29 @@ fn update_test_table(state: &mut Sha256, tag: u8, rows: &[(Vec<u8>, Vec<u8>)]) {
 }
 
 fn independent_migrated_state_root(id: &str, names: &[String]) -> [u8; 32] {
-    let declaration = SensitiveParamDeclaration::component(names.to_vec()).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(names.to_vec()).unwrap();
     let canonical_names = declaration.names();
     let declaration_digest = declaration
-        .digest_for(id, ObservationIdentityClass::Component, 1)
+        .digest_for(id, ObservationIdentityClass::Agent, 1)
         .unwrap();
     let sensitive_tail = canonical_sensitive_tail(&canonical_names);
 
     let mut key = Vec::new();
     put_test_text(&mut key, id);
 
-    let mut component = Vec::new();
-    put_test_text(&mut component, id);
-    put_test_blob(&mut component, &sensitive_tail);
-    component.extend_from_slice(&1_u64.to_be_bytes());
-    put_test_blob(&mut component, declaration_digest.as_bytes());
-    put_test_text(&mut component, "live");
-    component.extend_from_slice(&1_u64.to_be_bytes());
-    component.extend_from_slice(&[0, 0, 0]);
-
     let mut identity = Vec::new();
     put_test_text(&mut identity, id);
-    put_test_text(&mut identity, "component");
+    put_test_text(&mut identity, "agent");
     identity.extend_from_slice(&1_u64.to_be_bytes());
     put_test_blob(&mut identity, declaration_digest.as_bytes());
     put_test_text(&mut identity, "live");
     identity.extend_from_slice(&1_u64.to_be_bytes());
     identity.extend_from_slice(&[0, 0, 0]);
+    put_test_blob(&mut identity, &sensitive_tail);
 
     let mut authority = Vec::new();
     put_test_text(&mut authority, id);
-    put_test_text(&mut authority, "component");
+    put_test_text(&mut authority, "agent");
     authority.extend_from_slice(&1_u64.to_be_bytes());
     put_test_blob(&mut authority, declaration_digest.as_bytes());
 
@@ -1031,14 +1023,12 @@ fn independent_migrated_state_root(id: &str, names: &[String]) -> [u8; 32] {
     zero_capacity.extend_from_slice(&0_u64.to_be_bytes());
     zero_capacity.extend_from_slice(&0_u64.to_be_bytes());
 
-    let component_rows = vec![(key.clone(), component)];
     let identity_rows = vec![(key.clone(), identity)];
     let authority_rows = vec![(key, authority)];
     let capacity_rows = vec![(singleton_key, zero_capacity)];
     let mut state = Sha256::new();
     state.update(REGISTRY_STATE_ROOT_DOMAIN);
-    state.update([11]);
-    update_test_table(&mut state, 1, &component_rows);
+    state.update([10]);
     update_test_table(&mut state, 2, &[]);
     update_test_table(&mut state, 3, &identity_rows);
     update_test_table(&mut state, 4, &authority_rows);
@@ -1162,11 +1152,14 @@ fn create_legacy_database(path: &std::path::Path, extra_column: bool) -> String 
             )
             .unwrap();
     }
-    let source = component(
-        "legacy-component",
-        vec!["api_key".to_owned(), "token".to_owned()],
-    );
-    let source_json = serde_json::to_string(&source).unwrap();
+    let source_json = serde_json::json!({
+        "id": "legacy-component",
+        "component_type": "task",
+        "binary": [],
+        "capabilities": [],
+        "sensitive_params": ["api_key", "token"],
+    })
+    .to_string();
     let sql = if extra_column {
         "INSERT INTO components
            (id,component_type,submit_config_json,submitter,submitted_at_ms,
@@ -1435,7 +1428,7 @@ async fn exact_nine_column_legacy_migration_db_before_anchor_recovers() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(target_columns, 17);
+    assert_eq!(target_columns, 0);
     assert_eq!(
         ledger_rows, 1,
         "SQLite committed before the anchor failpoint"
@@ -2267,35 +2260,30 @@ async fn capacity_minus_one_exact_and_plus_one() {
     let minus_one: Vec<String> = (0..63).map(|index| format!("p{index:02}")).collect();
     let exact: Vec<String> = (0..64).map(|index| format!("p{index:02}")).collect();
     let plus_one: Vec<String> = (0..65).map(|index| format!("p{index:02}")).collect();
-    assert!(SensitiveParamDeclaration::component(minus_one).is_ok());
-    assert!(SensitiveParamDeclaration::component(exact.clone()).is_ok());
+    assert!(SensitiveParamDeclaration::agent(minus_one).is_ok());
+    assert!(SensitiveParamDeclaration::agent(exact.clone()).is_ok());
     assert_eq!(
-        SensitiveParamDeclaration::component(plus_one),
+        SensitiveParamDeclaration::agent(plus_one.clone()),
         Err(SensitiveParamCatalogError::CapacityExceeded)
     );
 
     let before = anchor.operation_tags();
-    let mut rejected = component("cap-plus-one", Vec::new());
-    rejected.sensitive_params = (0..65).map(|index| format!("p{index:02}")).collect();
-    assert!(matches!(
-        provider
-            .commit_component_unpublished("cap-plus-one-op".into(), "test".into(), rejected, None,)
-            .await,
-        Err(ObservationProviderError::Catalog(
-            SensitiveParamCatalogError::CapacityExceeded
-        )) | Err(ObservationProviderError::CapacityExceeded(_))
-    ));
+    assert_eq!(
+        provider.begin_agent_registration_with_sensitive_params(
+            "cap-plus-one-op",
+            "cap-plus-one",
+            plus_one,
+        ),
+        Err(SensitiveParamCatalogError::CapacityExceeded)
+    );
     assert_eq!(
         anchor.operation_tags(),
         before,
         "N+1 rejects before anchor mutation"
     );
 
-    let mut accepted = component("cap-exact", Vec::new());
-    accepted.sensitive_params = exact;
     provider
-        .commit_component_unpublished("cap-exact-op".into(), "test".into(), accepted, None)
-        .await
+        .begin_agent_registration_with_sensitive_params("cap-exact-op", "cap-exact", exact)
         .unwrap();
     assert_eq!(anchor.operation_tags().len(), before.len() + 1);
 }

@@ -1,0 +1,19 @@
+[package]
+name = "agent-behavior-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-party Environment::Native Agent Target::Behavior engine over HostCapabilities (zero ambient OS I/O)."
+
+# Pathless internal dependencies are accepted by cargo-deny only for private crates.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+advance-shared-types = { path = "../shared-types" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

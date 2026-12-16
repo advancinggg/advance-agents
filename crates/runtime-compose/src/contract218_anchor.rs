@@ -2317,7 +2317,7 @@ fn validate_pending_manifest(
         || pending.previous_role_allocation_root != committed.role_allocation_root
         || pending.next_sequence != committed.sequence.checked_add(1).unwrap_or(0)
         || pending.next_manifest_key_epoch == 0
-        || !(1..=8).contains(&pending.operation_tag)
+        || !(2..=8).contains(&pending.operation_tag)
     {
         return Err(RegistryAnchorError::AuthenticationFailed);
     }

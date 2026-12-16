@@ -25,6 +25,7 @@ default = []
 test-support = ["advance-git/test-support", "dep:tempfile", "advance-shared-types/spawn-counter", "advance-client-api/test-support"]
 
 [dependencies]
+agent-behavior-native = { path = "../agent-behavior-native" }
 advance-runtime = { path = "../runtime" }
 advance-home = { path = "../advance-home" }
 # Core -> component encode for the deploy-component loader.

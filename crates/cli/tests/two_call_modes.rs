@@ -1,15 +1,13 @@
 //! Slice m001-slice-bootstrap (2026-05-28) — MODULE-001-AC-17 closure.
 //!
 //! AC-17 §1.5 criterion: "Host functions support two call modes (PRD §4.5):
-//! direct call inside `handle-message` (caller waits) for Agent + direct
-//! call inside `run()` for Runnable; Agent additionally supports
+//! direct call inside `handle-message` (caller waits) for Agent, plus
 //! return-action fire-and-forget mode dispatched after `handle-message`
 //! returns."
 //!
-//! Three sub-tests against the guest-rust-with-caps fixture loaded through
-//! the new `instantiate_advance_host_with_capabilities_async` method:
+//! Two sub-tests against the guest-rust-with-caps fixture loaded through
+//! `instantiate_advance_host_with_capabilities_async`:
 //! - T57a Agent direct-call: handle-message calls `heartbeat`, waits, returns.
-//! - T57b Runnable direct-call: run() calls `heartbeat`, waits, returns.
 //! - T57c Agent return-action: handle-message returns `ActionResult` with
 //!   actions; test driver invokes `AgentActionDispatcherImpl.dispatch`
 //!   post-return (gate-only call-MODE witness; full action delivery is the
@@ -191,43 +189,6 @@ async fn module_001_t57a_agent_direct_call_heartbeat() {
     assert!(
         result.actions.is_empty(),
         "Agent direct-call test does not assert actions; expected empty"
-    );
-}
-
-/// T57b — AC-17 Runnable direct-call witness: run() calls heartbeat from
-/// within the WASM fiber and waits for the result.
-#[tokio::test]
-async fn module_001_t57b_runnable_direct_call_heartbeat() {
-    let runtime = ComponentRuntime::new(&wasm_cfg()).expect("runtime");
-    let (_registry, injector) = build_injector_and_registry();
-    let loaded = runtime
-        .load_component(&component_bytes())
-        .expect("component loads");
-    let (bindings, mut store) = runtime
-        .instantiate_advance_host_with_capabilities_async(
-            &loaded,
-            ctx(),
-            &caps_messaging(),
-            &injector,
-        )
-        .await
-        .expect("instantiate");
-
-    let cfg = wit_types::ComponentConfig {
-        id: "test-runnable".into(),
-        config_data: Some(b"heartbeat".to_vec()),
-        trigger_context: None,
-    };
-    let result = bindings
-        .advance_runtime_runnable()
-        .call_run(&mut store, &cfg)
-        .await
-        .expect("run call")
-        .expect("run returned Ok");
-    let output = result.output.expect("run output present");
-    assert_eq!(
-        output, STATE_HEARTBEAT_OK,
-        "Runnable direct-call: heartbeat host fn returned Ok → guest returned STATE_HEARTBEAT_OK"
     );
 }
 

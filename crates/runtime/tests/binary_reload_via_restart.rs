@@ -27,7 +27,6 @@
 
 use advance_runtime::{
     component_loader::{ComponentLoadError, InstantiateError},
-    component_spec::ComponentSpec,
     config::WasmConfig,
     wit_bindings::advance::runtime::types as wit_types,
     ComponentCtx, ComponentRuntime, LoadedComponent,
@@ -44,12 +43,6 @@ const _LOAD_COMPONENT_SIGNATURE_PIN: fn(
     &ComponentRuntime,
     &[u8],
 ) -> Result<LoadedComponent, ComponentLoadError> = ComponentRuntime::load_component;
-
-#[allow(dead_code)]
-const _LOAD_COMPONENT_SPEC_SIGNATURE_PIN: fn(
-    &ComponentRuntime,
-    &ComponentSpec,
-) -> Result<LoadedComponent, ComponentLoadError> = ComponentRuntime::load_component_spec;
 
 const CORE_MODULE_BYTES: &[u8] = include_bytes!("fixtures/guest-rust-minimal.core.wasm");
 

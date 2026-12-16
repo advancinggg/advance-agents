@@ -667,7 +667,7 @@ impl RegistryAnchorMutation {
     /// migration digest is invariant for the lifetime of one registry.
     pub fn validate(&self) -> Result<(), RegistryAnchorError> {
         self.head_context.validate()?;
-        if !(1..=8).contains(&self.operation_tag)
+        if !(2..=8).contains(&self.operation_tag)
             || !is_structural_successor(&self.previous, &self.next)
             || derive_next_head(
                 &self.previous,
@@ -819,7 +819,7 @@ pub(crate) fn derive_next_head(
     if previous.registry_instance != next.registry_instance
         || previous.sequence.checked_add(1) != Some(next.sequence)
         || previous.migration_digest != next.migration_digest
-        || !(1..=8).contains(&operation_tag)
+        || !(2..=8).contains(&operation_tag)
     {
         return Err(RegistryAnchorError::InvalidTransition);
     }

@@ -103,7 +103,10 @@ fn build_infinite_loop_tool_component() -> Vec<u8> {
 #[tokio::test(flavor = "current_thread")]
 async fn infinite_loop_wasm_tool_traps_on_fuel_without_hanging_executor() {
     let wasm_cfg = WasmConfig::default();
-    assert!(wasm_cfg.fuel_enabled, "wasm.fuel_enabled must default to true");
+    assert!(
+        wasm_cfg.fuel_enabled,
+        "wasm.fuel_enabled must default to true"
+    );
     let rt = ComponentRuntime::new(&wasm_cfg).expect("ComponentRuntime");
     let reg_cfg = LazyRegistryConfig {
         max_tool_instances: NonZeroUsize::new(2).unwrap(),

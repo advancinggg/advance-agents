@@ -70,8 +70,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::callables::CallableDispatcher;
-use crate::component_submit_bridge::CapGrantSubmitSubsetGate;
 use crate::execution_turn_ingress::ExecutionTurnIngress;
+use advance_shared_types::capability::CapabilityId;
+use cap_grant::{validate_capability_subset, CapGrantError, Grant};
 
 /// Maximum `WasmProgram` binary size loaded from an Agent's workspace (`16 MiB`).
 const MAX_WASM_PROGRAM_BYTES: usize = 16 * 1024 * 1024;
@@ -260,9 +261,7 @@ impl NativeServiceRegistry {
             .get(service_id)
             .cloned()
             .ok_or_else(|| {
-                HookError::Failure(format!(
-                    "native persistent service not found: {service_id}"
-                ))
+                HookError::Failure(format!("native persistent service not found: {service_id}"))
             })?;
         handler(spec.clone(), config.clone(), shutdown_grace_ms, cancel).await
     }
@@ -280,10 +279,7 @@ pub struct RuntimeNativeCatalog {
 }
 
 impl RuntimeNativeCatalog {
-    pub fn new(
-        callables: Arc<dyn CallableRegistry>,
-        services: Arc<NativeServiceRegistry>,
-    ) -> Self {
+    pub fn new(callables: Arc<dyn CallableRegistry>, services: Arc<NativeServiceRegistry>) -> Self {
         Self {
             callables: Arc::downgrade(&callables),
             services,
@@ -309,8 +305,88 @@ impl FirstPartyNativeCatalog for RuntimeNativeCatalog {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// `RuntimeExecutionAuthorityGate` & `TreeWorkspaceLookup`
+// `RuntimeExecutionAuthorityGate`, `CapGrantSubmitSubsetGate`, & `TreeWorkspaceLookup`
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Submitter-grant subset adapter validating requested execution capabilities
+/// against the owning Agent's active grants.
+pub struct CapGrantSubmitSubsetGate {
+    grants: Arc<GrantStore>,
+    /// Served-key (`agent:<handle>`) → tree-id resolution; `None` ⇒ mechanical prefix strip.
+    tree: Option<Arc<dyn AgentTreeReader>>,
+}
+
+impl CapGrantSubmitSubsetGate {
+    pub fn new(grants: Arc<GrantStore>) -> Self {
+        Self { grants, tree: None }
+    }
+
+    pub fn with_tree(mut self, tree: Arc<dyn AgentTreeReader>) -> Self {
+        self.tree = Some(tree);
+        self
+    }
+}
+
+impl SubmitSubsetGate for CapGrantSubmitSubsetGate {
+    fn check(&self, submitter: &str, requested: &[Capability]) -> Result<(), SchedulerSpawnError> {
+        let bare = match self.tree.as_ref() {
+            Some(tree) => crate::agent_config::tree_id_for(tree.as_ref(), submitter),
+            None => submitter
+                .strip_prefix("agent:")
+                .unwrap_or(submitter)
+                .to_string(),
+        };
+        let mut grants = self.grants.list_by_grantee(submitter);
+        if bare != submitter {
+            grants.extend(self.grants.list_by_grantee(&bare));
+        }
+        let parent: Vec<Capability> = grants
+            .iter()
+            .filter(|grant| grant.status == GrantStatus::Active)
+            .map(grant_to_capability)
+            .collect();
+        match validate_capability_subset(&parent, requested) {
+            Ok(()) => Ok(()),
+            Err(CapGrantError::SubsetViolation(message)) => {
+                Err(SchedulerSpawnError::SubsetViolation(message))
+            }
+            Err(error) => Err(SchedulerSpawnError::SubsetViolation(format!(
+                "cap-grant projection error: {error}"
+            ))),
+        }
+    }
+}
+
+fn grant_to_capability(grant: &Grant) -> Capability {
+    let mut params = serde_json::Map::new();
+    for param in &grant.params {
+        let tokens: Vec<&str> = param
+            .value
+            .split(',')
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .collect();
+        let value = if tokens.len() > 1 {
+            serde_json::Value::Array(
+                tokens
+                    .into_iter()
+                    .map(|token| serde_json::Value::String(token.to_owned()))
+                    .collect(),
+            )
+        } else {
+            serde_json::Value::String(tokens.first().copied().unwrap_or("").to_owned())
+        };
+        params.insert(param.key.clone(), value);
+    }
+    Capability {
+        id: CapabilityId::from(grant.capability.as_str()),
+        params: if params.is_empty() {
+            CapParams::empty()
+        } else {
+            CapParams::new(serde_json::Value::Object(params))
+        },
+    }
+}
 
 /// Enforces `requested_capabilities ⊆ owner_agent.capabilities` AND
 /// `requested_grants ⊆ owner_agent.active_grants` at admission time (`CONTRACT-260`).
@@ -349,10 +425,7 @@ impl RuntimeExecutionAuthorityGate {
             let resolved = crate::agent_config::tree_id_for(tree.as_ref(), bare);
             let caps = tree.capabilities(&resolved);
             if !caps.is_empty() {
-                return caps
-                    .into_iter()
-                    .map(|c| c.id.as_str().to_owned())
-                    .collect();
+                return caps.into_iter().map(|c| c.id.as_str().to_owned()).collect();
             }
             if resolved != self.root_agent_id {
                 // Node present in tree with explicitly empty capabilities -> empty set!
@@ -511,10 +584,8 @@ impl RuntimeBehaviorDispatcher {
         gateway: Option<Arc<LlmGateway>>,
         dispatcher: Option<Arc<CallableDispatcher>>,
     ) {
-        *self
-            .llm_gateway
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = gateway.as_ref().map(Arc::downgrade);
+        *self.llm_gateway.write().unwrap_or_else(|e| e.into_inner()) =
+            gateway.as_ref().map(Arc::downgrade);
         *self
             .callable_dispatcher
             .write()
@@ -655,8 +726,13 @@ impl BehaviorExecutionDispatcher for RuntimeBehaviorDispatcher {
                 };
                 messages.push(ChatMessage::new(ChatRole::User, user_text));
 
-                let allowed_caps: Option<Vec<String>> = (!spec.capabilities.is_empty())
-                    .then(|| spec.capabilities.iter().map(|c| c.id.as_str().to_owned()).collect());
+                let allowed_caps: Option<Vec<String>> =
+                    (!spec.capabilities.is_empty()).then(|| {
+                        spec.capabilities
+                            .iter()
+                            .map(|c| c.id.as_str().to_owned())
+                            .collect()
+                    });
                 let tools: Option<Vec<ToolDefinition>> = dispatcher.as_ref().and_then(|disp| {
                     let projected = match allowed_caps.as_deref() {
                         Some(caps) => disp.project_for_capability_subset(&owner_uuid, caps),
@@ -857,9 +933,9 @@ impl ProgramExecutor {
                 Component::CurDir => {}
             }
         }
-        let canon_ws = agent_workspace.canonicalize().map_err(|e| {
-            HookError::Failure(format!("canonicalize agent workspace failed: {e}"))
-        })?;
+        let canon_ws = agent_workspace
+            .canonicalize()
+            .map_err(|e| HookError::Failure(format!("canonicalize agent workspace failed: {e}")))?;
         let candidate = agent_workspace.join(p);
         if !must_exist && !candidate.exists() {
             std::fs::create_dir_all(&candidate).map_err(|e| {
@@ -906,10 +982,7 @@ impl ProgramExecutor {
         }
     }
 
-    fn resolve_program_binary(
-        agent_workspace: &Path,
-        command: &str,
-    ) -> Result<PathBuf, HookError> {
+    fn resolve_program_binary(agent_workspace: &Path, command: &str) -> Result<PathBuf, HookError> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Err(HookError::Failure("OsProcess command is empty".to_owned()));
@@ -1047,9 +1120,9 @@ impl ProgramExecutor {
                 "ProgramEntrypoint::OsProcess requires Environment::OsSandbox".to_owned(),
             ));
         }
-        let canon_ws = agent_workspace.canonicalize().map_err(|e| {
-            HookError::Failure(format!("canonicalize agent workspace failed: {e}"))
-        })?;
+        let canon_ws = agent_workspace
+            .canonicalize()
+            .map_err(|e| HookError::Failure(format!("canonicalize agent workspace failed: {e}")))?;
         let cwd = match cwd_rel {
             Some(rel) => Self::resolve_confined_subpath(&canon_ws, rel, true)?,
             None => canon_ws.clone(),
@@ -1098,8 +1171,8 @@ impl ProgramExecutor {
         }
         drop(env_map);
 
-        let mut child = spawn_res
-            .map_err(|e| HookError::Failure(format!("OsSandbox spawn refused: {e}")))?;
+        let mut child =
+            spawn_res.map_err(|e| HookError::Failure(format!("OsSandbox spawn refused: {e}")))?;
         let pid = child.pid;
         let stdout_task = tokio::spawn(Self::read_pipe_bounded(child.pipes.stdout.take()));
         let stderr_task = tokio::spawn(Self::read_pipe_bounded(child.pipes.stderr.take()));
@@ -1188,11 +1261,9 @@ impl ProgramExecutor {
                 )));
             }
             let full_path = agent_workspace.join(p);
-            let (mut file, _) =
-                open_file_read_nofollow(Some(agent_workspace), &full_path).map_err(|e| {
-                    HookError::Failure(format!(
-                        "WasmProgram read refused for {wasm_path:?}: {e}"
-                    ))
+            let (mut file, _) = open_file_read_nofollow(Some(agent_workspace), &full_path)
+                .map_err(|e| {
+                    HookError::Failure(format!("WasmProgram read refused for {wasm_path:?}: {e}"))
                 })?;
             use std::io::Read;
             let mut bytes = Vec::new();
@@ -1383,8 +1454,7 @@ impl PersistentProgramSupervisor for ProgramExecutor {
         run_at_program_depth_1(async move {
             match entrypoint {
                 ProgramEntrypoint::Callable { .. } => Err(HookError::Failure(
-                    "ProgramEntrypoint::Callable cannot run under Lifecycle::Persistent"
-                        .to_owned(),
+                    "ProgramEntrypoint::Callable cannot run under Lifecycle::Persistent".to_owned(),
                 )),
                 ProgramEntrypoint::NativeService { service_id, config } => {
                     self.native_services
@@ -1505,8 +1575,12 @@ mod tests {
             tmp.path().to_path_buf(),
             None,
         ));
-        let dispatcher =
-            RuntimeBehaviorDispatcher::new(lookup, "agent:root".to_owned(), Arc::clone(&store), None);
+        let dispatcher = RuntimeBehaviorDispatcher::new(
+            lookup,
+            "agent:root".to_owned(),
+            Arc::clone(&store),
+            None,
+        );
         let mut spec = sample_os_spec("root-uuid");
         spec.environment = Environment::Native;
         spec.target = Target::Behavior {

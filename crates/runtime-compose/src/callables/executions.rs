@@ -391,9 +391,9 @@ impl ExecutionCallableDeps {
         let Some(v) = val else {
             return Ok(Vec::new());
         };
-        let arr = v
-            .as_array()
-            .ok_or_else(|| CallableError::InvalidArguments("capabilities must be an array".into()))?;
+        let arr = v.as_array().ok_or_else(|| {
+            CallableError::InvalidArguments("capabilities must be an array".into())
+        })?;
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             if let Some(s) = item.as_str() {
@@ -411,7 +411,11 @@ impl ExecutionCallableDeps {
         Ok(out)
     }
 
-    fn mint_or_parse_id(&self, explicit: Option<&str>, name: Option<&str>) -> Result<ExecutionId, CallableError> {
+    fn mint_or_parse_id(
+        &self,
+        explicit: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<ExecutionId, CallableError> {
         if let Some(raw) = explicit {
             return ExecutionId::try_new(raw).map_err(|e| {
                 CallableError::InvalidArguments(format!("invalid execution id: {e}"))
@@ -422,14 +426,26 @@ impl ExecutionCallableDeps {
             if !stem.is_empty() {
                 let base = &stem[..stem.len().min(54)];
                 if let Ok(id) = ExecutionId::try_new(base) {
-                    if self.reconciler.get_execution(id.as_str()).ok().flatten().is_none() {
+                    if self
+                        .reconciler
+                        .get_execution(id.as_str())
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
                         return Ok(id);
                     }
                 }
                 for n in 2..=100u32 {
                     let cand = format!("{base}-{n}");
                     if let Ok(id) = ExecutionId::try_new(&cand) {
-                        if self.reconciler.get_execution(id.as_str()).ok().flatten().is_none() {
+                        if self
+                            .reconciler
+                            .get_execution(id.as_str())
+                            .ok()
+                            .flatten()
+                            .is_none()
+                        {
                             return Ok(id);
                         }
                     }
@@ -514,9 +530,11 @@ impl CallableHandler for ExecutionCallableHandler {
                     })?;
 
                     let lifecycle: Lifecycle = match arguments.get("lifecycle") {
-                        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-                            CallableError::InvalidArguments(format!("invalid `lifecycle`: {e}"))
-                        })?,
+                        Some(v) if !v.is_null() => {
+                            serde_json::from_value(v.clone()).map_err(|e| {
+                                CallableError::InvalidArguments(format!("invalid `lifecycle`: {e}"))
+                            })?
+                        }
                         _ => Lifecycle::OneShot {
                             timeout_ms: None,
                             retry: None,
@@ -524,9 +542,13 @@ impl CallableHandler for ExecutionCallableHandler {
                     };
 
                     let environment: Environment = match arguments.get("environment") {
-                        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-                            CallableError::InvalidArguments(format!("invalid `environment`: {e}"))
-                        })?,
+                        Some(v) if !v.is_null() => {
+                            serde_json::from_value(v.clone()).map_err(|e| {
+                                CallableError::InvalidArguments(format!(
+                                    "invalid `environment`: {e}"
+                                ))
+                            })?
+                        }
                         _ => ExecutionCallableDeps::infer_default_environment(&target),
                     };
 
@@ -546,23 +568,28 @@ impl CallableHandler for ExecutionCallableHandler {
                         arguments.get("id").and_then(Value::as_str),
                         name.as_deref(),
                     )?;
-                    let capabilities =
-                        ExecutionCallableDeps::parse_capabilities_arg(arguments.get("capabilities"))?;
+                    let capabilities = ExecutionCallableDeps::parse_capabilities_arg(
+                        arguments.get("capabilities"),
+                    )?;
                     let requested_grants = ExecutionCallableDeps::parse_capabilities_arg(
                         arguments.get("requested_grants"),
                     )?;
                     let limits: Option<ExecutionLimits> = match arguments.get("limits") {
-                        Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                            CallableError::InvalidArguments(format!("invalid `limits`: {e}"))
-                        })?),
+                        Some(v) if !v.is_null() => {
+                            Some(serde_json::from_value(v.clone()).map_err(|e| {
+                                CallableError::InvalidArguments(format!("invalid `limits`: {e}"))
+                            })?)
+                        }
                         _ => None,
                     };
                     let sensitive_params: Vec<String> = match arguments.get("sensitive_params") {
-                        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
-                            CallableError::InvalidArguments(format!(
-                                "invalid `sensitive_params`: {e}"
-                            ))
-                        })?,
+                        Some(v) if !v.is_null() => {
+                            serde_json::from_value(v.clone()).map_err(|e| {
+                                CallableError::InvalidArguments(format!(
+                                    "invalid `sensitive_params`: {e}"
+                                ))
+                            })?
+                        }
                         _ => Vec::new(),
                     };
 
@@ -780,11 +807,12 @@ impl CallableHandler for ExecutionCallableHandler {
                         };
                     }
                     if let Some(sp) = arguments.get("sensitive_params") {
-                        spec.sensitive_params = serde_json::from_value(sp.clone()).map_err(|e| {
-                            CallableError::InvalidArguments(format!(
-                                "invalid `sensitive_params`: {e}"
-                            ))
-                        })?;
+                        spec.sensitive_params =
+                            serde_json::from_value(sp.clone()).map_err(|e| {
+                                CallableError::InvalidArguments(format!(
+                                    "invalid `sensitive_params`: {e}"
+                                ))
+                            })?;
                     }
 
                     let row = deps
@@ -806,10 +834,13 @@ impl CallableHandler for ExecutionCallableHandler {
                         .ok_or_else(|| {
                             CallableError::InvalidArguments("missing `execution_id`".into())
                         })?;
-                    let raw_action = arguments
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| CallableError::InvalidArguments("missing `action`".into()))?;
+                    let raw_action =
+                        arguments
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                CallableError::InvalidArguments("missing `action`".into())
+                            })?;
                     let action = parse_action(raw_action)?;
                     let existing = deps
                         .reconciler

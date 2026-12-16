@@ -10,7 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row};
 use sha2::{Digest, Sha256};
 
-const STATE_ROOT_DOMAIN: &[u8] = b"advance.contract218.registry-state-root.v1\0";
+const STATE_ROOT_DOMAIN: &[u8] = b"advance.contract218.registry-state-root.v2\0";
 const WRITE_SET_DOMAIN: &[u8] = b"advance.contract218.registry-write-set.v1\0";
 const MAX_CANONICAL_TEXT_PRIMARY_KEY_BYTES: usize = 256;
 const TERMINATION_FINALIZE_TOTAL_BYTES: u64 = 2_048;
@@ -56,25 +56,6 @@ pub(crate) fn capture(conn: &Connection) -> Result<RegistrySnapshot, String> {
     let tables = vec![
         table(
             conn,
-            1,
-            "SELECT id,sensitive_params,identity_incarnation,declaration_digest,\
-                    lifecycle_state,catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms \
-             FROM components",
-            Key::Text(0),
-            &[
-                Kind::Text,
-                Kind::Blob,
-                Kind::Int,
-                Kind::Blob,
-                Kind::Text,
-                Kind::Int,
-                Kind::OptText,
-                Kind::OptInt,
-                Kind::OptInt,
-            ],
-        )?,
-        table(
-            conn,
             2,
             "SELECT operation_id,kind,phase,is_active,retain_until_ms,\
                     termination_emission_receipt_set_digest \
@@ -93,7 +74,7 @@ pub(crate) fn capture(conn: &Connection) -> Result<RegistrySnapshot, String> {
             conn,
             3,
             "SELECT id,class,incarnation,declaration_digest,lifecycle_state,\
-                    catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms \
+                    catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms,sensitive_params \
              FROM observation_identities",
             Key::Text(0),
             &[
@@ -106,6 +87,7 @@ pub(crate) fn capture(conn: &Connection) -> Result<RegistrySnapshot, String> {
                 Kind::OptText,
                 Kind::OptInt,
                 Kind::OptInt,
+                Kind::Blob,
             ],
         )?,
         table(
@@ -318,18 +300,18 @@ pub(crate) fn capture(conn: &Connection) -> Result<RegistrySnapshot, String> {
 }
 
 pub(crate) fn state_root(snapshot: &RegistrySnapshot) -> Result<[u8; 32], String> {
-    if snapshot.tables.len() != 11
+    if snapshot.tables.len() != 10
         || snapshot
             .tables
             .iter()
             .enumerate()
-            .any(|(index, table)| table.tag != (index + 1) as u8)
+            .any(|(index, table)| table.tag != (index + 2) as u8)
     {
-        return Err("canonical state snapshot does not contain tags 1..=11".to_owned());
+        return Err("canonical state snapshot does not contain tags 2..=11".to_owned());
     }
     let mut hasher = Sha256::new();
     hasher.update(STATE_ROOT_DOMAIN);
-    hasher.update([11]);
+    hasher.update([10]);
     for table in &snapshot.tables {
         hasher.update([table.tag]);
         hasher.update((table.rows.len() as u64).to_be_bytes());
@@ -347,8 +329,8 @@ pub(crate) fn write_set_digest(
     before: &RegistrySnapshot,
     after: &RegistrySnapshot,
 ) -> Result<[u8; 32], String> {
-    if before.tables.len() != 11 || after.tables.len() != 11 {
-        return Err("canonical write set requires eleven tables".to_owned());
+    if before.tables.len() != 10 || after.tables.len() != 10 {
+        return Err("canonical write set requires ten tables".to_owned());
     }
     let mut records = Vec::new();
     for (old_table, new_table) in before.tables.iter().zip(&after.tables) {
@@ -458,7 +440,7 @@ fn validate_canonical_write_record(record: &CanonicalWriteRecord) -> Result<(), 
     }
 
     match record.tag {
-        1..=11 => {
+        2..=11 => {
             for row in [record.before.as_deref(), record.after.as_deref()]
                 .into_iter()
                 .flatten()
@@ -493,7 +475,7 @@ fn validate_canonical_write_record(record: &CanonicalWriteRecord) -> Result<(), 
 fn canonical_key_from_encoded_row(tag: u8, row: &[u8]) -> Result<Vec<u8>, String> {
     let cells = decode_canonical_row(tag, row)?;
     match tag {
-        1..=4 | 8 => canonical_text_cell_key(&cells[0], "single-text primary key"),
+        2..=4 | 8 => canonical_text_cell_key(&cells[0], "single-text primary key"),
         5 => {
             let mut key = canonical_text_cell_key(&cells[0], "operation primary key")?;
             key.extend_from_slice(&canonical_text_cell_key(&cells[1], "identity primary key")?);
@@ -574,8 +556,7 @@ pub(crate) fn validate_operation_effects(
         validate_non_gc_tag_preserves_gc_fields(operation_tag, before, after)?;
     }
     match operation_tag {
-        1 => validate_registration_effects(before, after, true),
-        2 => validate_registration_effects(before, after, false),
+        2 => validate_registration_effects(before, after),
         3 => validate_previsible_effects(before, after),
         4 => validate_termination_prepare_effects(before, after),
         5 => validate_termination_finalize_effects(before, after),
@@ -822,46 +803,27 @@ fn validate_authority_allocation(
 fn validate_registration_effects(
     before: &RegistrySnapshot,
     after: &RegistrySnapshot,
-    component: bool,
 ) -> Result<(), String> {
-    let label = if component {
-        "tag-1 component registration"
-    } else {
-        "tag-2 agent registration"
-    };
-    require_changed_tags(
-        before,
-        after,
-        if component {
-            &[1, 2, 3, 4, 5, 7]
-        } else {
-            &[2, 3, 4, 5, 7]
-        },
-        label,
-    )?;
+    let label = "tag-2 agent registration";
+    require_changed_tags(before, after, &[2, 3, 4, 5, 7], label)?;
     let operation = require_one_insert(before, after, 2, label)?;
     let identity = require_one_insert(before, after, 3, label)?;
     let member = require_one_insert(before, after, 5, label)?;
     let operation = operation.after.expect("insert");
     let identity = identity.after.expect("insert");
     let member = member.after.expect("insert");
-    let expected_kind = if component { 2 } else { 1 };
-    let expected_class = if component {
-        b"component".as_slice()
-    } else {
-        b"agent".as_slice()
-    };
-    if operation[1].operation_kind()? != expected_kind
+    if operation[1].operation_kind()? != 1
         || operation[2].text("registration phase")? != b"prepared"
         || operation[3] != CanonicalCell::Integer(1)
         || !is_null(&operation[4])
         || !is_null(&operation[5])
-        || identity[1].text("registration identity class")? != expected_class
+        || identity[1].text("registration identity class")? != b"agent"
         || identity[4].text("registration identity lifecycle")? != b"pending"
         || identity[5] != CanonicalCell::Integer(0)
         || identity[6] != operation[0]
         || !is_null(&identity[7])
         || !is_null(&identity[8])
+        || !nonempty_blob(&identity[9])
         || member[0] != operation[0]
         || member[1] != identity[0]
         || member[2] != identity[1]
@@ -875,23 +837,6 @@ fn validate_registration_effects(
         return Err(format!("{label} inserted a noncanonical operation cohort"));
     }
     validate_authority_allocation(before, after, &identity, label)?;
-    if component {
-        let projection = require_one_insert(before, after, 1, label)?;
-        let projection = projection.after.expect("insert");
-        if projection[0] != identity[0]
-            || projection[2] != identity[2]
-            || projection[3] != identity[3]
-            || projection[4].text("component lifecycle")? != b"live"
-            || projection[5] != CanonicalCell::Integer(0)
-            || projection[6] != operation[0]
-            || !is_null(&projection[7])
-            || !is_null(&projection[8])
-        {
-            return Err(format!(
-                "{label} inserted a mismatched component projection"
-            ));
-        }
-    }
     let capacity = require_one_update(before, after, 7, label)?;
     let old_capacity = capacity.before.expect("update");
     let new_capacity = capacity.after.expect("update");
@@ -924,8 +869,8 @@ fn validate_previsible_effects(
         (None, Some(inserted)) => {
             require_changed_tags(before, after, &[6, 7], "tag-3 journal allocation")?;
             if inserted[11].text("new previsible phase")? != b"prepared"
-                || inserted[3].integer("new previsible role")? == 0
-                || !matches!(inserted[5], CanonicalCell::OperationKind(1 | 2))
+                || inserted[3].integer("new previsible role")? != 2
+                || inserted[5] != CanonicalCell::OperationKind(1)
                 || inserted[10].integer("new previsible registry sequence")?
                     != inserted[22].integer("new previsible updated sequence")?
                 || inserted[12..=21].iter().any(|cell| !is_null(cell))
@@ -1050,12 +995,10 @@ fn validate_previsible_terminal_cohort(
     journal: &[CanonicalCell],
     aborted: bool,
 ) -> Result<(), String> {
-    let component = journal[5].operation_kind()? == 2;
-    let expected_tags: &[u8] = if component {
-        &[1, 2, 3, 5, 6, 7]
-    } else {
-        &[2, 3, 5, 6, 7]
-    };
+    if journal[5].operation_kind()? != 1 {
+        return Err("tag-3 terminal journal has unknown operation kind".to_owned());
+    }
+    let expected_tags: &[u8] = &[2, 3, 5, 6, 7];
     let label = if aborted {
         "tag-3 Aborted"
     } else {
@@ -1131,40 +1074,6 @@ fn validate_previsible_terminal_cohort(
             return Err(format!("{label} identity publication is not exact"));
         }
     }
-    if component {
-        let projection = row_mutations(before, after, 1)?;
-        if projection.len() != 1 {
-            return Err(format!("{label} must mutate one component projection"));
-        }
-        let projection = &projection[0];
-        let old_projection = projection
-            .before
-            .as_ref()
-            .ok_or_else(|| format!("{label} component projection preimage is missing"))?;
-        if old_projection[0] != journal[6]
-            || old_projection[2] != journal[8]
-            || old_projection[3] != journal[9]
-            || old_projection[4].text("hidden component lifecycle")? != b"live"
-            || old_projection[5] != CanonicalCell::Integer(0)
-            || old_projection[6] != journal[4]
-        {
-            return Err(format!("{label} component projection is mismatched"));
-        }
-        if aborted {
-            if projection.after.is_some() {
-                return Err(format!("{label} did not delete the hidden component"));
-            }
-        } else {
-            let new_projection = projection
-                .after
-                .as_ref()
-                .ok_or_else(|| format!("{label} deleted the component projection"))?;
-            require_exact_columns(old_projection, new_projection, &[5, 6], label)?;
-            if new_projection[5] != CanonicalCell::Integer(1) || !is_null(&new_projection[6]) {
-                return Err(format!("{label} component publication is not exact"));
-            }
-        }
-    }
     validate_capacity_row_update(before, after, 7, &[2, 3], label)
 }
 
@@ -1176,8 +1085,7 @@ fn validate_termination_prepare_effects(
     let operation = require_one_insert(before, after, 2, label)?;
     let operation = operation.after.expect("insert");
     let kind = operation[1].operation_kind()?;
-    let component = kind == 4;
-    if !matches!(kind, 3 | 4)
+    if kind != 3
         || operation[2].text("termination prepare phase")? != b"prepared"
         || operation[3] != CanonicalCell::Integer(1)
         || !is_nonzero_integer(&operation[4])
@@ -1185,16 +1093,7 @@ fn validate_termination_prepare_effects(
     {
         return Err("tag-4 inserted a noncanonical termination operation".to_owned());
     }
-    require_changed_tags(
-        before,
-        after,
-        if component {
-            &[1, 2, 3, 5, 8, 9]
-        } else {
-            &[2, 3, 5, 8, 9]
-        },
-        label,
-    )?;
+    require_changed_tags(before, after, &[2, 3, 5, 8, 9], label)?;
     let members = row_mutations(before, after, 5)?;
     if members.is_empty()
         || members
@@ -1203,16 +1102,11 @@ fn validate_termination_prepare_effects(
     {
         return Err("tag-4 must insert a nonempty exact member cohort".to_owned());
     }
-    let expected_class = if component {
-        b"component".as_slice()
-    } else {
-        b"agent".as_slice()
-    };
     let mut member_by_identity = BTreeMap::<Vec<u8>, Vec<CanonicalCell>>::new();
     for mutation in members {
         let member = mutation.after.expect("insert");
         if member[0] != operation[0]
-            || member[2].text("termination member class")? != expected_class
+            || member[2].text("termination member class")? != b"agent"
             || !nonempty_blob(&member[5])
             || !nonempty_blob(&member[6])
             || !gc_cells_are_idle(&member)?
@@ -1256,39 +1150,6 @@ fn validate_termination_prepare_effects(
             || new[8] != operation[4]
         {
             return Err("tag-4 termination identity transition is not exact".to_owned());
-        }
-    }
-    if component {
-        let projections = row_mutations(before, after, 1)?;
-        if projections.len() != member_by_identity.len() {
-            return Err("tag-4 did not transition the complete component cohort".to_owned());
-        }
-        for mutation in projections {
-            let old = mutation
-                .before
-                .as_ref()
-                .ok_or("tag-4 inserted a component projection")?;
-            let new = mutation
-                .after
-                .as_ref()
-                .ok_or("tag-4 deleted a component projection")?;
-            require_exact_columns(old, new, &[4, 5, 6, 8], label)?;
-            let member = member_by_identity
-                .get(old[0].text("termination component id")?)
-                .ok_or("tag-4 changed a component outside its member cohort")?;
-            if old[2] != member[3]
-                || old[3] != member[4]
-                || old[4].text("component preimage lifecycle")? != b"live"
-                || old[5] != CanonicalCell::Integer(1)
-                || !is_null(&old[6])
-                || !is_null(&old[8])
-                || new[4].text("component postimage lifecycle")? != b"terminating"
-                || new[5] != CanonicalCell::Integer(0)
-                || new[6] != operation[0]
-                || new[8] != operation[4]
-            {
-                return Err("tag-4 component transition is not exact".to_owned());
-            }
         }
     }
     let finalization = require_one_insert(before, after, 8, label)?;
@@ -1339,8 +1200,7 @@ fn validate_termination_finalize_effects(
     let new_operation = operation.after.expect("update");
     require_exact_columns(&old_operation, &new_operation, &[2, 3], label)?;
     let kind = old_operation[1].operation_kind()?;
-    let component = kind == 4;
-    if !matches!(kind, 3 | 4)
+    if kind != 3
         || old_operation[2].text("termination operation preimage")? != b"prepared"
         || old_operation[3] != CanonicalCell::Integer(1)
         || new_operation[2].text("termination operation postimage")? != b"committed"
@@ -1348,16 +1208,7 @@ fn validate_termination_finalize_effects(
     {
         return Err("tag-5 termination operation transition is not exact".to_owned());
     }
-    require_changed_tags(
-        before,
-        after,
-        if component {
-            &[1, 2, 3, 5, 8, 9]
-        } else {
-            &[2, 3, 5, 8, 9]
-        },
-        label,
-    )?;
+    require_changed_tags(before, after, &[2, 3, 5, 8, 9], label)?;
     let members = row_mutations(before, after, 5)?;
     if members.is_empty() {
         return Err("tag-5 finalized an empty member cohort".to_owned());
@@ -1401,27 +1252,6 @@ fn validate_termination_finalize_effects(
         }
         if terminal_at.get_or_insert_with(|| new[7].clone()) != &new[7] {
             return Err("tag-5 identity cohort used mixed tombstone timestamps".to_owned());
-        }
-    }
-    if component {
-        let projections = row_mutations(before, after, 1)?;
-        if projections.len() != member_by_identity.len() {
-            return Err("tag-5 did not finalize the complete component cohort".to_owned());
-        }
-        for mutation in projections {
-            let old = mutation
-                .before
-                .as_ref()
-                .ok_or("tag-5 inserted a component")?;
-            let new = mutation.after.as_ref().ok_or("tag-5 deleted a component")?;
-            require_exact_columns(old, new, &[4, 7], label)?;
-            if !member_by_identity.contains_key(old[0].text("finalized component id")?)
-                || old[4].text("component finalize preimage")? != b"terminating"
-                || new[4].text("component finalize postimage")? != b"tombstoned"
-                || Some(&new[7]) != terminal_at.as_ref()
-            {
-                return Err("tag-5 component finalization is not exact".to_owned());
-            }
         }
     }
     let finalization = require_one_update(before, after, 8, label)?;
@@ -1516,6 +1346,7 @@ fn validate_host_registration_effects(
         || !is_null(&identity[6])
         || !is_null(&identity[7])
         || !is_null(&identity[8])
+        || identity[9] != CanonicalCell::Blob(vec![0, 0, 0, 0])
     {
         return Err("tag-6 inserted a noncanonical permanent host".to_owned());
     }
@@ -1735,31 +1566,14 @@ fn validate_tag_eight_gc_effects(
     match (transition.0.as_slice(), transition.1.as_slice()) {
         (b"idle" | b"prepared", b"prepared") => {
             require_changed_tags(before, after, &[5], "tag-8 PrepareGc")?;
-            if !row_mutations(before, after, 1)?.is_empty()
-                || !row_mutations(before, after, 3)?.is_empty()
-            {
-                return Err(
-                    "tag-8 PrepareGc deleted or rewrote retained identities/components".to_owned(),
-                );
+            if !row_mutations(before, after, 3)?.is_empty() {
+                return Err("tag-8 PrepareGc deleted or rewrote retained identities".to_owned());
             }
             Ok(())
         }
         (b"prepared", b"collected") => {
-            let component_count = members
-                .values()
-                .filter(|member| member[2].text("GC member class") == Ok(b"component"))
-                .count();
-            require_changed_tags(
-                before,
-                after,
-                if component_count == 0 {
-                    &[3, 5]
-                } else {
-                    &[1, 3, 5]
-                },
-                "tag-8 CommitGc",
-            )?;
-            validate_gc_retained_deletions(before, after, &operation_id, &members, component_count)
+            require_changed_tags(before, after, &[3, 5], "tag-8 CommitGc")?;
+            validate_gc_retained_deletions(before, after, &operation_id, &members)
         }
         _ => Err("tag-8 GC transition is not PrepareGc or CommitGc".to_owned()),
     }
@@ -1770,7 +1584,6 @@ fn validate_gc_retained_deletions(
     after: &RegistrySnapshot,
     operation_id: &[u8],
     members: &BTreeMap<Vec<u8>, Vec<CanonicalCell>>,
-    component_count: usize,
 ) -> Result<(), String> {
     let identities = row_mutations(before, after, 3)?;
     if identities.len() != members.len() {
@@ -1798,30 +1611,6 @@ fn validate_gc_retained_deletions(
             || !is_nonzero_integer(&old[8])
         {
             return Err("tag-8 CommitGc identity deletion is not exact".to_owned());
-        }
-    }
-    let components = row_mutations(before, after, 1)?;
-    if components.len() != component_count {
-        return Err("tag-8 CommitGc did not delete the exact retained component subset".to_owned());
-    }
-    for mutation in components {
-        let old = mutation
-            .before
-            .as_ref()
-            .filter(|_| mutation.after.is_none())
-            .ok_or("tag-8 CommitGc inserted or updated a component")?;
-        let id = old[0].text("GC component id")?;
-        let member = members
-            .get(id)
-            .filter(|member| member[2].text("GC member class") == Ok(b"component"))
-            .ok_or("tag-8 CommitGc deleted a component outside the member cohort")?;
-        if old[2] != member[3]
-            || old[3] != member[4]
-            || old[4].text("GC component lifecycle")? != b"tombstoned"
-            || old[6].text("GC component operation")? != operation_id
-            || !is_nonzero_integer(&old[7])
-        {
-            return Err("tag-8 CommitGc component deletion is not exact".to_owned());
         }
     }
     Ok(())
@@ -1967,7 +1756,7 @@ fn validate_tag_seven_effects(
             return Err("tag-7 deleted an operation without all inactive members".to_owned());
         }
         match kind {
-            1 | 2 => {
+            1 => {
                 if deleted_previsible.get(operation_id).map(|entry| entry.0) != Some(1)
                     || deleted_finalizations.contains_key(operation_id)
                 {
@@ -1977,7 +1766,7 @@ fn validate_tag_seven_effects(
                     );
                 }
             }
-            3 | 4 => {
+            3 => {
                 if deleted_finalizations.get(operation_id).map(|entry| entry.0) != Some(1)
                     || deleted_previsible.contains_key(operation_id)
                 {
@@ -2071,8 +1860,8 @@ fn validate_deleted_members(
                     .get(&operation_id)
                     .ok_or("tag-7 deleted a member without its operation")?;
                 if cells[16].integer("deleted member active bit")? != 0
-                    || (matches!(kind, 1 | 2) && !gc_cells_are_idle(&cells)?)
-                    || (matches!(kind, 3 | 4) && !gc_cells_are_collected(&cells)?)
+                    || (*kind == 1 && !gc_cells_are_idle(&cells)?)
+                    || (*kind == 3 && !gc_cells_are_collected(&cells)?)
                 {
                     return Err(
                         "tag-7 member deletion is not inactive registration/collected termination"
@@ -2282,17 +2071,6 @@ fn table_by_tag(snapshot: &RegistrySnapshot, tag: u8) -> Result<&CanonicalTable,
 
 fn canonical_row_kinds(tag: u8) -> Result<&'static [Kind], String> {
     let kinds: &'static [Kind] = match tag {
-        1 => &[
-            Kind::Text,
-            Kind::Blob,
-            Kind::Int,
-            Kind::Blob,
-            Kind::Text,
-            Kind::Int,
-            Kind::OptText,
-            Kind::OptInt,
-            Kind::OptInt,
-        ],
         2 => &[
             Kind::Text,
             Kind::OperationKind,
@@ -2311,6 +2089,7 @@ fn canonical_row_kinds(tag: u8) -> Result<&'static [Kind], String> {
             Kind::OptText,
             Kind::OptInt,
             Kind::OptInt,
+            Kind::Blob,
         ],
         4 => &[Kind::Text, Kind::Text, Kind::Int, Kind::Blob],
         5 => &[
@@ -2490,7 +2269,7 @@ fn decode_cell(row: &[u8], offset: &mut usize, kind: Kind) -> Result<CanonicalCe
         }
         Kind::OperationKind => {
             let value = take(row, offset, 1)?[0];
-            if !(1..=4).contains(&value) {
+            if !matches!(value, 1 | 3) {
                 return Err("canonical operation kind byte is unknown".to_owned());
             }
             Ok(CanonicalCell::OperationKind(value))
@@ -2511,8 +2290,8 @@ fn changed_table_tags(
     before: &RegistrySnapshot,
     after: &RegistrySnapshot,
 ) -> Result<Vec<u8>, String> {
-    if before.tables.len() != 11 || after.tables.len() != 11 {
-        return Err("operation-effect validation requires eleven tables".to_owned());
+    if before.tables.len() != 10 || after.tables.len() != 10 {
+        return Err("operation-effect validation requires ten tables".to_owned());
     }
     let mut changed = Vec::new();
     for (old, new) in before.tables.iter().zip(&after.tables) {
@@ -2660,16 +2439,8 @@ fn encode_value(out: &mut Vec<u8>, value: ValueRef<'_>, kind: Kind) -> Result<()
                 out.push(1);
                 Ok(())
             }
-            ValueRef::Text(b"register-component") => {
-                out.push(2);
-                Ok(())
-            }
             ValueRef::Text(b"terminate-agents") => {
                 out.push(3);
-                Ok(())
-            }
-            ValueRef::Text(b"terminate-component") => {
-                out.push(4);
                 Ok(())
             }
             _ => Err("canonical operation kind is unknown or has the wrong SQLite type".to_owned()),
@@ -2802,7 +2573,7 @@ mod tests {
 
     fn empty_snapshot() -> RegistrySnapshot {
         RegistrySnapshot {
-            tables: (1..=11)
+            tables: (2..=11)
                 .map(|tag| CanonicalTable {
                     tag,
                     rows: BTreeMap::new(),
@@ -2853,7 +2624,7 @@ mod tests {
         index: usize,
         replacement: CanonicalCell,
     ) {
-        let table = snapshot.tables.get_mut(usize::from(tag - 1)).unwrap();
+        let table = snapshot.tables.get_mut(usize::from(tag - 2)).unwrap();
         let row = table.rows.get_mut(key).expect("fixture row");
         let mut cells = decode_canonical_row(tag, row).unwrap();
         cells[index] = replacement;
@@ -2974,7 +2745,7 @@ mod tests {
             literal_u64(&mut row, value);
         }
         for tag in [7_u8, 9] {
-            snapshot.tables[usize::from(tag - 1)]
+            snapshot.tables[usize::from(tag - 2)]
                 .rows
                 .insert(1_u64.to_be_bytes().to_vec(), row.clone());
         }
@@ -3044,15 +2815,6 @@ mod tests {
 
     fn observation_schema_connection() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE components (
-               id TEXT PRIMARY KEY,sensitive_params BLOB NOT NULL,
-               identity_incarnation INTEGER NOT NULL,declaration_digest BLOB NOT NULL,
-               lifecycle_state TEXT NOT NULL,catalog_visible INTEGER NOT NULL,
-               operation_id TEXT,tombstoned_at_ms INTEGER,retain_until_ms INTEGER
-             ) STRICT;",
-        )
-        .unwrap();
         conn.execute_batch(include_str!("observation_schema.sql"))
             .unwrap();
         conn
@@ -3074,7 +2836,7 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO observation_identities VALUES
-                 (?1,'agent',1,?2,'tombstoned',1,'gc-op',1,1)",
+                 (?1,'agent',1,?2,'tombstoned',1,'gc-op',1,1,X'00000000')",
                 rusqlite::params![id, digest.as_slice()],
             )
             .unwrap();
@@ -3161,7 +2923,7 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO observation_identities VALUES
-             ('agent-z','agent',1,?1,'terminating',1,'term-op',NULL,100)",
+             ('agent-z','agent',1,?1,'terminating',1,'term-op',NULL,100,X'00000000')",
             [[0x12_u8; 32].as_slice()],
         )
         .unwrap();
@@ -3204,19 +2966,11 @@ mod tests {
         conn
     }
 
-    fn registration_baseline(component: bool) -> (Connection, RegistrySnapshot, RegistrySnapshot) {
+    fn registration_baseline() -> (Connection, RegistrySnapshot, RegistrySnapshot) {
         let conn = observation_schema_connection();
         let before = capture(&conn).unwrap();
-        let (operation_id, identity_id, kind, class) = if component {
-            (
-                "reg-component",
-                "component-a",
-                "register-component",
-                "component",
-            )
-        } else {
-            ("reg-agent", "agent-a", "register-agent", "agent")
-        };
+        let (operation_id, identity_id, kind, class) =
+            ("reg-agent", "agent-a", "register-agent", "agent");
         let digest = [0x31_u8; 32];
         conn.execute(
             "INSERT INTO observation_identity_operations
@@ -3245,21 +2999,6 @@ mod tests {
             rusqlite::params![operation_id, identity_id, class, digest.as_slice()],
         )
         .unwrap();
-        if component {
-            conn.execute(
-                "INSERT INTO components
-                 (id,sensitive_params,identity_incarnation,declaration_digest,
-                  lifecycle_state,catalog_visible,operation_id)
-                 VALUES (?1,?2,1,?3,'live',0,?4)",
-                rusqlite::params![
-                    identity_id,
-                    [0x32_u8; 32].as_slice(),
-                    digest.as_slice(),
-                    operation_id,
-                ],
-            )
-            .unwrap();
-        }
         conn.execute(
             "UPDATE observation_previsible_capacity
              SET row_count=1,future_reserved_bytes=4096 WHERE singleton=1",
@@ -3271,7 +3010,7 @@ mod tests {
     }
 
     fn previsible_allocation_baseline() -> (RegistrySnapshot, RegistrySnapshot) {
-        let (conn, _, registered) = registration_baseline(false);
+        let (conn, _, registered) = registration_baseline();
         let digest = [0x31_u8; 32];
         conn.execute(
             "INSERT INTO observation_previsible_activations
@@ -3279,7 +3018,7 @@ mod tests {
               operation_kind,identity_id,identity_class,identity_incarnation,
               declaration_digest,registry_sequence,phase,updated_sequence,
               encoded_bytes,future_reserved_bytes)
-             VALUES (?1,?2,?3,1,'reg-agent','register-agent','agent-a','agent',1,
+             VALUES (?1,?2,?3,2,'reg-agent','register-agent','agent-a','agent',1,
                      ?4,1,'prepared',1,200,3896)",
             rusqlite::params![
                 [0x41_u8; 32].as_slice(),
@@ -3303,7 +3042,7 @@ mod tests {
         let identity_digest = [0x51_u8; 32];
         conn.execute(
             "INSERT INTO observation_identities VALUES
-             ('agent-t','agent',1,?1,'live',1,NULL,NULL,NULL)",
+             ('agent-t','agent',1,?1,'live',1,NULL,NULL,NULL,X'00000000')",
             [identity_digest.as_slice()],
         )
         .unwrap();
@@ -3395,7 +3134,7 @@ mod tests {
         let before = capture(&conn).unwrap();
         conn.execute(
             "INSERT INTO observation_identities VALUES
-             ('host-a','host',1,?1,'permanent',1,NULL,NULL,NULL)",
+             ('host-a','host',1,?1,'permanent',1,NULL,NULL,NULL,X'00000000')",
             [[0x61_u8; 32].as_slice()],
         )
         .unwrap();
@@ -3418,7 +3157,7 @@ mod tests {
         issuing[26] = CanonicalCell::Text(b"issuing".to_vec());
         issuing[27] = CanonicalCell::Integer(1);
         let migration_key = vec![0x21; 16];
-        before.tables[9]
+        before.tables[8]
             .rows
             .insert(migration_key.clone(), encode_test_row(10, &issuing));
 
@@ -3429,7 +3168,7 @@ mod tests {
         owner_ready[25] = CanonicalCell::Integer(500);
         owner_ready[26] = CanonicalCell::Text(b"owner-ready".to_vec());
         owner_ready[27] = CanonicalCell::Integer(2);
-        after.tables[9]
+        after.tables[8]
             .rows
             .insert(migration_key, encode_test_row(10, &owner_ready));
 
@@ -3437,7 +3176,7 @@ mod tests {
         prepared_row[9] = CanonicalCell::Text(b"prepared".to_vec());
         prepared_row[10] = CanonicalCell::Null;
         prepared_row[11] = CanonicalCell::Null;
-        after.tables[10].rows.insert(
+        after.tables[9].rows.insert(
             literal_carrier_row_key(0x21, 1),
             encode_test_row(11, &prepared_row),
         );
@@ -3475,7 +3214,7 @@ mod tests {
               table_receipt_digest,lifecycle_receipt_digest,ready_proof_nonce,
               recovery_nonce,updated_sequence,terminal_at_ms,encoded_bytes,
               future_reserved_bytes)
-             VALUES (?1,?2,?3,1,'checkpoint-op','register-agent','checkpoint-agent',
+             VALUES (?1,?2,?3,2,'checkpoint-op','register-agent','checkpoint-agent',
                      'agent',1,?4,1,'published',?5,?6,?7,?8,?9,4,5,300,8)",
             rusqlite::params![
                 [0x71_u8; 32].as_slice(),
@@ -3514,7 +3253,7 @@ mod tests {
     }
 
     #[test]
-    fn tag1_through_tag14_closed_grammar_table_driven_kat() {
+    fn tag2_through_tag14_closed_grammar_table_driven_kat() {
         struct Case {
             tag: u8,
             key_hex: &'static str,
@@ -3528,9 +3267,8 @@ mod tests {
         // particular, none of the expected rows, frames, or digests is made
         // with the production encoder above.
         let cases = [
-            Case { tag: 1, key_hex: "000000026b31", before_hex: "000000026b31000000017300000000000000010000000164000000046c69766500000000000000010000010000000000000007", after_hex: "000000026b31000000017300000000000000010000000164000000046c69766500000000000000010000010000000000000008", preimage_hex: "616476616e63652e636f6e74726163743231382e72656769737472792d77726974652d7365742e763100000000010100000006000000026b3100000033000000026b31000000017300000000000000010000000164000000046c6976650000000000000001000001000000000000000700000033000000026b31000000017300000000000000010000000164000000046c69766500000000000000010000010000000000000008", digest_hex: "a25aa7fb1bc57de6c2937e8278433f4dc9dad24df3a213db837f0e944cdca4cd" },
             Case { tag: 2, key_hex: "000000026b32", before_hex: "000000026b320100000008707265706172656400000000000000070000", after_hex: "000000026b320100000008707265706172656400000000000000080000", preimage_hex: "616476616e63652e636f6e74726163743231382e72656769737472792d77726974652d7365742e763100000000010200000006000000026b320000001d000000026b3201000000087072657061726564000000000000000700000000001d000000026b320100000008707265706172656400000000000000080000", digest_hex: "cbb5c2d91bd6fe8c10754093ef4d7559a299f9fe2d9eaa9c3983babb86d3da14" },
-            Case { tag: 3, key_hex: "000000026b33", before_hex: "000000026b33000000056167656e7400000000000000010000000164000000046c6976650000000000000007000000", after_hex: "000000026b33000000056167656e7400000000000000010000000164000000046c6976650000000000000008000000", preimage_hex: "616476616e63652e636f6e74726163743231382e72656769737472792d77726974652d7365742e763100000000010300000006000000026b330000002f000000026b33000000056167656e7400000000000000010000000164000000046c69766500000000000000070000000000002f000000026b33000000056167656e7400000000000000010000000164000000046c6976650000000000000008000000", digest_hex: "81fdc8349b592c848552dee8f86449b75874888c901f1c3c8544ad2e42b81be4" },
+            Case { tag: 3, key_hex: "000000026b33", before_hex: "000000026b33000000056167656e7400000000000000010000000164000000046c69766500000000000000070000000000000400000000", after_hex: "000000026b33000000056167656e7400000000000000010000000164000000046c69766500000000000000080000000000000400000000", preimage_hex: "616476616e63652e636f6e74726163743231382e72656769737472792d77726974652d7365742e763100000000010300000006000000026b3300000037000000026b33000000056167656e7400000000000000010000000164000000046c6976650000000000000007000000000000040000000000000037000000026b33000000056167656e7400000000000000010000000164000000046c69766500000000000000080000000000000400000000", digest_hex: "221dbb043cca3fd929862384989f48de325fc153389f2b0ee44738acf0e9c1b0" },
             Case { tag: 4, key_hex: "000000026b34", before_hex: "000000026b34000000056167656e7400000000000000070000000164", after_hex: "000000026b34000000056167656e7400000000000000080000000164", preimage_hex: "616476616e63652e636f6e74726163743231382e72656769737472792d77726974652d7365742e763100000000010400000006000000026b340000001c000000026b34000000056167656e74000000000000000700000001640000001c000000026b34000000056167656e7400000000000000080000000164", digest_hex: "bb12be9b2bf53431fe50b680179a90ff5fd5ba4714a66a728906c3fec0df7264" },
             Case { tag: 5, key_hex: "000000026b35000000066d656d626572", before_hex: "000000026b35000000066d656d626572000000056167656e7400000000000000010000000164000000000000000000000469646c6500000000000000000000000000000000000000000000000007", after_hex: "000000026b35000000066d656d626572000000056167656e7400000000000000010000000164000000000000000000000469646c6500000000000000000000000000000000000000000000000008", preimage_hex: "616476616e63652e636f6e74726163743231382e72656769737472792d77726974652d7365742e763100000000010500000010000000026b35000000066d656d6265720000004e000000026b35000000066d656d626572000000056167656e7400000000000000010000000164000000000000000000000469646c65000000000000000000000000000000000000000000000000070000004e000000026b35000000066d656d626572000000056167656e7400000000000000010000000164000000000000000000000469646c6500000000000000000000000000000000000000000000000008", digest_hex: "cbf8c70d770ce54346cc051e8c185716e14f1e434d7bce0c27c657f820cbb0aa" },
             Case { tag: 6, key_hex: "0606060606060606060606060606060606060606060606060606060606060606", before_hex: "000000200606060606060606060606060606060606060606060606060606060606060606000000016200000001720000000000000001000000036f70360100000003696436000000056167656e74000000000000000100000001640000000000000001000000087072657061726564000000000000000000000000000000000001000000000000000000400000000000000007", after_hex: "000000200606060606060606060606060606060606060606060606060606060606060606000000016200000001720000000000000001000000036f70360100000003696436000000056167656e74000000000000000100000001640000000000000001000000087072657061726564000000000000000000000000000000000001000000000000000000400000000000000008", preimage_hex: "616476616e63652e636f6e74726163743231382e72656769737472792d77726974652d7365742e763100000000010600000020060606060606060606060606060606060606060606060606060606060606060600000093000000200606060606060606060606060606060606060606060606060606060606060606000000016200000001720000000000000001000000036f70360100000003696436000000056167656e7400000000000000010000000164000000000000000100000008707265706172656400000000000000000000000000000000000100000000000000000040000000000000000700000093000000200606060606060606060606060606060606060606060606060606060606060606000000016200000001720000000000000001000000036f70360100000003696436000000056167656e74000000000000000100000001640000000000000001000000087072657061726564000000000000000000000000000000000001000000000000000000400000000000000008", digest_hex: "dbaedf795741bd708e5faf3078dac050868c96554c33196805163fc8a4a12f0f" },
@@ -3553,11 +3291,11 @@ mod tests {
         let snapshots_for = |record: &CanonicalWriteRecord| {
             let mut before = empty_snapshot();
             let mut after = empty_snapshot();
-            before.tables[usize::from(record.tag - 1)].rows.insert(
+            before.tables[usize::from(record.tag - 2)].rows.insert(
                 record.key.clone(),
                 record.before.clone().expect("literal preimage"),
             );
-            after.tables[usize::from(record.tag - 1)].rows.insert(
+            after.tables[usize::from(record.tag - 2)].rows.insert(
                 record.key.clone(),
                 record.after.clone().expect("literal postimage"),
             );
@@ -3614,8 +3352,8 @@ mod tests {
                         Ok(mutation.write_set_digest())
                     }
                     13 => {
-                        let initial_keyring = hex::decode(cases[11].before_hex).unwrap();
-                        let initial_roles = hex::decode(cases[13].before_hex).unwrap();
+                        let initial_keyring = hex::decode(cases[10].before_hex).unwrap();
+                        let initial_roles = hex::decode(cases[12].before_hex).unwrap();
                         let migration = anchor::prepare_legacy_registry_migration(
                             &fixture,
                             &legacy_migration_block,
@@ -3691,7 +3429,7 @@ mod tests {
 
         assert_eq!(
             cases.iter().map(|case| case.tag).collect::<Vec<_>>(),
-            (1..=14).collect::<Vec<_>>()
+            (2..=14).collect::<Vec<_>>()
         );
         for (index, case) in cases.iter().enumerate() {
             let record = record_for(case);
@@ -3749,7 +3487,7 @@ mod tests {
             };
 
             let mut crossed = record.clone();
-            crossed.tag = if case.tag == 14 { 1 } else { case.tag + 1 };
+            crossed.tag = if case.tag == 14 { 2 } else { case.tag + 1 };
             assert!(rejects(&crossed), "tag {} crossed tag", case.tag);
             if matches!(case.tag, 12 | 13) {
                 assert_production_synthetic_parser_rejects(
@@ -3910,9 +3648,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_eleven_table_kat_matches_ratified_literal() {
+    fn empty_ten_table_kat_matches_ratified_literal() {
         let snapshot = RegistrySnapshot {
-            tables: (1..=11)
+            tables: (2..=11)
                 .map(|tag| CanonicalTable {
                     tag,
                     rows: BTreeMap::new(),
@@ -3921,7 +3659,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(state_root(&snapshot).unwrap()),
-            "552ff8a24ca85562511ca4fa58f035aaf013087a0ab3e956aa8d60cfcb703477"
+            "a555a53805add2933d14d5caf63bb86379edbf735bc6b569c87953fa5e2fffcd"
         );
     }
 
@@ -3968,10 +3706,10 @@ mod tests {
 
     #[test]
     fn text_grammar_rejects_self_digested_invalid_utf8_and_oversized_primary_keys() {
-        fn component_row(id: &[u8], lifecycle: &[u8], tombstoned_at: u64) -> Vec<u8> {
+        fn identity_row(id: &[u8], lifecycle: &[u8], tombstoned_at: u64) -> Vec<u8> {
             let mut row = Vec::new();
             literal_len(&mut row, id);
-            literal_len(&mut row, b"sealed");
+            literal_len(&mut row, b"agent");
             literal_u64(&mut row, 1);
             literal_len(&mut row, &[0x42; 32]);
             literal_len(&mut row, lifecycle);
@@ -3980,6 +3718,7 @@ mod tests {
             row.push(1);
             literal_u64(&mut row, tombstoned_at);
             row.push(0); // retain_until_ms
+            literal_len(&mut row, &[0; 4]); // sensitive_params
             row
         }
 
@@ -3999,17 +3738,17 @@ mod tests {
         }
 
         let mut valid_key = Vec::new();
-        literal_len(&mut valid_key, b"component-a");
+        literal_len(&mut valid_key, b"agent-a");
         let invalid_utf8 = CanonicalWriteRecord {
-            tag: 1,
+            tag: 3,
             key: valid_key,
-            before: Some(component_row(b"component-a", &[0xff], 7)),
-            after: Some(component_row(b"component-a", &[0xff], 8)),
+            before: Some(identity_row(b"agent-a", &[0xff], 7)),
+            after: Some(identity_row(b"agent-a", &[0xff], 8)),
         };
         let invalid_utf8_digest = unchecked_digest(&invalid_utf8);
         let error = verify_canonical_write_set(
             std::slice::from_ref(&invalid_utf8),
-            &[1],
+            &[3],
             invalid_utf8_digest,
         )
         .unwrap_err();
@@ -4022,14 +3761,14 @@ mod tests {
         let mut oversized_key = Vec::new();
         literal_len(&mut oversized_key, &oversized_id);
         let oversized = CanonicalWriteRecord {
-            tag: 1,
+            tag: 3,
             key: oversized_key,
-            before: Some(component_row(&oversized_id, b"live", 7)),
-            after: Some(component_row(&oversized_id, b"live", 8)),
+            before: Some(identity_row(&oversized_id, b"live", 7)),
+            after: Some(identity_row(&oversized_id, b"live", 8)),
         };
         let oversized_digest = unchecked_digest(&oversized);
         let error =
-            verify_canonical_write_set(std::slice::from_ref(&oversized), &[1], oversized_digest)
+            verify_canonical_write_set(std::slice::from_ref(&oversized), &[3], oversized_digest)
                 .unwrap_err();
         assert!(error.contains("length is outside 1..=256 bytes"), "{error}");
 
@@ -4102,20 +3841,13 @@ mod tests {
 
         let mut covered_tables = BTreeSet::new();
 
-        let (_, component_before, component_after) = registration_baseline(true);
-        validate_operation_effects(1, &component_before, &component_after).unwrap();
-        let component_key = text_key(b"component-a");
-        let operation_key = text_key(b"reg-component");
-        let member_key = two_text_key(b"reg-component", b"component-a");
+        let (_, agent_before, agent_after) = registration_baseline();
+        validate_operation_effects(2, &agent_before, &agent_after).unwrap();
+        let agent_key = text_key(b"agent-a");
+        let operation_key = text_key(b"reg-agent");
+        let member_key = two_text_key(b"reg-agent", b"agent-a");
         let singleton_key = 1_u64.to_be_bytes();
         for (table_tag, key, column, replacement, expected) in [
-            (
-                1,
-                component_key.as_slice(),
-                4,
-                CanonicalCell::Text(b"idle".to_vec()),
-                "mismatched component projection",
-            ),
             (
                 2,
                 operation_key.as_slice(),
@@ -4125,14 +3857,14 @@ mod tests {
             ),
             (
                 3,
-                component_key.as_slice(),
+                agent_key.as_slice(),
                 1,
                 CanonicalCell::Text(b"forbidden".to_vec()),
                 "noncanonical operation cohort",
             ),
             (
                 4,
-                component_key.as_slice(),
+                agent_key.as_slice(),
                 3,
                 CanonicalCell::Blob(vec![0x91; 32]),
                 "authority row does not match",
@@ -4153,9 +3885,9 @@ mod tests {
             ),
         ] {
             assert_forbidden_column(
-                1,
-                &component_before,
-                &component_after,
+                2,
+                &agent_before,
+                &agent_after,
                 table_tag,
                 key,
                 column,
@@ -4164,9 +3896,6 @@ mod tests {
             );
             covered_tables.insert(table_tag);
         }
-
-        let (_, agent_before, agent_after) = registration_baseline(false);
-        validate_operation_effects(2, &agent_before, &agent_after).unwrap();
         assert_forbidden_column(
             2,
             &agent_before,
@@ -4277,7 +4006,7 @@ mod tests {
             6,
             &[0x71; 32],
             3,
-            CanonicalCell::Integer(2),
+            CanonicalCell::Integer(1),
             "outside checkpoint accounting",
         );
 
@@ -4299,7 +4028,7 @@ mod tests {
 
         assert_eq!(
             covered_tables,
-            (1_u8..=11).collect(),
+            (2_u8..=11).collect(),
             "every rooted table must be covered by a valid operation cohort"
         );
     }
@@ -4312,11 +4041,11 @@ mod tests {
         }
 
         fn independent_state_preimage(snapshot: &RegistrySnapshot) -> Vec<u8> {
-            assert_eq!(snapshot.tables.len(), 11);
-            let mut preimage = b"advance.contract218.registry-state-root.v1\0".to_vec();
-            preimage.push(11);
+            assert_eq!(snapshot.tables.len(), 10);
+            let mut preimage = b"advance.contract218.registry-state-root.v2\0".to_vec();
+            preimage.push(10);
             for (index, table) in snapshot.tables.iter().enumerate() {
-                assert_eq!(table.tag, (index + 1) as u8);
+                assert_eq!(table.tag, (index + 2) as u8);
                 preimage.push(table.tag);
                 preimage.extend_from_slice(&(table.rows.len() as u64).to_be_bytes());
                 for (key, row) in &table.rows {
@@ -4351,15 +4080,6 @@ mod tests {
         }
 
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE components (
-               id TEXT PRIMARY KEY,sensitive_params BLOB NOT NULL,
-               identity_incarnation INTEGER NOT NULL,declaration_digest BLOB NOT NULL,
-               lifecycle_state TEXT NOT NULL,catalog_visible INTEGER NOT NULL,
-               operation_id TEXT,tombstoned_at_ms INTEGER,retain_until_ms INTEGER
-             ) STRICT;",
-        )
-        .unwrap();
         conn.execute_batch(include_str!("observation_schema.sql"))
             .unwrap();
 
@@ -4373,7 +4093,7 @@ mod tests {
         let mut independent = snapshot_with_capacity_singletons();
         let header_key = vec![0x22; 16];
         let header_row = literal_carrier_header(0x22);
-        independent.tables[9]
+        independent.tables[8]
             .rows
             .insert(header_key.clone(), header_row.clone());
 
@@ -4392,15 +4112,15 @@ mod tests {
             "22222222222222222222222222222222024444444444444444444444444444444444444444444444444444444444444444"
         );
         assert!(first_key < second_key);
-        independent.tables[10]
+        independent.tables[9]
             .rows
             .insert(first_key.clone(), first_row.clone());
-        independent.tables[10]
+        independent.tables[9]
             .rows
             .insert(second_key.clone(), second_row.clone());
         assert_eq!(captured, independent);
         assert_eq!(
-            captured.tables[10].rows.keys().cloned().collect::<Vec<_>>(),
+            captured.tables[9].rows.keys().cloned().collect::<Vec<_>>(),
             vec![first_key.clone(), second_key.clone()]
         );
 
@@ -4418,7 +4138,7 @@ mod tests {
         let independent_write_set_digest: [u8; 32] = Sha256::digest(&write_set_preimage).into();
         assert_eq!(
             hex::encode(independent_state_digest),
-            "c1337c58fed242fedf7bc694521b4ee4b20a4b1290b769f752201d0af282c3a1"
+            "f3281d864c5ee5d2135a88a66b3561e10b08d7b79d09cc9c6eeafc44754dc8b0"
         );
         assert_eq!(
             hex::encode(independent_write_set_digest),
@@ -4550,7 +4270,7 @@ mod tests {
         let capacity_key = 1_u64.to_be_bytes();
         let old_finalization = decode_canonical_row(
             8,
-            legal_before.tables[7]
+            legal_before.tables[6]
                 .rows
                 .get(&finalization_key)
                 .expect("prepared finalization row"),
@@ -4558,7 +4278,7 @@ mod tests {
         .unwrap();
         let new_finalization = decode_canonical_row(
             8,
-            legal_after.tables[7]
+            legal_after.tables[6]
                 .rows
                 .get(&finalization_key)
                 .expect("terminal finalization row"),
@@ -4566,7 +4286,7 @@ mod tests {
         .unwrap();
         let old_capacity = decode_canonical_row(
             9,
-            legal_before.tables[8]
+            legal_before.tables[7]
                 .rows
                 .get(capacity_key.as_slice())
                 .expect("prepared capacity row"),
@@ -4574,7 +4294,7 @@ mod tests {
         .unwrap();
         let new_capacity = decode_canonical_row(
             9,
-            legal_after.tables[8]
+            legal_after.tables[7]
                 .rows
                 .get(capacity_key.as_slice())
                 .expect("terminal capacity row"),

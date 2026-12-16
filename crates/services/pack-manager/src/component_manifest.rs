@@ -45,7 +45,7 @@ const MAX_OUTPUT_DIR_LEN: usize = 4096;
 /// silently dropped. The constraint surface is enforced post-parse on the
 /// fields we DO recognise.
 #[derive(Debug, Deserialize)]
-struct ComponentSubmitConfig {
+struct PackComponentYaml {
     #[serde(rename = "component-type")]
     component_type: String,
 
@@ -145,7 +145,7 @@ pub(crate) fn parse_component_manifest(
         ));
     }
 
-    let cfg: ComponentSubmitConfig = serde_yml::from_str(&yaml)
+    let cfg: PackComponentYaml = serde_yml::from_str(&yaml)
         .map_err(|e| PackError::InvalidManifest(format!("component.yaml parse: {e}")))?;
 
     // ── Constraint surface ──────────────────────────────────────────────

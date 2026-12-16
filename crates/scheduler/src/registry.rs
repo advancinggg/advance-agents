@@ -1,23 +1,4 @@
-//! `ComponentRegistry` — Slice D SQLite-backed persistence (AC-07).
-//!
-//! Schema:
-//! ```sql
-//! CREATE TABLE IF NOT EXISTS components (
-//!   seq INTEGER PRIMARY KEY AUTOINCREMENT,
-//!   id TEXT NOT NULL UNIQUE,
-//!   component_type TEXT NOT NULL,
-//!   submit_config_json TEXT NOT NULL,
-//!   submitter TEXT NOT NULL,
-//!   submitted_at_ms INTEGER NOT NULL,
-//!   interval_ms INTEGER,
-//!   expected_next_fire_at_ms INTEGER,
-//!   last_fire_at_ms INTEGER
-//! );
-//! ```
-//!
-//! `seq INTEGER PRIMARY KEY AUTOINCREMENT` gives stable monotonic insertion
-//! ordering even across same-millisecond inserts; `id` becomes a UNIQUE
-//! column with its own index. `list()` uses `ORDER BY seq ASC`.
+//! `ComponentRegistry` — SQLite-backed CONTRACT-218 observation identity registry.
 //!
 //! Path-confinement on `open_in(trusted_root, db_filename)`:
 //! 1. Grammar gate on `db_filename`: `^[a-zA-Z0-9._-]+$`, reject leading-dot,
@@ -27,106 +8,26 @@
 //! 3. `symlink_metadata(&final_path)` — if the path EXISTS and is a symlink,
 //!    reject. Catches the static "attacker pre-planted symlink leaf" case.
 //!
-//! Residual TOCTOU between symlink_metadata and Connection::open is
-//! documented in MODULE-014 §3.8 note (k); cross-platform openat2 hardening
-//! is deferred to a follow-up slice.
-//!
 //! All rusqlite calls run inside `tokio::task::spawn_blocking` because the
 //! rusqlite API is synchronous; this avoids blocking the Tokio runtime.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use advance_shared_types::component::ComponentType;
 use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::observation_anchor::{RegistryAnchorTuple, VerifiedEmptyRegistryGenesis};
-use crate::trigger_source::MAX_TRIGGER_NESTING_DEPTH;
-use crate::types::{ComponentId, ComponentSubmitConfig, SpawnError, TriggerConfig};
 
-/// Minimum recurring interval — adversarial-round-1 Critical-1 floor.
-/// Defends against `interval_ms <= 0` creating a hot-loop in `catch_up_components`:
-/// `now_ms.saturating_add(0)` keeps `expected_next_fire_at_ms <= now_ms` after every
-/// dispatch, so the next catch-up pass re-fires immediately. The 100ms floor is the
-/// same magnitude as the cron-driver tick budget; sub-100ms recurring components are
-/// not a supported use case at this layer.
+/// Minimum recurring interval floor retained for pre-C218 legacy row validation.
 pub const MIN_RECURRING_INTERVAL_MS: i64 = 100;
 
-/// Maximum submitter-id length stored in the registry — adversarial-round-2 Warning fix.
-/// `ComponentId::new` caps `id` at `MAX_COMPONENT_ID_LEN` (256); reusing the same cap on
-/// `submitter` prevents a direct registry caller from amplifying per-row storage with a
-/// multi-MB submitter string.
+/// Maximum submitter-id length retained for pre-C218 legacy row validation.
 pub const MAX_SUBMITTER_LEN: usize = 256;
-
-/// Exact target DDL for the registry-owned component projection.  The same
-/// literal is used both to install the table and to construct the independent
-/// reference `sqlite_master` allowlist, so whitespace or constraint drift
-/// cannot silently become the new accepted schema.
-const OBSERVATION_COMPONENT_SCHEMA_SQL: &str = "DROP INDEX IF EXISTS idx_components_next_fire;
-     DROP INDEX IF EXISTS idx_components_id;
-     DROP TABLE components;
-     CREATE TABLE components (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT CHECK (seq > 0),
-        id TEXT NOT NULL UNIQUE CHECK (
-            length(CAST(id AS BLOB)) BETWEEN 1 AND 256
-        ),
-        component_type TEXT NOT NULL CHECK (
-            component_type IN ('cron','watcher','daemon','task')
-        ),
-        submit_config_json TEXT NOT NULL CHECK (json_valid(submit_config_json)),
-        submitter TEXT NOT NULL,
-        submitted_at_ms INTEGER NOT NULL CHECK (submitted_at_ms >= 0),
-        interval_ms INTEGER CHECK (interval_ms IS NULL OR interval_ms > 0),
-        expected_next_fire_at_ms INTEGER CHECK (
-            expected_next_fire_at_ms IS NULL OR expected_next_fire_at_ms >= 0
-        ),
-        last_fire_at_ms INTEGER CHECK (
-            last_fire_at_ms IS NULL OR last_fire_at_ms >= 0
-        ),
-        sensitive_params BLOB NOT NULL CHECK (
-            typeof(sensitive_params)='blob' AND
-            length(sensitive_params) BETWEEN 4 AND 8452
-        ),
-        identity_incarnation INTEGER NOT NULL CHECK (identity_incarnation > 0),
-        declaration_digest BLOB NOT NULL CHECK (
-            typeof(declaration_digest)='blob' AND length(declaration_digest)=32
-        ),
-        lifecycle_state TEXT NOT NULL CHECK (
-            lifecycle_state IN ('live','terminating','tombstoned')
-        ),
-        catalog_visible INTEGER NOT NULL CHECK (catalog_visible IN (0,1)),
-        operation_id TEXT CHECK (
-            operation_id IS NULL OR
-            length(CAST(operation_id AS BLOB)) BETWEEN 1 AND 256
-        ),
-        tombstoned_at_ms INTEGER CHECK (
-            tombstoned_at_ms IS NULL OR tombstoned_at_ms >= 0
-        ),
-        retain_until_ms INTEGER CHECK (
-            retain_until_ms IS NULL OR retain_until_ms >= 0
-        ),
-        CHECK (lifecycle_state='live' OR catalog_visible=0),
-        CHECK (
-            (lifecycle_state='live' AND tombstoned_at_ms IS NULL AND
-             retain_until_ms IS NULL)
-            OR
-            (lifecycle_state='terminating' AND operation_id IS NOT NULL AND
-             tombstoned_at_ms IS NULL AND retain_until_ms IS NOT NULL)
-            OR
-            (lifecycle_state='tombstoned' AND operation_id IS NOT NULL AND
-             tombstoned_at_ms IS NOT NULL AND retain_until_ms >= tombstoned_at_ms)
-        ),
-        FOREIGN KEY(operation_id)
-            REFERENCES observation_identity_operations(operation_id)
-            ON DELETE RESTRICT
-     ) STRICT;
-     CREATE INDEX idx_components_next_fire ON components(expected_next_fire_at_ms);
-     CREATE INDEX idx_components_id ON components(id);";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CanonicalSchemaObject {
@@ -137,18 +38,14 @@ struct CanonicalSchemaObject {
 }
 
 const OBSERVATION_SCHEMA_FINGERPRINT_DOMAIN: &[u8] =
-    b"advance.contract218.sqlite-master-schema.v1\0";
-// Independent KAT over the canonical encoding documented in MODULE-014.  A
-// deliberate DDL change must update the ratified literal rather than silently
-// teaching the verifier that the installer is always correct.
+    b"advance.contract218.sqlite-master-schema.v2\0";
+// Independent KAT over the canonical v2 encoding documented in MODULE-014 / CONTRACT-261.
 const OBSERVATION_SCHEMA_FINGERPRINT: [u8; 32] = [
-    0x73, 0x14, 0x5f, 0xc0, 0xd5, 0x0d, 0xbd, 0x1b, 0x2b, 0x73, 0x75, 0x62, 0x95, 0xce, 0x85, 0x78,
-    0xe5, 0xa5, 0x28, 0x40, 0x33, 0x59, 0xe6, 0x1a, 0x5b, 0x5d, 0xca, 0xf9, 0x19, 0x0a, 0x73, 0xd0,
+    0x88, 0x6b, 0x30, 0x75, 0x0a, 0x41, 0xd1, 0x9a, 0x52, 0x09, 0xca, 0x7d, 0x61, 0x31, 0xfd, 0x06,
+    0x06, 0x2a, 0x6c, 0x0b, 0x89, 0x40, 0xd9, 0x97, 0xbd, 0x5d, 0x4a, 0x74, 0xcc, 0xc4, 0xb8, 0xbe,
 ];
 
-/// SQLite-backed component registry. Cloned via `Arc` semantics is unnecessary
-/// since the struct holds its connection inside an `Arc<Mutex<Connection>>`;
-/// callers wrap `ComponentRegistry` in `Arc` if they need shared ownership.
+/// SQLite-backed CONTRACT-218 observation identity registry.
 pub struct ComponentRegistry {
     pub(crate) conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
@@ -159,25 +56,7 @@ pub struct ComponentRegistry {
     observation_provider_claimed: Arc<AtomicBool>,
 }
 
-/// A row stored in the registry. `interval_ms` is `Some(N)` for recurring
-/// components (cron / daemon / recurring watcher) and `None` for one-shots
-/// (task / non-recurring trigger). `expected_next_fire_at_ms` is `None` when
-/// no fire is currently scheduled; `last_fire_at_ms` is `None` until the
-/// first fire is recorded.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ComponentRegistryRow {
-    pub id: ComponentId,
-    pub component_type: ComponentType,
-    pub submit_config: ComponentSubmitConfig,
-    pub submitter: String,
-    pub submitted_at_ms: i64,
-    pub interval_ms: Option<i64>,
-    pub expected_next_fire_at_ms: Option<i64>,
-    pub last_fire_at_ms: Option<i64>,
-}
-
-/// Registry-layer errors. Per-row dispatch errors (HookError) from
-/// `catch_up_components` live in `CatchupOutcome` fields, NOT here.
+/// Registry-layer errors.
 #[derive(Debug, Error)]
 pub enum RegistryError {
     #[error("io error: {0}")]
@@ -215,13 +94,10 @@ impl From<serde_json::Error> for RegistryError {
 }
 
 impl ComponentRegistry {
-    /// Open or create a SQLite-backed registry. See module docstring for
-    /// path-confinement defense layers.
+    /// Open or create a SQLite-backed observation registry.
     pub async fn open_in(trusted_root: &Path, db_filename: &str) -> Result<Self, RegistryError> {
-        // Layer 1: grammar gate on db_filename.
         validate_db_filename(db_filename)?;
 
-        // Layer 2: canonicalize trusted_root + sanity-check.
         let canonical_root = trusted_root
             .canonicalize()
             .map_err(|e| RegistryError::Io(format!("canonicalize trusted_root: {e}")))?;
@@ -240,7 +116,6 @@ impl ComponentRegistry {
             )));
         }
 
-        // Layer 3: symlink-leaf reject (only if the path EXISTS).
         if let Ok(meta) = tokio::fs::symlink_metadata(&final_path).await {
             if meta.file_type().is_symlink() {
                 return Err(RegistryError::PathConfinement(format!(
@@ -250,60 +125,18 @@ impl ComponentRegistry {
             }
         }
 
-        // Open the SQLite connection (sync API) on a blocking thread.
         let db_path = final_path.clone();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection, RegistryError> {
-            let mut c = Connection::open(&final_path)?;
+            let c = Connection::open(&final_path)?;
             c.execute_batch(
                 "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=FULL;
                  PRAGMA foreign_keys=ON;",
             )?;
-            c.execute_batch(
-                "CREATE TABLE IF NOT EXISTS components (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    component_type TEXT NOT NULL,
-                    submit_config_json TEXT NOT NULL,
-                    submitter TEXT NOT NULL,
-                    submitted_at_ms INTEGER NOT NULL,
-                    interval_ms INTEGER,
-                    expected_next_fire_at_ms INTEGER,
-                    last_fire_at_ms INTEGER,
-                    sensitive_params BLOB CHECK (
-                        sensitive_params IS NULL OR
-                        (typeof(sensitive_params)='blob' AND
-                         length(sensitive_params) BETWEEN 4 AND 8452)
-                    ),
-                    identity_incarnation INTEGER CHECK (
-                        identity_incarnation IS NULL OR identity_incarnation > 0
-                    ),
-                    declaration_digest BLOB CHECK (
-                        declaration_digest IS NULL OR
-                        (typeof(declaration_digest)='blob' AND length(declaration_digest)=32)
-                    ),
-                    lifecycle_state TEXT NOT NULL DEFAULT 'live' CHECK (
-                        lifecycle_state IN ('live','terminating','tombstoned')
-                    ),
-                    catalog_visible INTEGER NOT NULL DEFAULT 1 CHECK (
-                        catalog_visible IN (0,1)
-                    ),
-                    operation_id TEXT,
-                    tombstoned_at_ms INTEGER,
-                    retain_until_ms INTEGER,
-                    CHECK (lifecycle_state='live' OR catalog_visible=0)
-                );
-                CREATE INDEX IF NOT EXISTS idx_components_next_fire
-                    ON components(expected_next_fire_at_ms);
-                CREATE INDEX IF NOT EXISTS idx_components_id
-                    ON components(id);",
-            )?;
             // Preserve an exact nonempty nine-column legacy preimage until
-            // the authenticated stopped migration has hashed it.  Creating
-            // target foundation tables here would mutate the file inventory
-            // before the migration block can be checked.
+            // the authenticated stopped migration has hashed it.
             if !has_nonempty_exact_legacy_component_schema(&c)? {
-                create_observation_foundation_schema(&mut c)?;
+                create_observation_foundation_schema(&c)?;
                 let anchored: i64 = c.query_row(
                     "SELECT COUNT(*) FROM observation_identity_ledger WHERE singleton=1",
                     [],
@@ -361,8 +194,14 @@ impl ComponentRegistry {
             ));
         }
 
+        if sqlite_user_table_exists(conn, "components")? {
+            return Err(RegistryError::ObservationRecoveryRequired(
+                "greenfield witness requires a v2 identity registry without legacy components table"
+                    .to_owned(),
+            ));
+        }
+
         for table in [
-            "components",
             "observation_identity_operations",
             "observation_identities",
             "observation_identity_authority",
@@ -379,7 +218,7 @@ impl ComponentRegistry {
             let count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
             if count != 0 {
                 return Err(RegistryError::ObservationRecoveryRequired(
-                    "greenfield witness requires an empty component/identity registry".to_owned(),
+                    "greenfield witness requires an empty identity registry".to_owned(),
                 ));
             }
         }
@@ -430,140 +269,33 @@ impl ComponentRegistry {
             .store(false, Ordering::Release);
     }
 
-    /// Insert a new component row. Maps `id` UNIQUE-constraint violations to
-    /// `AlreadyExists`; other SQL errors propagate as `Sql(msg)`.
-    ///
-    /// **Webhook secret redaction (Slice D audit-Round-1 Critical fix)**: per
-    /// `types.rs:646-655`, `WebhookConfig.secret` is documented as MUST be
-    /// encrypted before any persistence path. Slice D's registry layer does
-    /// not encrypt — instead, the insert path redacts secrets to `None`
-    /// before serialization. Callers who need to recover the secret should
-    /// keep it in a separate vault-backed reference. Defense applies
-    /// recursively to nested `AnyOf` trees.
-    pub async fn insert(
+    /// Snapshot every live visible Agent's declared `sensitive_params`, keyed by
+    /// `agent_id`. Only Agents declaring a non-empty list are included.
+    pub async fn sensitive_params_snapshot(
         &self,
-        submitter: &str,
-        cfg: &ComponentSubmitConfig,
-        interval_ms: Option<i64>,
-    ) -> Result<(), RegistryError> {
-        if self.observation_provider_claimed.load(Ordering::Acquire) {
-            return Err(RegistryError::ObservationState(
-                "component insertion must use the anchored CONTRACT-218 provider while attached"
-                    .to_owned(),
-            ));
-        }
-        // Adversarial-round-2 Warning fix: cap submitter length to prevent
-        // memory amplification via multi-MB submitter strings.
-        if submitter.len() > MAX_SUBMITTER_LEN {
-            return Err(RegistryError::InvalidFilename(format!(
-                "submitter length {} exceeds MAX_SUBMITTER_LEN {MAX_SUBMITTER_LEN}",
-                submitter.len()
-            )));
-        }
-        // Adversarial-round-1 Critical-1 fix: validate interval_ms floor.
-        // interval_ms <= 0 would create a hot-loop in catch_up_components
-        // (record_fire computes next_ts = now_ms + 0 = now_ms; next catch-up
-        // pass re-fires immediately).
-        if let Some(iv) = interval_ms {
-            if iv < MIN_RECURRING_INTERVAL_MS {
-                return Err(RegistryError::InvalidFilename(format!(
-                    "interval_ms {iv} below MIN_RECURRING_INTERVAL_MS {MIN_RECURRING_INTERVAL_MS}"
-                )));
-            }
-        }
-        let id = cfg.id.clone();
-        let component_type = component_type_to_str(&cfg.component_type);
-        // Adversarial-round-1 Critical-2 fix: redaction walker is now
-        // depth-capped via MAX_TRIGGER_NESTING_DEPTH=8. Attacker-controlled
-        // deeply-nested AnyOf trees that bypass submit-component admission
-        // (any direct registry caller) cannot stack-overflow this thread.
-        let mut cfg_for_storage = cfg.clone();
-        redact_webhook_secrets_in_trigger(&mut cfg_for_storage.trigger, 0)?;
-        let submit_config_json = serde_json::to_string(&cfg_for_storage)?;
-        let submitter = submitter.to_owned();
-        let submitted_at_ms = crate::types::now_unix_ms();
-
-        let conn = Arc::clone(&self.conn);
-        let mutation_lock = Arc::clone(&self.observation_mutation_lock);
-        let provider_claimed = Arc::clone(&self.observation_provider_claimed);
-        let id_for_err = id.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), RegistryError> {
-            let _mutation_guard = mutation_lock.blocking_lock();
-            let conn = conn.blocking_lock();
-            reject_unanchored_security_write(&conn, provider_claimed.load(Ordering::Acquire))?;
-            let result = conn.execute(
-                "INSERT OR ABORT INTO components
-                    (id, component_type, submit_config_json, submitter,
-                     submitted_at_ms, interval_ms, expected_next_fire_at_ms,
-                     last_fire_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
-                params![
-                    id,
-                    component_type,
-                    submit_config_json,
-                    submitter,
-                    submitted_at_ms,
-                    interval_ms
-                ],
-            );
-            match result {
-                Ok(_) => Ok(()),
-                Err(rusqlite::Error::SqliteFailure(ffi_err, _msg))
-                    if matches!(ffi_err.code, rusqlite::ErrorCode::ConstraintViolation) =>
-                {
-                    // id UNIQUE constraint violation → AlreadyExists.
-                    Err(RegistryError::AlreadyExists(id_for_err))
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
-        .await
-        .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
-    }
-
-    /// Fetch a row by id. Returns `Ok(None)` if not found (NOT an error).
-    pub async fn get(&self, id: &str) -> Result<Option<ComponentRegistryRow>, RegistryError> {
-        let id = id.to_owned();
+    ) -> Result<HashMap<String, Vec<String>>, RegistryError> {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(
-            move || -> Result<Option<ComponentRegistryRow>, RegistryError> {
+            move || -> Result<HashMap<String, Vec<String>>, RegistryError> {
                 let conn = conn.blocking_lock();
-                let mut stmt = conn.prepare(
-                    "SELECT id, component_type, submit_config_json, submitter,
-                        submitted_at_ms, interval_ms, expected_next_fire_at_ms,
-                        last_fire_at_ms
-                 FROM components
-                 WHERE id = ?1 AND lifecycle_state='live' AND catalog_visible=1",
-                )?;
-                let mut rows = stmt.query(params![id])?;
-                match rows.next()? {
-                    Some(row) => Ok(Some(row_to_registry_row(row)?)),
-                    None => Ok(None),
+                if !sqlite_user_table_exists(&conn, "observation_identities")? {
+                    return Ok(HashMap::new());
                 }
-            },
-        )
-        .await
-        .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
-    }
-
-    /// List all rows in stable insertion order (`ORDER BY seq ASC`).
-    pub async fn list(&self) -> Result<Vec<ComponentRegistryRow>, RegistryError> {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(
-            move || -> Result<Vec<ComponentRegistryRow>, RegistryError> {
-                let conn = conn.blocking_lock();
                 let mut stmt = conn.prepare(
-                    "SELECT id, component_type, submit_config_json, submitter,
-                        submitted_at_ms, interval_ms, expected_next_fire_at_ms,
-                        last_fire_at_ms
-                 FROM components
-                 WHERE lifecycle_state='live' AND catalog_visible=1
-                 ORDER BY seq ASC",
+                    "SELECT id, sensitive_params
+                 FROM observation_identities
+                 WHERE class='agent' AND lifecycle_state='live' AND catalog_visible=1
+                 ORDER BY id COLLATE BINARY",
                 )?;
                 let mut rows = stmt.query([])?;
-                let mut out = Vec::new();
+                let mut out = HashMap::new();
                 while let Some(row) = rows.next()? {
-                    out.push(row_to_registry_row(row)?);
+                    let id: String = row.get(0)?;
+                    let blob: Vec<u8> = row.get(1)?;
+                    let names = decode_sensitive_params_blob(&blob)?;
+                    if !names.is_empty() {
+                        out.insert(id, names);
+                    }
                 }
                 Ok(out)
             },
@@ -571,111 +303,60 @@ impl ComponentRegistry {
         .await
         .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
     }
+}
 
-    /// Wave-20 (MODULE-012-AC-10 source): snapshot every component's
-    /// `sensitive_params`, keyed by component id (which the scheduler emitters
-    /// stamp as `Event.agent_id`). Only components declaring a NON-EMPTY list are
-    /// included. Consumed by the cli `RegistrySensitiveParamsSource` boot snapshot
-    /// feeding the MODULE-019 EventBus redaction seam. **DORMANT in production**:
-    /// the WIT `submit-component` path does not carry `sensitive_params`, so the
-    /// snapshot is empty unless set out-of-band.
-    pub async fn sensitive_params_snapshot(
-        &self,
-    ) -> Result<std::collections::HashMap<String, Vec<String>>, RegistryError> {
-        let rows = self.list().await?;
-        let mut out = std::collections::HashMap::new();
-        for row in rows {
-            if !row.submit_config.sensitive_params.is_empty() {
-                out.insert(
-                    row.id.as_str().to_string(),
-                    row.submit_config.sensitive_params.clone(),
-                );
-            }
-        }
-        Ok(out)
+fn decode_sensitive_params_blob(blob: &[u8]) -> Result<Vec<String>, RegistryError> {
+    if blob.len() < 4 {
+        return Err(RegistryError::ObservationRecoveryRequired(
+            "sensitive_params blob truncated".to_owned(),
+        ));
     }
+    let count = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    let mut offset = 4_usize;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let end_len = offset.checked_add(4).ok_or_else(|| {
+            RegistryError::ObservationRecoveryRequired(
+                "sensitive_params length overflow".to_owned(),
+            )
+        })?;
+        let len_bytes = blob.get(offset..end_len).ok_or_else(|| {
+            RegistryError::ObservationRecoveryRequired(
+                "sensitive_params entry truncated".to_owned(),
+            )
+        })?;
+        let len =
+            u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        offset = end_len;
+        let end_str = offset.checked_add(len).ok_or_else(|| {
+            RegistryError::ObservationRecoveryRequired("sensitive_params value overflow".to_owned())
+        })?;
+        let raw = blob.get(offset..end_str).ok_or_else(|| {
+            RegistryError::ObservationRecoveryRequired(
+                "sensitive_params value truncated".to_owned(),
+            )
+        })?;
+        let name = std::str::from_utf8(raw).map_err(|_| {
+            RegistryError::ObservationRecoveryRequired("sensitive_params invalid UTF-8".to_owned())
+        })?;
+        names.push(name.to_owned());
+        offset = end_str;
+    }
+    if offset != blob.len() {
+        return Err(RegistryError::ObservationRecoveryRequired(
+            "sensitive_params trailing bytes".to_owned(),
+        ));
+    }
+    Ok(names)
+}
 
-    /// Delete a row by id. Idempotent: missing id returns Ok (no error).
-    pub async fn delete(&self, id: &str) -> Result<(), RegistryError> {
-        if self.observation_provider_claimed.load(Ordering::Acquire) {
-            return Err(RegistryError::ObservationState(
-                "component deletion must use the anchored CONTRACT-218 provider while attached"
-                    .to_owned(),
-            ));
-        }
-        let id = id.to_owned();
-        let conn = Arc::clone(&self.conn);
-        let mutation_lock = Arc::clone(&self.observation_mutation_lock);
-        let provider_claimed = Arc::clone(&self.observation_provider_claimed);
-        tokio::task::spawn_blocking(move || -> Result<(), RegistryError> {
-            let _mutation_guard = mutation_lock.blocking_lock();
-            let conn = conn.blocking_lock();
-            reject_unanchored_security_write(&conn, provider_claimed.load(Ordering::Acquire))?;
-            conn.execute("DELETE FROM components WHERE id = ?1", params![id])?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
-    }
-
-    /// Update `expected_next_fire_at_ms` for a component. `None` clears the
-    /// schedule (i.e. one-shot completed or recurring paused).
-    pub async fn set_expected_next_fire(
-        &self,
-        id: &str,
-        ts_ms: Option<i64>,
-    ) -> Result<(), RegistryError> {
-        let id = id.to_owned();
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || -> Result<(), RegistryError> {
-            let conn = conn.blocking_lock();
-            let n = conn.execute(
-                "UPDATE components SET expected_next_fire_at_ms = ?1
-                 WHERE id = ?2 AND lifecycle_state='live' AND catalog_visible=1",
-                params![ts_ms, id],
-            )?;
-            if n == 0 {
-                // Adversarial-round-1 Warning-4: do NOT echo full attacker-controlled
-                // id back in the error message. Use a fixed string so the error
-                // cannot serve as an existence oracle for guess-attacks across the id space.
-                return Err(RegistryError::NotFound(
-                    "<id not found in registry>".to_owned(),
-                ));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
-    }
-
-    /// Record a fire event: updates `last_fire_at_ms` to `fire_ts_ms` and
-    /// `expected_next_fire_at_ms` to `next_ts_ms` (`None` clears the next-fire
-    /// schedule).
-    pub async fn record_fire(
-        &self,
-        id: &str,
-        fire_ts_ms: i64,
-        next_ts_ms: Option<i64>,
-    ) -> Result<(), RegistryError> {
-        let id = id.to_owned();
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || -> Result<(), RegistryError> {
-            let conn = conn.blocking_lock();
-            let n = conn.execute(
-                "UPDATE components SET last_fire_at_ms = ?1, expected_next_fire_at_ms = ?2
-                 WHERE id = ?3 AND lifecycle_state='live' AND catalog_visible=1",
-                params![fire_ts_ms, next_ts_ms, id],
-            )?;
-            if n == 0 {
-                return Err(RegistryError::NotFound(
-                    "<id not found in registry>".to_owned(),
-                ));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
-    }
+fn sqlite_user_table_exists(conn: &Connection, name: &str) -> Result<bool, RegistryError> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        params![name],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
 }
 
 fn verify_connection_pragmas(conn: &Connection) -> Result<(), RegistryError> {
@@ -690,85 +371,58 @@ fn verify_connection_pragmas(conn: &Connection) -> Result<(), RegistryError> {
     Ok(())
 }
 
-/// Replace the empty legacy Slice-D component table with the exact strict
-/// CONTRACT-218 target shape.  Nonempty legacy input is deliberately not
-/// copied or guessed here; it requires the authenticated migration workflow.
-pub(crate) fn activate_observation_component_schema(
+/// Reject normal provider attach on an unmigrated legacy `components` table.
+pub(crate) fn reject_unmigrated_legacy_component_schema(
     conn: &Connection,
 ) -> Result<(), RegistryError> {
-    activate_observation_component_schema_inner(conn, false)
-}
-
-/// Rebuild a nonempty legacy table only after the scheduler migration owner
-/// has independently decoded and authenticated every source row.
-pub(crate) fn migrate_legacy_component_schema(conn: &Connection) -> Result<(), RegistryError> {
-    activate_observation_component_schema_inner(conn, true)
-}
-
-fn activate_observation_component_schema_inner(
-    conn: &Connection,
-    authenticated_nonempty_migration: bool,
-) -> Result<(), RegistryError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(components)")?;
-    let mut rows = stmt.query([])?;
-    let mut sensitive_not_null = false;
-    let mut incarnation_not_null = false;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        let not_null: i64 = row.get(3)?;
-        if name == "sensitive_params" {
-            sensitive_not_null = not_null == 1;
-        } else if name == "identity_incarnation" {
-            incarnation_not_null = not_null == 1;
+    if sqlite_user_table_exists(conn, "components")? {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM components", [], |row| row.get(0))?;
+        if count != 0 {
+            return Err(RegistryError::ObservationRecoveryRequired(
+                "nonempty legacy component registry requires authenticated migration".to_owned(),
+            ));
+        }
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_components_next_fire;
+             DROP INDEX IF EXISTS idx_components_id;
+             DROP TABLE IF EXISTS components;",
+        )?;
+        if sqlite_user_table_exists(conn, "sqlite_sequence")? {
+            conn.execute("DELETE FROM sqlite_sequence WHERE name='components'", [])?;
         }
     }
-    drop(rows);
-    drop(stmt);
-    if sensitive_not_null && incarnation_not_null {
-        return verify_observation_schema_fingerprint(conn);
-    }
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM components", [], |row| row.get(0))?;
-    if count != 0 && !authenticated_nonempty_migration {
-        return Err(RegistryError::ObservationRecoveryRequired(
-            "nonempty legacy component registry requires authenticated migration".to_owned(),
-        ));
-    }
-    conn.execute_batch(OBSERVATION_COMPONENT_SCHEMA_SQL)?;
     verify_observation_schema_fingerprint(conn)
 }
 
-/// Install the durable CONTRACT-218 provider foundation in the existing
-/// ComponentRegistry database.  The external selector/bundle is intentionally
-/// not represented here; it is owned by MODULE-001 and injected through
-/// `RegistryAnchorTransaction`.
+/// Drop the legacy `components` table only after the scheduler migration owner
+/// has independently decoded and authenticated every source row into `v2` Agent identities.
+pub(crate) fn migrate_legacy_component_schema(conn: &Connection) -> Result<(), RegistryError> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_components_next_fire;
+         DROP INDEX IF EXISTS idx_components_id;
+         DROP TABLE IF EXISTS components;",
+    )?;
+    if sqlite_user_table_exists(conn, "sqlite_sequence")? {
+        conn.execute("DELETE FROM sqlite_sequence WHERE name='components'", [])?;
+    }
+    verify_observation_schema_fingerprint(conn)
+}
+
+/// Install the durable CONTRACT-218 v2 provider foundation.
 pub(crate) fn create_observation_foundation_schema(conn: &Connection) -> Result<(), RegistryError> {
     conn.execute_batch(include_str!("observation_schema.sql"))?;
     Ok(())
 }
 
 /// Verify the exact persistent SQLite object graph used by the anchored
-/// observation registry.  Row roots alone cannot authenticate CHECK/FK/STRICT
-/// clauses, indexes, or triggers: an offline-added trigger could otherwise
-/// turn the next legitimate anchored write into an authenticated rogue row.
-///
-/// The allowlist is generated once from an independent in-memory database
-/// using the same immutable target DDL.  We compare every `sqlite_master`
-/// object, including auto-indexes and `sqlite_sequence`; therefore missing,
-/// weakened, reordered/rebuilt, or additional tables/indexes/triggers fail
-/// before catalog visibility or mutation.
+/// observation registry.
 pub(crate) fn verify_observation_schema_fingerprint(
     conn: &Connection,
 ) -> Result<(), RegistryError> {
     static EXPECTED: OnceLock<Result<Vec<CanonicalSchemaObject>, String>> = OnceLock::new();
     let expected = EXPECTED.get_or_init(|| {
         let reference = Connection::open_in_memory().map_err(|error| error.to_string())?;
-        reference
-            .execute_batch("CREATE TABLE components (seq INTEGER);")
-            .map_err(|error| error.to_string())?;
         create_observation_foundation_schema(&reference).map_err(|error| error.to_string())?;
-        reference
-            .execute_batch(OBSERVATION_COMPONENT_SCHEMA_SQL)
-            .map_err(|error| error.to_string())?;
         let objects =
             read_canonical_schema_objects(&reference).map_err(|error| error.to_string())?;
         let fingerprint = canonical_schema_fingerprint(&objects)?;
@@ -835,6 +489,12 @@ fn read_canonical_schema_objects(
     let mut statement = conn.prepare(
         "SELECT type,name,tbl_name,sql
          FROM sqlite_master
+         WHERE NOT (
+             type='table'
+             AND name='sqlite_sequence'
+             AND tbl_name='sqlite_sequence'
+             AND sql='CREATE TABLE sqlite_sequence(name,seq)'
+         )
          ORDER BY type COLLATE BINARY,name COLLATE BINARY,tbl_name COLLATE BINARY",
     )?;
     let objects = statement
@@ -888,25 +548,6 @@ fn has_nonempty_exact_legacy_component_schema(conn: &Connection) -> Result<bool,
     Ok(count > 0)
 }
 
-fn reject_unanchored_security_write(
-    conn: &Connection,
-    provider_claimed: bool,
-) -> Result<(), RegistryError> {
-    let anchored: i64 = conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM observation_identity_ledger WHERE singleton=1
-         )",
-        [],
-        |row| row.get(0),
-    )?;
-    if provider_claimed || anchored != 0 {
-        return Err(RegistryError::ObservationState(
-            "component identity mutation must use the anchored CONTRACT-218 provider".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 /// Force the SQLite durability boundary required before the external selector
 /// may move from current to next.
 pub(crate) fn checkpoint_and_sync_registry(
@@ -947,47 +588,6 @@ pub(crate) fn checkpoint_and_sync_registry(
     Ok(())
 }
 
-/// Recursively zero out `WebhookConfig.secret` fields in a trigger tree.
-/// Used by `insert` to defend `WebhookConfig.secret` plaintext-at-rest in
-/// the SQLite store (Slice D audit-Round-1 Critical fix). The encryption
-/// hardening is a follow-up slice's concern per `types.rs:611-621`.
-///
-/// Adversarial-round-1 Critical-2 fix: depth-capped at `MAX_TRIGGER_NESTING_DEPTH`
-/// (= 8). Direct registry callers that bypass submit-component admission cannot
-/// stack-overflow this thread via a deeply-nested AnyOf tree.
-pub(crate) fn redact_webhook_secrets_in_trigger(
-    t: &mut Option<TriggerConfig>,
-    depth: usize,
-) -> Result<(), RegistryError> {
-    if let Some(ref mut trigger) = t {
-        redact_webhook_secrets(trigger, depth)?;
-    }
-    Ok(())
-}
-
-fn redact_webhook_secrets(t: &mut TriggerConfig, depth: usize) -> Result<(), RegistryError> {
-    if depth > MAX_TRIGGER_NESTING_DEPTH {
-        return Err(RegistryError::InvalidFilename(format!(
-            "TriggerConfig nesting depth {depth} exceeds \
-             MAX_TRIGGER_NESTING_DEPTH {MAX_TRIGGER_NESTING_DEPTH} during persist"
-        )));
-    }
-    match t {
-        TriggerConfig::Webhook(cfg) => {
-            cfg.secret = None;
-        }
-        TriggerConfig::AnyOf(children) => {
-            for c in children {
-                redact_webhook_secrets(c, depth + 1)?;
-            }
-        }
-        TriggerConfig::Schedule(_)
-        | TriggerConfig::FileWatch(_)
-        | TriggerConfig::TriggerEvent(_) => {}
-    }
-    Ok(())
-}
-
 /// Grammar gate for `db_filename`: ASCII alphanumeric + `.` + `_` + `-`, no
 /// leading dot, not `.` / `..` / empty.
 fn validate_db_filename(name: &str) -> Result<(), RegistryError> {
@@ -1017,56 +617,6 @@ fn validate_db_filename(name: &str) -> Result<(), RegistryError> {
     Ok(())
 }
 
-/// Convert a SQLite row to a `ComponentRegistryRow`.
-fn row_to_registry_row(row: &rusqlite::Row<'_>) -> Result<ComponentRegistryRow, RegistryError> {
-    let id_str: String = row.get(0)?;
-    let component_type_str: String = row.get(1)?;
-    let submit_config_json: String = row.get(2)?;
-    let submitter: String = row.get(3)?;
-    let submitted_at_ms: i64 = row.get(4)?;
-    let interval_ms: Option<i64> = row.get(5)?;
-    let expected_next_fire_at_ms: Option<i64> = row.get(6)?;
-    let last_fire_at_ms: Option<i64> = row.get(7)?;
-
-    let id = ComponentId::new(id_str)
-        .map_err(|e: SpawnError| RegistryError::Sql(format!("id parse: {e:?}")))?;
-    let component_type = str_to_component_type(&component_type_str)?;
-    let submit_config: ComponentSubmitConfig = serde_json::from_str(&submit_config_json)?;
-    Ok(ComponentRegistryRow {
-        id,
-        component_type,
-        submit_config,
-        submitter,
-        submitted_at_ms,
-        interval_ms,
-        expected_next_fire_at_ms,
-        last_fire_at_ms,
-    })
-}
-
-fn component_type_to_str(t: &ComponentType) -> &'static str {
-    match t {
-        ComponentType::Agent => "agent",
-        ComponentType::Cron => "cron",
-        ComponentType::Watcher => "watcher",
-        ComponentType::Daemon => "daemon",
-        ComponentType::Task => "task",
-    }
-}
-
-fn str_to_component_type(s: &str) -> Result<ComponentType, RegistryError> {
-    match s {
-        "agent" => Ok(ComponentType::Agent),
-        "cron" => Ok(ComponentType::Cron),
-        "watcher" => Ok(ComponentType::Watcher),
-        "daemon" => Ok(ComponentType::Daemon),
-        "task" => Ok(ComponentType::Task),
-        other => Err(RegistryError::Sql(format!(
-            "unknown component_type {other:?}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,9 +632,9 @@ mod tests {
 
     fn test_owned_schema_objects() -> Vec<TestOwnedSchemaObject> {
         serde_json::from_str(include_str!(
-            "../tests/fixtures/observation_sqlite_master_v1.json"
+            "../tests/fixtures/observation_sqlite_master_v2.json"
         ))
-        .expect("ratified test-owned sqlite_master fixture remains valid JSON")
+        .expect("ratified test-owned sqlite_master v2 fixture remains valid JSON")
     }
 
     fn append_test_owned_schema_field(preimage: &mut Vec<u8>, field: &[u8]) {
@@ -1094,7 +644,7 @@ mod tests {
     }
 
     fn encode_test_owned_schema_preimage(objects: &[TestOwnedSchemaObject]) -> Vec<u8> {
-        let mut preimage = b"advance.contract218.sqlite-master-schema.v1\0".to_vec();
+        let mut preimage = b"advance.contract218.sqlite-master-schema.v2\0".to_vec();
         let count = u32::try_from(objects.len()).expect("test-owned object count fits u32");
         preimage.extend_from_slice(&count.to_be_bytes());
         for object in objects {
@@ -1114,16 +664,8 @@ mod tests {
 
     fn exact_observation_schema() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
-        connection
-            .execute_batch(
-                "PRAGMA foreign_keys=ON;
-                 CREATE TABLE components (seq INTEGER);",
-            )
-            .unwrap();
+        connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         create_observation_foundation_schema(&connection).unwrap();
-        connection
-            .execute_batch(OBSERVATION_COMPONENT_SCHEMA_SQL)
-            .unwrap();
         verify_observation_schema_fingerprint(&connection).unwrap();
         connection
     }
@@ -1160,16 +702,13 @@ mod tests {
 
     #[test]
     fn canonical_sqlite_master_fingerprint_matches_pinned_digest() {
-        // This KAT owns both the complete ordered sqlite_master tuple fixture
-        // and its expected digest.  It intentionally calls none of the
-        // production installer, reader, encoder, verifier, or constants.
         const TEST_OWNED_DIGEST: [u8; 32] = [
-            0x73, 0x14, 0x5f, 0xc0, 0xd5, 0x0d, 0xbd, 0x1b, 0x2b, 0x73, 0x75, 0x62, 0x95, 0xce,
-            0x85, 0x78, 0xe5, 0xa5, 0x28, 0x40, 0x33, 0x59, 0xe6, 0x1a, 0x5b, 0x5d, 0xca, 0xf9,
-            0x19, 0x0a, 0x73, 0xd0,
+            0x88, 0x6b, 0x30, 0x75, 0x0a, 0x41, 0xd1, 0x9a, 0x52, 0x09, 0xca, 0x7d, 0x61, 0x31,
+            0xfd, 0x06, 0x06, 0x2a, 0x6c, 0x0b, 0x89, 0x40, 0xd9, 0x97, 0xbd, 0x5d, 0x4a, 0x74,
+            0xcc, 0xc4, 0xb8, 0xbe,
         ];
         let objects = test_owned_schema_objects();
-        assert_eq!(objects.len(), 34);
+        assert_eq!(objects.len(), 29);
         let observed: [u8; 32] = Sha256::digest(encode_test_owned_schema_preimage(&objects)).into();
         assert_eq!(observed, TEST_OWNED_DIGEST);
     }
@@ -1181,6 +720,12 @@ mod tests {
             .prepare(
                 "SELECT type,name,tbl_name,sql
                    FROM sqlite_master
+                  WHERE NOT (
+                      type='table'
+                      AND name='sqlite_sequence'
+                      AND tbl_name='sqlite_sequence'
+                      AND sql='CREATE TABLE sqlite_sequence(name,seq)'
+                  )
                   ORDER BY type COLLATE BINARY,name COLLATE BINARY,tbl_name COLLATE BINARY",
             )
             .unwrap();
@@ -1224,9 +769,7 @@ mod tests {
         let connection = exact_observation_schema();
         connection
             .execute_batch(
-                "DROP INDEX idx_components_next_fire;
-                 CREATE INDEX idx_components_next_fire ON components(last_fire_at_ms);
-                 CREATE INDEX unexpected_identity_phase
+                "CREATE INDEX unexpected_identity_phase
                    ON observation_identities(lifecycle_state);",
             )
             .unwrap();
@@ -1239,14 +782,14 @@ mod tests {
     #[test]
     fn weakened_check_foreign_key_or_strict_ddl_rejects() {
         for removed in [
-            " CHECK (seq > 0)",
-            " FOREIGN KEY(operation_id)\n            REFERENCES observation_identity_operations(operation_id)\n            ON DELETE RESTRICT",
+            " CHECK (incarnation > 0)",
+            " FOREIGN KEY(operation_id) REFERENCES observation_identity_operations(operation_id)\n      ON DELETE RESTRICT",
             " STRICT",
         ] {
             let connection = exact_observation_schema();
             let sql: String = connection
                 .query_row(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='components'",
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='observation_identities'",
                     [],
                     |row| row.get(0),
                 )
@@ -1258,7 +801,7 @@ mod tests {
                 .unwrap();
             connection
                 .execute(
-                    "UPDATE sqlite_master SET sql=?1 WHERE type='table' AND name='components'",
+                    "UPDATE sqlite_master SET sql=?1 WHERE type='table' AND name='observation_identities'",
                     params![weakened],
                 )
                 .unwrap();
@@ -1280,7 +823,7 @@ mod tests {
             .unwrap();
         {
             let connection = registry.conn.lock().await;
-            activate_observation_component_schema(&connection).unwrap();
+            verify_observation_schema_fingerprint(&connection).unwrap();
             connection
                 .execute(
                     "INSERT INTO observation_identity_ledger

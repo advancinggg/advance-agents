@@ -58,7 +58,9 @@ pub fn is_valid_execution_id(id: &str) -> bool {
 }
 
 /// Opaque bounded identifier (`^[A-Za-z0-9_-]{1,128}$`) for an Agent-owned execution.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct ExecutionId(pub String);
 
@@ -149,7 +151,9 @@ enum FlexibleCapability {
     },
 }
 
-pub fn deserialize_flexible_capabilities<'de, D>(deserializer: D) -> Result<Vec<Capability>, D::Error>
+pub fn deserialize_flexible_capabilities<'de, D>(
+    deserializer: D,
+) -> Result<Vec<Capability>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -214,11 +218,7 @@ pub struct ExecutionSpec {
     /// Immutable UUID or canonical handle of the owning Agent.
     #[serde(alias = "owner-agent-id")]
     pub owner_agent_id: String,
-    #[serde(
-        default,
-        alias = "name",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -289,7 +289,20 @@ impl ExecutionSpec {
     pub const fn is_persistent(&self) -> bool {
         matches!(self.lifecycle, Lifecycle::Persistent { .. })
     }
+
+    /// Canonical execution-axis circuit-breaker target string (`BreakerScope::ExecutionKind`):
+    /// `"behavior"`, `"program:oneshot"`, or `"program:persistent"`.
+    pub const fn breaker_execution_kind(&self) -> &'static str {
+        match (&self.target, &self.lifecycle) {
+            (Target::Behavior { .. }, _) => "behavior",
+            (Target::Program { .. }, Lifecycle::OneShot { .. }) => "program:oneshot",
+            (Target::Program { .. }, Lifecycle::Persistent { .. }) => "program:persistent",
+        }
+    }
 }
+
+/// Canonical `BreakerScope::ExecutionKind` target strings enforced by the circuit-breaker bus.
+pub const EXECUTION_KIND_TARGETS: &[&str] = &["behavior", "program:oneshot", "program:persistent"];
 
 fn canonicalize_json_value(v: &serde_json::Value) -> serde_json::Value {
     match v {
@@ -445,11 +458,7 @@ pub struct EventTrigger {
 pub struct TriggerFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(
-        default,
-        alias = "parent-id",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "parent-id", skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, alias = "child-id", skip_serializing_if = "Option::is_none")]
     pub child_id: Option<String>,
@@ -813,7 +822,12 @@ impl ExecutionPauseReason {
 pub enum ExecutionControlAction {
     Pause,
     Resume,
-    #[serde(alias = "run-now", alias = "trigger-now", alias = "trigger", alias = "run")]
+    #[serde(
+        alias = "run-now",
+        alias = "trigger-now",
+        alias = "trigger",
+        alias = "run"
+    )]
     RunNow,
     #[serde(alias = "stop-current")]
     Stop,

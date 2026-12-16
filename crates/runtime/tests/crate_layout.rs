@@ -116,6 +116,116 @@ fn module_001_t20_crates_layout_matches_section_16() {
     }
 }
 
+#[test]
+fn contract_261_agent_behavior_native_dependency_fence() {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    let workspace_root = workspace_root();
+    let crate_dir = workspace_root.join("crates/agent-behavior-native");
+    assert!(
+        is_real_directory(&crate_dir),
+        "crates/agent-behavior-native must exist as a real directory at {}",
+        crate_dir.display()
+    );
+
+    let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let output = Command::new(cargo_bin)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&workspace_root)
+        .output()
+        .expect("cargo metadata --no-deps runs");
+    assert!(
+        output.status.success(),
+        "cargo metadata --no-deps failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata JSON parses");
+    let packages = meta["packages"]
+        .as_array()
+        .expect("cargo metadata packages array");
+    let pkg = packages
+        .iter()
+        .find(|p| p["name"].as_str() == Some("agent-behavior-native"))
+        .expect("agent-behavior-native is a workspace member");
+    let deps: BTreeSet<String> = pkg["dependencies"]
+        .as_array()
+        .expect("dependencies array")
+        .iter()
+        .map(|d| d["name"].as_str().expect("dep name").to_string())
+        .collect();
+    let allowed: BTreeSet<String> = ["advance-shared-types", "async-trait", "serde", "serde_json"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        deps, allowed,
+        "agent-behavior-native dependency fence violated: only {{advance-shared-types, async-trait, serde, serde_json}} are permitted; got {deps:?}"
+    );
+}
+
+#[test]
+fn contract_261_agent_behavior_native_forbids_unsafe_and_ambient_os_io() {
+    let src_dir = workspace_root().join("crates/agent-behavior-native/src");
+    assert!(
+        is_real_directory(&src_dir),
+        "crates/agent-behavior-native/src must exist as a real directory"
+    );
+    let lib_rs =
+        fs::read_to_string(src_dir.join("lib.rs")).expect("read agent-behavior-native/src/lib.rs");
+    assert!(
+        lib_rs.contains("#![forbid(unsafe_code)]"),
+        "agent-behavior-native/src/lib.rs must declare `#![forbid(unsafe_code)]`"
+    );
+
+    let mut rs_files = Vec::new();
+    collect_rs_files(&src_dir, &mut rs_files);
+    assert!(!rs_files.is_empty(), "must inspect at least src/lib.rs");
+
+    let forbidden = [
+        "std::fs",
+        "std::net",
+        "std::process",
+        "std::env",
+        "tokio::fs",
+        "tokio::net",
+        "tokio::process",
+        "wasmtime",
+        "unsafe ",
+        "unsafe{",
+    ];
+    for file in rs_files {
+        let content =
+            fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        for token in forbidden {
+            assert!(
+                !content.contains(token),
+                "ambient authority / unsafe token `{token}` is forbidden in {}",
+                file.display()
+            );
+        }
+    }
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).expect("symlink_metadata");
+        assert!(
+            !meta.file_type().is_symlink(),
+            "symlinks are forbidden under agent-behavior-native/src: {}",
+            path.display()
+        );
+        if meta.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
 /// Returns true iff `path` is an existing, real (non-symlink) directory.
 ///
 /// `Path::is_dir` calls `fs::metadata` which **follows symlinks** — a

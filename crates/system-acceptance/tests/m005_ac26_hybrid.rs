@@ -27,10 +27,10 @@
 //! coexistence-under-one-identity of the two execution paths — with the action-decode
 //! substitution disclosed.
 
-use advance_scheduler::types::TriggerConfig;
-use advance_scheduler::{ComponentSubmitApi, ComponentSubmitConfig};
-use advance_shared_types::capability::CapRequest;
-use advance_shared_types::component::ComponentType;
+use advance_shared_types::execution::{
+    BehaviorSessionMode, Environment, ExecutionId, ExecutionSpec, Lifecycle, MisfirePolicy, Target,
+    TimeTrigger, Trigger,
+};
 
 use system_acceptance::llm_loopback::ScriptedResponse;
 use system_acceptance::{Cap, LlmMode, SystemUnderTest, AGENT_ID};
@@ -49,24 +49,32 @@ const HYBRID_ID: &str = AGENT_ID;
 const PROMPT: &[u8] = b"echo-this-prompt-back-as-an-llm-reply";
 const SCRIPTED_REPLY: &str = "non-deterministic-llm-reply-under-one-identity";
 
-fn cron_cfg(
-    id: &str,
-    capabilities: Vec<CapRequest>,
-    trigger: Option<TriggerConfig>,
-) -> ComponentSubmitConfig {
-    ComponentSubmitConfig {
+fn cron_exec_spec(id: &str, owner: &str) -> ExecutionSpec {
+    ExecutionSpec {
+        id: ExecutionId(id.into()),
+        owner_agent_id: owner.into(),
+        display_name: None,
+        enabled: false,
+        trigger: Trigger::Time(TimeTrigger::Cron {
+            expr: "0 9 * * *".into(),
+            timezone: "UTC".into(),
+            misfire: MisfirePolicy::CatchUpOnce,
+            jitter_ratio: None,
+        }),
+        target: Target::Behavior {
+            prompt: "scheduled check".into(),
+            session_mode: BehaviorSessionMode::IsolatedSubTurn,
+        },
+        lifecycle: Lifecycle::OneShot {
+            timeout_ms: None,
+            retry: None,
+        },
+        environment: Environment::Native,
+        capabilities: Vec::new(),
+        requested_grants: Vec::new(),
         sensitive_params: Vec::new(),
-        id: id.into(),
-        component_type: ComponentType::Cron,
-        binary: Vec::new(),
-        capabilities,
-        output_dir: None,
-        trigger,
-        restart_policy: None,
-        delay: None,
-        initial_grants: None,
-        preset: None,
-        retry: None,
+        limits: None,
+        owner_device_id: None,
     }
 }
 
@@ -87,13 +95,13 @@ async fn m005_ac26_one_identity_runs_both_deterministic_submit_and_llm_turn() {
         .build(HELLO_LLM_CORE)
         .await;
 
-    // ── Leg 1: the DETERMINISTIC path — the agent submits a component (a cron). ──
-    let api = sut.submit_api();
-    let submitted = api
-        .submit_component(HYBRID_ID, cron_cfg("comp-ac26", vec![], None))
+    // ── Leg 1: the DETERMINISTIC path — the agent registers a scheduled 4-axis execution. ──
+    let reconciler = sut.execution_reconciler();
+    let row = reconciler
+        .create_execution(cron_exec_spec("comp-ac26", HYBRID_ID))
         .await
-        .expect("the deterministic SubmitComponent path admits a cron component");
-    assert_eq!(submitted.as_str(), "comp-ac26");
+        .expect("the deterministic execution admission path admits a cron execution");
+    assert_eq!(row.spec.id.as_str(), "comp-ac26");
 
     // ── Leg 2: the NON-DETERMINISTIC path — an LLM `handle-message` turn under the ──
     // ── SAME identity. The guest calls agent-llm/generate; the scripted reply comes ──
@@ -114,19 +122,16 @@ async fn m005_ac26_one_identity_runs_both_deterministic_submit_and_llm_turn() {
         "the guest's agent-llm/generate must dial the loopback exactly once"
     );
 
-    // ── Coexistence under one identity: read the deterministic component back AFTER ──
-    // ── the LLM turn ran. It is still durably registered with submitter == the same ──
-    // ── identity — the two paths did not interfere, and both belong to {HYBRID_ID}. ──
-    let persisted = api
-        .list_components_persisted()
-        .await
-        .expect("durable registry read");
-    let row = persisted
-        .iter()
-        .find(|r| r.id.as_str() == "comp-ac26")
-        .expect("the submitted cron persists across the LLM turn (coexistence)");
+    // ── Coexistence under one identity: read the deterministic execution back AFTER ──
+    // ── the LLM turn ran. It is still durably registered with owner_agent_id == the ──
+    // ── same identity — the two paths did not interfere, and both belong to {HYBRID_ID}. ──
+    let persisted = sut
+        .execution_store()
+        .get_execution("comp-ac26")
+        .expect("durable execution store read")
+        .expect("the submitted cron execution persists across the LLM turn (coexistence)");
     assert_eq!(
-        row.submitter, HYBRID_ID,
-        "the deterministic component is owned by the SAME identity that ran the LLM turn"
+        persisted.spec.owner_agent_id, HYBRID_ID,
+        "the deterministic execution is owned by the SAME identity that ran the LLM turn"
     );
 }

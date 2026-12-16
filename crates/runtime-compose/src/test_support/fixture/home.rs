@@ -19,6 +19,7 @@ pub enum CapDecl {
 #[non_exhaustive]
 pub enum FixtureDriver {
     None,
+    Native,
     Minimal,
     HelloLlm,
     LlmNoErr,
@@ -37,6 +38,7 @@ pub struct FixtureHome {
     _state: tempfile::TempDir,
     home: PathBuf,
     state_root: PathBuf,
+    behavior_disabled: bool,
 }
 
 impl FixtureHome {
@@ -45,6 +47,7 @@ impl FixtureHome {
         let state = tempfile::tempdir()?;
         let home = std::fs::canonicalize(dir.path())?;
         let state_root = std::fs::canonicalize(state.path())?;
+        let behavior_disabled = matches!(spec.driver, FixtureDriver::None);
         for path in [
             home.join(".advance"),
             home.join(".runtime/events/jsonl"),
@@ -58,7 +61,7 @@ impl FixtureHome {
         )?;
         std::fs::write(
             home.join(".agent/config.yaml"),
-            agent_yaml(&spec.capabilities),
+            agent_yaml(&spec.capabilities, behavior_disabled),
         )?;
         if let Some(bytes) = driver_bytes(&spec.driver) {
             std::fs::write(home.join(".agent/behavior.wasm"), bytes)?;
@@ -72,6 +75,7 @@ impl FixtureHome {
             _state: state,
             home,
             state_root,
+            behavior_disabled,
         })
     }
 
@@ -142,7 +146,10 @@ impl FixtureHome {
     }
 
     pub fn rewrite_agent_config(&self, caps: &[CapDecl]) -> io::Result<()> {
-        std::fs::write(self.home.join(".agent/config.yaml"), agent_yaml(caps))
+        std::fs::write(
+            self.home.join(".agent/config.yaml"),
+            agent_yaml(caps, self.behavior_disabled),
+        )
     }
 
     pub fn rewrite_providers(&self, providers_yaml: &str) -> io::Result<()> {
@@ -260,7 +267,7 @@ done
 
 fn driver_bytes(driver: &FixtureDriver) -> Option<&'static [u8]> {
     match driver {
-        FixtureDriver::None => None,
+        FixtureDriver::None | FixtureDriver::Native => None,
         FixtureDriver::Minimal => Some(minimal_core()),
         FixtureDriver::HelloLlm => Some(hello_llm_core()),
         FixtureDriver::LlmNoErr => Some(llm_noerr_core()),
@@ -300,11 +307,16 @@ database:
     )
 }
 
-fn agent_yaml(caps: &[CapDecl]) -> String {
-    if caps.is_empty() {
-        return "capabilities: {}\n".to_owned();
+fn agent_yaml(caps: &[CapDecl], behavior_disabled: bool) -> String {
+    let mut yaml = String::new();
+    if behavior_disabled {
+        yaml.push_str("behavior: none\n");
     }
-    let mut yaml = String::from("capabilities:\n");
+    if caps.is_empty() {
+        yaml.push_str("capabilities: {}\n");
+        return yaml;
+    }
+    yaml.push_str("capabilities:\n");
     for cap in caps {
         match cap {
             CapDecl::Granted(name) => yaml.push_str(&format!("  {name}: true\n")),

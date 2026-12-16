@@ -16,9 +16,6 @@ advance-shared-types = { path = "../../shared-types" }
 advance-runtime = { path = "../../runtime" }
 advance-database = { path = "../../database" }
 cap-grant = { path = "../cap-grant" }
-# m017-slice-l (AC-29 point 3): runnable-shape validation of the submitted binary
-# at submit-component admission, via the cap-tools validator (CONTRACT-163).
-cap-tools = { path = "../cap-tools" }
 # dev-task-cascade-subset (Part A): production terminate-cascade adapters call
 # these crates' EXISTING public APIs (messaging flush/deliver, run-manager
 # ensure/cancel). Both are cycle-free (neither depends on cap-lifecycle).

@@ -12,7 +12,7 @@
 //! | Agent | Open | `store.get_or_create(target)?.freeze()` (race-resilient lazy-create) |
 //! | Agent | Closed | `store.get(target).map(|mb| mb.unfreeze())` (lazy: no-op if no mailbox) |
 //! | Agent | HalfOpen | `store.get(target).map(|mb| mb.unfreeze())` (probe-mode unfreeze) |
-//! | Capability / ComponentType | * | ignored (Layer-4 freeze is agent-scope only) |
+//! | Capability / ExecutionKind | * | ignored (Layer-4 freeze is agent-scope only) |
 //!
 //! # HalfOpen → unfreeze rationale
 //!

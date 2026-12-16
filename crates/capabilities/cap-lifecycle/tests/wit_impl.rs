@@ -10,9 +10,8 @@ use advance_shared_types::traits::EventBusEmit;
 use cap_lifecycle::templates::BuiltinTemplateRegistry;
 use cap_lifecycle::{
     register_agent_lifecycle, AgentLifecycleBundle, AgentStats, AgentStatsReader, AgentTreeStore,
-    CheckpointEntry, ComponentInfo, ComponentState, ComponentSubmitConfig, ComponentSubmitGate,
-    DecompositionError, DecompositionPlan, DecompositionReceipt, DecompositionState,
-    DecompositionStore, DefaultCheckpointController, DefaultDecompositionStore,
+    CheckpointEntry, DecompositionError, DecompositionPlan, DecompositionReceipt,
+    DecompositionState, DecompositionStore, DefaultCheckpointController, DefaultDecompositionStore,
     DefaultRollbackController, DefaultSpawner, DefaultStatsController, DefaultTerminateController,
     GrantCascadeRevoke, LifecycleError, MailboxCascade, NamedCheckpointGate, RollbackModeSpec,
     RollbackTargetSpec, RunCascade, SpawnError, SpawnerSubsetGate, SubtaskStatus, WorkspaceCleanup,
@@ -20,34 +19,6 @@ use cap_lifecycle::{
 };
 use tempfile::TempDir;
 use wasmtime::component::Val;
-
-fn component_submit_v2(id: &str, binary: Vec<u8>, sensitive: Vec<&str>) -> Val {
-    Val::Record(vec![
-        ("id".into(), Val::String(id.into())),
-        ("component-type".into(), Val::Variant("task".into(), None)),
-        (
-            "binary".into(),
-            Val::List(binary.into_iter().map(Val::U8).collect()),
-        ),
-        ("capabilities".into(), Val::List(Vec::new())),
-        ("output-dir".into(), Val::Option(None)),
-        ("trigger".into(), Val::Option(None)),
-        ("restart-policy".into(), Val::Option(None)),
-        ("delay".into(), Val::Option(None)),
-        ("initial-grants".into(), Val::Option(None)),
-        ("preset".into(), Val::Option(None)),
-        ("retry".into(), Val::Option(None)),
-        (
-            "sensitive-params".into(),
-            Val::List(
-                sensitive
-                    .into_iter()
-                    .map(|name| Val::String(name.to_owned()))
-                    .collect(),
-            ),
-        ),
-    ])
-}
 
 // ── stubs ──────────────────────────────────────────────────────────────────
 struct OkGate;
@@ -137,29 +108,6 @@ impl AgentStatsReader for OkStats {
         })
     }
 }
-struct StubSubmit;
-#[async_trait::async_trait]
-impl ComponentSubmitGate for StubSubmit {
-    async fn submit_component(
-        &self,
-        _: &str,
-        _: ComponentSubmitConfig,
-    ) -> Result<cap_lifecycle::ComponentId, SpawnError> {
-        Err(SpawnError::InvalidConfig(
-            "ComponentSubmitGate not wired".into(),
-        ))
-    }
-    async fn kill_component(&self, _: &str) -> Result<(), SpawnError> {
-        Ok(())
-    }
-    async fn component_status(&self, _: &str) -> Result<ComponentState, SpawnError> {
-        Ok(ComponentState::Pending)
-    }
-    async fn list_components(&self) -> Vec<ComponentInfo> {
-        vec![]
-    }
-}
-
 /// Recording decomposition store — captures the caller_id it was passed so
 /// the test can assert it came from ctx.agent_id (not a guest param).
 struct RecDecomp(Arc<Mutex<Vec<String>>>);
@@ -261,7 +209,6 @@ fn bundle_with(decomp: Arc<dyn DecompositionStore>) -> AgentLifecycleBundle {
         decomposition: decomp,
         stats: Arc::new(DefaultStatsController::new(tree.clone(), Arc::new(OkStats))),
         templates: Arc::new(BuiltinTemplateRegistry::new()),
-        submit_gate: Arc::new(StubSubmit),
         event_bus: Arc::new(NoopBus),
     }
 }
@@ -318,7 +265,6 @@ fn bundle_with_resolver_spawner() -> (AgentLifecycleBundle, AgentTreeStore) {
         decomposition: Arc::new(RecDecomp(Arc::new(Mutex::new(vec![])))),
         stats: Arc::new(DefaultStatsController::new(tree.clone(), Arc::new(OkStats))),
         templates: Arc::new(BuiltinTemplateRegistry::new()),
-        submit_gate: Arc::new(StubSubmit),
         event_bus: Arc::new(NoopBus),
     };
     (bundle, tree)
@@ -552,10 +498,6 @@ const EXPECTED: &[&str] = &[
     "rollback-child-to-checkpoint",
     "list-child-checkpoints",
     "terminate-child",
-    "submit-component",
-    "component-status",
-    "kill-component",
-    "list-components",
     "checkpoint",
     "rollback-to-checkpoint",
     "list-checkpoints",
@@ -570,11 +512,11 @@ const EXPECTED: &[&str] = &[
 ];
 
 #[test]
-fn ac01_registers_22_methods() {
+fn ac01_registers_18_methods() {
     let reg = InMemoryHostRegistry::new();
     register_agent_lifecycle(&reg, bundle(Arc::new(Mutex::new(vec![]))));
     let specs = reg.lookup(AGENT_LIFECYCLE_CAPABILITY);
-    assert_eq!(specs.len(), 22, "exactly 22 host functions");
+    assert_eq!(specs.len(), 18, "exactly 18 host functions");
 }
 
 #[test]
@@ -596,17 +538,15 @@ fn ac01_all_names_present_and_unique() {
 }
 
 #[test]
-fn ac01_idempotent_flags_8_true_14_false() {
+fn ac01_idempotent_flags_6_true_12_false() {
     let reg = InMemoryHostRegistry::new();
     register_agent_lifecycle(&reg, bundle(Arc::new(Mutex::new(vec![]))));
     let specs = reg.lookup(AGENT_LIFECYCLE_CAPABILITY);
     let t = specs.iter().filter(|s| s.idempotent).count();
     let f = specs.iter().filter(|s| !s.idempotent).count();
-    assert_eq!(t, 8, "8 idempotent read-only");
-    assert_eq!(f, 14, "14 mutating");
+    assert_eq!(t, 6, "6 idempotent read-only");
+    assert_eq!(f, 12, "12 mutating");
     for ro in [
-        "component-status",
-        "list-components",
         "list-child-checkpoints",
         "list-checkpoints",
         "self-stats",
@@ -650,48 +590,6 @@ fn ac01_caller_id_sourced_from_ctx_agent_id() {
     // The controller recorded the caller it received — must be ctx.agent_id,
     // NOT the guest-supplied "task-x" param.
     assert_eq!(rec.lock().unwrap().as_slice(), &["agent-1".to_string()]);
-}
-
-#[test]
-fn ac01_submit_component_returns_typed_not_wired() {
-    use advance_runtime::host_registry::{HostCallContext, HostFunctionHandler};
-    let reg = InMemoryHostRegistry::new();
-    register_agent_lifecycle(&reg, bundle(Arc::new(Mutex::new(vec![]))));
-    let specs = reg.lookup(AGENT_LIFECYCLE_CAPABILITY);
-    let h = &specs
-        .iter()
-        .find(|s| s.name == "submit-component")
-        .unwrap()
-        .handler;
-    let ctx = HostCallContext {
-        agent_id: "agent-1".into(),
-        trace_id: "t".into(),
-        turn_id: None,
-        transcript_scope: None,
-        capability: "lifecycle".into(),
-        function: "f".into(),
-        run_id: None,
-        iteration: None,
-    };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt
-        .block_on(HostFunctionHandler::call(
-            h.as_ref(),
-            ctx,
-            vec![component_submit_v2("c1", Vec::new(), Vec::new())],
-            1,
-        ))
-        .unwrap();
-    // Typed spawn-error::invalid-config from the compatibility stub. The v0.2
-    // record is fully lifted; its empty extended fields can be represented by
-    // the legacy Rust-only gate, which then returns the expected error.
-    match &res[0] {
-        Val::Result(Err(Some(b))) => match b.as_ref() {
-            Val::Variant(case, _) => assert_eq!(case, "invalid-config"),
-            other => panic!("unexpected err payload {other:?}"),
-        },
-        other => panic!("expected typed Err, got {other:?}"),
-    }
 }
 
 #[test]
@@ -840,7 +738,6 @@ fn real_decomp_dispatch() -> (
         decomposition: store.clone(),
         stats: Arc::new(DefaultStatsController::new(tree.clone(), Arc::new(OkStats))),
         templates: Arc::new(BuiltinTemplateRegistry::new()),
-        submit_gate: Arc::new(StubSubmit),
         event_bus: Arc::new(CapturingBus(events.clone())),
     };
     let reg = InMemoryHostRegistry::new();
@@ -1295,7 +1192,6 @@ fn terminate_fixture() -> (InMemoryHostRegistry, Arc<Mutex<Vec<Event>>>) {
         decomposition: Arc::new(RecDecomp(Arc::new(Mutex::new(vec![])))),
         stats: Arc::new(DefaultStatsController::new(tree.clone(), Arc::new(OkStats))),
         templates: Arc::new(BuiltinTemplateRegistry::new()),
-        submit_gate: Arc::new(StubSubmit),
         event_bus: Arc::new(CapturingBus(events.clone())),
     };
     let reg = InMemoryHostRegistry::new();
@@ -1523,7 +1419,6 @@ fn t38_terminate_child_cascade_is_transitive_to_great_grandchild() {
         decomposition: Arc::new(RecDecomp(Arc::new(Mutex::new(vec![])))),
         stats: Arc::new(DefaultStatsController::new(tree.clone(), Arc::new(OkStats))),
         templates: Arc::new(BuiltinTemplateRegistry::new()),
-        submit_gate: Arc::new(StubSubmit),
         event_bus: Arc::new(CapturingBus(events.clone())),
     };
     let reg = InMemoryHostRegistry::new();

@@ -85,8 +85,12 @@ exceptions = []
 multiple-versions = "warn"
 # A `*` version requirement on a crates.io dependency is a supply-chain hole.
 wildcards = "deny"
-# …but internal path deps (`advance-*`) are declared pathless (implicit `*`); allow
-# the wildcard ONLY for those local path crates.
+# …but internal path deps (`advance-*`, `agent-behavior-native`, `cap-*`) are declared
+# pathless (implicit `*`); allow the wildcard ONLY for those local path crates.
+# Per-crate zero-ambient-I/O dependency fencing for `crates/agent-behavior-native`
+# (strictly `{advance-shared-types, async-trait, serde, serde_json}`, zero tokio /
+# wasmtime / OS I/O crates, plus `#![forbid(unsafe_code)]`) is enforced by
+# `crates/runtime/tests/crate_layout.rs`.
 allow-wildcard-paths = true
 
 skip = [

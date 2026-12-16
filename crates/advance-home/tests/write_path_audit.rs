@@ -82,3 +82,37 @@ fn t53_identity_is_runtime_resolved_not_hardcoded() {
     assert!(!wiring.contains("const DEFAULT_AGENT_ID"));
     assert!(wiring.contains("resolve_root_identity(workspace)"));
 }
+
+#[test]
+fn contract_261_no_production_default_behavior_wasm_materializer() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let crates = root.join("crates");
+    assert!(
+        !crates
+            .join("advance-home/src/fixtures/behavior.core.wasm")
+            .exists(),
+        "default embedded behavior.core.wasm must remain retired"
+    );
+    let output = Command::new("rg")
+        .args([
+            "--glob",
+            "*.rs",
+            r"CREATE_DRIVER|DEFAULT_DRIVER_LINEAGE|create_driver_bytes|maybe_upgrade_default_driver|upgrade_default_drivers_under|behavior\.core\.wasm",
+        ])
+        .arg(&crates)
+        .output()
+        .expect("rg");
+    let hits: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.contains("/tests/"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        hits.is_empty(),
+        "retired CREATE_DRIVER / DEFAULT_DRIVER_LINEAGE symbols found in production sources: {hits:?}"
+    );
+}

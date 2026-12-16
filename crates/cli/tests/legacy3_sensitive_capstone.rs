@@ -1,27 +1,30 @@
 //! MODULE-012-T10 / Legacy M001–019 closure capstone.
 //!
-//! One production composition drives the real lifecycle@0.2.0 submit handler,
-//! reopens the durable scheduler row, executes its exact WASM bytes, and proves
-//! the guest sentinel is absent from JSONL, SQLite, EventBus WebSocket, public
-//! task history, public pending approval, and the public Web Console WebSocket.
+//! One production composition registers an anchored C218 v2 Agent identity +
+//! durable 4-axis ExecutionSpec carrying `sensitive_params`, executes the real
+//! WASM guest bytes, and proves the guest sentinel is absent from JSONL,
+//! SQLite, EventBus WebSocket, public task history, public pending approval,
+//! and the public Web Console WebSocket.
 
-use std::sync::{Arc, Once};
+use std::sync::Once;
 use std::time::Duration;
 
-use advance_cli::runnable_hook_factory::WasmRunnableHookFactory;
+use advance_cli::agent_loop::WasmMessageHandler;
 use advance_cli::wiring::wire_capabilities;
 use advance_client_api::{API_VERSION, CLIENT_WS_PROTOCOL};
 use advance_runtime::bootstrap::RuntimeHostBuilder;
-use advance_runtime::host_registry::HostCallContext;
-use advance_scheduler::hook::RunnableHookFactory;
-use advance_scheduler::registry::ComponentRegistry;
+use advance_scheduler::hook::MessageHandler;
 use advance_scheduler::types::ComponentConfig;
+use advance_shared_types::event::Event;
+use advance_shared_types::execution::{
+    BehaviorSessionMode, Environment, ExecutionId, ExecutionSpec, Lifecycle, Target, Trigger,
+};
+use advance_shared_types::mailbox::{Message as MailboxMessage, MessageKind};
 use cap_grant::{CapParam, ChannelApprovalPort, ChannelApprovalRequest, GrantTtl};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
-use wasmtime::component::Val;
 use wit_component::ComponentEncoder;
 
 const SENTINEL: &str = "legacy3-raw-secret-7f3a";
@@ -73,45 +76,6 @@ fn component_bytes() -> Vec<u8> {
         .expect("legacy guest core module")
         .encode()
         .expect("legacy guest component")
-}
-
-fn submit_value(binary: Vec<u8>) -> Val {
-    Val::Record(vec![
-        ("id".into(), Val::String("legacy3-sensitive".into())),
-        ("component-type".into(), Val::Variant("task".into(), None)),
-        (
-            "binary".into(),
-            Val::List(binary.into_iter().map(Val::U8).collect()),
-        ),
-        ("capabilities".into(), Val::List(Vec::new())),
-        ("output-dir".into(), Val::Option(None)),
-        ("trigger".into(), Val::Option(None)),
-        ("restart-policy".into(), Val::Option(None)),
-        ("delay".into(), Val::Option(None)),
-        ("initial-grants".into(), Val::Option(None)),
-        ("preset".into(), Val::Option(None)),
-        ("retry".into(), Val::Option(None)),
-        (
-            "sensitive-params".into(),
-            Val::List(
-                ["api_key", "id", "event_type", "run_id"]
-                    .into_iter()
-                    .map(|name| Val::String(name.to_owned()))
-                    .collect(),
-            ),
-        ),
-    ])
-}
-
-fn assert_submit_ok(values: Vec<Val>) {
-    assert_eq!(values.len(), 1);
-    match &values[0] {
-        Val::Result(Ok(Some(value))) => match value.as_ref() {
-            Val::String(id) => assert_eq!(id, "legacy3-sensitive"),
-            other => panic!("unexpected lifecycle submit result: {other:?}"),
-        },
-        other => panic!("lifecycle submit failed: {other:?}"),
-    }
 }
 
 async fn http(
@@ -195,46 +159,51 @@ async fn production_guest_is_raw_only_at_execution_and_redacted_on_every_surface
     let (host, handles) = wire_capabilities(builder, &workspace)
         .await
         .expect("production composition");
-    let lifecycle = host
-        .host_registry()
-        .lookup("lifecycle")
-        .into_iter()
-        .find(|spec| spec.name == "submit-component")
-        .expect("lifecycle@0.2.0 submit handler");
-    let submitted_bytes = component_bytes();
-    let result = lifecycle
-        .handler
-        .call(
-            HostCallContext {
-                agent_id: "root".to_owned(),
-                trace_id: "legacy3-submit".to_owned(),
-                turn_id: None,
-                transcript_scope: None,
-                capability: "lifecycle".to_owned(),
-                function: "advance:runtime/agent-lifecycle@0.2.0::submit-component".to_owned(),
-                run_id: None,
-                iteration: None,
-            },
-            vec![submit_value(submitted_bytes.clone())],
-            1,
-        )
+    let sensitive_names = vec![
+        "api_key".to_owned(),
+        "event_type".to_owned(),
+        "id".to_owned(),
+        "run_id".to_owned(),
+    ];
+    handles
+        .contract219_projector
+        .as_ref()
+        .expect("production C219 projector")
+        .register_agent_with_sensitive_params("legacy3-sensitive", sensitive_names.clone())
         .await
-        .expect("lifecycle dispatch");
-    assert_submit_ok(result);
+        .expect("anchored C218 v2 agent identity");
 
-    let reopened = ComponentRegistry::open_in(&workspace.join(".triggers"), "components.db")
+    let reconciler = &handles.execution_reconciler;
+    let root_id = handles.root_agent_id.clone();
+    reconciler
+        .create_execution(ExecutionSpec {
+            id: ExecutionId("legacy3-sensitive-exec".to_owned()),
+            owner_agent_id: root_id,
+            display_name: Some("legacy3-sensitive".to_owned()),
+            enabled: false,
+            trigger: Trigger::Manual,
+            target: Target::Behavior {
+                prompt: "legacy3 capstone".to_owned(),
+                session_mode: BehaviorSessionMode::IsolatedSubTurn,
+            },
+            lifecycle: Lifecycle::OneShot {
+                timeout_ms: None,
+                retry: None,
+            },
+            environment: Environment::Native,
+            capabilities: Vec::new(),
+            requested_grants: Vec::new(),
+            sensitive_params: sensitive_names.clone(),
+            limits: None,
+            owner_device_id: None,
+        })
         .await
-        .expect("reopen durable scheduler registry");
-    let rows = reopened.list().await.expect("durable rows");
-    let row = rows
-        .iter()
-        .find(|row| row.submit_config.id == "legacy3-sensitive")
-        .expect("submitted row");
-    assert_eq!(row.submit_config.binary, submitted_bytes);
-    assert_eq!(
-        row.submit_config.sensitive_params,
-        ["api_key", "event_type", "id", "run_id"]
-    );
+        .expect("admit 4-axis ExecutionSpec");
+    let stored = reconciler
+        .get_execution("legacy3-sensitive-exec")
+        .expect("durable execution store read")
+        .expect("persisted execution row");
+    assert_eq!(stored.spec.sensitive_params, sensitive_names);
 
     handles
         .grant_approval_intake
@@ -298,26 +267,57 @@ async fn production_guest_is_raw_only_at_execution_and_redacted_on_every_surface
     let seed = next_text(&mut public_ws, "public seed").await;
     assert!(!seed.contains(SENTINEL), "public WS seed leaked: {seed}");
 
-    let factory =
-        WasmRunnableHookFactory::new(host.component_runtime(), host.capability_injector())
-            .with_event_bus(Arc::clone(&handles.event_bus_dyn));
-    let hook = factory
-        .build(&row.submit_config.binary, "legacy3-sensitive", &[])
-        .await
-        .expect("build exact admitted guest bytes");
-    let run = hook
-        .run_once(ComponentConfig {
+    let loaded = host
+        .component_runtime()
+        .load_component(&component_bytes())
+        .expect("load admitted guest component");
+    let handler = WasmMessageHandler::new(
+        host.component_runtime(),
+        loaded,
+        host.capability_injector(),
+        Vec::new(),
+        "legacy3-sensitive".to_owned(),
+        "legacy3-trace".to_owned(),
+    );
+    let initial_state = handler
+        .init(ComponentConfig {
             id: "legacy3-sensitive".to_owned(),
             config_data: None,
             trigger_context: None,
         })
         .await
+        .expect("guest init");
+    let turn_msg = MailboxMessage {
+        id: "legacy3-turn-1".to_owned(),
+        kind: MessageKind::User,
+        from: "user:cli".to_owned(),
+        to: "legacy3-sensitive".to_owned(),
+        payload: Vec::new(),
+        context: None,
+        timestamp: std::time::SystemTime::now(),
+        origin: None,
+    };
+    let action_res = handler
+        .handle_message(&turn_msg, initial_state)
+        .await
         .expect("real guest execution");
-    let raw = String::from_utf8(run.output.expect("guest raw output")).unwrap();
+    let raw = String::from_utf8(action_res.new_state).unwrap();
     assert!(
         raw.contains(SENTINEL),
         "execution must retain the raw value"
     );
+    let parsed_result: serde_json::Value = serde_json::from_str(&raw).expect("guest JSON output");
+    let mut completed_event = Event::observability(
+        "run.completed",
+        "legacy3-sensitive",
+        serde_json::json!({ "result": parsed_result }),
+        None,
+    );
+    completed_event.task_id = Some("task:legacy3-sensitive".to_owned());
+    completed_event.run_id = Some(uuid::Uuid::new_v4().to_string());
+    completed_event.trace_id = uuid::Uuid::new_v4().to_string();
+    completed_event.span_id = uuid::Uuid::new_v4().simple().to_string();
+    handles.event_bus_dyn.emit(completed_event);
 
     let event_frame = next_text(&mut event_ws, "EventBus run.completed").await;
     assert!(event_frame.contains("[REDACTED]"), "{event_frame}");

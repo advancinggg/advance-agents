@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Runtime multiagente nativo del sistema de archivos — cada agente es un WASM Component.</strong>
+  <strong>Runtime gobernado por capacidades para agentes de IA autónomos nativos del sistema de archivos.</strong>
 </p>
 
 <p align="center">
@@ -22,18 +22,29 @@
 
 ## Resumen
 
-**advance-agents** es un framework de runtime en Rust para construir sistemas multiagente
-nativos del sistema de archivos y basados en paso de mensajes, donde **cada agente es un
-WebAssembly Component**.
+**advance-agents** es un framework de runtime en Rust gobernado por capacidades para construir
+sistemas multiagente nativos del sistema de archivos y basados en paso de mensajes.
 
-Cada agente se ejecuta en un host Wasmtime. La única forma de tocar el mundo exterior es a
-través de **funciones host que deben inyectarse explícitamente**: si una capacidad no está
-cableada en la instancia, la función no existe dentro del guest (aislamiento duro L0). Una
-capa dinámica de grants (L1) decide si una función inyectada es invocable en ese momento. El
-estado es **nativo del sistema de archivos**: cada agente trabaja dentro de una proyección
-virtual y aislada de un único workspace versionado con Git. Los agentes se coordinan por
-**paso de mensajes** y el primitivo `await-replies`, no por memoria compartida. El framework
-es **extensible por inyección de traits** desde una sola raíz de composición.
+- **Principal Único (`Agent`)**: Cada Agente es un territorio de directorio dentro de un único
+  workspace versionado con Git, propietario de sus archivos, memoria persistente
+  (`.agent/memory/`, `.agent/tasks/`), declaraciones de capacidades L0, grants dinámicos L1 y
+  jerarquía de agentes hijos/subagentes. Los agentes se coordinan mediante **paso de mensajes**
+  y el primitivo `await-replies`, nunca por memoria compartida.
+- **Cuatro Dimensiones Ortogonales de Ejecución (`Trigger × Target × Lifecycle × Environment`)**:
+  En lugar de taxonomías rígidas de componentes, cada Agente posee ejecuciones declarativas o
+  gestionadas por API (`.agent/executions.yaml` + `.runtime/executions.db`) que combinan
+  cualquier `Trigger` (`Manual`, `Cron`, `Interval`, `OnceAt`, `Event`, `FileWatch`, `Webhook`,
+  `Composite`), `Target` (turno `Behavior` vs. punto de entrada `Program`), `Lifecycle`
+  (`OneShot` **Automations** vs. `Persistent` **Services**) y `Environment` (`Native`, `Wasm`,
+  `OsSandbox`) bajo autoridad estricta de subconjunto del Agente propietario.
+- **Isomorfismo de Doble Capa + Sandbox de Kernel**: Los comportamientos first-party corren a
+  velocidad `Native` dentro de un crate aislado sin I/O ambiental
+  (`crates/agent-behavior-native`, sin materializar `.agent/behavior.wasm` en el disco del
+  usuario) atravesando **exactamente el mismo** pipeline L0/L1 `HostCapabilities` y frontera de
+  turno protegido C216 que los `Wasm` Components aislados (herramientas dinámicas/Packs,
+  comportamientos personalizados sobre una ABI WIT estrecha de 5 funciones y programas WASM
+  deterministas con CPU fuel + preempción de epoch compartida de 100 ms por defecto) y los
+  procesos `OsSandbox` (confinamiento macOS Seatbelt `(deny default)`).
 
 Este repositorio se publica para **inspirar a la comunidad open source** y ofrecer a quienes
 construyen una base de núcleo de capacidades que puedan estudiar, embeber y extender. Eres
@@ -49,33 +60,37 @@ advance-core = { git = "https://github.com/advancinggg/advance-agents", tag = "v
 
 ## Arquitectura de un vistazo
 
-El workspace tiene 31 crates. Todo está invertido en dependencias a través de `shared-types`.
+El workspace tiene 39 crates. Todo está invertido en dependencias a través de `shared-types`.
 
 ### Núcleo del runtime
 
 | Crate | Rol |
 |---|---|
-| `crates/runtime` | Host Wasmtime Component Model: carga, inyección L0, circuit breakers. |
-| `crates/shared-types` | Hogar de la inversión de dependencias: DTOs + traits puerto. |
-| `crates/cli` | Binario y raíz de composición (`src/wiring.rs`). |
+| `crates/shared-types` | Hogar de la inversión de dependencias: DTOs, `HostCapabilities`, `ExecutionSpec` de 4 ejes y traits puerto (`Arc<dyn Trait>`). |
+| `crates/agent-behavior-native` | Bucle nativo first-party `#![forbid(unsafe_code)]` sin I/O ambiental (`NativeMessageHandler`). |
+| `crates/runtime` | Host Wasmtime Component Model: carga, inyección L0, preempción Fuel + Epoch, circuit breakers. |
+| `crates/runtime-compose` | Raíz de composición (`src/wiring.rs`), `TurnExecutionContext<E>` C216 agnóstico de motor, callables JSON directos, `ProgramExecutor`. |
+| `crates/advance-home` | Scaffolding de workspaces sin `.wasm` en disco y gestión del ciclo de vida del home. |
+| `crates/cli` | Punto de entrada binario (`advance`). |
 | `crates/advance-core` | Fachada pública del surface OSS soportado. |
 
-### Capacidades (superficies host-function)
+### Capacidades (superficies host-function y direct-callable)
 
 `cap-fs` · `cap-secrets` · `cap-http` · `cap-llm` · `cap-grant` · `cap-memory` ·
-`cap-tools` · `cap-skills` · `cap-mcp` · `cap-channel` · `cap-lifecycle` · `cap-ui`
+`cap-tools` · `cap-skills` · `cap-mcp` · `cap-channel` · `cap-lifecycle` · `cap-sandbox` ·
+`cap-data` · `cap-ui` · `cap-contractors`
 
 ### Servicios
 
 `git` · `database` · `event-bus` · `messaging` / `reply-tracker` · `run-manager` ·
-`scheduler` / `auto-loop` · `context-engine` · `client-api` ·
-`cost-tracker` · `pack-manager` · `system-acceptance`
+`scheduler` / `auto-loop` · `context-engine` · `client-api` · `genui` ·
+`cost-tracker` · `pack-manager` · `embedded-runtime-bridge` · `system-acceptance`
 
 ### Clientes de referencia
 
 | Ruta | Rol |
 |---|---|
-| `clients/web-console/` | Consola web de referencia embebida sobre la client API. |
+| `clients/web-console/` | Consola web de referencia embebida (Agents, Automations, Services) sobre la client API. |
 | `crates/client-api/sdk-artifacts/` | Contrato SDK cliente CONTRACT-192 generado. |
 
 ## Compilar y probar
@@ -90,13 +105,13 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-CI ejecuta `fmt --check`, `clippy`, `build`, `test` y `cargo deny` en cada cambio.
+CI ejecuta `fmt --check`, `clippy` , `build`, `test` y `cargo deny` en cada cambio.
 
 ## Extender
 
 1. Define contratos de comportamiento como traits en `crates/shared-types`.
 2. Construye las implementaciones concretas en la raíz de composición
-   (`crates/cli/src/wiring.rs`) y pásalas como `Arc<dyn Trait>`.
+   (`crates/runtime-compose/src/wiring.rs`) y pásalas como `Arc<dyn Trait>`.
 3. Para cambiar comportamiento — nuevo proveedor LLM, adaptador de canal o backend de
    almacenamiento — implementa el puerto y cablealo en la raíz. No hagas fork de crates.
 

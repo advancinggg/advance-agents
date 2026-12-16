@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Filesystem-native multi-agent runtime — every agent is a WASM Component.</strong>
+  <strong>Capability-governed runtime for filesystem-native autonomous AI agents.</strong>
 </p>
 
 <p align="center">
@@ -22,17 +22,28 @@
 
 ## Overview
 
-**advance-agents** is a Rust runtime framework for building filesystem-native,
-message-passing multi-agent systems where **every agent is a WebAssembly Component**.
+**advance-agents** is a capability-governed Rust runtime framework for building
+filesystem-native, message-passing multi-agent systems.
 
-Each agent runs inside a Wasmtime host. The only way an agent touches the outside world
-is through **host functions that must be explicitly injected** — if a capability is not
-wired into the instance, the function does not exist inside the guest (L0 hard isolation).
-A dynamic grant layer (L1) then decides whether an injected function is currently callable.
-State is **filesystem-native**: every agent works inside a virtual, sandboxed projection of
-a single Git-versioned workspace. Agents coordinate by **message passing** and an
-`await-replies` primitive rather than shared memory. The framework is **extensible by trait
-injection** through a single composition root.
+- **Sole Principal (`Agent`)**: Every Agent is a directory-native territory inside a single
+  Git-versioned workspace, owning its files, persistent memory (`.agent/memory/`,
+  `.agent/tasks/`), L0 capability declarations, L1 dynamic grants, and hierarchical child/sub
+  lineage. Agents coordinate via **message passing** and `await-replies` rather than shared
+  memory.
+- **Four Orthogonal Execution Dimensions (`Trigger × Target × Lifecycle × Environment`)**:
+  Instead of rigid worker taxonomies, each Agent owns declarative or API-managed executions
+  (`.agent/executions.yaml` + `.runtime/executions.db`) combining any `Trigger` (`Manual`,
+  `Cron`, `Interval`, `OnceAt`, `Event`, `FileWatch`, `Webhook`, `Composite`), `Target`
+  (`Behavior` turn vs. `Program` entrypoint), `Lifecycle` (`OneShot` **Automations** vs.
+  `Persistent` **Services**), and `Environment` (`Native`, `Wasm`, `OsSandbox`) under strict
+  subset-of-owner authority.
+- **Dual-Layer Isomorphism + Kernel Sandbox**: First-party Agent behaviors run at `Native`
+  speed inside an isolated zero-ambient-I/O crate (`crates/agent-behavior-native`, with zero
+  `.agent/behavior.wasm` materialized on user disk) through the **exact same** L0/L1
+  capability-gated `HostCapabilities` pipeline and C216 protected-turn boundary as sandboxed
+  `Wasm` Components (dynamic/Pack tools, custom behaviors over a narrowed 5-function WIT ABI,
+  and deterministic WASM programs with default CPU fuel + shared 100 ms epoch preemption) and
+  `OsSandbox` processes (macOS Seatbelt `(deny default)` confinement).
 
 This repository is published to **inspire the open-source community** and to give builders a
 capability-kernel foundation they can study, embed, and extend. You are welcome to build your
@@ -49,33 +60,37 @@ advance-core = { git = "https://github.com/advancinggg/advance-agents", tag = "v
 
 ## Architecture at a glance
 
-The workspace is 31 crates. Everything is dependency-inverted through `shared-types`.
+The workspace is 39 crates. Everything is dependency-inverted through `shared-types`.
 
 ### Runtime core
 
 | Crate | Role |
 |---|---|
-| `crates/runtime` | Wasmtime Component Model host: load, L0 capability injection, circuit breakers. |
-| `crates/shared-types` | Dependency-inversion home: DTOs + port traits (`Arc<dyn Trait>` seams). |
-| `crates/cli` | Binary and composition root (`src/wiring.rs`). |
+| `crates/shared-types` | Dependency-inversion home: DTOs, `HostCapabilities`, 4-axis `ExecutionSpec`, port traits (`Arc<dyn Trait>` seams). |
+| `crates/agent-behavior-native` | Isolated `#![forbid(unsafe_code)]`, zero-ambient-I/O first-party native Agent behavior loop (`NativeMessageHandler`). |
+| `crates/runtime` | Wasmtime Component Model host: load, L0 capability injection, Fuel + Epoch preemption, circuit breakers. |
+| `crates/runtime-compose` | Production composition root (`src/wiring.rs`), engine-agnostic C216 `TurnExecutionContext<E>`, direct-JSON callables, `ProgramExecutor`. |
+| `crates/advance-home` | Driverless workspace scaffolding and home lifecycle management. |
+| `crates/cli` | Binary entry point (`advance`). |
 | `crates/advance-core` | Public façade re-exporting the supported OSS surface. |
 
-### Capabilities (host-function surfaces)
+### Capabilities (host-function & direct-callable surfaces)
 
 `cap-fs` · `cap-secrets` · `cap-http` · `cap-llm` · `cap-grant` · `cap-memory` ·
-`cap-tools` · `cap-skills` · `cap-mcp` · `cap-channel` · `cap-lifecycle` · `cap-ui`
+`cap-tools` · `cap-skills` · `cap-mcp` · `cap-channel` · `cap-lifecycle` · `cap-sandbox` ·
+`cap-data` · `cap-ui` · `cap-contractors`
 
 ### Services
 
 `git` · `database` · `event-bus` · `messaging` / `reply-tracker` · `run-manager` ·
-`scheduler` / `auto-loop` · `context-engine` · `client-api` ·
-`cost-tracker` · `pack-manager` · `system-acceptance`
+`scheduler` / `auto-loop` · `context-engine` · `client-api` · `genui` ·
+`cost-tracker` · `pack-manager` · `embedded-runtime-bridge` · `system-acceptance`
 
 ### Reference client assets (in-crate)
 
 | Path | Role |
 |---|---|
-| `clients/web-console/` | Embedded reference web console over the client API. |
+| `clients/web-console/` | Embedded reference web console (Agents, Automations, Services) over the client API. |
 | `crates/client-api/sdk-artifacts/` | Generated CONTRACT-192 client SDK contract. |
 
 ## Build & test
@@ -95,8 +110,8 @@ CI runs `fmt --check`, `clippy`, `build`, `test`, and `cargo deny` on every chan
 ## Extending
 
 1. Define behavior contracts as traits in `crates/shared-types`.
-2. Construct concrete impls in the composition root (`crates/cli/src/wiring.rs`) and pass
-   them as `Arc<dyn Trait>`.
+2. Construct concrete impls in the composition root (`crates/runtime-compose/src/wiring.rs`) and
+   pass them as `Arc<dyn Trait>`.
 3. To change behavior — a new LLM provider, channel adapter, or storage backend — implement
    the port and wire it at the composition root. Do not fork crates.
 

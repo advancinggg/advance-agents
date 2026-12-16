@@ -5,7 +5,6 @@ use advance_runtime::circuit_breaker::{
     AdminOp, BreakerError, BreakerScope, BreakerState, CircuitBreaker, CircuitBreakerBus,
     DefaultCircuitBreakerBus,
 };
-use advance_shared_types::ComponentType;
 use std::time::Duration;
 
 fn breaker_open(scope: BreakerScope, target: &str, reason: &str) -> CircuitBreaker {
@@ -24,7 +23,7 @@ fn breaker_open(scope: BreakerScope, target: &str, reason: &str) -> CircuitBreak
 fn default_empty_queries_return_none() {
     let bus = DefaultCircuitBreakerBus::new();
     assert!(bus.is_open_capability("llm").is_none());
-    assert!(bus.is_open_component_type(ComponentType::Agent).is_none());
+    assert!(bus.is_open_execution_kind("behavior").is_none());
     assert!(bus.is_open_agent("a-123").is_none());
 }
 
@@ -42,23 +41,23 @@ fn open_does_not_leak_across_scopes() {
     bus.open(breaker_open(BreakerScope::Capability, "foo", "x"))
         .unwrap();
     assert!(bus.is_open_agent("foo").is_none());
-    assert!(bus.is_open_component_type(ComponentType::Agent).is_none());
+    assert!(bus.is_open_execution_kind("behavior").is_none());
 }
 
 #[test]
-fn open_component_type_blocks() {
+fn open_execution_kind_blocks() {
     let bus = DefaultCircuitBreakerBus::new();
     bus.open(breaker_open(
-        BreakerScope::ComponentType,
-        ComponentType::Cron.as_str(),
+        BreakerScope::ExecutionKind,
+        "program:oneshot",
         "quota",
     ))
     .unwrap();
     assert_eq!(
-        bus.is_open_component_type(ComponentType::Cron).as_deref(),
+        bus.is_open_execution_kind("program:oneshot").as_deref(),
         Some("quota")
     );
-    assert!(bus.is_open_component_type(ComponentType::Agent).is_none());
+    assert!(bus.is_open_execution_kind("behavior").is_none());
 }
 
 #[test]
@@ -128,10 +127,10 @@ fn open_with_non_open_state_rejected() {
 }
 
 #[test]
-fn open_componenttype_with_invalid_target_rejected() {
-    // "Cron" (capital) isn't a canonical ComponentType::as_str() value.
+fn open_execution_kind_with_invalid_target_rejected() {
+    // "Cron" isn't one of EXECUTION_KIND_TARGETS ("behavior"|"program:oneshot"|"program:persistent").
     let bus = DefaultCircuitBreakerBus::new();
-    let spec = breaker_open(BreakerScope::ComponentType, "Cron", "x");
+    let spec = breaker_open(BreakerScope::ExecutionKind, "Cron", "x");
     let err = bus.open(spec).expect_err("expected InvalidTarget");
     assert!(matches!(err, BreakerError::InvalidTarget { .. }));
 }

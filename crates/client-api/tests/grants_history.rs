@@ -490,13 +490,13 @@ fn fixture_inner_with_sensitive(
     } else {
         Vec::new()
     };
-    let declaration = SensitiveParamDeclaration::component(declaration_names.clone()).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(declaration_names.clone()).unwrap();
     let claims = ObservationIdentityClaims {
         exact_id: "component-a".into(),
-        expected_class: ObservationIdentityClass::Component,
+        expected_class: ObservationIdentityClass::Agent,
         incarnation: 7,
         declaration_digest: declaration
-            .digest_for("component-a", ObservationIdentityClass::Component, 7)
+            .digest_for("component-a", ObservationIdentityClass::Agent, 7)
             .unwrap(),
     };
     let snapshot = verifier

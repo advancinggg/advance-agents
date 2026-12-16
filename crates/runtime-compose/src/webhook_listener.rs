@@ -285,10 +285,7 @@ impl WebhookRouter {
     }
 
     pub fn with_secret_store(self, store: Option<Arc<SecretStore>>) -> Self {
-        *self
-            .secret_store
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = store;
+        *self.secret_store.write().unwrap_or_else(|e| e.into_inner()) = store;
         self
     }
 
@@ -306,10 +303,7 @@ impl WebhookRouter {
     }
 
     pub fn set_secret_store(&self, store: Option<Arc<SecretStore>>) {
-        *self
-            .secret_store
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = store;
+        *self.secret_store.write().unwrap_or_else(|e| e.into_inner()) = store;
     }
 
     /// Authenticate and dispatch an incoming POST webhook for `execution_id_or_path` (either the
@@ -562,7 +556,9 @@ mod webhook_router_tests {
             Arc::new(InMemorySecretStorage::new()),
         ));
         let secret_val = "0123456789abcdef0123456789abcdef";
-        secret_store.store("github_hook_secret", secret_val).unwrap();
+        secret_store
+            .store("github_hook_secret", secret_val)
+            .unwrap();
 
         let router = Arc::new(WebhookRouter::new().with_secret_store(Some(secret_store)));
         let (tx, mut rx) = mpsc::channel(4);
@@ -577,7 +573,12 @@ mod webhook_router_tests {
         assert_eq!(router.handle_post("unknown-exec", None, b"{}").await, 404);
 
         // Missing signature -> 401
-        assert_eq!(router.handle_post("gh-pr-hook", None, b"{\"action\":\"opened\"}").await, 401);
+        assert_eq!(
+            router
+                .handle_post("gh-pr-hook", None, b"{\"action\":\"opened\"}")
+                .await,
+            401
+        );
 
         // Wrong signature -> 401
         assert_eq!(
@@ -594,13 +595,19 @@ mod webhook_router_tests {
         // Valid HMAC signature -> 200 & TriggerFireEvent delivered
         let body = b"{\"action\":\"opened\"}";
         let sig = sign_hex(secret_val, body);
-        assert_eq!(router.handle_post("gh-pr-hook", Some(&sig), body).await, 200);
+        assert_eq!(
+            router.handle_post("gh-pr-hook", Some(&sig), body).await,
+            200
+        );
         let fired = rx.recv().await.expect("webhook event");
         assert_eq!(fired.trigger_type, "webhook");
         assert_eq!(fired.trigger_context.unwrap().payload, body);
 
         // Unregister -> 404
         router.unregister_webhook(&exec_id);
-        assert_eq!(router.handle_post("gh-pr-hook", Some(&sig), body).await, 404);
+        assert_eq!(
+            router.handle_post("gh-pr-hook", Some(&sig), body).await,
+            404
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! CircuitBreakerBus (CONTRACT-002) — runtime policy layer for scoped breakers.
 //!
 //! Per MODULE-001 §1.4.4, breakers operate at three scopes (capability /
-//! component-type / agent) × four consumer-side execution layers (block new
+//! execution-kind / agent) × four consumer-side execution layers (block new
 //! dispatch / surface error / handle running instances / freeze mailbox old
 //! messages). This module owns the state container, transition rules,
 //! admin-bypass helper, and event subscription. Consumer-side enforcement
@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use advance_shared_types::ComponentType;
+use advance_shared_types::EXECUTION_KIND_TARGETS;
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 
@@ -23,11 +23,11 @@ use tokio::sync::mpsc;
 // ---------------------------------------------------------------------------
 
 /// Scope of a circuit breaker. Mirrors the three runtime-config YAML values
-/// `capability | component-type | agent`.
+/// `capability | execution-kind | agent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BreakerScope {
     Capability,
-    ComponentType,
+    ExecutionKind,
     Agent,
 }
 
@@ -53,9 +53,9 @@ pub enum AdminOp {
 
 /// A single breaker entry stored by the bus.
 ///
-/// **Target-string encoding**: when `scope == BreakerScope::ComponentType`,
-/// `target` MUST equal [`ComponentType::as_str()`] return value (one of
-/// `"agent" | "cron" | "watcher" | "daemon" | "task"`). Other scopes use the
+/// **Target-string encoding**: when `scope == BreakerScope::ExecutionKind`,
+/// `target` MUST equal one of [`EXECUTION_KIND_TARGETS`]
+/// (`"behavior" | "program:oneshot" | "program:persistent"`). Other scopes use the
 /// domain-native identifier (capability name or agent id).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CircuitBreaker {
@@ -74,7 +74,7 @@ impl From<crate::config::CircuitBreakerScope> for BreakerScope {
     fn from(v: crate::config::CircuitBreakerScope) -> Self {
         match v {
             crate::config::CircuitBreakerScope::Capability => BreakerScope::Capability,
-            crate::config::CircuitBreakerScope::ComponentType => BreakerScope::ComponentType,
+            crate::config::CircuitBreakerScope::ExecutionKind => BreakerScope::ExecutionKind,
             crate::config::CircuitBreakerScope::Agent => BreakerScope::Agent,
         }
     }
@@ -185,7 +185,7 @@ impl std::error::Error for BreakerError {}
 // ---------------------------------------------------------------------------
 
 /// CONTRACT-002: runtime policy layer for querying and mutating circuit
-/// breakers at capability / component-type / agent scope.
+/// breakers at capability / execution-kind / agent scope.
 /// CONTRACT-002 execution permit (D4, m021-s7-core Δ8).
 ///
 /// Evidence that a breaker check RAN and did not refuse, minted only by
@@ -223,7 +223,7 @@ impl ExecutionPermit {
 
 pub trait CircuitBreakerBus: Send + Sync {
     fn is_open_capability(&self, cap: &str) -> Option<String>;
-    fn is_open_component_type(&self, kind: ComponentType) -> Option<String>;
+    fn is_open_execution_kind(&self, kind: &str) -> Option<String>;
     fn is_open_agent(&self, agent_id: &str) -> Option<String>;
     fn open(&self, spec: CircuitBreaker) -> Result<(), BreakerError>;
     fn close(&self, scope: BreakerScope, target: &str) -> Result<(), BreakerError>;
@@ -319,7 +319,7 @@ impl CircuitBreakerBus for DefaultCircuitBreakerBus {
             .map(|b| b.reason.clone())
     }
 
-    fn is_open_component_type(&self, kind: ComponentType) -> Option<String> {
+    fn is_open_execution_kind(&self, kind: &str) -> Option<String> {
         let guard = self
             .inner
             .breakers
@@ -328,8 +328,8 @@ impl CircuitBreakerBus for DefaultCircuitBreakerBus {
         guard
             .iter()
             .find(|b| {
-                b.scope == BreakerScope::ComponentType
-                    && b.target == kind.as_str()
+                b.scope == BreakerScope::ExecutionKind
+                    && b.target == kind
                     && b.state == BreakerState::Open
             })
             .map(|b| b.reason.clone())
@@ -396,18 +396,15 @@ impl CircuitBreakerBus for DefaultCircuitBreakerBus {
                 reason: "target must be ASCII alphanumeric + [-_.:/] only".to_string(),
             });
         }
-        // For ComponentType-scoped breakers, target MUST be one of the canonical
-        // ComponentType::as_str() values — otherwise is_open_component_type()
+        // For ExecutionKind-scoped breakers, target MUST be one of the canonical
+        // EXECUTION_KIND_TARGETS values — otherwise is_open_execution_kind()
         // will silently never match and the breaker becomes a no-op.
-        if spec.scope == BreakerScope::ComponentType
-            && !matches!(
-                spec.target.as_str(),
-                "agent" | "cron" | "watcher" | "daemon" | "task"
-            )
+        if spec.scope == BreakerScope::ExecutionKind
+            && !EXECUTION_KIND_TARGETS.contains(&spec.target.as_str())
         {
             return Err(BreakerError::InvalidTarget {
                 reason: format!(
-                    "ComponentType target must be one of agent|cron|watcher|daemon|task (got: {:?})",
+                    "ExecutionKind target must be one of behavior|program:oneshot|program:persistent (got: {:?})",
                     spec.target
                 ),
             });

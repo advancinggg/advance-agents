@@ -16,10 +16,10 @@ use subtle::ConstantTimeEq;
 
 use advance_shared_types::contract218_previsible::{
     termination_member_set_digest as contract123_termination_member_set_digest,
-    AgentReadyVerification, C123Purpose2ZeroToken, ComponentReadyVerification,
-    PersistedIdentityKeyringBinding, PersistedIdentityKeyringRole, PersistedKeyRetirementChallenge,
-    PersistedKeyRetirementScanSet, PrevisibleActivationKind, PrevisibleProofVerifierRole,
-    ProviderActivationRecord, RetainedTombstoneGcChallenge, RetainedTombstoneGcChallengeMetadata,
+    AgentReadyVerification, C123Purpose2ZeroToken, PersistedIdentityKeyringBinding,
+    PersistedIdentityKeyringRole, PersistedKeyRetirementChallenge, PersistedKeyRetirementScanSet,
+    PrevisibleActivationKind, PrevisibleProofVerifierRole, ProviderActivationRecord,
+    RetainedTombstoneGcChallenge, RetainedTombstoneGcChallengeMetadata,
     RetainedTombstoneGcReceiptSet, TerminationCleanupReceiptVerifierRole,
     TerminationFinalizeCommitAck, TerminationFinalizeInputVerification,
     TerminationGrantSubjectDrainReceiptSet, TerminationOperationRecord,
@@ -30,18 +30,17 @@ use advance_shared_types::contract218_previsible::{
 };
 use advance_shared_types::observation_identity::{
     AgentAbortBundle, AgentObservationIdentityRegistrar, AgentPublicationRecoveryHandle,
-    AgentPublicationResult, AuthenticatedObservationSourceHandle, CommittedComponentSourceReceipt,
-    CompletedIdentityHydrationReceipt, ComponentAbortBundle, ComponentObservationSourceIssuer,
-    ComponentPublicationRecoveryHandle, ComponentPublicationResult, DeclarationDigest,
-    HostEmitterId, HostObservationIdentityRegistrar, IssuedObservationSourceHandle,
-    ObservationIdentityAuthority, ObservationIdentityClaims, ObservationIdentityClass,
-    ObservationIdentityPersistenceSealer, PersistedObservationBinding,
-    PersistedObservationIdentity, PrevisibleActivationReadyProof, PrevisibleObservationActivation,
-    SensitiveParamCatalog, SensitiveParamCatalogError, SensitiveParamDeclaration,
-    SensitiveParamSnapshot, SourceBindingDigest, TerminationCleanupCompleteReceipt,
-    TerminationFinalizeRecoveryHandle, TerminationFinalizeResult, TerminationPrepareCommitAck,
-    TerminationPrepareFailure, TerminationPrepareRecoveryHandle, TrustedObservationIdentity,
-    VerifiedGrantSubjectDrainToken, VerifiedSourceEmissionQuiesceReceipt,
+    AgentPublicationResult, AuthenticatedObservationSourceHandle,
+    CompletedIdentityHydrationReceipt, DeclarationDigest, HostEmitterId,
+    HostObservationIdentityRegistrar, IssuedObservationSourceHandle, ObservationIdentityAuthority,
+    ObservationIdentityClaims, ObservationIdentityClass, ObservationIdentityPersistenceSealer,
+    PersistedObservationBinding, PersistedObservationIdentity, PrevisibleActivationReadyProof,
+    PrevisibleObservationActivation, SensitiveParamCatalog, SensitiveParamCatalogError,
+    SensitiveParamDeclaration, SensitiveParamSnapshot, SourceBindingDigest,
+    TerminationCleanupCompleteReceipt, TerminationFinalizeRecoveryHandle,
+    TerminationFinalizeResult, TerminationPrepareCommitAck, TerminationPrepareFailure,
+    TerminationPrepareRecoveryHandle, TrustedObservationIdentity, VerifiedGrantSubjectDrainToken,
+    VerifiedSourceEmissionQuiesceReceipt,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -62,16 +61,15 @@ use crate::observation_anchor::{
     VerifiedLegacyRegistryMigrationGenesis, ZeroRoleDependencyReceipt,
 };
 use crate::registry::{
-    activate_observation_component_schema, checkpoint_and_sync_registry,
-    create_observation_foundation_schema, migrate_legacy_component_schema,
-    redact_webhook_secrets_in_trigger, verify_observation_schema_fingerprint, ComponentRegistry,
-    RegistryError, MAX_SUBMITTER_LEN, MIN_RECURRING_INTERVAL_MS,
+    checkpoint_and_sync_registry, create_observation_foundation_schema,
+    migrate_legacy_component_schema, reject_unmigrated_legacy_component_schema,
+    verify_observation_schema_fingerprint, ComponentRegistry, RegistryError, MAX_SUBMITTER_LEN,
+    MIN_RECURRING_INTERVAL_MS,
 };
 use crate::registry_codec::{
     capture as capture_registry_snapshot, state_root as canonical_state_root,
     validate_operation_effects, write_set_digest as canonical_write_set_digest,
 };
-use crate::types::{ComponentId, ComponentSubmitConfig};
 
 const GENESIS_DOMAIN: &[u8] = b"advance.contract218.registry-genesis.v1\0";
 const MIGRATION_DIGEST_DOMAIN: &[u8] = b"advance.contract218.registry-migration-digest.v1\0";
@@ -1125,13 +1123,6 @@ impl CarrierMigrationTestFixture {
 ///
 /// ```compile_fail
 /// use advance_scheduler::sensitive_params::InstalledCarrierMigrationCoordinator;
-/// use advance_shared_types::observation_identity::ComponentObservationSourceIssuer;
-/// fn requires_component_issuer<T: ComponentObservationSourceIssuer>() {}
-/// requires_component_issuer::<InstalledCarrierMigrationCoordinator>();
-/// ```
-///
-/// ```compile_fail
-/// use advance_scheduler::sensitive_params::InstalledCarrierMigrationCoordinator;
 /// use advance_shared_types::observation_identity::ObservationIdentityPersistenceSealer;
 /// fn requires_persistence_sealer<T: ObservationIdentityPersistenceSealer>() {}
 /// requires_persistence_sealer::<InstalledCarrierMigrationCoordinator>();
@@ -1313,7 +1304,7 @@ impl InstalledCarrierMigrationEngine {
         let config = self.config.clone();
         tokio::task::spawn_blocking(move || -> Result<(), ObservationProviderError> {
             let mut conn = conn.blocking_lock();
-            activate_observation_component_schema(&conn)?;
+            reject_unmigrated_legacy_component_schema(&conn)?;
             verify_observation_schema_fingerprint(&conn)?;
             let (authenticated_keyring_root, keyring_projection) =
                 authenticated_persisted_keyring_projection(
@@ -3061,219 +3052,6 @@ impl RegistrySensitiveParamProvider {
         carrier_migration_finalized_row_matches(&conn, metadata, row, receipt_digest)
     }
 
-    /// Scheduler-owned Component retirement seam.  Live authority, both
-    /// typed prepare receipt families, and the complete six-owner cleanup
-    /// receipt remain opaque; no aggregate registrar or raw digest API is
-    /// introduced.
-    pub fn prepare_component_termination(
-        &self,
-        operation_id: &str,
-        component: &TrustedObservationIdentity,
-        retain_until_ms: u64,
-        subject_drains: Vec<VerifiedGrantSubjectDrainToken>,
-        emission_drains: Vec<VerifiedSourceEmissionQuiesceReceipt>,
-    ) -> Result<TerminationPrepareCommitAck, TerminationPrepareFailure> {
-        let request_sequence = self.current_registry_sequence_sync().unwrap_or(0);
-        let claims = component.claims_for_persistence();
-        let request_ids = vec![claims.exact_id.clone()];
-        let request_digest = termination_request_digest(operation_id, &request_ids);
-        let now_ms = u64::try_from(crate::types::now_unix_ms().max(0)).unwrap_or(0);
-        if retain_until_ms > i64::MAX as u64
-            || retain_until_ms < now_ms
-            || self.verify(component).is_err()
-        {
-            return Err(self.termination_state.reject_invalid_prepare_request(
-                operation_id,
-                request_digest,
-                request_sequence,
-            ));
-        }
-        let (record, members) =
-            match self.load_component_termination_candidate(operation_id, &claims) {
-                Ok(candidate) => candidate,
-                Err(_) => {
-                    return Err(self.termination_state.reject_invalid_prepare_request(
-                        operation_id,
-                        request_digest,
-                        request_sequence,
-                    ))
-                }
-            };
-        let receipt_set = match self
-            .termination_state
-            .verify_termination_prepare_receipt_sets(
-                &record,
-                &members,
-                TerminationGrantSubjectDrainReceiptSet::new(subject_drains),
-                TerminationSourceEmissionQuiesceReceiptSet::new(emission_drains),
-            ) {
-            Ok(receipt_set) => receipt_set,
-            Err(_) => return Err(self.termination_rejected(record)),
-        };
-        let prepared = match self.termination_state.prepare_committed(record.clone()) {
-            Ok(prepared) => prepared,
-            Err(_) => return Err(self.termination_rejected(record)),
-        };
-        let prepare_ack_digest = match self.termination_state.prepare_ack_digest(&prepared) {
-            Ok(digest) => digest,
-            Err(_) => return Err(self.termination_rejected(record)),
-        };
-        let prepare_ack_nonce = match self.termination_state.prepare_ack_nonce(&prepared) {
-            Ok(nonce) => nonce,
-            Err(_) => return Err(self.termination_rejected(record)),
-        };
-        let discriminator = record.operation_id.as_bytes().to_vec();
-        let record_for_tx = record.clone();
-        let config = self.config.clone();
-        let finalize_capacity_limit = self.take_termination_finalize_capacity_limit();
-        let admission_limits = match self.admission_capacity_limits() {
-            Ok(limits) => limits,
-            Err(error) if error.gates_provider() => {
-                return Err(self.termination_unknown(record));
-            }
-            Err(_) => return Err(self.termination_rejected(record)),
-        };
-        match self.anchored_mutation_sync(4, &discriminator, move |transaction| {
-            prepare_termination_operation(
-                transaction,
-                &record_for_tx,
-                &members,
-                retain_until_ms,
-                &receipt_set,
-                prepare_ack_digest,
-                prepare_ack_nonce,
-                config.registry_instance,
-                config.boot,
-                "terminate-component",
-                ObservationIdentityClass::Component,
-                finalize_capacity_limit,
-                admission_limits,
-            )
-        }) {
-            Ok(()) => Ok(prepared),
-            Err(error) if error.gates_provider() => Err(self.termination_unknown(record)),
-            Err(_) => Err(self.termination_rejected(record)),
-        }
-    }
-
-    pub fn finalize_component_termination(
-        &self,
-        prepared: TerminationPrepareCommitAck,
-        cleanup: TerminationCleanupCompleteReceipt,
-    ) -> TerminationFinalizeResult {
-        let record = match self.termination_state.verify_prepare_ack(&prepared) {
-            Ok(record) => record,
-            Err(_) => return TerminationFinalizeResult::Rejected { prepared, cleanup },
-        };
-        let verified = match self.termination_state.verify_finalize_inputs(
-            prepared,
-            cleanup,
-            &self.cleanup_verifier,
-        ) {
-            TerminationFinalizeInputVerification::Verified(verified) => verified,
-            TerminationFinalizeInputVerification::Rejected { prepared, cleanup } => {
-                return TerminationFinalizeResult::Rejected { prepared, cleanup };
-            }
-        };
-        let metadata = match self
-            .termination_state
-            .finalize_journal_metadata(&verified, &self.cleanup_verifier)
-        {
-            Ok(metadata) => metadata,
-            Err(_) => return self.termination_state.finalize_rejected(verified),
-        };
-        let discriminator = record.operation_id.as_bytes().to_vec();
-        let record_for_tx = record.clone();
-        let config = self.config.clone();
-        match self.anchored_mutation_sync(5, &discriminator, move |transaction| {
-            finalize_termination_operation(
-                transaction,
-                &record_for_tx,
-                &metadata,
-                config.registry_instance,
-                config.boot,
-                "terminate-component",
-                ObservationIdentityClass::Component,
-            )
-        }) {
-            Ok(()) => self.termination_state.finalize_committed(verified),
-            Err(error) if error.gates_provider() => {
-                self.termination_state.finalize_outcome_unknown(verified)
-            }
-            Err(_) => self.termination_state.finalize_rejected(verified),
-        }
-    }
-
-    /// Rehydrate an exact scheduler-owned Component termination prepare
-    /// acknowledgement after an outcome-unknown return.  The durable
-    /// operation kind and every member class are checked before the opaque
-    /// acknowledgement is reissued.
-    pub fn recover_component_termination_prepare(
-        &self,
-        recovery: TerminationPrepareRecoveryHandle,
-    ) -> Result<TerminationPrepareCommitAck, TerminationPrepareFailure> {
-        let record = match self.termination_state.inspect_prepare_recovery(&recovery) {
-            Ok(record) => record,
-            Err(_) => return Err(TerminationPrepareFailure::OutcomeUnknown(recovery)),
-        };
-        match self.recover_termination_prepare_ack(
-            &record,
-            "terminate-component",
-            ObservationIdentityClass::Component,
-        ) {
-            Ok(Some(prepared)) => Ok(prepared),
-            Ok(None) => {
-                let resumed = self.termination_state.resume_prepare(recovery);
-                Err(self.termination_rejected(resumed))
-            }
-            Err(_) => Err(TerminationPrepareFailure::OutcomeUnknown(recovery)),
-        }
-    }
-
-    /// Recover an exact scheduler-owned Component finalization.  Recovery is
-    /// class-closed: an Agent operation, or any mixed member projection, can
-    /// never satisfy this path.
-    pub fn recover_component_termination(
-        &self,
-        recovery: TerminationFinalizeRecoveryHandle,
-    ) -> TerminationFinalizeResult {
-        let record = match self.termination_state.inspect_finalize_recovery(&recovery) {
-            Ok(record) => record,
-            Err(_) => return TerminationFinalizeResult::OutcomeUnknown(recovery),
-        };
-        let metadata = match self
-            .termination_state
-            .inspect_finalize_recovery_journal_metadata(&recovery, &self.cleanup_verifier)
-        {
-            Ok(metadata) => metadata,
-            Err(_) => return TerminationFinalizeResult::OutcomeUnknown(recovery),
-        };
-        if self
-            .recover_termination_operation(
-                &record,
-                "terminate-component",
-                ObservationIdentityClass::Component,
-            )
-            .is_err()
-        {
-            return TerminationFinalizeResult::OutcomeUnknown(recovery);
-        }
-        let committed = self
-            .termination_finalization_is_committed(
-                &record,
-                &metadata,
-                "terminate-component",
-                ObservationIdentityClass::Component,
-            )
-            .unwrap_or(false);
-        let verified = self.termination_state.resume_finalize(recovery);
-        if committed {
-            self.termination_state.finalize_committed(verified)
-        } else {
-            self.termination_state.finalize_rejected(verified)
-        }
-    }
-
     /// Prepare or exactly rehydrate the retained-tombstone challenge bound to
     /// one authenticated finalize acknowledgement.  Generation, sequence,
     /// root, and nonce are selected internally and rooted before the opaque
@@ -3384,7 +3162,7 @@ impl RegistrySensitiveParamProvider {
              JOIN observation_termination_finalizations f
                ON f.operation_id=o.operation_id
              WHERE o.operation_id=?1
-               AND o.kind IN ('terminate-agents','terminate-component')
+               AND o.kind='terminate-agents'
                AND o.phase='committed' AND o.is_active=0
                AND f.phase='finalized' AND f.member_set_digest=?2",
             params![
@@ -3896,154 +3674,16 @@ impl RegistrySensitiveParamProvider {
         result
     }
 
-    /// Foundation admission path for a component that remains hidden until
-    /// [`ComponentObservationSourceIssuer::publish_component_source`] commits
-    /// the ready-proof-gated tag-3 transition.
-    pub async fn commit_component_unpublished(
-        &self,
-        operation_id: String,
-        submitter: String,
-        config: ComponentSubmitConfig,
-        interval_ms: Option<i64>,
-    ) -> Result<CommittedComponentSourceReceipt, ObservationProviderError> {
-        validate_operation_id(&operation_id)?;
-        validate_ordinary_identity_id(&config.id)?;
-        ComponentId::new(config.id.clone()).map_err(|_| {
-            ObservationProviderError::InvalidInput("invalid component id".to_owned())
-        })?;
-        if submitter.len() > MAX_SUBMITTER_LEN {
-            return Err(ObservationProviderError::InvalidInput(
-                "component submitter exceeds the registry bound".to_owned(),
-            ));
-        }
-        if interval_ms.is_some_and(|value| value < MIN_RECURRING_INTERVAL_MS) {
-            return Err(ObservationProviderError::InvalidInput(
-                "component recurring interval is below the registry floor".to_owned(),
-            ));
-        }
-        if config.component_type == advance_shared_types::component::ComponentType::Agent {
-            return Err(ObservationProviderError::InvalidInput(
-                "agent component types use the agent identity registrar".to_owned(),
-            ));
-        }
-        let declaration = validated_component_declaration(config.sensitive_params.clone())?;
-        let declaration_names = declaration.names();
-        let sensitive_params_tail = canonical_sensitive_param_tail(declaration_names.as_ref())?;
-        let mut stored_config = config.clone();
-        stored_config.sensitive_params = declaration_names.to_vec();
-        redact_webhook_secrets_in_trigger(&mut stored_config.trigger, 0)?;
-        let stored_json = serde_json::to_string(&stored_config)
-            .map_err(|error| RegistryError::Serde(error.to_string()))?;
-        let id = config.id.clone();
-        let component_type = config.component_type.as_str().to_owned();
-        let submitted_at_ms = crate::types::now_unix_ms();
-        let discriminator = operation_id.as_bytes().to_vec();
-        let receipt_operation_id = operation_id.clone();
-        let admission_limits = self.admission_capacity_limits()?;
-        let previsible_limits = self.previsible_capacity_limits()?;
-        let claims = self
-            .anchored_mutation(1, discriminator, move |transaction| {
-                if operation_exists(transaction, &operation_id)?
-                    || read_identity_claims(transaction, &id)?.is_some()
-                {
-                    return Err(ObservationProviderError::IdentityConflict);
-                }
-                let authority_delta = u64::from(!authority_row_exists(transaction, &id)?);
-                enforce_admission_capacity(
-                    transaction,
-                    1,
-                    authority_delta,
-                    1,
-                    1,
-                    1,
-                    admission_limits,
-                )?;
-                reserve_previsible_operation_capacity(transaction, previsible_limits)?;
-                let incarnation = allocate_incarnation(
-                    transaction,
-                    &id,
-                    ObservationIdentityClass::Component,
-                    None,
-                )?;
-                let digest = declaration.digest_for(
-                    &id,
-                    ObservationIdentityClass::Component,
-                    incarnation,
-                )?;
-                transaction.execute(
-                    "INSERT INTO observation_identity_operations
-                        (operation_id,kind,phase,is_active,retain_until_ms,
-                         termination_emission_receipt_set_digest)
-                     VALUES (?1,'register-component','prepared',1,NULL,NULL)",
-                    params![operation_id],
-                )?;
-                insert_authority_and_identity(
-                    transaction,
-                    &id,
-                    ObservationIdentityClass::Component,
-                    incarnation,
-                    digest,
-                    "pending",
-                    false,
-                    Some(&operation_id),
-                    None,
-                    None,
-                )?;
-                transaction.execute(
-                    "INSERT INTO observation_identity_operation_members
-                        (operation_id,identity_id,identity_class,identity_incarnation,
-                         declaration_digest,gc_phase,gc_generation,
-                         gc_challenge_consumed,is_active)
-                     VALUES (?1,?2,'component',?3,?4,'idle',0,0,1)",
-                    params![
-                        operation_id,
-                        id,
-                        incarnation as i64,
-                        digest.as_bytes().as_slice(),
-                    ],
-                )?;
-                transaction.execute(
-                    "INSERT INTO components
-                        (id,component_type,submit_config_json,submitter,submitted_at_ms,
-                         interval_ms,expected_next_fire_at_ms,last_fire_at_ms,
-                         sensitive_params,identity_incarnation,declaration_digest,
-                         lifecycle_state,catalog_visible,operation_id,tombstoned_at_ms,
-                         retain_until_ms)
-                     VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL,?7,?8,?9,'live',0,?10,NULL,NULL)",
-                    params![
-                        id,
-                        component_type,
-                        stored_json,
-                        submitter,
-                        submitted_at_ms,
-                        interval_ms,
-                        sensitive_params_tail,
-                        incarnation as i64,
-                        digest.as_bytes().as_slice(),
-                        operation_id,
-                    ],
-                )?;
-                Ok(ObservationIdentityClaims {
-                    exact_id: id,
-                    expected_class: ObservationIdentityClass::Component,
-                    incarnation,
-                    declaration_digest: digest,
-                })
-            })
-            .await?;
-        let ledger = self.current_anchor_tuple().await?;
-        self.verifier
-            .issue_committed_component_receipt(claims, receipt_operation_id, ledger.sequence)
-            .map_err(ObservationProviderError::from)
-    }
-
     fn begin_agent_registration_journaled(
         &self,
         operation_id: &str,
         exact_agent_id: &str,
+        sensitive_params: Vec<String>,
     ) -> Result<(), ObservationProviderError> {
         validate_operation_id(operation_id)?;
         validate_ordinary_identity_id(exact_agent_id)?;
+        let declaration = validated_agent_declaration(sensitive_params)?;
+        let sensitive_params_tail = canonical_sensitive_param_tail(declaration.names().as_ref())?;
         let operation_id = operation_id.to_owned();
         let exact_agent_id = exact_agent_id.to_owned();
         let discriminator = operation_id.as_bytes().to_vec();
@@ -4064,7 +3704,7 @@ impl RegistrySensitiveParamProvider {
                 ObservationIdentityClass::Agent,
                 None,
             )?;
-            let digest = SensitiveParamDeclaration::agent_known_empty().digest_for(
+            let digest = declaration.digest_for(
                 &exact_agent_id,
                 ObservationIdentityClass::Agent,
                 incarnation,
@@ -4087,6 +3727,7 @@ impl RegistrySensitiveParamProvider {
                 Some(&operation_id),
                 None,
                 None,
+                &sensitive_params_tail,
             )?;
             transaction.execute(
                 "INSERT INTO observation_identity_operation_members
@@ -4196,7 +3837,7 @@ impl RegistrySensitiveParamProvider {
                 (Err(RegistryAnchorError::Uninitialized), _) | (Ok(_), Some(_)) => {}
                 (Err(error), _) => return Err(error.clone().into()),
             }
-            activate_observation_component_schema(&conn)?;
+            reject_unmigrated_legacy_component_schema(&conn)?;
             verify_observation_schema_fingerprint(&conn)?;
             let (authenticated_keyring_root, keyring_projection) =
                 authenticated_persisted_keyring_projection(
@@ -4395,56 +4036,6 @@ impl RegistrySensitiveParamProvider {
         self.revision.store(revision, Ordering::Release);
         self.revision_tx.send_replace(revision);
         Ok(())
-    }
-
-    async fn anchored_mutation<T, F>(
-        &self,
-        operation_tag: u8,
-        write_discriminator: Vec<u8>,
-        mutation: F,
-    ) -> Result<T, ObservationProviderError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Result<T, ObservationProviderError> + Send + 'static,
-    {
-        if !self.is_ready() {
-            return Err(ObservationProviderError::RecoveryRequired(
-                "provider is not ready".to_owned(),
-            ));
-        }
-        let _mutation_guard = self.registry.observation_mutation_lock.lock().await;
-        let conn = Arc::clone(&self.registry.conn);
-        let db_path = self.registry.database_path().to_path_buf();
-        let anchor = Arc::clone(&self.anchor);
-        #[cfg(any(test, feature = "test-support"))]
-        let test_controls = Arc::clone(&self.test_controls);
-        let result = tokio::task::spawn_blocking(move || -> Result<T, ObservationProviderError> {
-            let mut conn = conn.blocking_lock();
-            run_anchored_mutation_on_connection(
-                &mut conn,
-                &db_path,
-                anchor.as_ref(),
-                operation_tag,
-                &write_discriminator,
-                #[cfg(any(test, feature = "test-support"))]
-                Some(test_controls.as_ref()),
-                mutation,
-            )
-        })
-        .await
-        .map_err(|error| ObservationProviderError::Join(error.to_string()))?;
-
-        if let Err(error) = &result {
-            if error.gates_provider() {
-                self.ready.store(false, Ordering::Release);
-            }
-            return result;
-        }
-        if let Err(error) = self.reload_view().await {
-            self.ready.store(false, Ordering::Release);
-            return Err(error);
-        }
-        result
     }
 
     /// Synchronous twin used only by the object-safe host ports, whose ratified
@@ -4809,73 +4400,6 @@ impl RegistrySensitiveParamProvider {
             .ok_or_else(|| {
                 ObservationProviderError::CapacityExceeded("registry sequence exhausted".to_owned())
             })?;
-        Ok((
-            TerminationOperationRecord {
-                operation_id: operation_id.to_owned(),
-                member_set_digest: termination_member_set_digest(&members)?,
-                registry_sequence,
-            },
-            members,
-        ))
-    }
-
-    fn load_component_termination_candidate(
-        &self,
-        operation_id: &str,
-        expected: &ObservationIdentityClaims,
-    ) -> Result<
-        (TerminationOperationRecord, Vec<ObservationIdentityClaims>),
-        ObservationProviderError,
-    > {
-        validate_operation_id(operation_id)?;
-        if expected.expected_class != ObservationIdentityClass::Component {
-            return Err(ObservationProviderError::InvalidInput(
-                "component termination requires Component authority".to_owned(),
-            ));
-        }
-        let _mutation_guard = self
-            .registry
-            .observation_mutation_lock
-            .try_lock()
-            .map_err(|_| ObservationProviderError::Busy)?;
-        let conn = self.registry.conn.try_lock().map_err(|_| {
-            ObservationProviderError::Catalog(SensitiveParamCatalogError::StorageUnavailable)
-        })?;
-        let ledger = read_ledger(&conn)?.ok_or_else(|| {
-            ObservationProviderError::RecoveryRequired("missing identity ledger".to_owned())
-        })?;
-        reconcile_external_anchor(self.anchor.as_ref(), &ledger)?;
-        verify_complete_roots(&conn, &ledger)?;
-        validate_durable_invariants(&conn)?;
-        if operation_exists(&conn, operation_id)? {
-            return Err(ObservationProviderError::IdentityConflict);
-        }
-        require_exact_catalog_claims(&conn, expected, true)?;
-        let exact_component: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM components
-             WHERE id=?1 AND identity_incarnation=?2 AND declaration_digest=?3
-               AND lifecycle_state='live' AND catalog_visible=1
-               AND operation_id IS NULL",
-            params![
-                expected.exact_id,
-                expected.incarnation as i64,
-                expected.declaration_digest.as_bytes().as_slice(),
-            ],
-            |row| row.get(0),
-        )?;
-        if exact_component != 1 {
-            return Err(ObservationProviderError::InvalidState(
-                "component termination target is not exact live".to_owned(),
-            ));
-        }
-        let registry_sequence = ledger
-            .sequence
-            .checked_add(1)
-            .filter(|sequence| *sequence <= i64::MAX as u64)
-            .ok_or_else(|| {
-                ObservationProviderError::CapacityExceeded("registry sequence exhausted".to_owned())
-            })?;
-        let members = vec![expected.clone()];
         Ok((
             TerminationOperationRecord {
                 operation_id: operation_id.to_owned(),
@@ -5601,11 +5125,11 @@ fn scan_exact_legacy_component_projection(
             legacy_optional_nonnegative_integer(row.get_ref(8)?, "last_fire_at_ms")?;
 
         validate_ordinary_identity_id(&id)?;
-        ComponentId::new(id.clone()).map_err(|_| {
-            ObservationProviderError::RecoveryRequired(
+        if id.chars().any(char::is_control) {
+            return Err(ObservationProviderError::RecoveryRequired(
                 "legacy component id violates the canonical identifier bound".to_owned(),
-            )
-        })?;
+            ));
+        }
         if submitter.len() > MAX_SUBMITTER_LEN {
             return Err(ObservationProviderError::RecoveryRequired(
                 "legacy component submitter exceeds the canonical bound".to_owned(),
@@ -5625,26 +5149,40 @@ fn scan_exact_legacy_component_projection(
             ));
         }
 
-        let mut stored_config: ComponentSubmitConfig =
+        let stored_config: serde_json::Value =
             serde_json::from_str(&source_json).map_err(|error| {
                 ObservationProviderError::RecoveryRequired(format!(
                     "legacy component configuration is invalid: {error}"
                 ))
             })?;
-        if stored_config.id != id || stored_config.component_type.as_str() != component_type {
+        let Some(config_obj) = stored_config.as_object() else {
+            return Err(ObservationProviderError::RecoveryRequired(
+                "legacy component configuration must be a JSON object".to_owned(),
+            ));
+        };
+        if config_obj.get("id").and_then(serde_json::Value::as_str) != Some(id.as_str())
+            || config_obj
+                .get("component_type")
+                .and_then(serde_json::Value::as_str)
+                != Some(component_type.as_str())
+        {
             return Err(ObservationProviderError::RecoveryRequired(
                 "legacy component row and embedded configuration disagree".to_owned(),
             ));
         }
-        let declaration = validated_component_declaration(stored_config.sensitive_params.clone())?;
+        let raw_sensitive_params: Vec<String> = match config_obj.get("sensitive_params") {
+            None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                ObservationProviderError::RecoveryRequired(format!(
+                    "legacy component sensitive_params is invalid: {error}"
+                ))
+            })?,
+        };
+        let declaration = validated_agent_declaration(raw_sensitive_params)?;
         let names = declaration.names();
-        stored_config.sensitive_params = names.to_vec();
-        redact_webhook_secrets_in_trigger(&mut stored_config.trigger, 0)?;
-        let target_json = serde_json::to_string(&stored_config)
-            .map_err(|error| RegistryError::Serde(error.to_string()))?;
+        let target_json = source_json.clone();
         let sensitive_params = canonical_sensitive_param_tail(names.as_ref())?;
-        let declaration_digest =
-            declaration.digest_for(&id, ObservationIdentityClass::Component, 1)?;
+        let declaration_digest = declaration.digest_for(&id, ObservationIdentityClass::Agent, 1)?;
 
         let mut encoded = Vec::new();
         encoded.extend_from_slice(&seq.to_be_bytes());
@@ -5830,7 +5368,7 @@ fn install_migrated_component_rows(
         insert_authority_and_identity(
             conn,
             &row.id,
-            ObservationIdentityClass::Component,
+            ObservationIdentityClass::Agent,
             1,
             row.declaration_digest,
             "live",
@@ -5838,27 +5376,7 @@ fn install_migrated_component_rows(
             None,
             None,
             None,
-        )?;
-        conn.execute(
-            "INSERT INTO components
-                (seq,id,component_type,submit_config_json,submitter,submitted_at_ms,
-                 interval_ms,expected_next_fire_at_ms,last_fire_at_ms,sensitive_params,
-                 identity_incarnation,declaration_digest,lifecycle_state,catalog_visible,
-                 operation_id,tombstoned_at_ms,retain_until_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,'live',1,NULL,NULL,NULL)",
-            params![
-                row.seq as i64,
-                row.id,
-                row.component_type,
-                row.submit_config_json,
-                row.submitter,
-                row.submitted_at_ms as i64,
-                row.interval_ms.map(|value| value as i64),
-                row.expected_next_fire_at_ms.map(|value| value as i64),
-                row.last_fire_at_ms.map(|value| value as i64),
-                row.sensitive_params,
-                row.declaration_digest.as_bytes().as_slice(),
-            ],
+            &row.sensitive_params,
         )?;
     }
     Ok(())
@@ -6667,11 +6185,6 @@ fn persist_previsible_activation(
     boot: [u8; 16],
 ) -> Result<(), ObservationProviderError> {
     let (expected_kind, expected_role, expected_class) = match record.kind {
-        advance_shared_types::contract218_previsible::PrevisibleActivationKind::Component => (
-            "register-component",
-            1_i64,
-            ObservationIdentityClass::Component,
-        ),
         advance_shared_types::contract218_previsible::PrevisibleActivationKind::Agent => {
             ("register-agent", 2_i64, ObservationIdentityClass::Agent)
         }
@@ -6728,25 +6241,6 @@ fn persist_previsible_activation(
         return Err(ObservationProviderError::InvalidState(
             "the hidden operation already has a previsible activation".to_owned(),
         ));
-    }
-    if expected_class == ObservationIdentityClass::Component {
-        let exact_component: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM components
-             WHERE id=?1 AND identity_incarnation=?2 AND declaration_digest=?3
-               AND lifecycle_state='live' AND catalog_visible=0 AND operation_id=?4",
-            params![
-                record.claims.exact_id,
-                record.claims.incarnation as i64,
-                record.claims.declaration_digest.as_bytes().as_slice(),
-                record.operation_id,
-            ],
-            |row| row.get(0),
-        )?;
-        if exact_component != 1 {
-            return Err(ObservationProviderError::InvalidState(
-                "component activation projection is incomplete".to_owned(),
-            ));
-        }
     }
     let encoded_bytes = previsible_encoded_bytes(record, 0, false, false)?;
     let future_reserved_bytes = PREVISIBLE_TOTAL_BYTES
@@ -7030,25 +6524,6 @@ fn complete_previsible_publication(
             "hidden identity publication projection is incomplete".to_owned(),
         ));
     }
-    if record.claims.expected_class == ObservationIdentityClass::Component {
-        let component_changed = conn.execute(
-            "UPDATE components
-             SET catalog_visible=1,operation_id=NULL
-             WHERE id=?1 AND identity_incarnation=?2 AND declaration_digest=?3
-               AND operation_id=?4 AND lifecycle_state='live' AND catalog_visible=0",
-            params![
-                record.claims.exact_id,
-                record.claims.incarnation as i64,
-                record.claims.declaration_digest.as_bytes().as_slice(),
-                record.operation_id,
-            ],
-        )?;
-        if component_changed != 1 {
-            return Err(ObservationProviderError::InvalidState(
-                "hidden component publication projection is incomplete".to_owned(),
-            ));
-        }
-    }
     finish_registration_operation(conn, record)?;
     adjust_previsible_capacity(
         conn,
@@ -7168,24 +6643,6 @@ fn complete_previsible_abort(
         return Err(ObservationProviderError::InvalidState(
             "previsible abort completion metadata mismatch".to_owned(),
         ));
-    }
-    if record.claims.expected_class == ObservationIdentityClass::Component {
-        let component_deleted = conn.execute(
-            "DELETE FROM components
-             WHERE id=?1 AND identity_incarnation=?2 AND declaration_digest=?3
-               AND operation_id=?4 AND lifecycle_state='live' AND catalog_visible=0",
-            params![
-                record.claims.exact_id,
-                record.claims.incarnation as i64,
-                record.claims.declaration_digest.as_bytes().as_slice(),
-                record.operation_id,
-            ],
-        )?;
-        if component_deleted != 1 {
-            return Err(ObservationProviderError::InvalidState(
-                "hidden component abort projection is incomplete".to_owned(),
-            ));
-        }
     }
     let identity_deleted = conn.execute(
         "DELETE FROM observation_identities
@@ -8301,7 +7758,7 @@ fn prepare_termination_operation(
         || metadata.grant_subject_drain_receipt_set_digest == [0; 32]
         || metadata.source_emission_quiesce_receipt_set_digest == [0; 32]
         || metadata.aggregate_receipt_set_digest == [0; 32]
-        || !matches!(operation_kind, "terminate-agents" | "terminate-component")
+        || operation_kind != "terminate-agents"
         || expected_members
             .iter()
             .any(|member| member.expected_class != expected_class)
@@ -8411,28 +7868,6 @@ fn prepare_termination_operation(
                 member.source_emission_quiesce_receipt_digest.as_slice(),
             ],
         )?;
-        if expected_class == ObservationIdentityClass::Component {
-            let component_changed = conn.execute(
-                "UPDATE components
-                 SET lifecycle_state='terminating',catalog_visible=0,
-                     operation_id=?1,retain_until_ms=?2
-                 WHERE id=?3 AND identity_incarnation=?4
-                   AND declaration_digest=?5 AND lifecycle_state='live'
-                   AND catalog_visible=1 AND operation_id IS NULL",
-                params![
-                    record.operation_id,
-                    retain_until_ms as i64,
-                    claims.exact_id,
-                    claims.incarnation as i64,
-                    claims.declaration_digest.as_bytes().as_slice(),
-                ],
-            )?;
-            if component_changed != 1 {
-                return Err(ObservationProviderError::InvalidState(
-                    "termination component projection is no longer exact live".to_owned(),
-                ));
-            }
-        }
     }
     conn.execute(
         "INSERT INTO observation_termination_finalizations
@@ -8471,7 +7906,7 @@ fn finalize_termination_operation(
             .iter()
             .any(|claims| claims.expected_class != expected_class)
         || termination_member_set_digest(&claims)? != record.member_set_digest
-        || !matches!(operation_kind, "terminate-agents" | "terminate-component")
+        || operation_kind != "terminate-agents"
     {
         return Err(ObservationProviderError::InvalidState(
             "termination finalization member set mismatch".to_owned(),
@@ -8557,28 +7992,6 @@ fn finalize_termination_operation(
             return Err(ObservationProviderError::InvalidState(
                 "termination member journal is incomplete".to_owned(),
             ));
-        }
-        if expected_class == ObservationIdentityClass::Component {
-            let component_changed = conn.execute(
-                "UPDATE components
-                 SET lifecycle_state='tombstoned',catalog_visible=0,
-                     tombstoned_at_ms=?1
-                 WHERE id=?2 AND identity_incarnation=?3
-                   AND declaration_digest=?4 AND lifecycle_state='terminating'
-                   AND operation_id=?5 AND retain_until_ms IS NOT NULL",
-                params![
-                    now_ms,
-                    claims.exact_id,
-                    claims.incarnation as i64,
-                    claims.declaration_digest.as_bytes().as_slice(),
-                    record.operation_id,
-                ],
-            )?;
-            if component_changed != 1 {
-                return Err(ObservationProviderError::InvalidState(
-                    "termination component finalization projection is incomplete".to_owned(),
-                ));
-            }
         }
     }
     let operation_changed = conn.execute(
@@ -8667,7 +8080,7 @@ fn prepare_tombstone_gc_operation(
          JOIN observation_termination_finalizations f
            ON f.operation_id=o.operation_id
          WHERE o.operation_id=?1
-           AND o.kind IN ('terminate-agents','terminate-component')
+           AND o.kind='terminate-agents'
            AND o.phase='committed' AND o.is_active=0
            AND f.phase='finalized' AND f.member_set_digest=?2",
         params![metadata.operation_id, metadata.member_set_digest.as_slice()],
@@ -8807,24 +8220,6 @@ fn collect_tombstone_gc_operation(
         ));
     }
     for claims in &claims {
-        if claims.expected_class == ObservationIdentityClass::Component {
-            let deleted = conn.execute(
-                "DELETE FROM components
-                 WHERE id=?1 AND identity_incarnation=?2 AND declaration_digest=?3
-                   AND lifecycle_state='tombstoned' AND operation_id=?4",
-                params![
-                    claims.exact_id,
-                    claims.incarnation as i64,
-                    claims.declaration_digest.as_bytes().as_slice(),
-                    metadata.operation_id,
-                ],
-            )?;
-            if deleted != 1 {
-                return Err(ObservationProviderError::InvalidState(
-                    "retained component projection is missing during GC".to_owned(),
-                ));
-            }
-        }
         let deleted = conn.execute(
             "DELETE FROM observation_identities
              WHERE id=?1 AND class=?2 AND incarnation=?3 AND declaration_digest=?4
@@ -9182,81 +8577,76 @@ fn load_terminal_compaction_candidates(
     drop(operation_stmt);
     let mut candidates = Vec::with_capacity(operations.len());
     for (operation_id, operation_kind) in operations {
-        let (journal_kind, terminal_sequence, terminal_at_ms, audit, encoded, future) = if matches!(
-            operation_kind.as_str(),
-            "register-agent" | "register-component"
-        ) {
-            let mut stmt = conn.prepare(
-                "SELECT updated_sequence,terminal_at_ms,audit_checkpoint_sequence,
+        let (journal_kind, terminal_sequence, terminal_at_ms, audit, encoded, future) =
+            if operation_kind == "register-agent" {
+                let mut stmt = conn.prepare(
+                    "SELECT updated_sequence,terminal_at_ms,audit_checkpoint_sequence,
                             encoded_bytes,future_reserved_bytes
                      FROM observation_previsible_activations
                      WHERE operation_id=?1 AND phase IN ('published','aborted')",
-            )?;
-            let rows = stmt
-                .query_map(params![operation_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            if rows.len() != 1 {
-                return Err(ObservationProviderError::RecoveryRequired(
-                    "committed registration lacks one terminal activation journal".to_owned(),
-                ));
-            }
-            let row = rows[0];
-            (
-                TerminalJournalKind::Previsible,
-                row.0,
-                row.1,
-                row.2,
-                row.3,
-                row.4,
-            )
-        } else if matches!(
-            operation_kind.as_str(),
-            "terminate-agents" | "terminate-component"
-        ) {
-            let mut stmt = conn.prepare(
-                "SELECT finalize_sequence,terminal_at_ms,audit_checkpoint_sequence,
+                )?;
+                let rows = stmt
+                    .query_map(params![operation_id], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if rows.len() != 1 {
+                    return Err(ObservationProviderError::RecoveryRequired(
+                        "committed registration lacks one terminal activation journal".to_owned(),
+                    ));
+                }
+                let row = rows[0];
+                (
+                    TerminalJournalKind::Previsible,
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    row.4,
+                )
+            } else if operation_kind == "terminate-agents" {
+                let mut stmt = conn.prepare(
+                    "SELECT finalize_sequence,terminal_at_ms,audit_checkpoint_sequence,
                             encoded_bytes,future_reserved_bytes
                      FROM observation_termination_finalizations
                      WHERE operation_id=?1 AND phase='finalized'",
-            )?;
-            let rows = stmt
-                .query_map(params![operation_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            if rows.len() != 1 {
+                )?;
+                let rows = stmt
+                    .query_map(params![operation_id], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if rows.len() != 1 {
+                    return Err(ObservationProviderError::RecoveryRequired(
+                        "committed termination lacks one finalized journal".to_owned(),
+                    ));
+                }
+                let row = rows[0];
+                (
+                    TerminalJournalKind::Finalization,
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    row.4,
+                )
+            } else {
                 return Err(ObservationProviderError::RecoveryRequired(
-                    "committed termination lacks one finalized journal".to_owned(),
+                    "committed operation has an unknown kind".to_owned(),
                 ));
-            }
-            let row = rows[0];
-            (
-                TerminalJournalKind::Finalization,
-                row.0,
-                row.1,
-                row.2,
-                row.3,
-                row.4,
-            )
-        } else {
-            return Err(ObservationProviderError::RecoveryRequired(
-                "committed operation has an unknown kind".to_owned(),
-            ));
-        };
+            };
         let terminal_sequence = sqlite_u64(terminal_sequence, "terminal operation sequence")?;
         let terminal_at_ms = sqlite_u64(terminal_at_ms, "terminal operation time")?;
         let audit_checkpoint_sequence = audit
@@ -9265,7 +8655,7 @@ fn load_terminal_compaction_candidates(
         let encoded_bytes = sqlite_u64(encoded, "terminal journal encoded bytes")?;
         let future_reserved_bytes = sqlite_u64(future, "terminal journal future bytes")?;
         let (member_count, exact_shape): (i64, i64) = match operation_kind.as_str() {
-            "register-agent" | "register-component" => conn.query_row(
+            "register-agent" => conn.query_row(
                 "SELECT COUNT(*),COALESCE(SUM(
                     CASE WHEN is_active=0 AND gc_phase='idle' THEN 1 ELSE 0 END
                  ),0)
@@ -9273,7 +8663,7 @@ fn load_terminal_compaction_candidates(
                 params![operation_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?,
-            "terminate-agents" | "terminate-component" => conn.query_row(
+            "terminate-agents" => conn.query_row(
                 "SELECT COUNT(*),COALESCE(SUM(
                     CASE WHEN is_active=0 AND gc_phase='collected' THEN 1 ELSE 0 END
                  ),0)
@@ -9286,16 +8676,11 @@ fn load_terminal_compaction_candidates(
         let member_count = sqlite_u64(member_count, "terminal operation member count")?;
         let exact_shape = sqlite_u64(exact_shape, "terminal exact member count")?;
         let reference_count: i64 = conn.query_row(
-            "SELECT
-                (SELECT COUNT(*) FROM observation_identities WHERE operation_id=?1)
-              + (SELECT COUNT(*) FROM components WHERE operation_id=?1)",
+            "SELECT COUNT(*) FROM observation_identities WHERE operation_id=?1",
             params![operation_id],
             |row| row.get(0),
         )?;
-        let exact_identity_count: i64 = if matches!(
-            operation_kind.as_str(),
-            "terminate-agents" | "terminate-component"
-        ) {
+        let exact_identity_count: i64 = if operation_kind == "terminate-agents" {
             conn.query_row(
                 "SELECT COUNT(*)
                  FROM observation_identity_operation_members m
@@ -9311,7 +8696,7 @@ fn load_terminal_compaction_candidates(
             0
         };
         let cardinality_ok = match operation_kind.as_str() {
-            "register-agent" | "register-component" | "terminate-component" => member_count == 1,
+            "register-agent" => member_count == 1,
             "terminate-agents" => member_count > 0,
             _ => false,
         };
@@ -9606,214 +8991,14 @@ impl ObservationIdentityPersistenceSealer for RegistrySensitiveParamProvider {
     }
 }
 
-impl ComponentObservationSourceIssuer for RegistrySensitiveParamProvider {
-    fn issue_component_source(
-        &self,
-        receipt: &CommittedComponentSourceReceipt,
-    ) -> Result<PrevisibleObservationActivation, SensitiveParamCatalogError> {
-        if !self.is_ready() {
-            return Err(SensitiveParamCatalogError::RecoveryRequired);
-        }
-        let activation = self.verifier.begin_component_activation(receipt)?;
-        let record = self.verifier.inspect_component_activation(&activation)?;
-        if let Some(prepared) = self
-            .find_prepared_previsible_activation(&record)
-            .map_err(|error| error.as_catalog_error())?
-        {
-            return self.verifier.rehydrate_component_activation(&prepared);
-        }
-        let discriminator = record.activation_nonce;
-        let config = self.config.clone();
-        self.anchored_mutation_sync(3, &discriminator, move |transaction| {
-            persist_previsible_activation(
-                transaction,
-                &record,
-                config.registry_instance,
-                config.boot,
-            )
-        })
-        .map_err(|error| error.as_catalog_error())?;
-        Ok(activation)
-    }
-
-    fn publish_component_source(
-        &self,
-        activation: PrevisibleObservationActivation,
-        ready: PrevisibleActivationReadyProof,
-    ) -> ComponentPublicationResult {
-        match self.verifier.verify_component_ready(activation, ready) {
-            ComponentReadyVerification::Rejected(rejected) => {
-                self.verifier.component_rejected_result(rejected)
-            }
-            ComponentReadyVerification::Verified(verified) => {
-                let record = verified.provider_record();
-                let metadata = match ready_journal_metadata(verified.proof_metadata()) {
-                    Ok(metadata) => metadata,
-                    Err(_) => return self.verifier.reject_component_publication(verified),
-                };
-                let discriminator = record.activation_nonce;
-                let ready_record = record.clone();
-                let ready_metadata = metadata.clone();
-                if let Err(error) =
-                    self.anchored_mutation_sync(3, &discriminator, move |transaction| {
-                        mark_previsible_ready(transaction, &ready_record, &ready_metadata)
-                    })
-                {
-                    return if error.gates_provider() {
-                        self.verifier
-                            .component_publication_outcome_unknown(verified)
-                    } else {
-                        self.verifier.reject_component_publication(verified)
-                    };
-                }
-                let publishing_record = record.clone();
-                let publishing_metadata = metadata.clone();
-                if self
-                    .anchored_mutation_sync(3, &discriminator, move |transaction| {
-                        mark_previsible_publishing(
-                            transaction,
-                            &publishing_record,
-                            &publishing_metadata,
-                        )
-                    })
-                    .is_err()
-                {
-                    return self
-                        .verifier
-                        .component_publication_outcome_unknown(verified);
-                }
-                if self
-                    .anchored_mutation_sync(3, &discriminator, move |transaction| {
-                        complete_previsible_publication(transaction, &record, &metadata)
-                    })
-                    .is_err()
-                {
-                    return self
-                        .verifier
-                        .component_publication_outcome_unknown(verified);
-                }
-                let (result, _source_handle) =
-                    self.verifier.complete_component_publication(verified);
-                result
-            }
-        }
-    }
-
-    fn recover_component_publication(
-        &self,
-        recovery: ComponentPublicationRecoveryHandle,
-    ) -> ComponentPublicationResult {
-        let record = match self.verifier.inspect_component_recovery(&recovery) {
-            Ok(record) => record,
-            Err(_) => return ComponentPublicationResult::OutcomeUnknown(recovery),
-        };
-        let verified = self.verifier.resume_component_publication(recovery);
-        let metadata = match ready_journal_metadata(verified.proof_metadata()) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                return self
-                    .verifier
-                    .component_publication_outcome_unknown(verified)
-            }
-        };
-        let mut phase = match self.recover_previsible_phase(&record, &metadata) {
-            Ok(phase) => phase,
-            Err(_) => {
-                return self
-                    .verifier
-                    .component_publication_outcome_unknown(verified)
-            }
-        };
-        if phase == "rejected" {
-            return self.verifier.reject_component_publication(verified);
-        }
-        if phase == "prepared" {
-            let transition_record = record.clone();
-            let transition_metadata = metadata.clone();
-            if self
-                .anchored_mutation_sync(3, &record.activation_nonce, move |transaction| {
-                    mark_previsible_ready(transaction, &transition_record, &transition_metadata)
-                })
-                .is_err()
-            {
-                return self
-                    .verifier
-                    .component_publication_outcome_unknown(verified);
-            }
-            phase = "ready".to_owned();
-        }
-        if phase == "ready" {
-            let transition_record = record.clone();
-            let transition_metadata = metadata.clone();
-            if self
-                .anchored_mutation_sync(3, &record.activation_nonce, move |transaction| {
-                    mark_previsible_publishing(
-                        transaction,
-                        &transition_record,
-                        &transition_metadata,
-                    )
-                })
-                .is_err()
-            {
-                return self
-                    .verifier
-                    .component_publication_outcome_unknown(verified);
-            }
-            phase = "publishing".to_owned();
-        }
-        if phase == "publishing" {
-            let discriminator = record.activation_nonce;
-            if self
-                .anchored_mutation_sync(3, &discriminator, move |transaction| {
-                    complete_previsible_publication(transaction, &record, &metadata)
-                })
-                .is_err()
-            {
-                return self
-                    .verifier
-                    .component_publication_outcome_unknown(verified);
-            }
-            phase = "published".to_owned();
-        }
-        if phase != "published" {
-            return self
-                .verifier
-                .component_publication_outcome_unknown(verified);
-        }
-        let (result, _source_handle) = self.verifier.complete_component_publication(verified);
-        result
-    }
-
-    fn abort_component_source(
-        &self,
-        clean: ComponentAbortBundle,
-    ) -> Result<(), SensitiveParamCatalogError> {
-        let (record, verified_metadata) = self.verifier.inspect_component_abort(&clean)?;
-        let metadata =
-            abort_journal_metadata(&verified_metadata).map_err(|error| error.as_catalog_error())?;
-        let discriminator = record.activation_nonce;
-        let begin_record = record.clone();
-        let begin_metadata = metadata.clone();
-        self.anchored_mutation_sync(3, &discriminator, move |transaction| {
-            begin_previsible_abort(transaction, &begin_record, &begin_metadata)
-        })
-        .map_err(|error| error.as_catalog_error())?;
-        self.anchored_mutation_sync(3, &discriminator, move |transaction| {
-            complete_previsible_abort(transaction, &record, &metadata)
-        })
-        .map_err(|error| error.as_catalog_error())?;
-        self.verifier.consume_component_abort(clean)?;
-        Ok(())
-    }
-}
-
 impl AgentObservationIdentityRegistrar for RegistrySensitiveParamProvider {
-    fn begin_agent_registration(
+    fn begin_agent_registration_with_sensitive_params(
         &self,
         operation_id: &str,
         exact_agent_id: &str,
+        sensitive_params: Vec<String>,
     ) -> Result<(), SensitiveParamCatalogError> {
-        self.begin_agent_registration_journaled(operation_id, exact_agent_id)
+        self.begin_agent_registration_journaled(operation_id, exact_agent_id, sensitive_params)
             .map_err(|error| error.as_catalog_error())
     }
 
@@ -10245,6 +9430,7 @@ impl HostObservationIdentityRegistrar for RegistrySensitiveParamProvider {
                         None,
                         None,
                         None,
+                        &[0, 0, 0, 0],
                     )?;
                     Ok(ObservationIdentityClaims {
                         exact_id: id,
@@ -10312,7 +9498,7 @@ impl HostObservationIdentityRegistrar for RegistrySensitiveParamProvider {
     }
 }
 
-fn validated_component_declaration(
+fn validated_agent_declaration(
     names: Vec<String>,
 ) -> Result<SensitiveParamDeclaration, ObservationProviderError> {
     if names.iter().any(|name| name.chars().any(char::is_control)) {
@@ -10320,12 +9506,74 @@ fn validated_component_declaration(
             "sensitive parameter names cannot contain control characters".to_owned(),
         ));
     }
-    SensitiveParamDeclaration::component(names).map_err(|error| match error {
+    SensitiveParamDeclaration::agent(names).map_err(|error| match error {
         SensitiveParamCatalogError::CapacityExceeded => {
             ObservationProviderError::CapacityExceeded("sensitive declaration".to_owned())
         }
         _ => ObservationProviderError::InvalidInput("invalid sensitive declaration".to_owned()),
     })
+}
+
+fn decode_validated_agent_declaration(
+    blob: &[u8],
+) -> Result<SensitiveParamDeclaration, ObservationProviderError> {
+    if blob.len() < 4 {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "sensitive_params blob is shorter than canonical count prefix".to_owned(),
+        ));
+    }
+    let count = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    let mut offset = 4_usize;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let end_len = offset.checked_add(4).ok_or_else(|| {
+            ObservationProviderError::RecoveryRequired(
+                "sensitive_params blob entry length overflow".to_owned(),
+            )
+        })?;
+        let len_bytes = blob.get(offset..end_len).ok_or_else(|| {
+            ObservationProviderError::RecoveryRequired(
+                "sensitive_params blob entry length truncated".to_owned(),
+            )
+        })?;
+        let len =
+            u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        offset = end_len;
+        let end_str = offset.checked_add(len).ok_or_else(|| {
+            ObservationProviderError::RecoveryRequired(
+                "sensitive_params blob entry bytes overflow".to_owned(),
+            )
+        })?;
+        let raw = blob.get(offset..end_str).ok_or_else(|| {
+            ObservationProviderError::RecoveryRequired(
+                "sensitive_params blob entry bytes truncated".to_owned(),
+            )
+        })?;
+        let name = std::str::from_utf8(raw).map_err(|_| {
+            ObservationProviderError::RecoveryRequired(
+                "sensitive_params blob contains invalid UTF-8".to_owned(),
+            )
+        })?;
+        names.push(name.to_owned());
+        offset = end_str;
+    }
+    if offset != blob.len() {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "sensitive_params blob contains trailing bytes".to_owned(),
+        ));
+    }
+    let declaration = validated_agent_declaration(names).map_err(|_| {
+        ObservationProviderError::RecoveryRequired(
+            "sensitive_params blob violates declaration bounds".to_owned(),
+        )
+    })?;
+    let canonical = canonical_sensitive_param_tail(declaration.names().as_ref())?;
+    if canonical != blob {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "sensitive_params blob is not canonically sorted".to_owned(),
+        ));
+    }
+    Ok(declaration)
 }
 
 fn canonical_sensitive_param_tail(names: &[String]) -> Result<Vec<u8>, ObservationProviderError> {
@@ -10364,7 +9612,6 @@ fn validate_ordinary_identity_id(id: &str) -> Result<(), ObservationProviderErro
 
 fn class_to_sql(class: ObservationIdentityClass) -> &'static str {
     match class {
-        ObservationIdentityClass::Component => "component",
         ObservationIdentityClass::Agent => "agent",
         ObservationIdentityClass::Host => "host",
     }
@@ -10372,7 +9619,6 @@ fn class_to_sql(class: ObservationIdentityClass) -> &'static str {
 
 fn class_from_sql(value: &str) -> Result<ObservationIdentityClass, ObservationProviderError> {
     match value {
-        "component" => Ok(ObservationIdentityClass::Component),
         "agent" => Ok(ObservationIdentityClass::Agent),
         "host" => Ok(ObservationIdentityClass::Host),
         _ => Err(ObservationProviderError::RecoveryRequired(
@@ -10485,17 +9731,14 @@ fn reconstruct_declaration_digest(
     incarnation: u64,
 ) -> Result<DeclarationDigest, ObservationProviderError> {
     let declaration = match class {
-        ObservationIdentityClass::Component => {
-            let json: String = conn.query_row(
-                "SELECT submit_config_json FROM components WHERE id=?1",
+        ObservationIdentityClass::Agent => {
+            let blob: Vec<u8> = conn.query_row(
+                "SELECT sensitive_params FROM observation_identities WHERE id=?1 AND class='agent'",
                 params![id],
                 |row| row.get(0),
             )?;
-            let config: ComponentSubmitConfig = serde_json::from_str(&json)
-                .map_err(|error| RegistryError::Serde(error.to_string()))?;
-            validated_component_declaration(config.sensitive_params)?
+            decode_validated_agent_declaration(&blob)?
         }
-        ObservationIdentityClass::Agent => SensitiveParamDeclaration::agent_known_empty(),
         ObservationIdentityClass::Host => {
             use advance_shared_types::observation_identity::HostEmitterId;
             let emitter = match id {
@@ -10571,6 +9814,7 @@ fn insert_authority_and_identity(
     operation_id: Option<&str>,
     tombstoned_at_ms: Option<u64>,
     retain_until_ms: Option<u64>,
+    sensitive_params: &[u8],
 ) -> Result<(), ObservationProviderError> {
     let authority_exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM observation_identity_authority WHERE id=?1)",
@@ -10608,8 +9852,8 @@ fn insert_authority_and_identity(
     conn.execute(
         "INSERT INTO observation_identities
             (id,class,incarnation,declaration_digest,lifecycle_state,catalog_visible,
-             operation_id,tombstoned_at_ms,retain_until_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+             operation_id,tombstoned_at_ms,retain_until_ms,sensitive_params)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![
             id,
             class_to_sql(class),
@@ -10620,6 +9864,7 @@ fn insert_authority_and_identity(
             operation_id,
             tombstoned_at_ms.map(|v| v as i64),
             retain_until_ms.map(|v| v as i64),
+            sensitive_params,
         ],
     )?;
     Ok(())
@@ -10722,7 +9967,7 @@ fn load_view_rows_from_connection(
 ) -> Result<BTreeMap<String, IdentityViewRow>, ObservationProviderError> {
     validate_durable_invariants(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT id,class,incarnation,declaration_digest,lifecycle_state,catalog_visible
+        "SELECT id,class,incarnation,declaration_digest,lifecycle_state,catalog_visible,sensitive_params
          FROM observation_identities ORDER BY id COLLATE BINARY",
     )?;
     let mut rows = stmt.query([])?;
@@ -10737,6 +9982,7 @@ fn load_view_rows_from_connection(
         let stored_digest: Vec<u8> = row.get(3)?;
         let lifecycle = IdentityLifecycle::parse(&row.get::<_, String>(4)?)?;
         let visible = row.get::<_, i64>(5)? == 1;
+        let stored_tail: Vec<u8> = row.get(6)?;
         if !visible {
             continue;
         }
@@ -10746,15 +9992,8 @@ fn load_view_rows_from_connection(
                 "view hydration declaration mismatch".to_owned(),
             ));
         }
-        let names = if class == ObservationIdentityClass::Component {
-            let json: String = conn.query_row(
-                "SELECT submit_config_json FROM components WHERE id=?1",
-                params![id],
-                |row| row.get(0),
-            )?;
-            let config: ComponentSubmitConfig = serde_json::from_str(&json)
-                .map_err(|error| RegistryError::Serde(error.to_string()))?;
-            validated_component_declaration(config.sensitive_params)?.names()
+        let names = if class == ObservationIdentityClass::Agent {
+            decode_validated_agent_declaration(&stored_tail)?.names()
         } else {
             Arc::from([])
         };
@@ -10802,22 +10041,6 @@ fn validate_durable_invariants(conn: &Connection) -> Result<(), ObservationProvi
         ));
     }
 
-    let orphan_component: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM observation_identities i
-         LEFT JOIN components c ON c.id=i.id
-         WHERE i.class='component' AND c.id IS NULL",
-        [],
-        |row| row.get(0),
-    )?;
-    let split_component: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM components c
-         LEFT JOIN observation_identities i ON i.id=c.id AND i.class='component'
-         WHERE c.identity_incarnation IS NULL OR c.declaration_digest IS NULL
-            OR i.id IS NULL OR i.incarnation != c.identity_incarnation
-            OR i.declaration_digest != c.declaration_digest",
-        [],
-        |row| row.get(0),
-    )?;
     let authority_mismatch: i64 = conn.query_row(
         "SELECT COUNT(*) FROM observation_identities i
          LEFT JOIN observation_identity_authority a ON a.id=i.id
@@ -10834,26 +10057,9 @@ fn validate_durable_invariants(conn: &Connection) -> Result<(), ObservationProvi
     )?;
     let reserved_namespace_mismatch: i64 = conn.query_row(
         "SELECT COUNT(*) FROM observation_identities
-         WHERE (class IN ('component','agent') AND id GLOB '__sys:*')
+         WHERE (class='agent' AND id GLOB '__sys:*')
             OR (class='host' AND id NOT IN (
                 '__sys:runtime','__sys:retention_sweeper','__sys:pack-manager'))",
-        [],
-        |row| row.get(0),
-    )?;
-    let projection_mismatch: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM observation_identities i
-         JOIN components c ON c.id=i.id
-         WHERE i.class='component' AND (
-             i.incarnation != c.identity_incarnation
-             OR i.declaration_digest != c.declaration_digest
-             OR (i.lifecycle_state='pending' AND c.lifecycle_state!='live')
-             OR (i.lifecycle_state!='pending' AND i.lifecycle_state != c.lifecycle_state)
-             OR i.catalog_visible != CASE WHEN i.lifecycle_state='pending' THEN 0 ELSE 1 END
-             OR c.catalog_visible != CASE WHEN c.lifecycle_state='live'
-                                           AND i.lifecycle_state='live' THEN 1 ELSE 0 END
-             OR i.operation_id IS NOT c.operation_id
-             OR i.tombstoned_at_ms IS NOT c.tombstoned_at_ms
-             OR i.retain_until_ms IS NOT c.retain_until_ms)",
         [],
         |row| row.get(0),
     )?;
@@ -10877,7 +10083,7 @@ fn validate_durable_invariants(conn: &Connection) -> Result<(), ObservationProvi
     let pending_previsible_reservations: i64 = conn.query_row(
         "SELECT COUNT(*)
          FROM observation_identity_operations o
-         WHERE o.kind IN ('register-agent','register-component')
+         WHERE o.kind='register-agent'
            AND o.phase='prepared' AND o.is_active=1
            AND NOT EXISTS (
              SELECT 1 FROM observation_previsible_activations p
@@ -10901,12 +10107,9 @@ fn validate_durable_invariants(conn: &Connection) -> Result<(), ObservationProvi
                 "previsible operation-linked byte accounting overflow".to_owned(),
             )
         })?;
-    if orphan_component != 0
-        || split_component != 0
-        || authority_mismatch != 0
+    if authority_mismatch != 0
         || active_mismatch != 0
         || reserved_namespace_mismatch != 0
-        || projection_mismatch != 0
         || (capacity_rows, capacity_actual, capacity_future)
             != (
                 expected_capacity_rows,
@@ -10915,11 +10118,11 @@ fn validate_durable_invariants(conn: &Connection) -> Result<(), ObservationProvi
             )
     {
         return Err(ObservationProviderError::RecoveryRequired(
-            "joined component/identity/authority/operation invariant failed".to_owned(),
+            "joined identity/authority/operation invariant failed".to_owned(),
         ));
     }
 
-    validate_component_declaration_projection(conn)?;
+    validate_identity_declaration_projection(conn)?;
     validate_previsible_row_encodings(conn)?;
     validate_termination_finalize_rows(conn)?;
     validate_carrier_migration_rows(conn)?;
@@ -10928,33 +10131,48 @@ fn validate_durable_invariants(conn: &Connection) -> Result<(), ObservationProvi
     Ok(())
 }
 
-fn validate_component_declaration_projection(
+fn validate_identity_declaration_projection(
     conn: &Connection,
 ) -> Result<(), ObservationProviderError> {
     let mut stmt = conn.prepare(
-        "SELECT id,submit_config_json,sensitive_params,identity_incarnation,declaration_digest
-         FROM components",
+        "SELECT id,class,incarnation,declaration_digest,sensitive_params
+         FROM observation_identities",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let json: String = row.get(1)?;
-        let stored_tail: Vec<u8> = row.get(2)?;
-        let incarnation = u64::try_from(row.get::<_, i64>(3)?).map_err(|_| {
+        let class_str: String = row.get(1)?;
+        let class = class_from_sql(&class_str)?;
+        let incarnation = u64::try_from(row.get::<_, i64>(2)?).map_err(|_| {
             ObservationProviderError::RecoveryRequired(
-                "component incarnation is outside canonical range".to_owned(),
+                "identity incarnation is outside canonical range".to_owned(),
             )
         })?;
-        let stored_digest: Vec<u8> = row.get(4)?;
-        let config: ComponentSubmitConfig =
-            serde_json::from_str(&json).map_err(|error| RegistryError::Serde(error.to_string()))?;
-        let declaration = validated_component_declaration(config.sensitive_params)?;
-        let canonical_tail = canonical_sensitive_param_tail(declaration.names().as_ref())?;
-        let expected_digest =
-            declaration.digest_for(&id, ObservationIdentityClass::Component, incarnation)?;
-        if stored_tail != canonical_tail || stored_digest.as_slice() != expected_digest.as_bytes() {
+        let stored_digest: Vec<u8> = row.get(3)?;
+        let stored_tail: Vec<u8> = row.get(4)?;
+        let expected_digest = match class {
+            ObservationIdentityClass::Agent => {
+                let declaration = decode_validated_agent_declaration(&stored_tail)?;
+                declaration
+                    .digest_for(&id, ObservationIdentityClass::Agent, incarnation)
+                    .map_err(|_| {
+                        ObservationProviderError::RecoveryRequired(
+                            "agent declaration digest reconstruction failed".to_owned(),
+                        )
+                    })?
+            }
+            ObservationIdentityClass::Host => {
+                if stored_tail != [0, 0, 0, 0] {
+                    return Err(ObservationProviderError::RecoveryRequired(
+                        "host identity contains non-empty sensitive_params".to_owned(),
+                    ));
+                }
+                reconstruct_declaration_digest(conn, &id, class, incarnation)?
+            }
+        };
+        if stored_digest.as_slice() != expected_digest.as_bytes() {
             return Err(ObservationProviderError::RecoveryRequired(
-                "component sensitive-parameter projection/digest mismatch".to_owned(),
+                "identity sensitive-parameter projection/digest mismatch".to_owned(),
             ));
         }
     }
@@ -11059,7 +10277,7 @@ fn validate_termination_finalize_rows(conn: &Connection) -> Result<(), Observati
         "SELECT COUNT(*)
          FROM observation_identity_operation_members m
          JOIN observation_identity_operations o ON o.operation_id=m.operation_id
-         WHERE o.kind IN ('terminate-agents','terminate-component')
+         WHERE o.kind='terminate-agents'
            AND (m.termination_subject_receipt_digest IS NULL
                 OR m.termination_emission_receipt_digest IS NULL
                 OR m.termination_subject_receipt_digest=zeroblob(32)
@@ -11361,11 +10579,6 @@ fn load_durable_previsible_recovery(
     }
     let expected_class = class_from_sql(&row.identity_class)?;
     let (kind, expected_kind, expected_role) = match expected_class {
-        ObservationIdentityClass::Component => (
-            PrevisibleActivationKind::Component,
-            "register-component",
-            PrevisibleActivationKind::Component as i64,
-        ),
         ObservationIdentityClass::Agent => (
             PrevisibleActivationKind::Agent,
             "register-agent",

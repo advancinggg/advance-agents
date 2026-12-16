@@ -6,7 +6,6 @@
 //! tested too.
 
 use advance_runtime::circuit_breaker::*;
-use advance_shared_types::ComponentType;
 
 #[test]
 fn t_sd12a_permit_is_minted_only_when_the_breaker_is_closed() {
@@ -49,7 +48,7 @@ fn t_sd12a_default_body_follows_the_implementors_own_breaker_state() {
         fn is_open_capability(&self, _cap: &str) -> Option<String> {
             Some("always open".into())
         }
-        fn is_open_component_type(&self, _k: ComponentType) -> Option<String> {
+        fn is_open_execution_kind(&self, _k: &str) -> Option<String> {
             None
         }
         fn is_open_agent(&self, _a: &str) -> Option<String> {

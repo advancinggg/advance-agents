@@ -675,6 +675,18 @@ pub struct StoreQuiescenceProof {
     kind: StoreQuiescenceKind,
 }
 
+/// Engine-agnostic C216 turn execution context quiescence kind (`Environment::Native`
+/// and `Environment::Wasm` share the exact same binary domain tags
+/// `b"advance.contract216.store-key.v1\0"` and
+/// `b"advance.contract216.store-quiescence-evidence.v1\0"`).
+pub type TurnContextQuiescenceKind = StoreQuiescenceKind;
+/// Engine-agnostic C216 turn execution context quiescence facts.
+pub type TurnContextQuiescenceFacts = StoreQuiescenceFacts;
+/// Engine-agnostic C216 turn execution context quiescence proof.
+pub type TurnContextQuiescenceProof = StoreQuiescenceProof;
+/// Engine-agnostic C216 turn execution context quiescence issuer.
+pub type TurnContextQuiescenceIssuer = StoreQuiescenceIssuer;
+
 /// Boot-authority receipt issued only after the C216 provider has committed
 /// the exact source/key quiescence fact.  Durable storage and reissuance are
 /// deliberately outside this carrier.

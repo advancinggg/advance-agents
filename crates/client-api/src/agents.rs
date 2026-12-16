@@ -206,9 +206,6 @@ pub struct ClientAgentDetail {
     pub capabilities: Vec<String>,
     /// Direct children (tree ids).
     pub children: Vec<String>,
-    /// Whether a loadable driver (`.agent/behavior.component.wasm` or `.agent/behavior.wasm`) is
-    /// present in the agent's territory.
-    pub driver_present: bool,
 }
 
 /// The body of `POST /client/agents`. The idempotency key is envelope-level.
@@ -634,9 +631,7 @@ fn update_needs_restart(req: &ClientUpdateAgentRequest) -> bool {
 pub fn validate_turn_id(turn_id: &str) -> Result<(), ClientError> {
     if turn_id.is_empty()
         || turn_id.len() > MAX_TURN_ID_BYTES
-        || turn_id
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
+        || turn_id.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(invalid("invalid turn id"));
     }

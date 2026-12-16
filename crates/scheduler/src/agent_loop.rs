@@ -603,9 +603,10 @@ impl AgentLoopDriverImpl {
             .as_ref()
             .map(|id| id.turn_id.clone())
             .unwrap_or_else(|| message_id.clone());
-        let active_turn_guard = self.turn_control.as_ref().map(|tc| {
-            tc.begin_turn(agent_id, active_turn_id, message_id.clone())
-        });
+        let active_turn_guard = self
+            .turn_control
+            .as_ref()
+            .map(|tc| tc.begin_turn(agent_id, active_turn_id, message_id.clone()));
         let mut started = started;
         if let Some(started) = started.as_deref_mut() {
             started.start(&message_id);

@@ -151,13 +151,13 @@ fn c218_fixture(
 ) -> (Arc<MockC218Ports>, TrustedObservationIdentity) {
     let (_, mut verifier, _, _, _) =
         contract218_roles([0x11; 16], [0x22; 16], 1, [0x33; 32], [0x44; 32]).unwrap();
-    let declaration = SensitiveParamDeclaration::component(names).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(names).unwrap();
     let claims = ObservationIdentityClaims {
         exact_id: "component-a".into(),
-        expected_class: ObservationIdentityClass::Component,
+        expected_class: ObservationIdentityClass::Agent,
         incarnation: 7,
         declaration_digest: declaration
-            .digest_for("component-a", ObservationIdentityClass::Component, 7)
+            .digest_for("component-a", ObservationIdentityClass::Agent, 7)
             .unwrap(),
     };
     let snapshot = verifier

@@ -256,7 +256,7 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "start.h1_fs_llm.merged.golden",
-        "ac3c2717a232a877040e80dfc6b82fe5005d6b144319a38925607d0ea2772719",
+        "c3aae7f6b9a5127ce0d49f5c0caef8447c75fb88ad43a1c5cd45e8d92c7904bf",
     ),
     (
         "start.h1_fs_llm.stderr.golden",
@@ -264,7 +264,7 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "start.h1_fs_llm.stdout.golden",
-        "064e9dad361d0a661beb6b3d0c1dea7d61e398c9c3a2078dd3e880c61998a8b3",
+        "295e0f4272fe532afb76955e0611573a04b6f0ed609bb7ed627320f1641e199e",
     ),
     (
         "start.h2_all_capabilities.stderr.golden",
@@ -272,7 +272,7 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "start.h2_all_capabilities.stdout.golden",
-        "b6732b8a6687b1de180524c6de7dba4b81b761c8e4f41bf8e384df9e155e3afc",
+        "40dbb2f7f67b86f5752db6d916c0f28556127863dd6108d86a17a2e7d2b955dc",
     ),
     (
         "start.h3_fs_llm_lifecycle.stderr.golden",
@@ -280,7 +280,7 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "start.h3_fs_llm_lifecycle.stdout.golden",
-        "1bb89ffc5182a58a8f9854fbbbfd2b355b3f812caa7bab7e5347de8bfc5eb6d5",
+        "ed4a7d7ea0cd4e6b3d4cebc0b508ecf194b32293d0e5b1b826151aed0071ae90",
     ),
     (
         "start.h4_fs_llm_grant.stderr.golden",
@@ -288,7 +288,7 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "start.h4_fs_llm_grant.stdout.golden",
-        "509c5d0958b35fec8716491b4ab240d8af89d7072696e5193bcec27bbe93e3f7",
+        "a374732a34dd3e93a346924bc6638b8c8dc2254a97a2e265a4f7e7775dede2a6",
     ),
     (
         "start.h5_fs_llm_tools_no_driver.stderr.golden",
@@ -296,7 +296,7 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "start.h5_fs_llm_tools_no_driver.stdout.golden",
-        "9e6565830e91e009edb210f8f7ea8ef96e9b6eb8f1bb3ba0663178125e772a5e",
+        "ce28a7f2745421b8f35f1a1ad15bd79c2bff75e52047b3b8480a11752fb83716",
     ),
     (
         "start.h6_fs_llm_memory_no_git.stderr.golden",
@@ -304,7 +304,7 @@ pub const BASELINE_GOLDEN_SHA256: &[(&str, &str)] = &[
     ),
     (
         "start.h6_fs_llm_memory_no_git.stdout.golden",
-        "f7802602a4f348c7b7e3393cead91209276824a1ba0d4b818da1e2f86ad392db",
+        "c4af9a8722d34cc3077f534a3b98820a13e0349b8146493dd7a6ee2cdf5d804f",
     ),
 ];
 
@@ -439,7 +439,11 @@ database:
 }
 
 fn agent_yaml(spec: &HomeSpec) -> String {
-    let mut yaml = String::from("capabilities:\n");
+    let mut yaml = String::new();
+    if !spec.driver {
+        yaml.push_str("behavior: none\n");
+    }
+    yaml.push_str("capabilities:\n");
     for cap in declared_caps(spec) {
         let _ = writeln!(yaml, "  {cap}: true");
     }

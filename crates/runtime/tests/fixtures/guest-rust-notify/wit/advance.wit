@@ -15,16 +15,6 @@ interface types {
         chain-depth: u32,
     }
 
-    record run-result {
-        status: run-status,
-        output: option<list<u8>>,
-    }
-
-    variant run-status {
-        completed,
-        failed(string),
-    }
-
     /// v1 minimal-payload shape — pending MODULE-006 messaging finalized record extension.
     record message {
         payload: list<u8>,
@@ -49,13 +39,6 @@ interface message-driven {
     handle-message: func(msg: message, state: list<u8>) -> result<action-result, string>;
 }
 
-/// Runnable component (Cron / Watcher / Daemon / Task implement this interface).
-interface runnable {
-    use types.{component-config, run-result};
-
-    run: func(config: component-config) -> result<run-result, string>;
-}
-
 /// LLM gateway WIT interface. Per MODULE-009 §1.4.1.
 ///
 /// Slice C (2026-05-09): declares the `agent-llm` interface at the package level
@@ -68,11 +51,38 @@ interface runnable {
 /// host-side encoder/decoder in `cap-llm/src/host_fn.rs` produces / consumes
 /// `Val` values matching the type shapes declared here.
 interface agent-llm {
+    record tool-definition {
+        name: string,
+        description: string,
+        parameters: string,
+    }
+
+    /// Host-owned turn transcript (ADR 2026-10-24 D4 / D5). Absent = continue.
+    /// `continue` reuses seed ++ transcript ++ prompt; `fresh` is seed ++ prompt
+    /// and records nothing (side queries).
+    enum transcript-mode {
+        %continue,
+        fresh,
+    }
+
+    /// Catalog selection for the native `tools` array (ADR 2026-10-24 D5).
+    /// Absent on `llm-params` = none (opt-in; one-shot guests unchanged).
+    variant callable-selection {
+        all,
+        only(list<string>),
+    }
+
     record llm-params {
         model: option<string>,
         temperature: option<f64>,
         max-tokens: option<u32>,
         stop-sequences: option<list<string>>,
+        tools: option<list<tool-definition>>,
+        /// Guest-defined behavior tools remain `tools` (v0.1.47).
+        /// `callables` names catalog entries the host expands (absent = none).
+        /// `transcript` is host-owned conversation state for this turn.
+        callables: option<callable-selection>,
+        transcript: option<transcript-mode>,
     }
 
     record llm-request {
@@ -112,6 +122,43 @@ interface agent-llm {
     generate: func(request: llm-request) -> result<llm-response, llm-error>;
     %stream: func(request: llm-request) -> result<stream-handle, llm-error>;
     poll-stream: func(handle: stream-handle) -> result<stream-chunk, llm-error>;
+}
+
+/// Layer 3 dispatch — the inverse of the Layer 3 view (ARCH §8 Decision 15
+/// addendum, ADR 2026-10-24 D2). Model-facing names in, Layer 2 execution
+/// objects out. NOT a Layer 2 ABI. Registered under capability `llm` (linked
+/// iff the agent declares `llm`). NOT imported by `world advance-host` —
+/// MODULE-001-T42's "advance-host has zero function-bearing imports" invariant
+/// must hold.
+interface agent-callables {
+    enum callable-source { host-fn, wasm-tool, mcp-tool }
+
+    record callable-definition {
+        name: string,
+        description: string,
+        parameters: string,
+        source: callable-source,
+        idempotent: option<bool>,
+    }
+
+    record callable-result {
+        call-id: string,
+        content: string,
+        is-error: bool,
+    }
+
+    variant callable-error {
+        not-found(string),
+        permission-denied(string),
+        invalid-arguments(string),
+        repetition-terminated(string),
+        budget-exceeded(string),
+        internal(string),
+    }
+
+    list-callables: func() -> result<list<callable-definition>, callable-error>;
+    invoke-callable: func(call-id: string, name: string, arguments: string)
+        -> result<callable-result, callable-error>;
 }
 
 /// Local / WASM-tool ABI per MODULE-017 §1.3.4 + PRD §9.8. Slice m017-A
@@ -483,6 +530,7 @@ interface agent-memory {
     forget: func(id: memory-id) -> result<_, memory-error>;
     recall-at: func(query: string, timestamp: string, limit: u32) -> result<list<memory-entry>, memory-error>;
     rollback-memory: func(timestamp: string) -> result<_, memory-error>;
+    complete-task: func(task-id: option<string>) -> result<string, memory-error>;
 
     type memory-id = string;
 
@@ -643,9 +691,27 @@ interface notify {
         -> result<_, notify-error>;
 }
 
+/// MODULE-001-AC-29 / T110: package-level `agent-genui` so guests can
+/// `import advance:runtime/agent-genui`. NOT imported by `world advance-host`
+/// (T42) and NOT added to `advance-host-with-capabilities` (dynamic injector,
+/// same as `agent-llm`). Single function: `emit-document`. The `genui-error`
+/// arms are MODULE-023 §2.8 names with the T110-approved L0 payload projection.
+interface agent-genui {
+    variant genui-error {
+        denied,
+        invalid-component(string),
+        invalid-props(string),
+        document-too-large,
+        invalid-action(string),
+        surface-unavailable(string),
+        bridge-violation,
+    }
+
+    emit-document: func(document-json: string) -> result<string, genui-error>;
+}
+
 world advance-host {
     export message-driven;
-    export runnable;
 }
 
 /// Slice m001-slice-bootstrap (2026-05-28) — sibling world to `advance-host`
@@ -674,5 +740,16 @@ world advance-host-with-capabilities {
     // §3.6/§3.7).
     import notify;
     export message-driven;
-    export runnable;
+}
+
+/// CONTRACT-261 Dual-Layer Isomorphism behavior world (`Environment::Wasm`).
+///
+/// Imports ONLY the 5 narrowed Layer-3 / LLM host functions isomorphic to
+/// `HostCapabilities` (`agent-llm::{generate, stream, poll-stream}` and
+/// `agent-callables::{list-callables, invoke-callable}`) and exports ONLY
+/// `message-driven`.
+world advance-behavior {
+    import agent-llm;
+    import agent-callables;
+    export message-driven;
 }

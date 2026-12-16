@@ -40,7 +40,10 @@ fn forbid_policy_refuses_os_sandbox_program_spawn() {
         Err(SandboxError::ProcessForbidden(pf)) => {
             assert_eq!(pf.site, SpawnSite::OsSandboxProgram);
         }
-        other => panic!("expected ProcessForbidden(OsSandboxProgram), got {:?}", other.err()),
+        other => panic!(
+            "expected ProcessForbidden(OsSandboxProgram), got {:?}",
+            other.err()
+        ),
     }
 }
 
@@ -103,7 +106,10 @@ fn agent_program_seatbelt_allows_workspace_output_and_denies_control_roots_and_v
     .unwrap();
 
     let code = child.wait_blocking().unwrap();
-    assert_eq!(code, 0, "Seatbelt enforcement check failed with code {code}");
+    assert_eq!(
+        code, 0,
+        "Seatbelt enforcement check failed with code {code}"
+    );
     assert_eq!(
         std::fs::read_to_string(child_ws.join("output/result.txt"))
             .unwrap()

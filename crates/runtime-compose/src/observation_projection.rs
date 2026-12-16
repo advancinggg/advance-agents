@@ -338,10 +338,25 @@ impl Contract219EventProjector {
     /// Register and publish a live agent identity before its first event. The
     /// provider's journal makes a repeated operation/id pair idempotent.
     pub async fn register_agent(&self, exact_agent_id: &str) -> Result<(), String> {
+        self.register_agent_with_sensitive_params(exact_agent_id, Vec::new())
+            .await
+    }
+
+    /// Register and publish a live agent identity carrying an explicit C218
+    /// `SensitiveParamDeclaration::agent(sensitive_params)` set.
+    pub async fn register_agent_with_sensitive_params(
+        &self,
+        exact_agent_id: &str,
+        sensitive_params: Vec<String>,
+    ) -> Result<(), String> {
         let operation_id = format!("contract219-agent-{}", uuid::Uuid::new_v4().simple());
         with_c218_io_gate(&self.io_gate, &self.provider, || {
             self.provider
-                .begin_agent_registration(&operation_id, exact_agent_id)
+                .begin_agent_registration_with_sensitive_params(
+                    &operation_id,
+                    exact_agent_id,
+                    sensitive_params.clone(),
+                )
         })
         .map_err(|error| format!("begin C219 agent registration: {error:?}"))?;
         let activation = with_c218_io_gate(&self.io_gate, &self.provider, || {
@@ -846,14 +861,11 @@ mod tests {
     use super::*;
 
     use advance_scheduler::registry::ComponentRegistry;
-    use advance_scheduler::types::ComponentSubmitConfig;
-    use advance_scheduler::{ComponentSubmitApi, InMemoryComponentSubmitApi};
-    use advance_shared_types::component::ComponentType;
 
     use crate::contract218_bootstrap::bootstrap_contract218;
 
     /// The root agent's registration is reused only when its id is a live agent: an id that a
-    /// live component holds is not taken for the root agent, and registering it fails closed.
+    /// live host emitter holds is not taken for the root agent, and registering it fails closed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn root_agent_reuses_only_a_live_agent() {
         let workspace = tempfile::tempdir().expect("workspace");
@@ -873,41 +885,16 @@ mod tests {
         )
         .await
         .expect("projector");
-        InMemoryComponentSubmitApi::new()
-            .with_observation_provider(
-                Arc::clone(&runtime.provider),
-                Arc::clone(&runtime.ready_issuer),
-            )
-            .submit_component(
-                "root",
-                ComponentSubmitConfig {
-                    id: "held-by-a-component".to_owned(),
-                    component_type: ComponentType::Task,
-                    binary: Vec::new(),
-                    capabilities: Vec::new(),
-                    output_dir: None,
-                    trigger: None,
-                    restart_policy: None,
-                    delay: None,
-                    initial_grants: None,
-                    preset: None,
-                    retry: None,
-                    sensitive_params: Vec::new(),
-                },
-            )
-            .await
-            .expect("anchored component admission");
-        projector.refresh_sources().await.expect("source refresh");
         projector
-            .require_live_source("held-by-a-component")
-            .expect("the component is a live source");
+            .require_live_source("__sys:runtime")
+            .expect("the host emitter is a live source");
 
         assert!(
             projector
-                .register_root_agent("held-by-a-component")
+                .register_root_agent("__sys:runtime")
                 .await
                 .is_err(),
-            "a live component's id is not taken for the root agent"
+            "a live host emitter's id is not taken for the root agent"
         );
         projector
             .register_root_agent("root-agent")
@@ -920,7 +907,7 @@ mod tests {
 
         // Events emitted under colon-prefixed routing IDs (`agent:<bare>`) — such as
         // `context.assembled`, `task.created`, and `task.routed` — resolve to the live
-        // bare agent identity and project cleanly, while `agent:<component>` fails closed.
+        // bare agent identity and project cleanly, while `agent:<host>` fails closed.
         for event_type in ["context.assembled", "task.created", "task.routed"] {
             let ev = Event::observability(
                 event_type,
@@ -942,7 +929,7 @@ mod tests {
 
         let spoofed = Event::observability(
             "context.assembled",
-            "agent:held-by-a-component",
+            "agent:__sys:runtime",
             serde_json::json!({}),
             None,
         );

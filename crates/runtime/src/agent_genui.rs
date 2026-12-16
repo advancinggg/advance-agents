@@ -27,6 +27,28 @@ const NAME: &str = "emit-document";
 /// so the post-lift size bound matches the loaded config. Registration itself
 /// is gated by `genui.enabled` at the composition root — this function does
 /// not read config.
+/// Direct non-Wasmtime `emit-document` evaluation for Layer-3 callables.
+pub fn emit_document_direct(
+    document_json: &str,
+    max_document_bytes: usize,
+) -> Result<String, serde_json::Value> {
+    if document_json.is_empty() {
+        return Err(serde_json::json!({
+            "case": "invalid-props",
+            "payload": "empty document-json",
+        }));
+    }
+    if document_json.len() > max_document_bytes {
+        return Err(serde_json::json!({
+            "case": "document-too-large",
+        }));
+    }
+    Err(serde_json::json!({
+        "case": "surface-unavailable",
+        "payload": "l0-loopback",
+    }))
+}
+
 pub fn register_agent_genui(registry: &dyn HostRegistry, max_document_bytes: usize) {
     registry.register(HostFunctionSpec {
         capability: CAPABILITY.to_string(),

@@ -2,5 +2,5 @@
 # captured on the pre-lane OSS tree (main 84a82451, plus the read-only ClientApi::route_table accessor), before the runtime-compose move
 advance: runtime ready (workspace="<ROOT>/ws")
 advance: auto-mode scheduler tick loop running (interval=1s)
-advance: continuous component reconciliation wired (component-type breaker gate active)
+advance: continuous execution reconciliation wired (execution-kind breaker gate active)
 advance: shutting down

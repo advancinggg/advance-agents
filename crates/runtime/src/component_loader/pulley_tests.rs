@@ -36,10 +36,10 @@ fn decode_le_i32(bytes: &[u8]) -> i32 {
     i32::from_le_bytes(arr)
 }
 
-async fn call_run_with_config_data(
+async fn call_init_with_config_data(
     runtime: &ComponentRuntime,
     config_data: Option<Vec<u8>>,
-) -> wit_types::RunResult {
+) -> Vec<u8> {
     let loaded = runtime
         .load_component(&rust_guest_component_bytes())
         .expect("guest component loads");
@@ -53,11 +53,11 @@ async fn call_run_with_config_data(
         trigger_context: None,
     };
     bindings
-        .advance_runtime_runnable()
-        .call_run(&mut store, &cfg)
+        .advance_runtime_message_driven()
+        .call_init(&mut store, &cfg)
         .await
-        .expect("call_run returns")
-        .expect("guest run ok")
+        .expect("call_init returns")
+        .expect("guest init ok")
 }
 
 fn todays_recipe(fuel: bool) -> wasmtime::Config {
@@ -225,15 +225,15 @@ async fn module_001_ac32_pulley_guest_runs_init_and_handle_message() {
 async fn module_001_ac32_pulley_memory_grows_to_the_configured_maximum() {
     let runtime = ComponentRuntime::with_backend(&wasm_cfg_with_pages(256), WasmBackend::Pulley)
         .expect("pulley runtime");
-    let first = call_run_with_config_data(&runtime, Some(b"grow:0".to_vec())).await;
-    let p = decode_le_i32(first.output.as_ref().expect("output"));
+    let first = call_init_with_config_data(&runtime, Some(b"grow:0".to_vec())).await;
+    let p = decode_le_i32(&first);
     assert!(p >= 1, "initial pages {p}");
     let grown =
-        call_run_with_config_data(&runtime, Some(format!("grow:{}", 256 - p).into_bytes())).await;
-    assert_eq!(decode_le_i32(grown.output.as_ref().expect("output")), p);
+        call_init_with_config_data(&runtime, Some(format!("grow:{}", 256 - p).into_bytes())).await;
+    assert_eq!(decode_le_i32(&grown), p);
     let refused =
-        call_run_with_config_data(&runtime, Some(format!("grow:{}", 257 - p).into_bytes())).await;
-    assert_eq!(decode_le_i32(refused.output.as_ref().expect("output")), -1);
+        call_init_with_config_data(&runtime, Some(format!("grow:{}", 257 - p).into_bytes())).await;
+    assert_eq!(decode_le_i32(&refused), -1);
 }
 
 #[test]
@@ -265,8 +265,8 @@ fn module_001_ac32_pulley_epoch_yield_preempts_a_spinning_guest() {
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(3),
                     bindings
-                        .advance_runtime_runnable()
-                        .call_run(&mut store, &cfg),
+                        .advance_runtime_message_driven()
+                        .call_init(&mut store, &cfg),
                 )
                 .await;
                 let _ = tx.send(result.is_err());

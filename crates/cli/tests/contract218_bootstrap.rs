@@ -8,9 +8,6 @@ use advance_event_bus::{
     Event, EventBus, EventBusConfig, ObservationProjection, ObservationProjector,
 };
 use advance_scheduler::registry::ComponentRegistry;
-use advance_scheduler::types::ComponentSubmitConfig;
-use advance_scheduler::{ComponentSubmitApi, InMemoryComponentSubmitApi};
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::observation_identity::HostEmitterId;
 use advance_shared_types::traits::EventBusEmit;
 use futures::StreamExt;
@@ -72,35 +69,18 @@ async fn anchored_component_source_drives_sealed_structural_projection() {
     )
     .await
     .expect("projector");
-    let api = InMemoryComponentSubmitApi::new().with_observation_provider(
-        Arc::clone(&runtime.provider),
-        Arc::clone(&runtime.ready_issuer),
-    );
-    api.submit_component(
-        "root",
-        ComponentSubmitConfig {
-            id: "legacy3-sensitive".to_owned(),
-            component_type: ComponentType::Task,
-            binary: Vec::new(),
-            capabilities: Vec::new(),
-            output_dir: None,
-            trigger: None,
-            restart_policy: None,
-            delay: None,
-            initial_grants: None,
-            preset: None,
-            retry: None,
-            sensitive_params: vec![
+    projector
+        .register_agent_with_sensitive_params(
+            "legacy3-sensitive",
+            vec![
                 "api_key".to_owned(),
                 "id".to_owned(),
                 "event_type".to_owned(),
                 "run_id".to_owned(),
             ],
-        },
-    )
-    .await
-    .expect("anchored component admission");
-    projector.refresh_sources().await.expect("source refresh");
+        )
+        .await
+        .expect("anchored agent admission");
 
     let event = Event::observability(
         "run.completed",

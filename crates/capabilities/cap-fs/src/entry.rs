@@ -254,6 +254,51 @@ pub fn entry_to_val(e: &Entry) -> Val {
     ])
 }
 
+/// Encode an [`Entry`] directly to its canonical WIT-field JSON representation
+/// without constructing a Wasmtime `Val`.
+pub fn entry_to_json(e: &Entry) -> serde_json::Value {
+    serde_json::json!({
+        "is-dir": e.is_dir,
+        "modified": e.modified,
+        "name": e.name,
+        "size": e.size,
+    })
+}
+
+/// Encode [`ScopeMeta`] directly to its canonical WIT-field JSON representation
+/// without constructing a Wasmtime `Val`.
+pub fn scope_meta_to_json(s: &ScopeMeta) -> serde_json::Value {
+    serde_json::json!({
+        "description": s.description,
+        "slug": s.slug,
+        "status": s.lifecycle,
+        "tags": s.tags,
+        "type": s.r#type,
+    })
+}
+
+/// Encode [`ChildMeta`] directly to its canonical WIT-field JSON representation
+/// without constructing a Wasmtime `Val`.
+pub fn child_meta_to_json(c: &ChildMeta) -> serde_json::Value {
+    serde_json::json!({
+        "description": c.description,
+        "has-agent": c.has_agent,
+        "is-dir": c.is_dir,
+        "name": c.name,
+        "tags": c.tags,
+        "type": c.r#type,
+    })
+}
+
+/// Encode [`ScanResult`] directly to its canonical WIT-field JSON representation
+/// without constructing a Wasmtime `Val`.
+pub fn scan_result_to_json(r: &ScanResult) -> serde_json::Value {
+    serde_json::json!({
+        "children": r.children.iter().map(child_meta_to_json).collect::<Vec<_>>(),
+        "scope": scope_meta_to_json(&r.scope),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

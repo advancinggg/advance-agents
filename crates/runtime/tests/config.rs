@@ -45,8 +45,8 @@ circuit-breakers:
     state: open
     kill-existing: false
     reason: "LLM provider outage"
-  - scope: component-type
-    target: cron
+  - scope: execution-kind
+    target: program:oneshot
     state: open
   - scope: agent
     target: "agent-id-xxx"

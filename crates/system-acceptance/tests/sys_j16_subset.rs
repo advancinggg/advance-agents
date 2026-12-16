@@ -13,10 +13,16 @@
 
 use std::path::PathBuf;
 
+use advance_scheduler::execution_admission::{ExecutionAdmissionEngine, ExecutionAuthorityGate};
+use advance_scheduler::types::SpawnError as SchedSpawnError;
 use advance_shared_types::agent_tree::{AgentId, AgentKind, Capability};
 use advance_shared_types::capability::{CapParams, CapabilityId};
-use cap_lifecycle::ComponentSubmitConfig;
-use cap_lifecycle::{SpawnChildConfig, SpawnError, Spawner};
+use advance_shared_types::execution::{
+    BehaviorSessionMode, Environment, ExecutionId, ExecutionSpec, Lifecycle, Target, Trigger,
+};
+use cap_lifecycle::{
+    CapGrantSubsetAdapter, SpawnChildConfig, SpawnError, Spawner, SpawnerSubsetGate,
+};
 use serde_json::json;
 use system_acceptance::{AgentSpec, Cap, SystemUnderTest};
 
@@ -121,10 +127,55 @@ async fn sys_ac_048_true_subset_spawn_succeeds() {
     assert_eq!(node.parent.as_ref().map(|p| p.0.as_str()), Some("root"));
 }
 
-/// SYS-AC-047 — submit-component admitting a component with a super-parent capability
-/// is rejected by the SubsetValidator (grant-error::subset-violation); the
-/// discriminating subset request is admitted into the REAL registry-backed scheduler
-/// submit api.
+struct FixedParentAuthority {
+    parent_caps: Vec<Capability>,
+    gate: CapGrantSubsetAdapter,
+}
+
+impl ExecutionAuthorityGate for FixedParentAuthority {
+    fn check_authority(
+        &self,
+        _owner_agent_id: &str,
+        requested_capabilities: &[Capability],
+        requested_grants: &[Capability],
+    ) -> Result<(), SchedSpawnError> {
+        self.gate
+            .check(&self.parent_caps, requested_capabilities)
+            .map_err(|e| SchedSpawnError::SubsetViolation(e.to_string()))?;
+        self.gate
+            .check(&self.parent_caps, requested_grants)
+            .map_err(|e| SchedSpawnError::SubsetViolation(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn behavior_exec_spec(id: &str, caps: Vec<Capability>) -> ExecutionSpec {
+    ExecutionSpec {
+        id: ExecutionId(id.to_string()),
+        owner_agent_id: "agent:root".to_string(),
+        display_name: None,
+        enabled: false,
+        trigger: Trigger::Manual,
+        target: Target::Behavior {
+            prompt: "j16 subset witness".to_string(),
+            session_mode: BehaviorSessionMode::IsolatedSubTurn,
+        },
+        lifecycle: Lifecycle::OneShot {
+            timeout_ms: None,
+            retry: None,
+        },
+        environment: Environment::Native,
+        capabilities: caps,
+        requested_grants: Vec::new(),
+        sensitive_params: Vec::new(),
+        limits: None,
+        owner_device_id: None,
+    }
+}
+
+/// SYS-AC-047 — admitting an execution with a super-parent capability is rejected by the
+/// SubsetValidator (`SubsetViolation`) BEFORE the inner store is touched; the discriminating
+/// subset request passes the SAME gate and is durably persisted.
 #[tokio::test(flavor = "multi_thread")]
 async fn sys_ac_047_submit_component_super_parent_rejected() {
     let sut = SystemUnderTest::builder()
@@ -132,69 +183,50 @@ async fn sys_ac_047_submit_component_super_parent_rejected() {
         .with_triggers()
         .build(CORE_BYTES)
         .await;
-    let admission = sut.submit_admission();
 
     let parent_caps = vec![cap("fs", json!({"write-paths": ["/ws/parent"]}))];
+    let engine = ExecutionAdmissionEngine::new().with_authority_gate(std::sync::Arc::new(
+        FixedParentAuthority {
+            parent_caps,
+            gate: CapGrantSubsetAdapter::new(),
+        },
+    ));
 
-    // Rejection leg: requested capability exceeds the parent's grant → the REAL
-    // cap-grant SubsetValidator rejects (grant-error::subset-violation projected as
-    // SpawnError::SubsetViolation) BEFORE the inner scheduler api is touched.
-    let evil = ComponentSubmitConfig {
-        id: "j16-evil-1".to_string(),
-        component_type: "task".to_string(),
-        binary: Vec::new(),
-        capabilities: Vec::new(),
-        output_dir: None,
-    };
-    let err = admission
-        .submit_component_with_subset(
-            "agent:root",
-            evil,
-            &parent_caps,
-            &[cap("fs", json!({"write-paths": ["/etc"]}))],
-        )
-        .await
-        .expect_err("super-parent submit must be rejected");
+    let evil = behavior_exec_spec(
+        "j16-evil-1",
+        vec![cap("fs", json!({"write-paths": ["/etc"]}))],
+    );
+    let err = engine
+        .validate(&evil, None, None, 0, 1_700_000_000_000)
+        .expect_err("super-parent execution must be rejected");
     assert!(
-        matches!(err, SpawnError::SubsetViolation(_)),
+        matches!(err, SchedSpawnError::SubsetViolation(_)),
         "expected SubsetViolation, got {err:?}"
     );
     assert!(
-        !sut.submit_api()
-            .list_components_persisted()
-            .await
-            .expect("registry list ok")
-            .iter()
-            .any(|c| c.id.0 == "j16-evil-1"),
-        "rejected component never reached the registry-backed api"
+        sut.execution_store()
+            .get_execution("j16-evil-1")
+            .expect("store read")
+            .is_none(),
+        "rejected execution never reached the durable execution store"
     );
 
-    // Admit leg (discrimination): a true-subset request passes the SAME gate and is
-    // admitted into the REAL registry-backed api (Rules 1-3 + quota + persistence).
-    let ok = ComponentSubmitConfig {
-        id: "j16-admit-1".to_string(),
-        component_type: "task".to_string(),
-        binary: Vec::new(),
-        capabilities: Vec::new(),
-        output_dir: None,
-    };
-    let id = admission
-        .submit_component_with_subset(
-            "agent:root",
-            ok,
-            &parent_caps,
-            &[cap("fs", json!({"write-paths": ["/ws/parent/sub"]}))],
-        )
+    let ok = behavior_exec_spec(
+        "j16-admit-1",
+        vec![cap("fs", json!({"write-paths": ["/ws/parent/sub"]}))],
+    );
+    engine
+        .validate(&ok, None, None, 0, 1_700_000_000_000)
+        .expect("true-subset execution passes subset gate");
+    sut.execution_reconciler()
+        .create_execution(ok)
         .await
-        .expect("true-subset submit admitted");
-    assert_eq!(id.0, "j16-admit-1");
+        .expect("true-subset execution admitted");
     assert!(
-        sut.submit_api()
-            .list_components_persisted()
-            .await
-            .expect("registry list ok")
-            .iter()
-            .any(|c| c.id.0 == "j16-admit-1"),
-        "admitted component persisted in the real registry-backed api"
+        sut.execution_store()
+            .get_execution("j16-admit-1")
+            .expect("store read")
+            .is_some(),
+        "admitted execution persisted in the durable execution store"
     );
 }

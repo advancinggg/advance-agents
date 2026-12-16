@@ -94,10 +94,6 @@ async fn _typecheck_call_methods(
         .advance_runtime_message_driven()
         .call_handle_message(&mut store, msg, state)
         .await;
-    let _ = bindings
-        .advance_runtime_runnable()
-        .call_run(&mut store, cfg)
-        .await;
 }
 
 #[test]
@@ -108,15 +104,12 @@ fn module_001_t36_wit_bindings_compile_and_typed_shape_validates() {
         wasmtime::component::InstancePre<ComponentCtx>,
     ) -> wasmtime::Result<AdvanceHostPre<ComponentCtx>> = AdvanceHostPre::new;
 
-    // World-handle accessor typealiases — assert the snake-cased
-    // `advance_runtime_message_driven` / `advance_runtime_runnable` surface
-    // exists with the expected return types (`&Guest` per interface).
+    // World-handle accessor typealias — assert the snake-cased
+    // `advance_runtime_message_driven` surface exists with the expected return type (`&Guest`).
     let _md_acc: for<'a> fn(
         &'a AdvanceHost,
     ) -> &'a advance_runtime::wit_bindings::message_driven::Guest =
         AdvanceHost::advance_runtime_message_driven;
-    let _r_acc: for<'a> fn(&'a AdvanceHost) -> &'a advance_runtime::wit_bindings::runnable::Guest =
-        AdvanceHost::advance_runtime_runnable;
 }
 
 // Helper: assert a wasmtime call result is a trap (Err) — avoids requiring
@@ -135,30 +128,8 @@ fn assert_trap<T, E: std::fmt::Debug>(result: Result<T, E>, ctx: &str) {
 }
 
 // =====================================================================
-// T37..T40 — Dispatch chain (trap path via dummy_module)
+// T38..T40 — Dispatch chain (trap path via dummy_module)
 // =====================================================================
-
-#[tokio::test]
-async fn module_001_t37_runnable_dispatch_chain_invokes_guest() {
-    let runtime = ComponentRuntime::new(&wasm_cfg()).expect("construct runtime");
-    let bytes = dummy_advance_host_component();
-    let loaded = runtime.load_component(&bytes).expect("component loads");
-    let (bindings, mut store) = match runtime.instantiate_advance_host_async(&loaded, ctx()).await {
-        Ok(pair) => pair,
-        Err(e) => panic!("instantiate failed: {e:?}"),
-    };
-
-    let cfg = wit_types::ComponentConfig {
-        id: "test".into(),
-        config_data: None,
-        trigger_context: None,
-    };
-    let result = bindings
-        .advance_runtime_runnable()
-        .call_run(&mut store, &cfg)
-        .await;
-    assert_trap(result, "T37 runnable.run");
-}
 
 #[tokio::test]
 async fn module_001_t38_message_driven_init_dispatch_chain_invokes_guest() {
@@ -224,7 +195,10 @@ async fn module_001_t40_dispatch_chain_independent_per_instantiate() {
         Ok(pair) => pair,
         Err(e) => panic!("first instantiate failed: {e:?}"),
     };
-    let r1 = b1.advance_runtime_runnable().call_run(&mut s1, &cfg).await;
+    let r1 = b1
+        .advance_runtime_message_driven()
+        .call_init(&mut s1, &cfg)
+        .await;
     assert_trap(r1, "T40 first call");
 
     // Second instantiate — independent store + bindings.
@@ -232,7 +206,10 @@ async fn module_001_t40_dispatch_chain_independent_per_instantiate() {
         Ok(pair) => pair,
         Err(e) => panic!("second instantiate failed: {e:?}"),
     };
-    let r2 = b2.advance_runtime_runnable().call_run(&mut s2, &cfg).await;
+    let r2 = b2
+        .advance_runtime_message_driven()
+        .call_init(&mut s2, &cfg)
+        .await;
     assert_trap(r2, "T40 second call");
 }
 
@@ -433,5 +410,71 @@ async fn module_001_t41_bindgen_rejects_component_with_no_exports() {
     assert!(
         msg.contains("message-driven") || msg.contains("runnable") || msg.contains("export"),
         "expected error to mention missing export; got: {msg}"
+    );
+}
+
+#[test]
+fn contract_261_advance_behavior_world_is_narrowed_5_fn_isomorphic_surface() {
+    use std::collections::BTreeSet;
+    use wit_parser::WorldItem;
+
+    let mut resolve = Resolve::default();
+    let pkg = resolve
+        .push_str(WIT_PACKAGE_PATH, WIT_PACKAGE)
+        .expect("WIT parses");
+    let world_id = resolve
+        .select_world(&[pkg], Some("advance-behavior"))
+        .expect("advance-behavior world exists");
+    let world = &resolve.worlds[world_id];
+
+    let mut imported_fns = BTreeSet::new();
+    for (_key, item) in &world.imports {
+        match item {
+            WorldItem::Interface { id, .. } => {
+                let iface = &resolve.interfaces[*id];
+                let iname = iface.name.as_deref().unwrap_or("<anon>");
+                for fn_name in iface.functions.keys() {
+                    imported_fns.insert(format!("{iname}::{fn_name}"));
+                }
+            }
+            WorldItem::Function(f) => {
+                imported_fns.insert(f.name.clone());
+            }
+            WorldItem::Type { .. } => {}
+        }
+    }
+    let expected_imports: BTreeSet<String> = [
+        "agent-llm::generate",
+        "agent-llm::stream",
+        "agent-llm::poll-stream",
+        "agent-callables::list-callables",
+        "agent-callables::invoke-callable",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(
+        imported_fns, expected_imports,
+        "advance-behavior must import strictly the 5 isomorphic HostCapabilities functions"
+    );
+
+    let mut exported_ifaces = BTreeSet::new();
+    for (_key, item) in &world.exports {
+        match item {
+            WorldItem::Interface { id, .. } => {
+                let iface = &resolve.interfaces[*id];
+                exported_ifaces.insert(iface.name.clone().unwrap_or_default());
+            }
+            WorldItem::Function(f) => {
+                exported_ifaces.insert(f.name.clone());
+            }
+            WorldItem::Type { .. } => {}
+        }
+    }
+    let expected_exports: BTreeSet<String> =
+        ["message-driven"].into_iter().map(str::to_string).collect();
+    assert_eq!(
+        exported_ifaces, expected_exports,
+        "advance-behavior must export strictly message-driven (no runnable export)"
     );
 }

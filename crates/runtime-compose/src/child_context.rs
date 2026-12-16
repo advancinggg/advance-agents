@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use advance_context_engine::DecompositionReader;
 use advance_runtime::callable_registry::CallableRegistry;
+use advance_runtime::circuit_breaker::CircuitBreakerBus;
 use advance_runtime::host_registry::HostRegistry;
 use advance_scheduler::agent_loop::AgentLoopDriverImpl;
 use advance_shared_types::agent_tree::AgentTreeSnapshot;
@@ -18,6 +19,7 @@ use advance_shared_types::context::ContextAssembler;
 use advance_shared_types::traits::{
     CallableInventoryReader, EventBusEmit, GrantCheck, ToolsGrantReader,
 };
+use advance_shared_types::turn_attribution::TurnCostAttributionReadPort;
 use cap_fs::MetaMaintainer;
 use cap_lifecycle::DefaultDecompositionStore;
 use cap_llm::{resolve_provider_and_model, LlmGateway, VlmExtractor};
@@ -56,6 +58,9 @@ pub struct ChildContextDeps {
     pub host_registry: Arc<dyn HostRegistry>,
     pub callable_registry: Arc<dyn CallableRegistry>,
     pub callable_dispatcher: Option<Arc<crate::callables::CallableDispatcher>>,
+    pub grant_check: Arc<dyn GrantCheck>,
+    pub breaker: Arc<dyn CircuitBreakerBus>,
+    pub turn_cost: Option<Arc<dyn TurnCostAttributionReadPort>>,
     pub assembler_model: String,
     pub llm_provider: Option<String>,
     pub runtime_version: String,

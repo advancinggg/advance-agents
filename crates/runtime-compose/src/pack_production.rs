@@ -33,10 +33,13 @@ use advance_pack_manager::{
     DependencyResolver, McpServerId, PackError, PackRegistry, RegistryClient, SecretStore,
     SecretValue, SourceRef, WorkflowExecutor, WorkflowTrigger,
 };
-use advance_scheduler::types::{ComponentSubmitConfig, TriggerConfig, TriggerSubscription};
-use advance_scheduler::ComponentSubmitApi;
-use advance_shared_types::agent_tree::AgentId;
-use advance_shared_types::component::ComponentType;
+use advance_scheduler::execution_reconciler::ExecutionReconciler;
+use advance_shared_types::agent_tree::{AgentId, Capability};
+use advance_shared_types::capability::CapParams;
+use advance_shared_types::execution::{
+    Environment, EventSource, EventTrigger, ExecutionId, ExecutionSpec, Lifecycle,
+    ProgramEntrypoint, Target, TimeTrigger, Trigger, TriggerCardinality,
+};
 use async_trait::async_trait;
 use cap_lifecycle::{
     validate_agent_id, validate_new_agent_id, AgentTreeStore, SpawnChildConfig, Spawner,
@@ -355,7 +358,7 @@ pub struct SchedulerWorkflowExecutor {
     /// ([`Self::set_terminate_controller`]); absent → `terminate_child` falls
     /// back to a bare tree removal (test rigs / lifecycle-less boots).
     terminator: OnceLock<Arc<dyn TerminateController>>,
-    submit: Arc<dyn ComponentSubmitApi>,
+    reconciler: Arc<ExecutionReconciler>,
     submitter: String,
     registry: Arc<dyn PackRegistry>,
     _secrets: Arc<dyn SecretStore>,
@@ -365,13 +368,35 @@ pub struct SchedulerWorkflowExecutor {
     mcp_created: Mutex<HashSet<String>>,
 }
 
+/// Deterministic colon/slash-free `ExecutionId` derived from a Pack component FQ ref
+/// (e.g. `"p@1.0.0/components/nightly"` -> `"p_1_0_0_components_nightly"`).
+pub fn execution_id_for_pack_component(component_ref: &str) -> Result<ExecutionId, PackError> {
+    if component_ref.is_empty() || component_ref.len() > 128 {
+        return Err(PackError::InvalidWorkflow(format!(
+            "submit-component: ref length {} outside 1..=128 bytes",
+            component_ref.len()
+        )));
+    }
+    let sanitized: String = component_ref
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(ExecutionId(sanitized))
+}
+
 impl SchedulerWorkflowExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         spawner: Arc<dyn Spawner>,
         tree: Arc<AgentTreeStore>,
         parent: AgentId,
-        submit: Arc<dyn ComponentSubmitApi>,
+        reconciler: Arc<ExecutionReconciler>,
         submitter: impl Into<String>,
         registry: Arc<dyn PackRegistry>,
         secrets: Arc<dyn SecretStore>,
@@ -382,7 +407,7 @@ impl SchedulerWorkflowExecutor {
             tree,
             parent,
             terminator: OnceLock::new(),
-            submit,
+            reconciler,
             submitter: submitter.into(),
             mcp: PackMcpBridge::new(Arc::clone(&registry)),
             registry,
@@ -474,21 +499,16 @@ impl SchedulerWorkflowExecutor {
         })
     }
 
-    fn component_type(raw: &str) -> Result<ComponentType, PackError> {
-        Ok(match raw {
-            "task" => ComponentType::Task,
-            "cron" => ComponentType::Cron,
-            "watcher" => ComponentType::Watcher,
-            "daemon" => ComponentType::Daemon,
-            other => {
-                return Err(PackError::ConstraintViolation {
-                    reason: format!(
-                        "submit-component: component-type {other:?} cannot be submitted \
-                         (task / cron / watcher / daemon)"
-                    ),
-                })
-            }
-        })
+    fn validate_pack_component_kind(raw: &str) -> Result<(), PackError> {
+        match raw {
+            "task" | "cron" | "watcher" | "daemon" => Ok(()),
+            other => Err(PackError::ConstraintViolation {
+                reason: format!(
+                    "submit-component: component-type {other:?} cannot be submitted \
+                     (task / cron / watcher / daemon)"
+                ),
+            }),
+        }
     }
 }
 
@@ -545,16 +565,27 @@ impl WorkflowExecutor for SchedulerWorkflowExecutor {
         trigger: &WorkflowTrigger,
     ) -> Result<(), PackError> {
         let resolved = self.registry.resolve_pack_component(component_ref)?;
-        let component_type = Self::component_type(&resolved.manifest.component_type)?;
+        Self::validate_pack_component_kind(&resolved.manifest.component_type)?;
+        let exec_id = execution_id_for_pack_component(component_ref)?;
         let trigger = match trigger {
-            WorkflowTrigger::Schedule(s) => TriggerConfig::Schedule(s.clone()),
+            WorkflowTrigger::Schedule(s) => Trigger::Time(TimeTrigger::Cron {
+                expr: s.clone(),
+                timezone: "UTC".to_owned(),
+                misfire: Default::default(),
+                jitter_ratio: Some(0.1),
+            }),
             WorkflowTrigger::TriggerEvent {
                 event_type,
                 filter: None,
-            } => TriggerConfig::TriggerEvent(TriggerSubscription {
-                event_type: event_type.clone(),
-                filter: None,
-                debounce_ms: None,
+            } => Trigger::Event(EventTrigger {
+                cardinality: TriggerCardinality::Continuous,
+                source: EventSource::EventBus {
+                    event_type: event_type.clone(),
+                    filter: None,
+                    debounce_ms: None,
+                    include_agent_commits: false,
+                    allow_self_trigger: false,
+                },
             }),
             WorkflowTrigger::TriggerEvent {
                 filter: Some(_), ..
@@ -565,27 +596,44 @@ impl WorkflowExecutor for SchedulerWorkflowExecutor {
                 )))
             }
         };
-        if component_ref.len() > advance_scheduler::types::MAX_COMPONENT_ID_LEN {
-            return Err(PackError::InvalidWorkflow(format!(
-                "submit-component: ref exceeds the scheduler component-id cap ({} bytes)",
-                advance_scheduler::types::MAX_COMPONENT_ID_LEN
-            )));
-        }
-        let cfg = ComponentSubmitConfig {
-            id: component_ref.to_string(),
-            component_type,
-            binary: resolved.binary,
-            capabilities: resolved.capabilities,
-            output_dir: Some(resolved.output_dir.display().to_string()),
-            trigger: Some(trigger),
-            restart_policy: None,
-            delay: None,
-            initial_grants: None,
-            preset: None,
-            retry: None,
-            sensitive_params: Vec::new(),
+        let output_dir = if resolved.output_dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(resolved.output_dir.display().to_string())
         };
-        Self::block_on(self.submit.submit_component(&self.submitter, cfg))?
+        let capabilities: Vec<Capability> = resolved
+            .capabilities
+            .into_iter()
+            .map(|c| Capability {
+                id: c.capability,
+                params: CapParams::empty(),
+            })
+            .collect();
+        let spec = ExecutionSpec {
+            id: exec_id,
+            owner_agent_id: self.submitter.clone(),
+            display_name: Some(component_ref.to_owned()),
+            enabled: true,
+            trigger,
+            target: Target::Program {
+                entrypoint: ProgramEntrypoint::WasmProgram {
+                    program_ref: component_ref.to_owned(),
+                    config: serde_json::json!({}),
+                },
+                output_dir,
+            },
+            lifecycle: Lifecycle::OneShot {
+                timeout_ms: None,
+                retry: None,
+            },
+            environment: Environment::Wasm,
+            capabilities,
+            requested_grants: Vec::new(),
+            sensitive_params: Vec::new(),
+            limits: None,
+            owner_device_id: None,
+        };
+        Self::block_on(self.reconciler.create_execution(spec))?
             .map(|_| ())
             .map_err(|e| {
                 PackError::InvalidWorkflow(format!("submit-component {component_ref}: {e:?}"))
@@ -706,11 +754,14 @@ impl WorkflowExecutor for SchedulerWorkflowExecutor {
         }
     }
 
-    /// Compensation: `kill_component` under the same FQ-ref id.
+    /// Compensation: delete the admitted `ExecutionSpec` under the derived id.
     fn withdraw_component(&self, component_ref: &str) -> Result<(), PackError> {
-        Self::block_on(self.submit.kill_component(component_ref))?.map_err(|e| {
-            PackError::InvalidWorkflow(format!("withdraw-component {component_ref}: {e:?}"))
-        })
+        let exec_id = execution_id_for_pack_component(component_ref)?;
+        Self::block_on(self.reconciler.delete_execution(exec_id.as_str()))?
+            .map(|_| ())
+            .map_err(|e| {
+                PackError::InvalidWorkflow(format!("withdraw-component {component_ref}: {e:?}"))
+            })
     }
 }
 

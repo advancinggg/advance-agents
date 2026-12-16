@@ -387,8 +387,9 @@ mod tests {
     fn contractors_architecture_and_state_render_when_active() {
         let mut i = info();
         i.capabilities.push("contractors".into());
-        i.contractors_status =
-            Some("enabled; ready: antigravity; sign-in needed in Settings > Contractors: claude".into());
+        i.contractors_status = Some(
+            "enabled; ready: antigravity; sign-in needed in Settings > Contractors: claude".into(),
+        );
         let arch = format_runtime_architecture_section(&i).unwrap();
         assert!(arch.contains("`antigravity` / Google Antigravity"));
         assert!(arch.contains("`contractors__commission`"));

@@ -38,10 +38,16 @@ pub use advance_shared_types::execution::{
     MisfirePolicy, ProgramEntrypoint, RestartBackoffConfig, RestartPolicy, Target, TimeTrigger,
     Trigger, TriggerCardinality, TriggerFilter,
 };
+pub use advance_shared_types::host_capabilities::{
+    CancelProbe, HostCallableError, HostCallableOutcome, HostCallableSelection, HostCapabilities,
+    HostLlmError, HostLlmParams, HostLlmRequest, HostLlmResponse, HostToolCall, HostTranscriptMode,
+    HostTrap, IsomorphicCallableEntry, NoopCancelProbe,
+};
 
 // ── runtime host (Wasmtime host, L0 injection, breaker bus) ──────────────────────
 pub use advance_home as workspace_home;
 pub use advance_runtime as runtime;
+pub use agent_behavior_native;
 
 // ── CONTRACT-210 embed/supervise bridge (Wave-27 C210) ─────────────────────
 pub use advance_embedded_runtime_bridge as embedded_runtime_bridge;

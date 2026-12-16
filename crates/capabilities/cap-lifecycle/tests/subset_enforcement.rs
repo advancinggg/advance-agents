@@ -11,7 +11,7 @@
 //! a fail-closed projection — see cap_grant_adapter.rs rustdoc).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use advance_database::{R2d2SqliteIndexHandle, SqliteIndexHandle};
 use advance_shared_types::agent_tree::{AgentId, AgentKind, AgentNode, AgentStatus, Capability};
@@ -25,12 +25,10 @@ use cap_grant::data::{
 use cap_grant::{CapGrantError, GrantSqliteIndex, GrantStore, SubsetValidatorImpl};
 
 use cap_lifecycle::{
-    AgentTreeStore, CapGrantSubsetAdapter, ComponentId, ComponentInfo, ComponentState,
-    ComponentSubmitConfig, ComponentSubmitGate, DefaultSpawner, SpawnChildConfig, SpawnError,
-    SpawnSubConfig, Spawner, SubsetCheckedComponentSubmit,
+    AgentTreeStore, CapGrantSubsetAdapter, DefaultSpawner, SpawnChildConfig, SpawnError,
+    SpawnSubConfig, Spawner,
 };
 
-use async_trait::async_trait;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -68,47 +66,6 @@ fn setup_with_parent_caps(
     tree.insert_root(root_node).expect("insert_root");
     let spawner = DefaultSpawner::new(tree.clone(), Arc::new(CapGrantSubsetAdapter::new()));
     (tmp, tree, spawner)
-}
-
-/// Recording ComponentSubmitGate that tracks call count + records the
-/// submitter id. Used to verify the inner gate IS / IS NOT invoked
-/// across allow / reject paths.
-struct RecordingSubmitGate {
-    calls: Arc<Mutex<Vec<String>>>,
-}
-
-impl RecordingSubmitGate {
-    fn new() -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let gate = Arc::new(Self {
-            calls: calls.clone(),
-        });
-        (gate, calls)
-    }
-}
-
-#[async_trait]
-impl ComponentSubmitGate for RecordingSubmitGate {
-    async fn submit_component(
-        &self,
-        submitter: &str,
-        config: ComponentSubmitConfig,
-    ) -> Result<ComponentId, SpawnError> {
-        self.calls.lock().unwrap().push(submitter.to_string());
-        Ok(ComponentId(config.id))
-    }
-
-    async fn kill_component(&self, _id: &str) -> Result<(), SpawnError> {
-        Ok(())
-    }
-
-    async fn component_status(&self, _id: &str) -> Result<ComponentState, SpawnError> {
-        Ok(ComponentState::Completed)
-    }
-
-    async fn list_components(&self) -> Vec<ComponentInfo> {
-        Vec::new()
-    }
 }
 
 /// Bus that ignores emitted events (delegate-grant only needs the trait
@@ -218,79 +175,6 @@ fn t_se_04_spawn_sub_reject() {
     assert!(
         matches!(err, SpawnError::SubsetViolation(_)),
         "expected SubsetViolation, got {err:?}"
-    );
-}
-
-// =============================================================================
-// T-SE-05 / T-SE-06 — submit-component enforcement via
-//   SubsetCheckedComponentSubmit wrapping a RecordingSubmitGate.
-// =============================================================================
-#[tokio::test]
-async fn t_se_05_submit_component_allow() {
-    let (inner, calls) = RecordingSubmitGate::new();
-    let subset_gate: Arc<dyn cap_lifecycle::SpawnerSubsetGate> =
-        Arc::new(CapGrantSubsetAdapter::new());
-    let wrapper = SubsetCheckedComponentSubmit::new(inner, subset_gate);
-
-    let parent_caps = vec![cap(
-        "http",
-        json!({"allowlist": "https://api.example.com/*"}),
-    )];
-    let requested = vec![cap(
-        "http",
-        json!({"allowlist": "https://api.example.com/users/*"}),
-    )];
-    let config = ComponentSubmitConfig {
-        id: "comp-1".to_string(),
-        component_type: "task".to_string(),
-        binary: Vec::new(),
-        capabilities: Vec::new(),
-        output_dir: None,
-    };
-    let id = wrapper
-        .submit_component_with_subset("submitter", config, &parent_caps, &requested)
-        .await
-        .expect("submit allowed");
-    assert_eq!(id.0, "comp-1");
-    let recorded = calls.lock().unwrap();
-    assert_eq!(recorded.len(), 1, "inner gate must be called exactly once");
-    assert_eq!(recorded[0], "submitter");
-}
-
-#[tokio::test]
-async fn t_se_06_submit_component_reject() {
-    let (inner, calls) = RecordingSubmitGate::new();
-    let subset_gate: Arc<dyn cap_lifecycle::SpawnerSubsetGate> =
-        Arc::new(CapGrantSubsetAdapter::new());
-    let wrapper = SubsetCheckedComponentSubmit::new(inner, subset_gate);
-
-    let parent_caps = vec![cap(
-        "http",
-        json!({"allowlist": "https://api.example.com/*"}),
-    )];
-    let requested = vec![cap(
-        "http",
-        json!({"allowlist": "https://evil.example.com/*"}),
-    )];
-    let config = ComponentSubmitConfig {
-        id: "comp-evil".to_string(),
-        component_type: "task".to_string(),
-        binary: Vec::new(),
-        capabilities: Vec::new(),
-        output_dir: None,
-    };
-    let err = wrapper
-        .submit_component_with_subset("submitter", config, &parent_caps, &requested)
-        .await
-        .expect_err("subset violation must reject");
-    assert!(
-        matches!(err, SpawnError::SubsetViolation(_)),
-        "expected SubsetViolation, got {err:?}"
-    );
-    assert_eq!(
-        calls.lock().unwrap().len(),
-        0,
-        "inner gate MUST NOT be called when subset rejects"
     );
 }
 

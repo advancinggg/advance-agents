@@ -26,10 +26,14 @@
 //!   daemon wires [`crate::reply::ReplyRouterSink`]; the harness passes `None`).
 //! - [`build_agent_loop`] — assembles all six deps into an `AgentLoopDriverImpl`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
+use std::time::Duration;
 
+use agent_behavior_native::{NativeAgentBehavior, NativeBehaviorEngine, NativeBehaviorError};
 use async_trait::async_trait;
+use futures::FutureExt;
 use wasmtime::Store;
 
 // Phase-3 kickoff (2026-06-06): the live per-session run producer + per-turn
@@ -37,6 +41,9 @@ use wasmtime::Store;
 use advance_run_manager::{RunConfig, RunId, RunManager};
 use advance_shared_types::run::RoundResult;
 
+use advance_runtime::callable_registry::CallableError;
+use advance_runtime::circuit_breaker::CircuitBreakerBus;
+use advance_runtime::host_registry::HostCallContext;
 use advance_runtime::wit_bindings::with_caps::advance::runtime::types as wit_types;
 use advance_runtime::{
     AdvanceHostWithCapabilities, CapabilityInjector, ComponentCtx, ComponentRuntime,
@@ -45,16 +52,20 @@ use advance_runtime::{
 use advance_scheduler::agent_loop::AgentLoopDriverImpl;
 use advance_scheduler::hook::{BootstrapError, HookError, MessageHandler, RunBootstrap};
 use advance_scheduler::types::ComponentConfig;
-use advance_shared_types::capability::CapRequest;
+use advance_shared_types::capability::{CapParams, CapRequest, GrantDecision};
 use advance_shared_types::context::{
     AssemblyContext, AssemblyError, AssemblyResult, ContextAssembler, LlmMessage, TierTokenCounts,
+};
+use advance_shared_types::host_capabilities::{
+    CancelProbe, HostCallableError, HostCallableOutcome, HostCapabilities, HostLlmError,
+    HostLlmRequest, HostLlmResponse, HostTrap, IsomorphicCallableEntry,
 };
 use advance_shared_types::mailbox::{
     ActionResult, AgentAction, AgentActionDispatcher, MailboxReader, MailboxTurnEnvelope, Message,
 };
 use advance_shared_types::memory::PostProcessorHook;
-use advance_shared_types::traits::EventBusEmit;
-use advance_shared_types::turn_attribution::TurnMailboxError;
+use advance_shared_types::traits::{EventBusEmit, GrantCheck};
+use advance_shared_types::turn_attribution::{TurnCostAttributionReadPort, TurnMailboxError};
 use advance_shared_types::turn_cancel::TurnCancelPort;
 
 use advance_messaging::{
@@ -66,6 +77,9 @@ use cap_memory::PostProcessor;
 
 use crate::api::log_keys;
 use crate::compose_log::LogHandle;
+use crate::turn_context::{
+    InFlightTurnGuard, TurnCapabilityLease, TurnEngineSlot, TurnExecutionContext,
+};
 
 /// Production WASM-bridge `MessageHandler`. One handler drives one guest
 /// component; `init` instantiates a fresh per-turn instance (and runs the guest's
@@ -91,73 +105,95 @@ pub struct RunSession {
 
 type WasmInstancePair = (AdvanceHostWithCapabilities, Store<ComponentCtx>);
 
-/// Owns the concrete guest pair across exactly one guest future. On task
-/// cancellation this guard is dropped with the future: it drops the pair first
-/// and only then clears `store_in_guest_call`, allowing the scheduler's
-/// synchronous cancellation finalizer to truthfully attest Store destruction.
-struct OwnedWasmInstance<'a> {
-    pair: Option<WasmInstancePair>,
-    store_in_guest_call: &'a AtomicBool,
-    store_poisoned: &'a AtomicBool,
-}
-
-impl<'a> OwnedWasmInstance<'a> {
-    fn new(
-        pair: WasmInstancePair,
-        store_in_guest_call: &'a AtomicBool,
-        store_poisoned: &'a AtomicBool,
-    ) -> Result<Self, HookError> {
-        store_in_guest_call
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| HookError::Failure("guest Store already in flight".into()))?;
-        Ok(Self {
-            pair: Some(pair),
-            store_in_guest_call,
-            store_poisoned,
-        })
-    }
-
-    fn pair_mut(&mut self) -> &mut WasmInstancePair {
-        self.pair
-            .as_mut()
-            .expect("owned guest pair remains present until return/drop")
-    }
-
-    fn return_to(
-        mut self,
-        slot: &StdMutex<Option<WasmInstancePair>>,
-        poisoned: &AtomicBool,
-    ) -> Result<(), HookError> {
-        if poisoned.load(Ordering::Acquire) {
-            return Err(HookError::Failure("guest Store is poisoned".into()));
-        }
-        let pair = self
-            .pair
-            .take()
-            .expect("owned guest pair remains present until return/drop");
-        let mut idle = slot
-            .lock()
-            .map_err(|_| HookError::Failure("guest Store slot poisoned".into()))?;
-        if poisoned.load(Ordering::Acquire) || idle.is_some() {
-            drop(idle);
-            drop(pair);
-            self.store_in_guest_call.store(false, Ordering::Release);
-            return Err(HookError::Failure("guest Store return rejected".into()));
-        }
-        *idle = Some(pair);
-        self.store_in_guest_call.store(false, Ordering::Release);
-        Ok(())
+impl TurnEngineSlot for WasmInstancePair {
+    fn is_trusted_turn_clear(&self) -> bool {
+        self.1.data().turn_id.is_none()
     }
 }
 
-/// ADR 2026-10-24 D4 — the host-minted transcript scope of ONE guest
+/// Pure-Rust call-context metadata for `Environment::Native` (`Send + Sync + Clone`),
+/// free of Wasmtime `WasiCtx` / `ResourceTable` state.
+#[derive(Debug, Clone)]
+pub struct NativeCallMetadata {
+    pub agent_id: String,
+    pub trace_id: String,
+    pub turn_id: Option<String>,
+    pub transcript_scope: Option<String>,
+    pub run_id: Option<String>,
+    pub iteration: Option<u32>,
+}
+
+impl NativeCallMetadata {
+    pub fn new(agent_id: String, trace_id: String) -> Self {
+        Self {
+            agent_id,
+            trace_id,
+            turn_id: None,
+            transcript_scope: None,
+            run_id: None,
+            iteration: None,
+        }
+    }
+
+    pub fn stamp_trusted_turn(&mut self, turn_id: String) {
+        self.transcript_scope = Some(turn_id.clone());
+        self.turn_id = Some(turn_id);
+    }
+
+    pub fn clear_trusted_turn(&mut self) {
+        self.turn_id = None;
+        self.transcript_scope = None;
+    }
+
+    pub fn stamp_transcript_scope(&mut self, scope: String) {
+        self.transcript_scope = Some(scope);
+    }
+
+    pub fn clear_transcript_scope(&mut self) {
+        self.transcript_scope = None;
+    }
+
+    pub fn to_host_call_context(&self, capability: &str, function: &str) -> HostCallContext {
+        HostCallContext {
+            agent_id: self.agent_id.clone(),
+            trace_id: self.trace_id.clone(),
+            turn_id: self.turn_id.clone(),
+            transcript_scope: self.transcript_scope.clone(),
+            capability: capability.to_string(),
+            function: function.to_string(),
+            run_id: self.run_id.clone(),
+            iteration: self.iteration,
+        }
+    }
+}
+
+/// Per-instance engine slot for `Environment::Native` (`NativeMessageHandler`),
+/// paired with [`TurnExecutionContext`].
+pub struct NativeEngineSlot {
+    pub ctx: NativeCallMetadata,
+    pub lease: TurnCapabilityLease,
+}
+
+impl TurnEngineSlot for NativeEngineSlot {
+    fn sever_on_abrupt_drop(&mut self) {
+        self.lease.sever();
+        self.ctx.clear_trusted_turn();
+        self.ctx.clear_transcript_scope();
+    }
+
+    fn is_trusted_turn_clear(&self) -> bool {
+        self.ctx.turn_id.is_none()
+    }
+}
+
+/// ADR 2026-10-24 D4 — the host-minted transcript scope of ONE guest/native
 /// `handle-message` invocation that runs without a CONTRACT-216 trusted turn
 /// (an agent whose mailbox turns are unprotected). The id is minted here,
 /// never read from the Message or the guest, and is stamped only on
 /// `ComponentCtx::transcript_scope` — never on `turn_id`, so cost attribution,
 /// reply routing and the progress lifecycle never see it. Dropping the guard
 /// drops the scope's transcript; `handle_message` drops it as soon as the
-/// guest call returns (normal return, guest error, trap, contained panic), and
+/// turn call returns (normal return, guest error, trap, contained panic), and
 /// a cancelled call drops it with the future, so nothing carries into the
 /// next turn.
 struct InvocationTranscriptScope<'a> {
@@ -184,21 +220,6 @@ impl Drop for InvocationTranscriptScope<'_> {
     }
 }
 
-impl Drop for OwnedWasmInstance<'_> {
-    fn drop(&mut self) {
-        // Explicit ordering is load-bearing: Store is gone before observers can
-        // see `store_in_guest_call == false` and issue StoreDestroyed.
-        // If `pair` is still present here, the call exited without `return_to`
-        // (e.g. outer cancellation / trap): mark `store_poisoned` so `before_next_turn`
-        // revives a fresh Store even on unprotected turns.
-        if let Some(pair) = self.pair.take() {
-            self.store_poisoned.store(true, Ordering::Release);
-            drop(pair);
-        }
-        self.store_in_guest_call.store(false, Ordering::Release);
-    }
-}
-
 pub struct WasmMessageHandler {
     runtime: Arc<ComponentRuntime>,
     loaded: LoadedComponent,
@@ -206,26 +227,8 @@ pub struct WasmMessageHandler {
     caps: Vec<CapRequest>,
     agent_id: String,
     trace_id: String,
-    /// Idle reusable `(bindings, Store)`. No mutex guard crosses an await:
-    /// `handle_message` synchronously takes the pair into [`OwnedWasmInstance`].
-    instance: StdMutex<Option<WasmInstancePair>>,
-    /// True only while [`OwnedWasmInstance`] owns the pair across guest await.
-    /// Cleared strictly after the pair is returned or physically dropped.
-    store_in_guest_call: AtomicBool,
-    /// Phase-3 kickoff: `Some` on the production path — `init` sets
-    /// `ComponentCtx.run_id` from `cell` before instantiation, and
-    /// `handle_message` calls `complete_round` per guest-reaching turn. `None`
-    /// (harness/tests) → `run_id` stays `None`, budget skipped (prior behaviour).
+    turn_ctx: TurnExecutionContext<WasmInstancePair>,
     run_session: Option<RunSession>,
-    /// C216 Store identity is host-minted and never guest-controlled. A
-    /// sequential `run_agent` restart may replace a fully idle Store; that
-    /// replacement rotates this incarnation while holding the instance lock.
-    store_incarnation: StdMutex<[u8; 16]>,
-    store_epoch: AtomicU64,
-    /// Synchronous cancellation gate. Once set, no subsequent guest call can
-    /// reacquire/reuse the Store even if task abort prevented async destruction.
-    store_poisoned: AtomicBool,
-    active_turn: StdMutex<Option<String>>,
     /// The config of the latest `init`, kept to start a fresh instance.
     init_config: StdMutex<Option<ComponentConfig>>,
     /// Set when the last guest call trapped because a contained extension
@@ -233,17 +236,11 @@ pub struct WasmMessageHandler {
     /// after any other failure that destroyed the Store; this flag only selects
     /// the log text when that revive cannot start.
     fresh_instance_due: AtomicBool,
-    /// Where a failed `complete_round` or fresh instance is reported
-    /// ([`Self::with_log`]; none by default).
     log: LogHandle,
-    /// Host-owned turn transcript (ADR 2026-10-24 D4). `end_turn` drops the
-    /// slot at `clear_trusted_turn` / `destroy_trusted_turn` for a trusted
-    /// turn, and when the guest call returns for an invocation that ran under
-    /// a minted scope ([`InvocationTranscriptScope`]). `None` on the harness
-    /// path that never wires llm.
     llm_gateway: Option<Arc<LlmGateway>>,
     /// Cycle-free mid-turn cancellation port (`CONTRACT-259`).
     turn_cancel: Option<Arc<dyn TurnCancelPort>>,
+    notify_sender_override: Option<String>,
 }
 
 impl WasmMessageHandler {
@@ -262,48 +259,39 @@ impl WasmMessageHandler {
             caps,
             agent_id,
             trace_id,
-            instance: StdMutex::new(None),
-            store_in_guest_call: AtomicBool::new(false),
+            turn_ctx: TurnExecutionContext::new(),
             run_session: None,
-            store_incarnation: StdMutex::new(*uuid::Uuid::new_v4().as_bytes()),
-            store_epoch: AtomicU64::new(0),
-            store_poisoned: AtomicBool::new(false),
-            active_turn: StdMutex::new(None),
             init_config: StdMutex::new(None),
             fresh_instance_due: AtomicBool::new(false),
             log: LogHandle::null(),
             llm_gateway: None,
             turn_cancel: None,
+            notify_sender_override: None,
         }
     }
 
-    /// Phase-3 kickoff opt-in builder — install the per-session run wiring (the
-    /// production path). Additive; the 6 existing `new()` callers (cli +
-    /// system-acceptance tests) keep `run_session = None` and the prior
-    /// `run_id == None` behaviour. Only `start.rs` chains this.
     pub fn with_run_session(mut self, run_session: RunSession) -> Self {
         self.run_session = Some(run_session);
         self
     }
 
-    /// Report a failed per-turn `complete_round`, or a fresh instance that could not
-    /// be started, to `log`.
     pub fn with_log(mut self, log: LogHandle) -> Self {
         self.log = log;
         self
     }
 
-    /// Drop the host-owned turn transcript when the trusted turn ends, or when
-    /// an invocation without one returns.
     pub fn with_llm_gateway(mut self, gateway: Arc<LlmGateway>) -> Self {
         self.llm_gateway = Some(gateway);
         self
     }
 
-    /// Install the mid-turn cancellation port (`CONTRACT-259`), interrupting WASM guest
-    /// epochs and async guest awaits promptly on user Stop.
     pub fn with_turn_cancel_port(mut self, port: Arc<dyn TurnCancelPort>) -> Self {
         self.turn_cancel = Some(port);
+        self
+    }
+
+    pub fn with_notify_sender_override(mut self, sender: impl Into<String>) -> Self {
+        self.notify_sender_override = Some(sender.into());
         self
     }
 
@@ -325,6 +313,34 @@ async fn wait_turn_cancelled(mut rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+async fn complete_round_if_wired(run_session: Option<&RunSession>, msg: &Message, log: &LogHandle) {
+    if let Some(rs) = run_session {
+        if let Some(rid) = rs.cell.get() {
+            if let Err(e) = rs
+                .run_manager
+                .complete_round_with_trace(
+                    rid,
+                    RoundResult {
+                        summary: None,
+                        metrics: Vec::new(),
+                    },
+                    msg.context.as_ref().and_then(|c| c.trace_id.clone()),
+                    Some(advance_shared_types::event::chain_root_span_id(&msg.id)),
+                )
+                .await
+            {
+                log.err(
+                    log_keys::COMPLETE_ROUND_FAILED,
+                    format!(
+                        "advance: complete_round failed for run {}: {e:?}",
+                        rid.as_ref()
+                    ),
+                );
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl MessageHandler for WasmMessageHandler {
     async fn init(&self, config: ComponentConfig) -> Result<Vec<u8>, HookError> {
@@ -333,18 +349,12 @@ impl MessageHandler for WasmMessageHandler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(config.clone());
         let mut ctx = ComponentCtx::new(self.agent_id.clone(), self.trace_id.clone(), Vec::new());
-        // Phase-3 kickoff: set the session run_id on the ComponentCtx BEFORE
-        // instantiation (instantiate consumes `ctx` by value into the Store and
-        // may run guest start code, so a post-instantiation `store.data_mut()`
-        // write would miss it). The bootstrap published the RunId into the cell
-        // earlier in `bootstrap_and_init`. `to_host_call_context` then propagates
-        // run_id → HostCallContext → LlmRequestContext → the gateway preflight.
+        if let Some(ref sender) = self.notify_sender_override {
+            ctx = ctx.with_notify_sender_override(sender.clone());
+        }
         if let Some(rs) = &self.run_session {
             match rs.cell.get() {
                 Some(rid) => ctx.run_id = Some(rid.as_ref().to_string()),
-                // Fail-closed: a `Some(run_session)` with an unset cell means the
-                // bootstrap's ensure_run never published (a wiring regression).
-                // A public LLM entry point must NOT serve unbudgeted, so refuse.
                 None => {
                     return Err(HookError::Failure(
                         "session run not established (run_session set but cell empty)".into(),
@@ -372,8 +382,6 @@ impl MessageHandler for WasmMessageHandler {
                 }
             });
         }
-        // scheduler ComponentConfig -> wit ComponentConfig (trigger_context dropped —
-        // distinct enums; the agent skeleton's is None).
         let wit_cfg = wit_types::ComponentConfig {
             id: config.id,
             config_data: config.config_data,
@@ -385,52 +393,7 @@ impl MessageHandler for WasmMessageHandler {
             .await
             .map_err(|e| HookError::Failure(format!("call_init trap: {e:?}")))?
             .map_err(|e| HookError::Failure(format!("init returned err: {e}")))?;
-        let mut idle = self
-            .instance
-            .lock()
-            .map_err(|_| HookError::Failure("guest Store slot poisoned".into()))?;
-        if self.store_in_guest_call.load(Ordering::Acquire) {
-            return Err(HookError::Failure(
-                "guest Store initialized more than once".into(),
-            ));
-        }
-        let active = self
-            .active_turn
-            .lock()
-            .map_err(|_| HookError::Failure("trusted turn state poisoned".into()))?;
-        if active.is_some() {
-            return Err(HookError::Failure(
-                "guest Store initialized during an active turn".into(),
-            ));
-        }
-        let recovering_destroyed_store = self.store_poisoned.load(Ordering::Acquire);
-        if recovering_destroyed_store && idle.is_some() {
-            return Err(HookError::Failure(
-                "poisoned guest Store was not destroyed".into(),
-            ));
-        }
-        let replacing_idle_store = idle.is_some();
-        if replacing_idle_store || recovering_destroyed_store {
-            let mut incarnation = self
-                .store_incarnation
-                .lock()
-                .map_err(|_| HookError::Failure("guest Store incarnation poisoned".into()))?;
-            *incarnation = *uuid::Uuid::new_v4().as_bytes();
-            self.store_epoch.store(0, Ordering::Release);
-        }
-        // Instantiate and guest-init succeeded before this replacement point,
-        // so a failed restart leaves the prior idle Store available. Holding
-        // the instance lock across incarnation rotation makes the new pair and
-        // its identity visible as one host-side transition.
-        let prior = idle.replace((bindings, store));
-        if recovering_destroyed_store {
-            // The poison bit remains set while the replacement is instantiated
-            // and guest-initialized. Clear it only after the fresh pair and its
-            // rotated host identity are published under the instance lock.
-            self.store_poisoned.store(false, Ordering::Release);
-        }
-        drop(active);
-        drop(prior);
+        self.turn_ctx.install_initialized((bindings, store))?;
         Ok(state)
     }
 
@@ -439,50 +402,22 @@ impl MessageHandler for WasmMessageHandler {
         msg: &Message,
         state: Vec<u8>,
     ) -> Result<ActionResult, HookError> {
-        if self.store_poisoned.load(Ordering::Acquire) {
-            return Err(HookError::Failure("guest Store is poisoned".into()));
-        }
-        // Take the concrete pair out of shared state BEFORE constructing the
-        // guest future. No lock guard crosses the await. If the outer scheduler
-        // future is aborted, `OwnedWasmInstance::drop` physically drops Store.
-        let pair = {
-            let mut idle = self
-                .instance
-                .lock()
-                .map_err(|_| HookError::Failure("guest Store slot poisoned".into()))?;
-            if self.store_poisoned.load(Ordering::Acquire) {
-                return Err(HookError::Failure("guest Store is poisoned".into()));
-            }
-            idle.take()
-                .ok_or_else(|| HookError::Failure("handle_message called before init".into()))?
-        };
-        let mut owned =
-            OwnedWasmInstance::new(pair, &self.store_in_guest_call, &self.store_poisoned)?;
-        // What this invocation's post-processor logs is this invocation's turn only.
+        let mut owned: InFlightTurnGuard<'_, WasmInstancePair> = self.turn_ctx.checkout()?;
         if let Some(gw) = &self.llm_gateway {
             gw.begin_invocation(&self.agent_id);
         }
-        let trusted_turn_id = self
-            .active_turn
-            .lock()
-            .map_err(|_| HookError::Failure("trusted turn state poisoned".into()))?
-            .clone();
-        // ADR 2026-10-24 D4: every invocation gets a host-owned transcript
-        // scope. A trusted turn is its own scope (`stamp_trusted_turn` below);
-        // an invocation without one gets a scope minted for this call only.
+        let trusted_turn_id = self.turn_ctx.active_turn_id()?;
         let mut invocation_scope = trusted_turn_id
             .is_none()
             .then(|| InvocationTranscriptScope::mint(&self.agent_id, self.llm_gateway.as_ref()));
         {
-            let pair = owned.pair_mut();
+            let pair = owned.get_mut();
             if let Some(tid) = msg.context.as_ref().and_then(|c| c.trace_id.clone()) {
                 pair.1.data_mut().trace_id = tid;
             }
-            // The C216 identity stamp is the final host mutation immediately
-            // before `call_handle_message`; it is never sourced from Message.
             if let Some(turn_id) = trusted_turn_id.as_ref() {
                 if pair.1.data().turn_id.is_some() {
-                    self.store_poisoned.store(true, Ordering::Release);
+                    self.turn_ctx.mark_poisoned();
                     return Err(HookError::Failure("trusted turn Store not clear".into()));
                 }
                 pair.1.data_mut().stamp_trusted_turn(turn_id.clone());
@@ -507,7 +442,7 @@ impl MessageHandler for WasmMessageHandler {
             .as_ref()
             .and_then(|p| p.subscribe_turn_cancel(&self.agent_id, trusted_turn_id.as_deref()));
         let (call_result, trapped_by_contained_panic) = {
-            let pair = owned.pair_mut();
+            let pair = owned.get_mut();
             let guest_fut = crate::extension::guest_call::run(
                 pair.0.advance_runtime_message_driven().call_handle_message(
                     &mut pair.1,
@@ -530,12 +465,8 @@ impl MessageHandler for WasmMessageHandler {
                 None => guest_fut.await,
             }
         };
-        // The minted scope ends with the call it was minted for, whatever the
-        // call returned: clear it from the (possibly reused) Store and drop its
-        // transcript here. A cancelled call never reaches this point; dropping
-        // the future drops the guard (transcript) and `owned` (the Store).
         if let Some(scope) = invocation_scope.take() {
-            owned.pair_mut().1.data_mut().clear_transcript_scope();
+            owned.get_mut().1.data_mut().clear_transcript_scope();
             drop(scope);
         }
 
@@ -546,7 +477,7 @@ impl MessageHandler for WasmMessageHandler {
         let wit_result = match call_result {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
-                self.store_poisoned.store(true, Ordering::Release);
+                self.turn_ctx.mark_poisoned();
                 drop(owned);
                 if is_cancelled_now {
                     return Err(HookError::Cancelled);
@@ -556,7 +487,7 @@ impl MessageHandler for WasmMessageHandler {
                 )));
             }
             Err(error) => {
-                self.store_poisoned.store(true, Ordering::Release);
+                self.turn_ctx.mark_poisoned();
                 drop(owned);
                 if is_cancelled_now {
                     return Err(HookError::Cancelled);
@@ -570,59 +501,16 @@ impl MessageHandler for WasmMessageHandler {
             }
         };
         if let Some(turn_id) = trusted_turn_id.as_ref() {
-            let pair = owned.pair_mut();
+            let pair = owned.get_mut();
             if pair.1.data().turn_id.as_deref() != Some(turn_id.as_str()) {
-                self.store_poisoned.store(true, Ordering::Release);
+                self.turn_ctx.mark_poisoned();
                 return Err(HookError::Failure("trusted turn identity mismatch".into()));
             }
-            // Normal guest return clears the Store before it becomes reusable.
-            // The later scheduler finalizer only verifies this state and advances
-            // the monotonic drain epoch after every turn effect has settled.
             pair.1.data_mut().clear_trusted_turn();
         }
-        owned.return_to(&self.instance, &self.store_poisoned)?;
+        owned.return_to(&self.turn_ctx)?;
 
-        // Phase-3 kickoff: advance the rounds counter once per guest-reaching turn
-        // (the guest's `agent-llm/generate` ran under the session run_id and the
-        // EventBus CostTracker accrued its cost). `complete_round` increments
-        // `rounds_used` and returns a `RoundDecision`, but it does NOT itself stop
-        // the serve loop (the run stays Active) — its decision is informational.
-        // ENFORCEMENT of the rounds cap is the gateway preflight: the NEXT
-        // `agent-llm/generate` is denied (`budget-exceeded-rounds`) once
-        // `rounds_used >= limit`. So the rounds cap bounds LLM-REACHING turns; a
-        // guest that never calls `generate` (or traps) accrues rounds without
-        // being blocked here — but it also spends no LLM budget. Firing on Ok AND
-        // Err keeps the count honest across the guest-error/trap path. Best-effort:
-        // a `complete_round` error is logged, not swallowed (a silent failure would
-        // stop advancing the rounds counter the gateway gate reads).
-        if let Some(rs) = &self.run_session {
-            if let Some(rid) = rs.cell.get() {
-                if let Err(e) = rs
-                    .run_manager
-                    .complete_round_with_trace(
-                        rid,
-                        RoundResult {
-                            summary: None,
-                            metrics: Vec::new(),
-                        },
-                        // Stage-F obs SLICE 1: thread the chain trace + chain-root
-                        // span so `run.round_completed` joins the chain (137) AND
-                        // links to the context.assembled root (138 pair).
-                        msg.context.as_ref().and_then(|c| c.trace_id.clone()),
-                        Some(advance_shared_types::event::chain_root_span_id(&msg.id)),
-                    )
-                    .await
-                {
-                    self.log.err(
-                        log_keys::COMPLETE_ROUND_FAILED,
-                        format!(
-                            "advance: complete_round failed for run {}: {e:?}",
-                            rid.as_ref()
-                        ),
-                    );
-                }
-            }
-        }
+        complete_round_if_wired(self.run_session.as_ref(), msg, &self.log).await;
 
         Ok(ActionResult {
             new_state: wit_result.new_state,
@@ -635,80 +523,16 @@ impl MessageHandler for WasmMessageHandler {
     }
 
     fn trusted_store_incarnation(&self) -> Option<[u8; 16]> {
-        if self.store_poisoned.load(Ordering::Acquire) {
-            return None;
-        }
-        // Lock ordering matches `init`: instance, then incarnation. This keeps
-        // a sequential Store replacement and its fresh C216 identity atomic to
-        // the scheduler while preserving the pre-init identity witness.
-        let _idle = self.instance.lock().ok()?;
-        let incarnation = *self.store_incarnation.lock().ok()?;
-        Some(incarnation)
+        self.turn_ctx.trusted_incarnation()
     }
 
     async fn stamp_trusted_turn(&self, turn_id: &str) -> Result<(), HookError> {
-        if turn_id.is_empty() || self.store_poisoned.load(Ordering::Acquire) {
-            return Err(HookError::Failure("trusted turn stamp rejected".into()));
-        }
-        if self.store_in_guest_call.load(Ordering::Acquire)
-            || self
-                .instance
-                .lock()
-                .map_err(|_| HookError::Failure("guest Store slot poisoned".into()))?
-                .is_none()
-        {
-            return Err(HookError::Failure("guest Store unavailable".into()));
-        }
-        {
-            let mut active = self
-                .active_turn
-                .lock()
-                .map_err(|_| HookError::Failure("trusted turn state poisoned".into()))?;
-            if active.is_some() {
-                return Err(HookError::Failure("trusted turn already active".into()));
-            }
-            *active = Some(turn_id.to_string());
-        }
-        Ok(())
+        self.turn_ctx.stamp_trusted_turn(turn_id)
     }
 
     async fn clear_trusted_turn(&self, turn_id: &str) -> Result<u64, HookError> {
-        if self.store_poisoned.load(Ordering::Acquire)
-            || self.store_in_guest_call.load(Ordering::Acquire)
-        {
-            return Err(HookError::Failure("guest Store unavailable".into()));
-        }
-        let idle = self
-            .instance
-            .lock()
-            .map_err(|_| HookError::Failure("guest Store slot poisoned".into()))?;
-        let pair = idle
-            .as_ref()
-            .ok_or_else(|| HookError::Failure("guest Store unavailable".into()))?;
-        if pair.1.data().turn_id.is_some() {
-            return Err(HookError::Failure("trusted turn Store not clear".into()));
-        }
-        drop(idle);
-        {
-            let mut active = self
-                .active_turn
-                .lock()
-                .map_err(|_| HookError::Failure("trusted turn state poisoned".into()))?;
-            if active.as_deref() != Some(turn_id) {
-                return Err(HookError::Failure("trusted turn identity mismatch".into()));
-            }
-            *active = None;
-        }
-        self.drop_transcript(turn_id);
-        self.store_epoch
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
-                epoch.checked_add(1)
-            })
-            .map(|previous| previous + 1)
-            .map_err(|_| {
-                self.store_poisoned.store(true, Ordering::Release);
-                HookError::Failure("trusted Store epoch exhausted".into())
-            })
+        self.turn_ctx
+            .clear_trusted_turn(turn_id, |tid| self.drop_transcript(tid))
     }
 
     async fn destroy_trusted_turn(&self, turn_id: &str) -> Result<(), HookError> {
@@ -716,54 +540,658 @@ impl MessageHandler for WasmMessageHandler {
     }
 
     fn destroy_trusted_turn_now(&self, turn_id: &str) -> Result<(), HookError> {
-        self.store_poisoned.store(true, Ordering::Release);
-        let destroyed = self
-            .instance
-            .lock()
-            .map_err(|_| HookError::Failure("guest Store slot poisoned".into()))?
-            .take();
-        drop(destroyed);
-        // `OwnedWasmInstance::drop` clears this only after dropping its pair. A
-        // true value therefore means a concrete Store still exists in a guest
-        // future and StoreDestroyed must not be asserted yet.
-        if self.store_in_guest_call.load(Ordering::Acquire) {
-            return Err(HookError::Failure("guest Store still in flight".into()));
-        }
-        {
-            let mut active = self
-                .active_turn
-                .lock()
-                .map_err(|_| HookError::Failure("trusted turn state poisoned".into()))?;
-            if active.as_deref().is_some_and(|active| active != turn_id) {
-                return Err(HookError::Failure("trusted turn identity mismatch".into()));
-            }
-            *active = None;
-        }
-        self.drop_transcript(turn_id);
-        Ok(())
+        self.turn_ctx
+            .destroy_trusted_turn_now(turn_id, |tid| self.drop_transcript(tid))
     }
 
-    /// After a turn whose failure destroyed the guest Store, start a fresh instance
-    /// before the next turn reads [`Self::trusted_store_incarnation`]. The guest's
-    /// linear memory is not kept. The state the host carries between turns is: this
-    /// method discards the bytes `init` returns, and the scheduler keeps the vector
-    /// it already holds. A Store that is still inside a guest call is left alone.
-    /// A poisoned Store that was not destroyed is left poisoned, so the next call
-    /// still refuses. A fresh instance that cannot be started is logged, and the
-    /// Store stays poisoned.
     async fn before_next_turn(&self) {
-        if self.store_in_guest_call.load(Ordering::Acquire) {
+        if self.turn_ctx.is_in_flight() || self.turn_ctx.has_idle_slot() {
             return;
         }
-        let store_present = self
-            .instance
+        let poisoned = self.turn_ctx.is_poisoned();
+        let from_panic = self.fresh_instance_due.load(Ordering::Acquire);
+        if !poisoned && !from_panic {
+            return;
+        }
+        self.fresh_instance_due.store(false, Ordering::Release);
+        let config = self
+            .init_config
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .is_some();
-        if store_present {
+            .clone();
+        let Some(config) = config else {
+            return;
+        };
+        if let Err(error) = self.init(config).await {
+            let why = if from_panic {
+                "after a contained extension panic"
+            } else {
+                "after the previous turn destroyed the guest Store"
+            };
+            self.log.err(
+                log_keys::FRESH_INSTANCE_FAILED,
+                format!(
+                    "advance: WARN agent {}: no fresh guest instance {why}: {error}",
+                    self.agent_id
+                ),
+            );
+        }
+    }
+}
+
+const CALLABLES_LIST_FN: &str = "advance:runtime/agent-callables@0.1.0::list-callables";
+const CALLABLES_INVOKE_FN: &str = "advance:runtime/agent-callables@0.1.0::invoke-callable";
+const AGENT_LLM_GENERATE_FN: &str = "advance:runtime/agent-llm@0.1.0::generate";
+const MAX_CALLABLE_CALL_ID_BYTES: usize = 128;
+const MAX_CALLABLE_NAME_BYTES: usize = 256;
+const MAX_CALLABLE_ARGUMENTS_BYTES: usize = 1024 * 1024;
+
+fn to_host_callable_error(err: CallableError) -> HostCallableError {
+    match err {
+        CallableError::NotFound(s) => HostCallableError::NotFound(s),
+        CallableError::PermissionDenied(s) => HostCallableError::PermissionDenied(s),
+        CallableError::InvalidArguments(s) => HostCallableError::InvalidArguments(s),
+        CallableError::RepetitionTerminated(s) => HostCallableError::RepetitionTerminated(s),
+        CallableError::BudgetExceeded(s) => HostCallableError::BudgetExceeded(s),
+        CallableError::Internal(s) => HostCallableError::Internal(s),
+    }
+}
+
+struct TurnCancelProbe<'a> {
+    port: Option<&'a Arc<dyn TurnCancelPort>>,
+    agent_id: &'a str,
+    turn_id: Option<&'a str>,
+    lease: &'a TurnCapabilityLease,
+}
+
+impl CancelProbe for TurnCancelProbe<'_> {
+    fn is_cancelled(&self) -> bool {
+        !self.lease.is_alive()
+            || self
+                .port
+                .is_some_and(|p| p.is_turn_cancelled(self.agent_id, self.turn_id))
+    }
+}
+
+/// Production [`HostCapabilities`] implementation for `Environment::Native`
+/// (`NativeMessageHandler`), enforcing identical L0/L1/`CircuitBreakerBus` `"llm"`
+/// gates, `TurnCapabilityLease` revocation, and direct-JSON Layer-3 callable /
+/// `LlmGateway` dispatch as `WasmMessageHandler` + `CapabilityInjector` with
+/// zero `wasmtime::component::Val` round-trips.
+pub struct NativeHostCapabilities {
+    base_ctx: NativeCallMetadata,
+    lease: TurnCapabilityLease,
+    has_llm_cap: bool,
+    grant_check: Arc<dyn GrantCheck>,
+    breaker: Arc<dyn CircuitBreakerBus>,
+    llm_gateway: Option<Arc<LlmGateway>>,
+    turn_cost: Option<Arc<dyn TurnCostAttributionReadPort>>,
+    callable_dispatcher: Option<Arc<crate::callables::CallableDispatcher>>,
+}
+
+impl NativeHostCapabilities {
+    fn check_llm_gate(
+        &self,
+        function: &str,
+        cancel: &dyn CancelProbe,
+    ) -> Result<HostCallContext, HostTrap> {
+        if !self.lease.is_alive() {
+            return Err(HostTrap::ContextDestroyed);
+        }
+        if cancel.is_cancelled() {
+            return Err(HostTrap::Cancelled);
+        }
+        if !self.has_llm_cap {
+            return Err(HostTrap::CapabilityDenied(
+                "capability `llm` is not declared".into(),
+            ));
+        }
+        let ctx = self.base_ctx.to_host_call_context("llm", function);
+        match self
+            .grant_check
+            .check(&ctx.agent_id, "llm", &ctx.function, &CapParams::empty())
+        {
+            GrantDecision::Allow => {}
+            GrantDecision::Deny(reason) => return Err(HostTrap::CapabilityDenied(reason)),
+        }
+        if let Some(reason) = self.breaker.is_open_capability("llm") {
+            return Err(HostTrap::CircuitBreakerOpen(reason));
+        }
+        Ok(ctx)
+    }
+
+    fn verify_post_await(&self, cancel: &dyn CancelProbe) -> Result<(), HostTrap> {
+        if !self.lease.is_alive() {
+            return Err(HostTrap::ContextDestroyed);
+        }
+        if cancel.is_cancelled() {
+            return Err(HostTrap::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HostCapabilities for NativeHostCapabilities {
+    fn agent_id(&self) -> &str {
+        &self.base_ctx.agent_id
+    }
+
+    fn turn_id(&self) -> Option<&str> {
+        self.base_ctx.turn_id.as_deref()
+    }
+
+    async fn list_callables(
+        &self,
+        cancel: &dyn CancelProbe,
+    ) -> Result<Vec<IsomorphicCallableEntry>, HostCallableError> {
+        let ctx = self
+            .check_llm_gate(CALLABLES_LIST_FN, cancel)
+            .map_err(HostCallableError::Trap)?;
+        let Some(disp) = self.callable_dispatcher.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let defs = disp.list(&ctx.agent_id).map_err(to_host_callable_error)?;
+        Ok(defs
+            .into_iter()
+            .map(|d| IsomorphicCallableEntry {
+                name: d.name,
+                description: d.description,
+                parameters: d.parameters,
+                idempotent: d.idempotent,
+            })
+            .collect())
+    }
+
+    async fn invoke_callable(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        cancel: &dyn CancelProbe,
+    ) -> Result<HostCallableOutcome, HostCallableError> {
+        let ctx = self
+            .check_llm_gate(CALLABLES_INVOKE_FN, cancel)
+            .map_err(HostCallableError::Trap)?;
+        if call_id.len() > MAX_CALLABLE_CALL_ID_BYTES {
+            return Err(HostCallableError::InvalidArguments(format!(
+                "call-id exceeds {MAX_CALLABLE_CALL_ID_BYTES} bytes"
+            )));
+        }
+        if name.len() > MAX_CALLABLE_NAME_BYTES {
+            return Err(HostCallableError::InvalidArguments(format!(
+                "name exceeds {MAX_CALLABLE_NAME_BYTES} bytes"
+            )));
+        }
+        let Some(disp) = self.callable_dispatcher.as_ref() else {
+            return Err(HostCallableError::NotFound(name.to_string()));
+        };
+        let outcome = disp
+            .invoke_value(ctx, call_id.to_string(), name.to_string(), arguments)
+            .await
+            .map_err(to_host_callable_error)?;
+        self.verify_post_await(cancel)
+            .map_err(HostCallableError::Trap)?;
+        Ok(HostCallableOutcome {
+            call_id: outcome.call_id,
+            content: outcome.content,
+            is_error: outcome.is_error,
+        })
+    }
+
+    async fn invoke_callable_raw(
+        &self,
+        call_id: &str,
+        name: &str,
+        raw_arguments_json: &str,
+        cancel: &dyn CancelProbe,
+    ) -> Result<HostCallableOutcome, HostCallableError> {
+        let ctx = self
+            .check_llm_gate(CALLABLES_INVOKE_FN, cancel)
+            .map_err(HostCallableError::Trap)?;
+        if call_id.len() > MAX_CALLABLE_CALL_ID_BYTES {
+            return Err(HostCallableError::InvalidArguments(format!(
+                "call-id exceeds {MAX_CALLABLE_CALL_ID_BYTES} bytes"
+            )));
+        }
+        if name.len() > MAX_CALLABLE_NAME_BYTES {
+            return Err(HostCallableError::InvalidArguments(format!(
+                "name exceeds {MAX_CALLABLE_NAME_BYTES} bytes"
+            )));
+        }
+        if raw_arguments_json.len() > MAX_CALLABLE_ARGUMENTS_BYTES {
+            return Err(HostCallableError::InvalidArguments(format!(
+                "arguments exceed {MAX_CALLABLE_ARGUMENTS_BYTES} bytes"
+            )));
+        }
+        let Some(disp) = self.callable_dispatcher.as_ref() else {
+            return Err(HostCallableError::NotFound(name.to_string()));
+        };
+        let trimmed = raw_arguments_json.trim();
+        let normalized = if trimmed.is_empty() { "{}" } else { trimmed };
+        let outcome = match serde_json::from_str::<serde_json::Value>(normalized) {
+            Ok(serde_json::Value::Object(map)) => {
+                disp.invoke_value(
+                    ctx,
+                    call_id.to_string(),
+                    name.to_string(),
+                    serde_json::Value::Object(map),
+                )
+                .await
+            }
+            _ => {
+                // Delegate malformed / non-object JSON to `CallableDispatcher::invoke`
+                // so `callable.invoked` (is_error=true) and the `[invoke-callable error: ...]`
+                // turn transcript entry are recorded identically to WASM guests.
+                disp.invoke(
+                    ctx,
+                    call_id.to_string(),
+                    name.to_string(),
+                    raw_arguments_json.to_string(),
+                )
+                .await
+            }
+        }
+        .map_err(to_host_callable_error)?;
+        self.verify_post_await(cancel)
+            .map_err(HostCallableError::Trap)?;
+        Ok(HostCallableOutcome {
+            call_id: outcome.call_id,
+            content: outcome.content,
+            is_error: outcome.is_error,
+        })
+    }
+
+    async fn llm_generate(
+        &self,
+        request: HostLlmRequest,
+        cancel: &dyn CancelProbe,
+    ) -> Result<HostLlmResponse, HostLlmError> {
+        let ctx = self
+            .check_llm_gate(AGENT_LLM_GENERATE_FN, cancel)
+            .map_err(HostLlmError::Trap)?;
+        let Some(gateway) = self.llm_gateway.as_ref() else {
+            return Err(HostLlmError::ProviderError("provider error".into()));
+        };
+        let outcome = cap_llm::generate_host_llm(gateway, self.turn_cost.as_deref(), &ctx, request)
+            .await
+            .map_err(|e| HostLlmError::Trap(HostTrap::Fault(e.to_string())))?;
+        self.verify_post_await(cancel).map_err(HostLlmError::Trap)?;
+        outcome
+    }
+}
+
+/// Production `Environment::Native` [`MessageHandler`] (`CONTRACT-261`),
+/// driving [`NativeAgentBehavior`] (`crates/agent-behavior-native`) inside the
+/// engine-agnostic CONTRACT-216 [`TurnExecutionContext`] with `catch_unwind`
+/// containment, optional turn timeout, and [`TurnCancelPort`] preemption.
+pub struct NativeMessageHandler {
+    behavior: Arc<dyn NativeAgentBehavior>,
+    grant_check: Arc<dyn GrantCheck>,
+    breaker: Arc<dyn CircuitBreakerBus>,
+    caps: Vec<CapRequest>,
+    agent_id: String,
+    trace_id: String,
+    turn_ctx: TurnExecutionContext<NativeEngineSlot>,
+    run_session: Option<RunSession>,
+    init_config: StdMutex<Option<ComponentConfig>>,
+    fresh_instance_due: AtomicBool,
+    log: LogHandle,
+    llm_gateway: Option<Arc<LlmGateway>>,
+    turn_cost: Option<Arc<dyn TurnCostAttributionReadPort>>,
+    callable_dispatcher: Option<Arc<crate::callables::CallableDispatcher>>,
+    turn_cancel: Option<Arc<dyn TurnCancelPort>>,
+    turn_timeout: Option<Duration>,
+}
+
+impl NativeMessageHandler {
+    pub fn new(
+        grant_check: Arc<dyn GrantCheck>,
+        breaker: Arc<dyn CircuitBreakerBus>,
+        caps: Vec<CapRequest>,
+        agent_id: String,
+        trace_id: String,
+    ) -> Self {
+        Self::with_behavior(
+            Arc::new(NativeBehaviorEngine::new()),
+            grant_check,
+            breaker,
+            caps,
+            agent_id,
+            trace_id,
+        )
+    }
+
+    pub fn with_behavior(
+        behavior: Arc<dyn NativeAgentBehavior>,
+        grant_check: Arc<dyn GrantCheck>,
+        breaker: Arc<dyn CircuitBreakerBus>,
+        caps: Vec<CapRequest>,
+        agent_id: String,
+        trace_id: String,
+    ) -> Self {
+        Self {
+            behavior,
+            grant_check,
+            breaker,
+            caps,
+            agent_id,
+            trace_id,
+            turn_ctx: TurnExecutionContext::new(),
+            run_session: None,
+            init_config: StdMutex::new(None),
+            fresh_instance_due: AtomicBool::new(false),
+            log: LogHandle::null(),
+            llm_gateway: None,
+            turn_cost: None,
+            callable_dispatcher: None,
+            turn_cancel: None,
+            turn_timeout: None,
+        }
+    }
+
+    pub fn with_run_session(mut self, run_session: RunSession) -> Self {
+        self.run_session = Some(run_session);
+        self
+    }
+
+    pub fn with_log(mut self, log: LogHandle) -> Self {
+        self.log = log;
+        self
+    }
+
+    pub fn with_llm_gateway(mut self, gateway: Arc<LlmGateway>) -> Self {
+        self.llm_gateway = Some(gateway);
+        self
+    }
+
+    pub fn with_turn_cost(mut self, turn_cost: Arc<dyn TurnCostAttributionReadPort>) -> Self {
+        self.turn_cost = Some(turn_cost);
+        self
+    }
+
+    pub fn with_callable_dispatcher(
+        mut self,
+        dispatcher: Arc<crate::callables::CallableDispatcher>,
+    ) -> Self {
+        self.callable_dispatcher = Some(dispatcher);
+        self
+    }
+
+    pub fn with_turn_cancel_port(mut self, port: Arc<dyn TurnCancelPort>) -> Self {
+        self.turn_cancel = Some(port);
+        self
+    }
+
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = Some(timeout);
+        self
+    }
+
+    fn has_llm_cap(&self) -> bool {
+        self.caps.iter().any(|c| c.capability.as_str() == "llm")
+    }
+
+    fn drop_transcript(&self, turn_id: &str) {
+        if let Some(gw) = &self.llm_gateway {
+            gw.end_turn(&self.agent_id, turn_id);
+        }
+    }
+}
+
+#[async_trait]
+impl MessageHandler for NativeMessageHandler {
+    async fn init(&self, config: ComponentConfig) -> Result<Vec<u8>, HookError> {
+        *self
+            .init_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(config.clone());
+        let mut ctx = NativeCallMetadata::new(self.agent_id.clone(), self.trace_id.clone());
+        if let Some(rs) = &self.run_session {
+            match rs.cell.get() {
+                Some(rid) => ctx.run_id = Some(rid.as_ref().to_string()),
+                None => {
+                    return Err(HookError::Failure(
+                        "session run not established (run_session set but cell empty)".into(),
+                    ))
+                }
+            }
+        }
+        let init_outcome = AssertUnwindSafe(
+            self.behavior
+                .init(&config.id, config.config_data.as_deref()),
+        )
+        .catch_unwind()
+        .await;
+        let state = match init_outcome {
+            Ok(Ok(s)) => s,
+            Ok(Err(NativeBehaviorError::GuestError(e))) => {
+                return Err(HookError::Failure(format!("init returned err: {e}")))
+            }
+            Ok(Err(NativeBehaviorError::Trap(trap))) => {
+                return Err(HookError::Failure(format!("call_init trap: {trap}")))
+            }
+            Err(_) => {
+                return Err(HookError::Failure(
+                    "call_init trap: native behavior init panicked".into(),
+                ))
+            }
+        };
+        self.turn_ctx.install_initialized(NativeEngineSlot {
+            ctx,
+            lease: TurnCapabilityLease::new_alive(),
+        })?;
+        Ok(state)
+    }
+
+    async fn handle_message(
+        &self,
+        msg: &Message,
+        state: Vec<u8>,
+    ) -> Result<ActionResult, HookError> {
+        let mut owned: InFlightTurnGuard<'_, NativeEngineSlot> = self.turn_ctx.checkout()?;
+        if let Some(gw) = &self.llm_gateway {
+            gw.begin_invocation(&self.agent_id);
+        }
+        let trusted_turn_id = self.turn_ctx.active_turn_id()?;
+        let mut invocation_scope = trusted_turn_id
+            .is_none()
+            .then(|| InvocationTranscriptScope::mint(&self.agent_id, self.llm_gateway.as_ref()));
+        {
+            let slot = owned.get_mut();
+            if let Some(tid) = msg.context.as_ref().and_then(|c| c.trace_id.clone()) {
+                slot.ctx.trace_id = tid;
+            }
+            if let Some(turn_id) = trusted_turn_id.as_ref() {
+                if slot.ctx.turn_id.is_some() {
+                    self.turn_ctx.mark_poisoned();
+                    return Err(HookError::Failure("trusted turn Store not clear".into()));
+                }
+                slot.ctx.stamp_trusted_turn(turn_id.clone());
+            } else if let Some(scope) = invocation_scope.as_ref() {
+                slot.ctx.stamp_transcript_scope(scope.id.clone());
+            }
+        }
+        if self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|p| p.is_turn_cancelled(&self.agent_id, trusted_turn_id.as_deref()))
+        {
+            drop(invocation_scope.take());
+            drop(owned);
+            return Err(HookError::Cancelled);
+        }
+
+        let host_caps = NativeHostCapabilities {
+            base_ctx: owned.get_ref().ctx.clone(),
+            lease: owned.get_ref().lease.clone(),
+            has_llm_cap: self.has_llm_cap(),
+            grant_check: Arc::clone(&self.grant_check),
+            breaker: Arc::clone(&self.breaker),
+            llm_gateway: self.llm_gateway.clone(),
+            turn_cost: self.turn_cost.clone(),
+            callable_dispatcher: self.callable_dispatcher.clone(),
+        };
+        let lease_for_probe = owned.get_ref().lease.clone();
+        let cancel_probe = TurnCancelProbe {
+            port: self.turn_cancel.as_ref(),
+            agent_id: &self.agent_id,
+            turn_id: trusted_turn_id.as_deref(),
+            lease: &lease_for_probe,
+        };
+        let cancel_rx = self
+            .turn_cancel
+            .as_ref()
+            .and_then(|p| p.subscribe_turn_cancel(&self.agent_id, trusted_turn_id.as_deref()));
+
+        enum NativeTurnExit {
+            Completed(Result<ActionResult, NativeBehaviorError>),
+            Panicked,
+            TimedOut,
+        }
+
+        let run_fut = async {
+            match AssertUnwindSafe(self.behavior.handle_message(
+                &host_caps,
+                &cancel_probe,
+                msg,
+                state,
+            ))
+            .catch_unwind()
+            .await
+            {
+                Ok(res) => NativeTurnExit::Completed(res),
+                Err(_) => NativeTurnExit::Panicked,
+            }
+        };
+
+        let timed_fut = async {
+            match self.turn_timeout {
+                Some(dur) => match tokio::time::timeout(dur, run_fut).await {
+                    Ok(exit) => exit,
+                    Err(_) => NativeTurnExit::TimedOut,
+                },
+                None => run_fut.await,
+            }
+        };
+
+        let exit = match cancel_rx {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    () = wait_turn_cancelled(rx) => {
+                        drop(invocation_scope.take());
+                        drop(owned);
+                        return Err(HookError::Cancelled);
+                    }
+                    res = timed_fut => res,
+                }
+            }
+            None => timed_fut.await,
+        };
+
+        if let Some(scope) = invocation_scope.take() {
+            owned.get_mut().ctx.clear_transcript_scope();
+            drop(scope);
+        }
+
+        let is_cancelled_now = self
+            .turn_cancel
+            .as_ref()
+            .is_some_and(|p| p.is_turn_cancelled(&self.agent_id, trusted_turn_id.as_deref()));
+
+        let action_result = match exit {
+            NativeTurnExit::Completed(Ok(result)) => result,
+            NativeTurnExit::Completed(Err(NativeBehaviorError::Trap(HostTrap::Cancelled))) => {
+                self.turn_ctx.mark_poisoned();
+                drop(owned);
+                return Err(HookError::Cancelled);
+            }
+            NativeTurnExit::Completed(Err(NativeBehaviorError::GuestError(error))) => {
+                self.turn_ctx.mark_poisoned();
+                drop(owned);
+                if is_cancelled_now {
+                    return Err(HookError::Cancelled);
+                }
+                return Err(HookError::Failure(format!(
+                    "handle_message returned err: {error}"
+                )));
+            }
+            NativeTurnExit::Completed(Err(NativeBehaviorError::Trap(trap))) => {
+                self.turn_ctx.mark_poisoned();
+                drop(owned);
+                if is_cancelled_now {
+                    return Err(HookError::Cancelled);
+                }
+                return Err(HookError::Failure(format!(
+                    "call_handle_message trap: {trap}"
+                )));
+            }
+            NativeTurnExit::Panicked => {
+                self.turn_ctx.mark_poisoned();
+                self.fresh_instance_due.store(true, Ordering::Release);
+                drop(owned);
+                if is_cancelled_now {
+                    return Err(HookError::Cancelled);
+                }
+                return Err(HookError::Failure(
+                    "call_handle_message trap: native behavior panicked".into(),
+                ));
+            }
+            NativeTurnExit::TimedOut => {
+                self.turn_ctx.mark_poisoned();
+                drop(owned);
+                if is_cancelled_now {
+                    return Err(HookError::Cancelled);
+                }
+                return Err(HookError::Failure(
+                    "call_handle_message trap: native behavior turn timed out".into(),
+                ));
+            }
+        };
+
+        if let Some(turn_id) = trusted_turn_id.as_ref() {
+            let slot = owned.get_mut();
+            if slot.ctx.turn_id.as_deref() != Some(turn_id.as_str()) {
+                self.turn_ctx.mark_poisoned();
+                return Err(HookError::Failure("trusted turn identity mismatch".into()));
+            }
+            slot.ctx.clear_trusted_turn();
+        }
+        owned.return_to(&self.turn_ctx)?;
+
+        complete_round_if_wired(self.run_session.as_ref(), msg, &self.log).await;
+
+        Ok(action_result)
+    }
+
+    fn trusted_store_incarnation(&self) -> Option<[u8; 16]> {
+        self.turn_ctx.trusted_incarnation()
+    }
+
+    async fn stamp_trusted_turn(&self, turn_id: &str) -> Result<(), HookError> {
+        self.turn_ctx.stamp_trusted_turn(turn_id)
+    }
+
+    async fn clear_trusted_turn(&self, turn_id: &str) -> Result<u64, HookError> {
+        self.turn_ctx
+            .clear_trusted_turn(turn_id, |tid| self.drop_transcript(tid))
+    }
+
+    async fn destroy_trusted_turn(&self, turn_id: &str) -> Result<(), HookError> {
+        self.destroy_trusted_turn_now(turn_id)
+    }
+
+    fn destroy_trusted_turn_now(&self, turn_id: &str) -> Result<(), HookError> {
+        self.turn_ctx
+            .destroy_trusted_turn_now(turn_id, |tid| self.drop_transcript(tid))
+    }
+
+    async fn before_next_turn(&self) {
+        if self.turn_ctx.is_in_flight() || self.turn_ctx.has_idle_slot() {
             return;
         }
-        let poisoned = self.store_poisoned.load(Ordering::Acquire);
+        let poisoned = self.turn_ctx.is_poisoned();
         let from_panic = self.fresh_instance_due.load(Ordering::Acquire);
         if !poisoned && !from_panic {
             return;
@@ -1411,12 +1839,13 @@ mod invocation_transcript_scope_tests {
 
         /// The scope stamped on the idle Store, if any.
         fn idle_store_scope(&self) -> (Option<String>, Option<String>) {
-            let idle = self.handler.instance.lock().unwrap();
-            let ctx = idle.as_ref().expect("idle Store").1.data();
-            (
-                ctx.turn_id.clone(),
-                ctx.transcript_scope().map(str::to_string),
-            )
+            self.handler.turn_ctx.with_idle_slot(|slot| {
+                let ctx = slot.expect("idle Store").1.data();
+                (
+                    ctx.turn_id.clone(),
+                    ctx.transcript_scope().map(str::to_string),
+                )
+            })
         }
 
         /// A seed for the turn, as the context assembler publishes one.
@@ -1529,7 +1958,7 @@ mod invocation_transcript_scope_tests {
                     rig.handler.before_next_turn().await;
                 }
                 // A cancelled call dropped its Store with the future.
-                Exit::Cancelled => assert!(rig.handler.instance.lock().unwrap().is_none()),
+                Exit::Cancelled => assert!(!rig.handler.turn_ctx.has_idle_slot()),
                 Exit::Return => {}
             }
         }

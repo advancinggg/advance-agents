@@ -94,6 +94,11 @@ struct McpDispatch {
     gate: McpGate,
 }
 
+enum InvokePayload {
+    RawJson(String),
+    Parsed(Value),
+}
+
 /// Process-global Layer 3 dispatcher. WASM/MCP inventories late-bind because
 /// the tool registry is created after the LLM gateway.
 pub struct CallableDispatcher {
@@ -112,8 +117,7 @@ pub struct CallableDispatcher {
     /// the composition has let go.
     gateway: RwLock<Option<std::sync::Weak<cap_llm::LlmGateway>>>,
     web: RwLock<Option<(Arc<WebFamilyDispatcher>, Arc<dyn GrantCheck>)>>,
-    live_contractors:
-        RwLock<Option<Arc<crate::client_api_contractors::LiveContractorsActivation>>>,
+    live_contractors: RwLock<Option<Arc<crate::client_api_contractors::LiveContractorsActivation>>>,
     /// Turn transcript scopes (`(agent_id, scope)`) that have ingested untrusted
     /// `<contractor_output` in this turn (`MODULE-028 §1.4.5`, `D8 step 6`).
     tainted_contractor_scopes: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
@@ -238,6 +242,31 @@ impl CallableDispatcher {
         name: String,
         arguments: String,
     ) -> Result<CallableOutcome, CallableError> {
+        self.invoke_with_payload(ctx, call_id, name, InvokePayload::RawJson(arguments))
+            .await
+    }
+
+    /// Direct-JSON Layer-3 callable invocation (`CONTRACT-261`): skips redundant
+    /// JSON string parsing for host-fn callables when the caller already holds a
+    /// structured `serde_json::Value`.
+    pub async fn invoke_value(
+        &self,
+        ctx: HostCallContext,
+        call_id: String,
+        name: String,
+        arguments: Value,
+    ) -> Result<CallableOutcome, CallableError> {
+        self.invoke_with_payload(ctx, call_id, name, InvokePayload::Parsed(arguments))
+            .await
+    }
+
+    async fn invoke_with_payload(
+        &self,
+        ctx: HostCallContext,
+        call_id: String,
+        name: String,
+        payload: InvokePayload,
+    ) -> Result<CallableOutcome, CallableError> {
         let started = Instant::now();
         let catalog_name = normalize_callable_name(&name);
         let projected = self.project(&ctx.agent_id);
@@ -256,7 +285,7 @@ impl CallableDispatcher {
             .unwrap_or("unknown");
 
         let result = self
-            .invoke_body(&ctx, call_id.clone(), &name, &arguments, entry.as_ref())
+            .invoke_body(&ctx, call_id.clone(), &name, payload, entry.as_ref())
             .await;
 
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -335,7 +364,7 @@ impl CallableDispatcher {
         ctx: &HostCallContext,
         call_id: String,
         name: &str,
-        arguments: &str,
+        payload: InvokePayload,
         entry: Option<&CallableDefinition>,
     ) -> Result<CallableOutcome, CallableError> {
         let entry = entry.ok_or_else(|| CallableError::NotFound(name.to_string()))?;
@@ -346,7 +375,16 @@ impl CallableDispatcher {
                 "program_call_depth_exceeded: Target::Program cannot recursively invoke WasmTool or execution__*".into(),
             ));
         }
-        let args = parse_arguments(arguments)?;
+        let (args, raw_opt) = match payload {
+            InvokePayload::RawJson(raw) => (parse_arguments(&raw)?, Some(raw)),
+            InvokePayload::Parsed(Value::Object(map)) => (Value::Object(map), None),
+            InvokePayload::Parsed(Value::Null) => (Value::Object(serde_json::Map::new()), None),
+            InvokePayload::Parsed(_) => {
+                return Err(CallableError::InvalidArguments(
+                    "arguments must be a JSON object".into(),
+                ));
+            }
+        };
         validate_schema(&entry.parameters, &args)?;
         if let Some(scope) = ctx.transcript_scope.as_deref().or(ctx.turn_id.as_deref()) {
             let tainted = self
@@ -369,10 +407,12 @@ impl CallableDispatcher {
                 self.invoke_host_fn(ctx, spec, call_id, args).await
             }
             CallableSource::WasmTool => {
-                self.invoke_wasm(ctx, &entry.name, call_id, arguments).await
+                let raw = raw_opt.unwrap_or_else(|| args.to_string());
+                self.invoke_wasm(ctx, &entry.name, call_id, &raw).await
             }
             CallableSource::McpTool => {
-                self.invoke_mcp(ctx, &entry.name, call_id, arguments.as_bytes())
+                let raw = raw_opt.unwrap_or_else(|| args.to_string());
+                self.invoke_mcp(ctx, &entry.name, call_id, raw.as_bytes())
                     .await
             }
         }

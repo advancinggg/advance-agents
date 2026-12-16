@@ -20,24 +20,22 @@
 //!   / `WebhookTriggerSource` per AC-14. Real notify-crate + HTTP-listener
 //!   impls are follow-up slices.
 
-use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use advance_shared_types::capability::CapRequest;
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::mailbox::{
     ActionResult, DequeuedTurnGuard, MailboxTurnIdentity, Message,
 };
 use advance_shared_types::turn_attribution::TurnStartOutcome;
 
 use crate::trigger_source::TriggerFireEvent;
-use crate::types::{ComponentConfig, RunResult, WebhookConfig};
+use crate::types::{ComponentConfig, WebhookConfig};
 
-/// Failures returned by `RunnableHook::run_once`.
+/// Failures returned by scheduler execution hooks and message handlers.
 #[derive(Debug, Error)]
 pub enum HookError {
     #[error("hook failure: {0}")]
@@ -46,23 +44,8 @@ pub enum HookError {
     Cancelled,
 }
 
-/// Slice B abstraction over `WasmInstance::call_run(component_config)`.
-///
-/// Implementations are responsible for:
-/// - WASM instance load + capability injection (the MODULE-001 wiring
-///   is declared in `waived_scope` as part of the AC-13/14/15/19
-///   driver-loop scaffolding)
-/// - Per-call timeout / cancellation
-/// - Mapping host errors to `HookError::Failure(reason)` or
-///   `HookError::Cancelled`
-///
-/// Production: backed by the runtime crate's `wasmtime::component::Instance`
-/// holder. Tests: mock impl that records invocations and returns a canned
-/// `RunResult`.
-#[async_trait]
-pub trait RunnableHook: Send + Sync {
-    async fn run_once(&self, config: ComponentConfig) -> Result<RunResult, HookError>;
-}
+/// Silence unused import warning when Duration is only referenced in doc links.
+const _: Option<Duration> = None;
 
 /// Failures returned by `RunBootstrap::ensure_run`.
 #[derive(Debug, Error)]
@@ -369,30 +352,20 @@ pub trait FileWatchSource: Send + Sync {
     ) -> Result<(), HookError>;
 }
 
-/// Stage-F obs SLICE 3 — scheduler-local seam for the component-type circuit
-/// breaker (SYS-AC-228). Trait inversion: the scheduler consults this gate at the
-/// `ComponentMaterializer::materialize` dispatch path WITHOUT a compile-time
-/// `advance-runtime` dependency (the concrete `DefaultCircuitBreakerBus`-backed
-/// adapter lives at the cli composition root). Mirrors the
-/// `RuntimeReadiness`/`FileWatchSource`/`WebhookSource` seam pattern.
+/// Scheduler-local seam for execution-axis and agent-scope circuit breakers.
 ///
-/// `is_open_component_type(kind)` returns `Some(reason)` when a breaker of
-/// scope=component-type is OPEN for `kind` (that type's dispatch is blocked /
-/// fails-closed while other component types proceed), or `None` to allow.
-/// Sync (a non-blocking in-memory query — no `async_trait`).
-pub trait ComponentTypeBreakerGate: Send + Sync {
-    fn is_open_component_type(&self, kind: ComponentType) -> Option<String>;
+/// Consulted by [`crate::execution_reconciler::ExecutionReconciler`] before
+/// dispatching an execution, without introducing a compile-time `advance-runtime`
+/// dependency.
+pub trait ExecutionBreakerGate: Send + Sync {
+    fn is_open_execution_kind(&self, kind: &str) -> Option<String>;
+    fn is_open_agent(&self, _agent_id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Slice C pluggable HTTP-listener source. Producer side of
-/// `WebhookTriggerSource` per AC-14. A real axum/hyper-backed impl is a
-/// follow-up slice; Slice C ships only the trait surface + test-mock
-/// impl pattern.
-///
-/// Invocation contract: producer task listens on the webhook endpoint
-/// specified in `cfg.path`, validates HMAC against `cfg.secret`, and
-/// sends a `TriggerFireEvent` per accepted POST. Cancellation via the
-/// shared `CancellationToken`.
+/// `WebhookTriggerSource` per AC-14.
 #[async_trait]
 pub trait WebhookSource: Send + Sync {
     async fn run(
@@ -401,40 +374,4 @@ pub trait WebhookSource: Send + Sync {
         tx: mpsc::Sender<TriggerFireEvent>,
         cancel: CancellationToken,
     ) -> Result<(), HookError>;
-}
-
-// ---- S3 (registry→driver materializer satellite) addition ----
-
-/// Dependency-inverted factory that builds a [`RunnableHook`] from a
-/// component's raw binary bytes. The 8th scheduler-crate-local seam trait
-/// (same in-crate plug-in pattern as `RunnableHook` / `MessageHandler` /
-/// `RuntimeReadiness` / `FileWatchSource` / `WebhookSource`): the scheduler
-/// holds `Arc<dyn RunnableHookFactory>`; the WASM-loading impl plugs in at the
-/// cli composition root.
-///
-/// **Signature rationale (trait-inversion):** takes `binary: &[u8]`, NOT a
-/// runtime `LoadedComponent`. The runtime/`wasmtime` types never leak into the
-/// scheduler trait surface — the cli impl owns the `&[u8] → LoadedComponent →
-/// WasmRunnableHook` load step (the production `WasmRunnableHook` lives at the
-/// cli root `crates/cli/src/runnable_hook.rs`, NOT in the scheduler). This
-/// preserves the MODULE-014 §2.2 trait-inversion posture (no compile-time
-/// `advance-runtime`/`wasmtime` edge in the scheduler crate) exactly like the 7
-/// prior seam traits.
-///
-/// Consumer: [`crate::materializer::ComponentMaterializer`] calls `build` with
-/// the binary/id/capabilities EXTRACTED FROM a `ComponentRegistryRow` before
-/// dispatching the resulting hook to the matching driver entry — the
-/// data-driven link that the SYS-AC-109 fake-green (id-string-only binding)
-/// forbids.
-///
-/// Returns `Arc<dyn RunnableHook>` (not `Box`) to match every driver entry's
-/// `hook: Arc<dyn RunnableHook>` parameter.
-#[async_trait]
-pub trait RunnableHookFactory: Send + Sync {
-    async fn build(
-        &self,
-        binary: &[u8],
-        component_id: &str,
-        caps: &[CapRequest],
-    ) -> Result<Arc<dyn RunnableHook>, HookError>;
 }

@@ -13,8 +13,8 @@ use advance_scheduler::execution_store::ExecutionRuntimeRow;
 use advance_scheduler::types::SpawnError as SchedulerSpawnError;
 use advance_shared_types::agent_tree::{derive_agent_id, AgentId};
 use advance_shared_types::execution::{
-    EventSource, ExecutionControlAction, ExecutionId, ExecutionRuntimeStatus,
-    ExecutionSpec, Lifecycle, Target, Trigger,
+    EventSource, ExecutionControlAction, ExecutionId, ExecutionRuntimeStatus, ExecutionSpec,
+    Lifecycle, Target, Trigger,
 };
 use advance_shared_types::process_policy::PROCESS_FORBIDDEN;
 use cap_lifecycle::AgentTreeStore;
@@ -102,9 +102,8 @@ impl WiredExecutionsAdminProvider {
                             reply,
                         } => {
                             let _ = reply.send(
-                                runtime.block_on(
-                                    worker_rec.control_execution(&execution_id, action),
-                                ),
+                                runtime
+                                    .block_on(worker_rec.control_execution(&execution_id, action)),
                             );
                         }
                         ExecutionsJob::Delete {

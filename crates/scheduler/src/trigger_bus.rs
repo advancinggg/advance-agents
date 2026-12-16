@@ -132,11 +132,8 @@ fn truncate_for_log(s: &str, cap: usize) -> String {
 
 /// Phase 2 `execution.*` equivalents accepted by `is_event_whitelisted` alongside the
 /// frozen 12-entry `WHITELIST` array.
-pub const EXECUTION_WHITELIST_ALIASES: &[&str] = &[
-    "execution.started",
-    "execution.finished",
-    "execution.error",
-];
+pub const EXECUTION_WHITELIST_ALIASES: &[&str] =
+    &["execution.started", "execution.finished", "execution.error"];
 
 /// Pure whitelist check.
 pub fn is_event_whitelisted(event_type: &str) -> bool {

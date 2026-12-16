@@ -868,10 +868,7 @@ impl LlmGateway {
         &self,
         port: Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
     ) {
-        *self
-            .turn_cancel
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(port);
+        *self.turn_cancel.write().unwrap_or_else(|e| e.into_inner()) = Some(port);
     }
 
     fn turn_cancel_port(

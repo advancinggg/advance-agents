@@ -128,8 +128,9 @@ pub use gateway::{
     TranscriptMode,
 };
 pub use host_fn::{
-    register_agent_llm, register_agent_llm_with_turn_cost, AgentLlmGenerateHandler,
-    AgentLlmPollStreamHandler, AgentLlmStreamHandler, AgentStreamReaper, ReapBatch,
+    generate_host_llm, register_agent_llm, register_agent_llm_with_turn_cost,
+    AgentLlmGenerateHandler, AgentLlmPollStreamHandler, AgentLlmStreamHandler, AgentStreamReaper,
+    ReapBatch,
 };
 pub use models_list::{
     build_models_list_capability, build_models_list_request, parse_models_catalog_page,

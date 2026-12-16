@@ -1350,8 +1350,15 @@ pub fn check_response_compat(
 
     let curr_ord = parse_ord(&current.api_version)?;
     let prev_ord = parse_ord(&previous.api_version)?;
-    if curr_ord <= prev_ord {
+    if curr_ord < prev_ord {
         return Err(CompatError::FieldDroppedSameVersion { fields: dropped });
+    }
+    if curr_ord == prev_ord {
+        return if covering {
+            Ok(())
+        } else {
+            Err(CompatError::FieldDroppedSameVersion { fields: dropped })
+        };
     }
     if covering {
         Ok(())

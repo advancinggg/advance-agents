@@ -36,7 +36,6 @@ use advance_runtime::host_registry::{HostRegistry, InMemoryHostRegistry};
 use advance_shared_types::capability::{
     BudgetDecision, CapParams, CapRequest, CapabilityId, GrantDecision,
 };
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::event::Event;
 use advance_shared_types::repetition::{OutputHash, RepetitionDecision, ToolCallSignature};
 use advance_shared_types::security_validator::{
@@ -75,7 +74,7 @@ impl CircuitBreakerBus for MockBreakerBus {
     fn is_open_capability(&self, _cap: &str) -> Option<String> {
         None
     }
-    fn is_open_component_type(&self, _kind: ComponentType) -> Option<String> {
+    fn is_open_execution_kind(&self, _kind: &str) -> Option<String> {
         None
     }
     fn is_open_agent(&self, _agent_id: &str) -> Option<String> {

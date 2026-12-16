@@ -9,11 +9,11 @@
 
 use crate::observation_identity::{
     compute_hmac, put_text, verify_hmac, AuthenticatedObservationSourceHandle,
-    CommittedComponentSourceReceipt, CompletedIdentityHydrationReceipt,
-    DecodedPersistedObservationIdentity, IssuedObservationSourceHandle, ObservationAuthorityScope,
-    ObservationIdentityClaims, ObservationIdentityClass, PersistedObservationBinding,
-    PersistedObservationIdentity, SensitiveParamCatalogError, SensitiveParamSnapshot,
-    SourceBindingDigest, TrustedObservationIdentity,
+    CompletedIdentityHydrationReceipt, DecodedPersistedObservationIdentity,
+    IssuedObservationSourceHandle, ObservationAuthorityScope, ObservationIdentityClaims,
+    ObservationIdentityClass, PersistedObservationBinding, PersistedObservationIdentity,
+    SensitiveParamCatalogError, SensitiveParamSnapshot, SourceBindingDigest,
+    TrustedObservationIdentity,
 };
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
@@ -36,7 +36,6 @@ macro_rules! opaque_debug {
 
 const SOURCE_HANDLE_DOMAIN: &[u8] = b"advance.contract218.live-source-handle.v1\0";
 const TRUSTED_IDENTITY_DOMAIN: &[u8] = b"advance.contract218.trusted-identity.v1\0";
-const COMPONENT_RECEIPT_DOMAIN: &[u8] = b"advance.contract218.component-commit-receipt.v1\0";
 const HYDRATION_RECEIPT_DOMAIN: &[u8] = b"advance.contract218.hydration-receipt.v1\0";
 const ACTIVATION_DOMAIN: &[u8] = b"advance.contract218.previsible-activation.v1\0";
 const READY_DOMAIN: &[u8] = b"advance.contract218.previsible-ready.v1\0";
@@ -1634,31 +1633,6 @@ impl PrevisibleProofVerifierRole {
         Ok(snapshot)
     }
 
-    pub fn issue_committed_component_receipt(
-        &self,
-        claims: ObservationIdentityClaims,
-        operation_id: String,
-        registry_sequence: u64,
-    ) -> Result<CommittedComponentSourceReceipt, SensitiveParamCatalogError> {
-        if claims.expected_class != ObservationIdentityClass::Component
-            || operation_id.is_empty()
-            || operation_id.len() > 256
-            || registry_sequence == 0
-            || registry_sequence > i64::MAX as u64
-        {
-            return Err(SensitiveParamCatalogError::InvalidIdentity);
-        }
-        claims.validate()?;
-        let payload = committed_receipt_payload(&claims, &operation_id, registry_sequence)?;
-        let mac = compute_hmac(&self.identity_key, COMPONENT_RECEIPT_DOMAIN, &payload)?;
-        Ok(CommittedComponentSourceReceipt {
-            claims,
-            operation_id,
-            registry_sequence,
-            mac,
-        })
-    }
-
     pub fn issue_completed_hydration_receipt(
         &self,
         registry_sequence: u64,
@@ -1710,29 +1684,6 @@ impl PrevisibleProofVerifierRole {
         )
     }
 
-    pub fn begin_component_activation(
-        &self,
-        receipt: &CommittedComponentSourceReceipt,
-    ) -> Result<PrevisibleObservationActivation, SensitiveParamCatalogError> {
-        let payload = committed_receipt_payload(
-            &receipt.claims,
-            &receipt.operation_id,
-            receipt.registry_sequence,
-        )?;
-        verify_hmac(
-            &self.identity_key,
-            COMPONENT_RECEIPT_DOMAIN,
-            &payload,
-            &receipt.mac,
-        )?;
-        self.issue_activation(
-            PrevisibleActivationKind::Component,
-            receipt.operation_id.clone(),
-            receipt.claims.clone(),
-            receipt.registry_sequence,
-        )
-    }
-
     pub fn begin_agent_activation(
         &self,
         operation_id: String,
@@ -1750,17 +1701,9 @@ impl PrevisibleProofVerifierRole {
         )
     }
 
-    /// Rehydrate the exact hidden Component activation selected by durable
+    /// Rehydrate the exact hidden Agent activation selected by durable
     /// recovery.  The persisted nonce is retained byte-for-byte; this method
     /// never allocates a replacement operation identity.
-    pub fn rehydrate_component_activation(
-        &self,
-        record: &ProviderActivationRecord,
-    ) -> Result<PrevisibleObservationActivation, SensitiveParamCatalogError> {
-        self.rehydrate_activation(record, PrevisibleActivationKind::Component)
-    }
-
-    /// Agent-typed sibling of [`Self::rehydrate_component_activation`].
     pub fn rehydrate_agent_activation(
         &self,
         record: &ProviderActivationRecord,
@@ -1783,9 +1726,6 @@ impl PrevisibleProofVerifierRole {
             || !matches!(
                 (expected, record.claims.expected_class),
                 (
-                    PrevisibleActivationKind::Component,
-                    ObservationIdentityClass::Component
-                ) | (
                     PrevisibleActivationKind::Agent,
                     ObservationIdentityClass::Agent
                 )
@@ -1811,39 +1751,9 @@ impl PrevisibleProofVerifierRole {
         Ok(activation)
     }
 
-    /// Component-typed ready verification.  A bad proof returns a typed
-    /// rejection that still owns the activation, so the provider can persist
-    /// `Rejected` and later route it through the component rollback path.
-    pub fn verify_component_ready(
-        &self,
-        activation: PrevisibleObservationActivation,
-        proof: PrevisibleActivationReadyProof,
-    ) -> ComponentReadyVerification {
-        if activation.role == PrevisibleActivationKind::Component
-            && self
-                .verify_ready_proof_borrowed(&activation, &proof)
-                .is_ok()
-        {
-            if let (Ok((ack, source_handle)), Ok(proof_metadata)) = (
-                self.prepare_publication(&activation),
-                proof.metadata(&self.ready_key),
-            ) {
-                return ComponentReadyVerification::Verified(
-                    VerifiedComponentPrevisibleActivation {
-                        prepared: Box::new(PreparedPublication {
-                            activation,
-                            ack,
-                            source_handle,
-                            proof_metadata,
-                        }),
-                    },
-                );
-            }
-        }
-        ComponentReadyVerification::Rejected(RejectedComponentPublication { activation })
-    }
-
-    /// Agent-typed sibling of [`Self::verify_component_ready`].
+    /// Agent-typed ready verification.  A bad proof returns a typed rejection
+    /// that still owns the activation, so the provider can persist `Rejected`
+    /// and later route it through the agent rollback path.
     pub fn verify_agent_ready(
         &self,
         activation: PrevisibleObservationActivation,
@@ -1891,14 +1801,6 @@ impl PrevisibleProofVerifierRole {
         Ok(())
     }
 
-    pub fn inspect_component_activation(
-        &self,
-        activation: &PrevisibleObservationActivation,
-    ) -> Result<ProviderActivationRecord, SensitiveParamCatalogError> {
-        self.require_activation_kind(activation, PrevisibleActivationKind::Component)?;
-        Ok(activation.provider_record())
-    }
-
     pub fn inspect_agent_activation(
         &self,
         activation: &PrevisibleObservationActivation,
@@ -1926,12 +1828,6 @@ impl PrevisibleProofVerifierRole {
         verify_hmac(&self.ready_key, ABORT_DOMAIN, &payload, &proof.mac)?;
         let proof_metadata = proof.metadata(&self.ready_key)?;
         match activation.role {
-            PrevisibleActivationKind::Component => {
-                Ok(PrevisibleAbortBundle::Component(ComponentAbortBundle {
-                    activation,
-                    proof_metadata,
-                }))
-            }
             PrevisibleActivationKind::Agent => Ok(PrevisibleAbortBundle::Agent(AgentAbortBundle {
                 activation,
                 proof_metadata,
@@ -1939,17 +1835,8 @@ impl PrevisibleProofVerifierRole {
         }
     }
 
-    /// Construct a Component Published result only from a verified Component
+    /// Construct an Agent Published result only from a verified Agent
     /// activation.  The provider calls this after its anchored database commit.
-    pub fn complete_component_publication(
-        &self,
-        verified: VerifiedComponentPrevisibleActivation,
-    ) -> (ComponentPublicationResult, IssuedObservationSourceHandle) {
-        let (ack, handle) = complete_publication(verified.prepared);
-        (ComponentPublicationResult::Published(ack), handle)
-    }
-
-    /// Agent-typed sibling of [`Self::complete_component_publication`].
     pub fn complete_agent_publication(
         &self,
         verified: VerifiedAgentPrevisibleActivation,
@@ -1967,30 +1854,12 @@ impl PrevisibleProofVerifierRole {
         Ok(ack.record.clone())
     }
 
-    pub fn reject_component_publication(
-        &self,
-        verified: VerifiedComponentPrevisibleActivation,
-    ) -> ComponentPublicationResult {
-        ComponentPublicationResult::Rejected(RejectedComponentPublication {
-            activation: verified.prepared.activation,
-        })
-    }
-
     pub fn reject_agent_publication(
         &self,
         verified: VerifiedAgentPrevisibleActivation,
     ) -> AgentPublicationResult {
         AgentPublicationResult::Rejected(RejectedAgentPublication {
             activation: verified.prepared.activation,
-        })
-    }
-
-    pub fn component_publication_outcome_unknown(
-        &self,
-        verified: VerifiedComponentPrevisibleActivation,
-    ) -> ComponentPublicationResult {
-        ComponentPublicationResult::OutcomeUnknown(ComponentPublicationRecoveryHandle {
-            prepared: verified.prepared,
         })
     }
 
@@ -2001,17 +1870,6 @@ impl PrevisibleProofVerifierRole {
         AgentPublicationResult::OutcomeUnknown(AgentPublicationRecoveryHandle {
             prepared: verified.prepared,
         })
-    }
-
-    pub fn inspect_component_recovery(
-        &self,
-        recovery: &ComponentPublicationRecoveryHandle,
-    ) -> Result<ProviderActivationRecord, SensitiveParamCatalogError> {
-        self.require_activation_kind(
-            &recovery.prepared.activation,
-            PrevisibleActivationKind::Component,
-        )?;
-        Ok(recovery.prepared.activation.provider_record())
     }
 
     pub fn inspect_agent_recovery(
@@ -2025,15 +1883,6 @@ impl PrevisibleProofVerifierRole {
         Ok(recovery.prepared.activation.provider_record())
     }
 
-    pub fn resume_component_publication(
-        &self,
-        recovery: ComponentPublicationRecoveryHandle,
-    ) -> VerifiedComponentPrevisibleActivation {
-        VerifiedComponentPrevisibleActivation {
-            prepared: recovery.prepared,
-        }
-    }
-
     pub fn resume_agent_publication(
         &self,
         recovery: AgentPublicationRecoveryHandle,
@@ -2043,34 +1892,12 @@ impl PrevisibleProofVerifierRole {
         }
     }
 
-    pub fn rejected_component_into_activation(
-        &self,
-        rejected: RejectedComponentPublication,
-    ) -> PrevisibleObservationActivation {
-        rejected.activation
-    }
-
-    pub fn inspect_rejected_component(
-        &self,
-        rejected: &RejectedComponentPublication,
-    ) -> Result<ProviderActivationRecord, SensitiveParamCatalogError> {
-        self.require_activation_kind(&rejected.activation, PrevisibleActivationKind::Component)?;
-        Ok(rejected.activation.provider_record())
-    }
-
     pub fn inspect_rejected_agent(
         &self,
         rejected: &RejectedAgentPublication,
     ) -> Result<ProviderActivationRecord, SensitiveParamCatalogError> {
         self.require_activation_kind(&rejected.activation, PrevisibleActivationKind::Agent)?;
         Ok(rejected.activation.provider_record())
-    }
-
-    pub fn component_rejected_result(
-        &self,
-        rejected: RejectedComponentPublication,
-    ) -> ComponentPublicationResult {
-        ComponentPublicationResult::Rejected(rejected)
     }
 
     pub fn agent_rejected_result(
@@ -2085,28 +1912,6 @@ impl PrevisibleProofVerifierRole {
         rejected: RejectedAgentPublication,
     ) -> PrevisibleObservationActivation {
         rejected.activation
-    }
-
-    pub fn consume_component_abort(
-        &self,
-        bundle: ComponentAbortBundle,
-    ) -> Result<ProviderActivationRecord, SensitiveParamCatalogError> {
-        self.require_activation_kind(&bundle.activation, PrevisibleActivationKind::Component)?;
-        Ok(bundle.activation.provider_record())
-    }
-
-    pub fn inspect_component_abort(
-        &self,
-        bundle: &ComponentAbortBundle,
-    ) -> Result<
-        (ProviderActivationRecord, VerifiedPrevisibleProofMetadata),
-        SensitiveParamCatalogError,
-    > {
-        self.require_activation_kind(&bundle.activation, PrevisibleActivationKind::Component)?;
-        Ok((
-            bundle.activation.provider_record(),
-            bundle.proof_metadata.clone(),
-        ))
     }
 
     pub fn consume_agent_abort(
@@ -2212,9 +2017,6 @@ impl PrevisibleProofVerifierRole {
             || !matches!(
                 (role, claims.expected_class),
                 (
-                    PrevisibleActivationKind::Component,
-                    ObservationIdentityClass::Component
-                ) | (
                     PrevisibleActivationKind::Agent,
                     ObservationIdentityClass::Agent
                 )
@@ -2337,15 +2139,10 @@ fn complete_publication(
     (ack, source_handle)
 }
 
-/// A provider-only successful Component ready-proof verification result.
+/// A provider-only successful Agent ready-proof verification result.
 /// All fallible cryptographic and width checks complete before this value is
 /// constructed, so post-commit conversion cannot consume recovery authority on
 /// an error path.
-pub struct VerifiedComponentPrevisibleActivation {
-    prepared: Box<PreparedPublication>,
-}
-
-/// Agent-typed sibling of [`VerifiedComponentPrevisibleActivation`].
 pub struct VerifiedAgentPrevisibleActivation {
     prepared: Box<PreparedPublication>,
 }
@@ -2355,20 +2152,6 @@ struct PreparedPublication {
     ack: ObservationCatalogPublicationAck,
     source_handle: IssuedObservationSourceHandle,
     proof_metadata: VerifiedPrevisibleProofMetadata,
-}
-
-impl VerifiedComponentPrevisibleActivation {
-    pub fn claims(&self) -> &ObservationIdentityClaims {
-        &self.prepared.activation.claims
-    }
-
-    pub fn provider_record(&self) -> ProviderActivationRecord {
-        self.prepared.activation.provider_record()
-    }
-
-    pub fn proof_metadata(&self) -> &VerifiedPrevisibleProofMetadata {
-        &self.prepared.proof_metadata
-    }
 }
 
 impl VerifiedAgentPrevisibleActivation {
@@ -2385,35 +2168,15 @@ impl VerifiedAgentPrevisibleActivation {
     }
 }
 
-impl fmt::Debug for VerifiedComponentPrevisibleActivation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("VerifiedComponentPrevisibleActivation(<opaque>)")
-    }
-}
-
 impl fmt::Debug for VerifiedAgentPrevisibleActivation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("VerifiedAgentPrevisibleActivation(<opaque>)")
     }
 }
 
-pub enum ComponentReadyVerification {
-    Verified(VerifiedComponentPrevisibleActivation),
-    Rejected(RejectedComponentPublication),
-}
-
 pub enum AgentReadyVerification {
     Verified(VerifiedAgentPrevisibleActivation),
     Rejected(RejectedAgentPublication),
-}
-
-impl fmt::Debug for ComponentReadyVerification {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Verified(_) => f.write_str("ComponentReadyVerification::Verified(<opaque>)"),
-            Self::Rejected(_) => f.write_str("ComponentReadyVerification::Rejected(<opaque>)"),
-        }
-    }
 }
 
 impl fmt::Debug for AgentReadyVerification {
@@ -2427,7 +2190,6 @@ impl fmt::Debug for AgentReadyVerification {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrevisibleActivationKind {
-    Component = 1,
     Agent = 2,
 }
 
@@ -2762,29 +2524,16 @@ impl PrevisibleActivationAbortProof {
 opaque_debug!(PrevisibleActivationReadyProof);
 opaque_debug!(PrevisibleActivationAbortProof);
 
-/// Typed publication results.  Wrong-role recovery/abort cannot be passed to
-/// the sibling port because the Rust types are distinct.
+/// Typed publication results.
 pub struct ObservationCatalogPublicationAck {
     record: ProviderActivationRecord,
     mac: [u8; 32],
 }
-pub struct RejectedComponentPublication {
-    activation: PrevisibleObservationActivation,
-}
 pub struct RejectedAgentPublication {
     activation: PrevisibleObservationActivation,
 }
-pub struct ComponentPublicationRecoveryHandle {
-    prepared: Box<PreparedPublication>,
-}
 pub struct AgentPublicationRecoveryHandle {
     prepared: Box<PreparedPublication>,
-}
-
-pub enum ComponentPublicationResult {
-    Published(ObservationCatalogPublicationAck),
-    Rejected(RejectedComponentPublication),
-    OutcomeUnknown(ComponentPublicationRecoveryHandle),
 }
 
 pub enum AgentPublicationResult {
@@ -2793,25 +2542,17 @@ pub enum AgentPublicationResult {
     OutcomeUnknown(AgentPublicationRecoveryHandle),
 }
 
-pub struct ComponentAbortBundle {
-    activation: PrevisibleObservationActivation,
-    proof_metadata: VerifiedPrevisibleProofMetadata,
-}
 pub struct AgentAbortBundle {
     activation: PrevisibleObservationActivation,
     proof_metadata: VerifiedPrevisibleProofMetadata,
 }
 pub enum PrevisibleAbortBundle {
-    Component(ComponentAbortBundle),
     Agent(AgentAbortBundle),
 }
 
 opaque_debug!(ObservationCatalogPublicationAck);
-opaque_debug!(RejectedComponentPublication);
 opaque_debug!(RejectedAgentPublication);
-opaque_debug!(ComponentPublicationRecoveryHandle);
 opaque_debug!(AgentPublicationRecoveryHandle);
-opaque_debug!(ComponentAbortBundle);
 opaque_debug!(AgentAbortBundle);
 
 /// Sole source-emission receipt issuer embedded in the previsible issuer and
@@ -5059,18 +4800,6 @@ fn trusted_identity_payload(
     Ok(payload)
 }
 
-fn committed_receipt_payload(
-    claims: &ObservationIdentityClaims,
-    operation_id: &str,
-    registry_sequence: u64,
-) -> Result<Vec<u8>, SensitiveParamCatalogError> {
-    let mut payload = Vec::with_capacity(96 + claims.exact_id.len() + operation_id.len());
-    put_text(&mut payload, operation_id)?;
-    put_claims(&mut payload, claims)?;
-    payload.extend_from_slice(&registry_sequence.to_be_bytes());
-    Ok(payload)
-}
-
 fn publication_ack_payload(
     record: &ProviderActivationRecord,
 ) -> Result<Vec<u8>, SensitiveParamCatalogError> {
@@ -5124,14 +4853,14 @@ mod tests {
         .move_to_composition()
     }
 
-    fn component_claims() -> ObservationIdentityClaims {
-        let declaration = SensitiveParamDeclaration::component(vec!["token".into()]).unwrap();
+    fn agent_claims() -> ObservationIdentityClaims {
+        let declaration = SensitiveParamDeclaration::agent(vec!["token".into()]).unwrap();
         ObservationIdentityClaims {
-            exact_id: "comp-a".into(),
-            expected_class: ObservationIdentityClass::Component,
+            exact_id: "agent-a".into(),
+            expected_class: ObservationIdentityClass::Agent,
             incarnation: 1,
             declaration_digest: declaration
-                .digest_for("comp-a", ObservationIdentityClass::Component, 1)
+                .digest_for("agent-a", ObservationIdentityClass::Agent, 1)
                 .unwrap(),
         }
     }
@@ -5171,7 +4900,7 @@ mod tests {
         .unwrap();
         let signing = keyring.signing_key_capability().unwrap();
         let verification = keyring.verification_key_capability(1).unwrap();
-        let claims = component_claims();
+        let claims = agent_claims();
         let handle = verifier.issue_live_source(claims.clone()).unwrap();
         let live = verifier.mint_live_identity(&handle).unwrap();
         verifier.verify_live_identity(&live, &claims).unwrap();
@@ -5206,7 +4935,7 @@ mod tests {
         .unwrap();
         let signing = keyring.signing_key_capability().unwrap();
         let verification = keyring.verification_key_capability(1).unwrap();
-        let claims = component_claims();
+        let claims = agent_claims();
         let handle = verifier.issue_live_source(claims).unwrap();
         let live = verifier.mint_live_identity(&handle).unwrap();
         let binding =
@@ -5230,27 +4959,28 @@ mod tests {
     #[test]
     fn ready_and_abort_domains_do_not_cross() {
         let (issuer, verifier, _, _, _) = roles();
-        let receipt = verifier
-            .issue_committed_component_receipt(component_claims(), "op".into(), 1)
+        let activation = verifier
+            .begin_agent_activation("op".into(), agent_claims(), 1)
             .unwrap();
-        let activation = verifier.begin_component_activation(&receipt).unwrap();
         let ready_receipts = issuer.issue_test_ready_receipts(&activation).unwrap();
         let ready = issuer
             .issue_ready_proof(&activation, ready_receipts)
             .unwrap();
         assert!(matches!(
-            verifier.verify_component_ready(activation, ready),
-            ComponentReadyVerification::Verified(_)
+            verifier.verify_agent_ready(activation, ready),
+            AgentReadyVerification::Verified(_)
         ));
 
-        let activation = verifier.begin_component_activation(&receipt).unwrap();
+        let activation = verifier
+            .begin_agent_activation("op".into(), agent_claims(), 1)
+            .unwrap();
         let abort_receipts = issuer.issue_test_abort_receipts(&activation).unwrap();
         let abort = issuer
             .issue_abort_proof(&activation, abort_receipts)
             .unwrap();
         assert!(matches!(
             verifier.verify_abort_proof(activation, abort).unwrap(),
-            PrevisibleAbortBundle::Component(_)
+            PrevisibleAbortBundle::Agent(_)
         ));
     }
 
@@ -5265,48 +4995,46 @@ mod tests {
             Err(SensitiveParamCatalogError::StaleIdentity)
         );
 
-        let receipt = verifier
-            .issue_committed_component_receipt(component_claims(), "op-publish".into(), 7)
+        let activation = verifier
+            .begin_agent_activation("op-publish".into(), agent_claims(), 7)
             .unwrap();
-        let activation = verifier.begin_component_activation(&receipt).unwrap();
         let ready_receipts = issuer.issue_test_ready_receipts(&activation).unwrap();
         let ready = issuer
             .issue_ready_proof(&activation, ready_receipts)
             .unwrap();
-        let ComponentReadyVerification::Verified(verified) =
-            verifier.verify_component_ready(activation, ready)
+        let AgentReadyVerification::Verified(verified) =
+            verifier.verify_agent_ready(activation, ready)
         else {
-            panic!("valid component Ready proof must verify");
+            panic!("valid agent Ready proof must verify");
         };
         let expected = verified.provider_record();
-        let (published, handle) = verifier.complete_component_publication(verified);
-        let ComponentPublicationResult::Published(ack) = published else {
+        let (published, handle) = verifier.complete_agent_publication(verified);
+        let AgentPublicationResult::Published(ack) = published else {
             panic!("verified publication must complete");
         };
         assert_eq!(verifier.verify_publication_ack(&ack).unwrap(), expected);
-        assert_eq!(handle.canonical_id(), "comp-a");
+        assert_eq!(handle.canonical_id(), "agent-a");
 
-        let activation = verifier.begin_component_activation(&receipt).unwrap();
+        let activation = verifier
+            .begin_agent_activation("op-publish".into(), agent_claims(), 7)
+            .unwrap();
         let ready_receipts = issuer.issue_test_ready_receipts(&activation).unwrap();
         let ready = issuer
             .issue_ready_proof(&activation, ready_receipts)
             .unwrap();
-        let ComponentReadyVerification::Verified(verified) =
-            verifier.verify_component_ready(activation, ready)
+        let AgentReadyVerification::Verified(verified) =
+            verifier.verify_agent_ready(activation, ready)
         else {
-            panic!("valid component Ready proof must verify");
+            panic!("valid agent Ready proof must verify");
         };
-        let unknown = verifier.component_publication_outcome_unknown(verified);
-        let ComponentPublicationResult::OutcomeUnknown(recovery) = unknown else {
+        let unknown = verifier.agent_publication_outcome_unknown(verified);
+        let AgentPublicationResult::OutcomeUnknown(recovery) = unknown else {
             panic!("typed recovery handle must be returned");
         };
-        verifier.inspect_component_recovery(&recovery).unwrap();
-        let verified = verifier.resume_component_publication(recovery);
-        let (published, _) = verifier.complete_component_publication(verified);
-        assert!(matches!(
-            published,
-            ComponentPublicationResult::Published(_)
-        ));
+        verifier.inspect_agent_recovery(&recovery).unwrap();
+        let verified = verifier.resume_agent_publication(recovery);
+        let (published, _) = verifier.complete_agent_publication(verified);
+        assert!(matches!(published, AgentPublicationResult::Published(_)));
     }
 
     #[test]
@@ -5328,7 +5056,7 @@ mod tests {
             .verify_uncommitted_prepare_rejection(&invalid)
             .is_err());
 
-        let member = component_claims();
+        let member = agent_claims();
         let record = TerminationOperationRecord {
             operation_id: "terminate-7".into(),
             member_set_digest: termination_member_set_digest(&[member.clone()]).unwrap(),

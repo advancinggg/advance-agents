@@ -179,7 +179,6 @@ impl MemoryAgentAdmin {
             },
             capabilities: rec.capabilities.clone(),
             children: rec.children.clone(),
-            driver_present: rec.summary.kind == "root",
         }
     }
 }
@@ -618,7 +617,6 @@ fn ag03_get_agent_detail_and_not_found() {
     let d = detail(&env);
     assert_eq!(d.agent.agent_id, "root");
     assert_eq!(d.children, vec!["research".to_string()]);
-    assert!(d.driver_present);
     assert_eq!(
         d.config.config_yaml.as_deref(),
         Some("capabilities:\n  fs: true\n  llm: true\n")
@@ -1802,13 +1800,21 @@ fn ag22_stop_pause_resume_and_activity_summary_fields() {
     assert_eq!(res.drained_messages, 2);
 
     // Pause transitions activity_state to paused; null body is accepted.
-    let env = api.handle(post("/client/agents/research:pause", Value::Null, "k-pause-ok"));
+    let env = api.handle(post(
+        "/client/agents/research:pause",
+        Value::Null,
+        "k-pause-ok",
+    ));
     assert!(env.is_ok(), "{:?}", env.error);
     let res: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
     assert_eq!(res.activity_state, ClientAgentActivityState::Paused);
 
     // Resume transitions activity_state back to idle; {} body is accepted.
-    let env = api.handle(post("/client/agents/research:resume", json!({}), "k-resume-ok"));
+    let env = api.handle(post(
+        "/client/agents/research:resume",
+        json!({}),
+        "k-resume-ok",
+    ));
     assert!(env.is_ok(), "{:?}", env.error);
     let res: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
     assert_eq!(res.activity_state, ClientAgentActivityState::Idle);

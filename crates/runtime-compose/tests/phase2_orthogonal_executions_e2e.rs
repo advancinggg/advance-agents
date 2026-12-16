@@ -289,16 +289,18 @@ async fn phase2_e2e_client_api_crud_storage_split_seatbelt_and_agent_counts() {
     );
 
     // Run `os-writer-1` on demand via `:run` and poll until fire ledger records completion!
-    let run_env = api_post(api, "/client/executions/os-writer-1:run", json!({}), "idem-run-os-1");
+    let run_env = api_post(
+        api,
+        "/client/executions/os-writer-1:run",
+        json!({}),
+        "idem-run-os-1",
+    );
     assert!(run_env.is_ok(), ":run failed: {:?}", run_env.error);
 
     let mut fired_ok = false;
     for _ in 0..80 {
         let det = parse_exec_detail(&api_get(api, "/client/executions/os-writer-1"));
-        if det
-            .recent_fires
-            .iter()
-            .any(|f| f.status == "completed")
+        if det.recent_fires.iter().any(|f| f.status == "completed")
             && ws.join("output/proof.txt").is_file()
         {
             fired_ok = true;
@@ -306,7 +308,10 @@ async fn phase2_e2e_client_api_crud_storage_split_seatbelt_and_agent_counts() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(fired_ok, "OsSandbox one-shot execution did not complete in time");
+    assert!(
+        fired_ok,
+        "OsSandbox one-shot execution did not complete in time"
+    );
     assert_eq!(
         std::fs::read_to_string(ws.join("output/proof.txt")).unwrap(),
         "seatbelt-e2e-ok"
@@ -374,10 +379,7 @@ async fn phase2_e2e_client_api_crud_storage_split_seatbelt_and_agent_counts() {
         .expect("HTTP PATCH");
     assert_eq!(patch_resp.status().as_u16(), 200);
     let patch_json: Value = patch_resp.json().await.unwrap();
-    assert_eq!(
-        patch_json["data"]["summary"]["name"],
-        "Heartbeat Patched"
-    );
+    assert_eq!(patch_json["data"]["summary"]["name"], "Heartbeat Patched");
 
     // Pause -> running_service_count drops to 0; Resume -> returns to 1.
     let paused = parse_exec_detail(&api_post(
@@ -561,15 +563,16 @@ async fn phase2_e2e_webhook_hmac_secret_ref_and_layer3_callables_plus_child_term
     let mut webhook_fired = false;
     for _ in 0..80 {
         let det = parse_exec_detail(&api_get(api, "/client/executions/hook-exec-1"));
-        if det.summary.fire_count >= 1
-            && det.recent_fires.iter().any(|f| f.status == "completed")
-        {
+        if det.summary.fire_count >= 1 && det.recent_fires.iter().any(|f| f.status == "completed") {
             webhook_fired = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(webhook_fired, "webhook trigger did not record fire in ledger");
+    assert!(
+        webhook_fired,
+        "webhook trigger did not record fire in ledger"
+    );
 
     // Verify `POST /client/executions:query` returns `hook-exec-1`.
     let queried: ClientExecutionList = serde_json::from_value(
@@ -596,7 +599,11 @@ async fn phase2_e2e_webhook_hmac_secret_ref_and_layer3_callables_plus_child_term
         }),
         "idem-create-child",
     );
-    assert!(child_env.is_ok(), "create child failed: {:?}", child_env.error);
+    assert!(
+        child_env.is_ok(),
+        "create child failed: {:?}",
+        child_env.error
+    );
     let child_detail: advance_client_api::ClientAgentDetail =
         serde_json::from_value(child_env.data.unwrap()).expect("ClientAgentDetail");
     let child_handle = child_detail.agent.agent_id;
@@ -688,7 +695,11 @@ async fn phase2_e2e_webhook_hmac_secret_ref_and_layer3_callables_plus_child_term
         json!({ "remove_workspace": true }),
         "idem-del-child",
     );
-    assert!(del_child.is_ok(), "delete child failed: {:?}", del_child.error);
+    assert!(
+        del_child.is_ok(),
+        "delete child failed: {:?}",
+        del_child.error
+    );
 
     let child_exec_after = api_get(api, "/client/executions/child-svc-1");
     assert!(!child_exec_after.is_ok());

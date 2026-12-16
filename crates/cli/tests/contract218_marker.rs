@@ -21,8 +21,6 @@ use advance_scheduler::sensitive_params::{
     RegistrySensitiveParamProvider, VerifiedLegacyAnchorInstalled,
     VerifiedLegacyMarkerTransitionCommitted,
 };
-use advance_scheduler::types::ComponentSubmitConfig;
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::test_support::{
     contract218_roles, persisted_identity_keyring_role_for_binding,
 };
@@ -291,21 +289,14 @@ fn create_exact_legacy_database(path: &Path) {
              );",
         )
         .unwrap();
-    let source = ComponentSubmitConfig {
-        id: "legacy-component".to_owned(),
-        component_type: ComponentType::Task,
-        binary: Vec::new(),
-        capabilities: Vec::new(),
-        output_dir: None,
-        trigger: None,
-        restart_policy: None,
-        delay: None,
-        initial_grants: None,
-        preset: None,
-        retry: None,
-        sensitive_params: vec!["api_key".to_owned(), "token".to_owned()],
-    };
-    let source_json = serde_json::to_string(&source).unwrap();
+    let source_json = serde_json::json!({
+        "id": "legacy-component",
+        "component_type": "task",
+        "binary": [],
+        "capabilities": [],
+        "sensitive_params": ["api_key", "token"]
+    })
+    .to_string();
     connection
         .execute(
             "INSERT INTO components
@@ -1171,7 +1162,6 @@ fn installed_marker_cannot_construct_normal_provider() {
     assert_not_impl!(InstalledCarrierMigrationCoordinator: advance_shared_types::observation_identity::ObservationIdentityAuthority);
     assert_not_impl!(InstalledCarrierMigrationCoordinator: advance_shared_types::observation_identity::AgentObservationIdentityRegistrar);
     assert_not_impl!(InstalledCarrierMigrationCoordinator: advance_shared_types::observation_identity::HostObservationIdentityRegistrar);
-    assert_not_impl!(InstalledCarrierMigrationCoordinator: advance_shared_types::observation_identity::ComponentObservationSourceIssuer);
     assert_not_impl!(InstalledCarrierMigrationCoordinator: advance_shared_types::observation_identity::ObservationIdentityPersistenceSealer);
 }
 

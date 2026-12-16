@@ -19,9 +19,6 @@ use advance_client_api::{
 };
 use advance_database::{R2d2SqliteIndexHandle, SqliteIndexHandle};
 use advance_scheduler::registry::ComponentRegistry;
-use advance_scheduler::types::ComponentSubmitConfig;
-use advance_scheduler::{ComponentSubmitApi, InMemoryComponentSubmitApi};
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::event::Event;
 use advance_shared_types::sensitive_observation::{ObservationNode, RedactionDisposition};
 use advance_shared_types::traits::{EventBusEmit, LeakDetector};
@@ -199,22 +196,14 @@ async fn live_inner(durable: Option<Arc<DurableIdempotencyRepository>>) -> Live 
             .unwrap_or_else(|error| panic!("register {agent}: {error}"));
     }
 
-    let submit = InMemoryComponentSubmitApi::new().with_observation_provider(
-        Arc::clone(&runtime.provider),
-        Arc::clone(&runtime.ready_issuer),
-    );
-    submit
-        .submit_component(
-            "agent-key",
-            component("comp-key", vec!["api_key".to_owned()]),
-        )
+    projector
+        .register_agent_with_sensitive_params("comp-key", vec!["api_key".to_owned()])
         .await
-        .expect("submit key component");
-    submit
-        .submit_component("agent-grantee", component("grantee-comp", Vec::new()))
+        .expect("register comp-key agent");
+    projector
+        .register_agent("grantee-comp")
         .await
-        .expect("submit grantee component");
-    projector.refresh_sources().await.expect("refresh sources");
+        .expect("register grantee-comp agent");
 
     let sqlite: Arc<dyn SqliteIndexHandle> =
         Arc::new(R2d2SqliteIndexHandle::new_in_memory().expect("grant sqlite"));
@@ -286,23 +275,6 @@ grants:
         adapter,
         api,
         intake_approves,
-    }
-}
-
-fn component(id: &str, sensitive: Vec<String>) -> ComponentSubmitConfig {
-    ComponentSubmitConfig {
-        id: id.to_owned(),
-        component_type: ComponentType::Task,
-        binary: Vec::new(),
-        capabilities: Vec::new(),
-        output_dir: None,
-        trigger: None,
-        restart_policy: None,
-        delay: None,
-        initial_grants: None,
-        preset: None,
-        retry: None,
-        sensitive_params: sensitive,
     }
 }
 

@@ -30,8 +30,6 @@ const OLDER_TAGS: &[&str] = &[
     "crates/runtime-compose/src/pack_registry_client.rs",
     "crates/runtime-compose/src/pack_wiring.rs",
     "crates/runtime-compose/src/perchild_daemon.rs",
-    "crates/runtime-compose/src/runnable_hook_factory.rs",
-    "crates/runtime-compose/src/runnable_walk.rs",
     "crates/runtime-compose/src/wiring.rs",
 ];
 

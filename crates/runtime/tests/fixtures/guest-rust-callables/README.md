@@ -22,7 +22,7 @@ empty. `run` is a trivial `Completed`.
 
 `guest-rust-hello-llm` stays the one-shot generate fixture used by SYS-AC.
 `guest-rust-llm-tools` stays the guest-defined `params.tools` fixture. This guest
-is the first-open CREATE_DRIVER (`crates/advance-home/src/fixtures/behavior.core.wasm`).
+is the canonical custom-WASM reference fixture for Dual-Layer Isomorphism parity tests.
 
 The committed `../guest-rust-callables.core.wasm` artifact is wrapped to a Component
 at test time via `wit_component::ComponentEncoder` / `build_agent::encode_core_to_component`.
@@ -60,13 +60,12 @@ copy `agent-fs`. `llm-response` is **not** extended; tool calls travel in `parse
      cargo build --target wasm32-unknown-unknown --release --locked
    ```
 5. Copy artifact:
-   `cp target/wasm32-unknown-unknown/release/guest_rust_callables.wasm ../guest-rust-callables.core.wasm`
-   and `cp ../guest-rust-callables.core.wasm ../../../../advance-home/src/fixtures/behavior.core.wasm`.
+   `cp target/wasm32-unknown-unknown/release/guest_rust_callables.wasm ../guest-rust-callables.core.wasm`.
 6. Verify size < 500 KiB: `wc -c ../guest-rust-callables.core.wasm`.
 7. Confirm imports: `wasm-tools print ../guest-rust-callables.core.wasm | grep import`
    — exactly `agent-llm.generate`, `agent-callables.list-callables`,
    `agent-callables.invoke-callable`.
 8. `cargo clean`. Do NOT commit `target/`.
-9. Commit atomically: the `.wasm` artifact, `Cargo.lock`, WIT, and the CREATE_DRIVER copy.
+9. Commit atomically: the `.wasm` artifact, `Cargo.lock`, and WIT.
 
 Committed artifact sha256: 2fd2e847e8499c359137d92ba8eab071844696886f6dd2bf69fa325e46c094d9

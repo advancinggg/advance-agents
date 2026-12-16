@@ -22,6 +22,10 @@ use std::sync::Arc;
 use advance_runtime::host_registry::{
     HostCallContext, HostCallError, HostFunctionHandler, HostFunctionSpec, HostRegistry,
 };
+use advance_shared_types::host_capabilities::{
+    HostCallableSelection, HostLlmError, HostLlmRequest, HostLlmResponse, HostToolCall,
+    HostTranscriptMode,
+};
 use advance_shared_types::turn_attribution::{
     CostAttributionLookup, CostTurnState, TurnCostAttributionReadPort,
 };
@@ -441,8 +445,8 @@ pub(crate) fn encode_llm_response(response: &ChatResponse) -> Val {
 /// each variant's payload to a fixed safe class string so upstream HTTP body
 /// content, secret-resolution diagnostics, redirect URLs, etc. cannot leak
 /// across the guest trust boundary.
-pub(crate) fn encode_llm_error(err: &LlmError) -> Val {
-    let (case, redacted): (&'static str, &'static str) = match err {
+fn redact_llm_error(err: &LlmError) -> (&'static str, &'static str) {
+    match err {
         LlmError::ContextTooLong(_) => ("context-too-long", "context too long"),
         LlmError::ProviderError(msg) if crate::error::subscription_usage_limit_text(msg) => (
             "provider-error",
@@ -456,11 +460,216 @@ pub(crate) fn encode_llm_error(err: &LlmError) -> Val {
         }
         LlmError::BudgetExceeded(_) => ("budget-exceeded", "budget exceeded"),
         LlmError::RepetitionTerminated(_) => ("repetition-terminated", "repetition terminated"),
-    };
+    }
+}
+
+pub(crate) fn encode_llm_error(err: &LlmError) -> Val {
+    let (case, redacted) = redact_llm_error(err);
     Val::Variant(
         case.to_string(),
         Some(Box::new(Val::String(redacted.to_string()))),
     )
+}
+
+fn to_host_llm_error(err: &LlmError) -> HostLlmError {
+    let (_, redacted) = redact_llm_error(err);
+    let msg = redacted.to_string();
+    match err {
+        LlmError::ContextTooLong(_) => HostLlmError::ContextTooLong(msg),
+        LlmError::ProviderError(_) => HostLlmError::ProviderError(msg),
+        LlmError::ModelNotAvailable(_) => HostLlmError::ModelNotAvailable(msg),
+        LlmError::RateLimited(_) => HostLlmError::RateLimited(msg),
+        LlmError::StructuredOutputFailed(_) => HostLlmError::StructuredOutputFailed(msg),
+        LlmError::BudgetExceeded(_) => HostLlmError::BudgetExceeded(msg),
+        LlmError::RepetitionTerminated(_) => HostLlmError::RepetitionTerminated(msg),
+    }
+}
+
+fn sanitize_host_llm_request(req: HostLlmRequest) -> LlmRequest {
+    const MAX_STOP_SEQUENCES: usize = 16;
+    const MAX_STOP_SEQUENCE_BYTES: usize = 256;
+
+    let mut transcript = TranscriptMode::Continue;
+    let mut callables = None;
+    let chat_params = req.params.map(|p| {
+        if let Some(t) = p.transcript {
+            transcript = match t {
+                HostTranscriptMode::Fresh => TranscriptMode::Fresh,
+                HostTranscriptMode::Continue => TranscriptMode::Continue,
+            };
+        }
+        callables = p.callables.map(|sel| match sel {
+            HostCallableSelection::All => CallableSelection::All,
+            HostCallableSelection::Only(names) => CallableSelection::Only(
+                names
+                    .into_iter()
+                    .take(crate::callables::DEFAULT_MAX_NATIVE_TOOLS)
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .collect(),
+            ),
+        });
+        let temperature = p
+            .temperature
+            .filter(|f| f.is_finite() && (0.0..=2.0).contains(f));
+        let max_tokens = p.max_tokens.filter(|n| *n > 0 && *n <= MAX_TOKENS_HARD_CAP);
+        let stop_sequences = p.stop_sequences.map(|items| {
+            items
+                .into_iter()
+                .take(MAX_STOP_SEQUENCES)
+                .filter(|s| s.len() <= MAX_STOP_SEQUENCE_BYTES)
+                .collect()
+        });
+        ChatParams {
+            model: p.model,
+            temperature,
+            max_tokens,
+            stop_sequences,
+            tools: None,
+            reasoning_off: false,
+        }
+    });
+
+    LlmRequest {
+        task_id: req.task_id,
+        prompt: req.prompt,
+        params: chat_params,
+        output_schema: req.output_schema,
+        transcript,
+        callables,
+    }
+}
+
+async fn execute_agent_llm_generate(
+    gateway: &Arc<LlmGateway>,
+    turn_cost: Option<&dyn TurnCostAttributionReadPort>,
+    ctx: &HostCallContext,
+    req: LlmRequest,
+) -> Result<Result<ChatResponse, LlmError>, HostCallError> {
+    let attribution = freeze_request_attribution(
+        ctx,
+        req.task_id,
+        gateway.assembled_task_for(&ctx.agent_id),
+        turn_cost,
+    )?;
+    let mut guest = gateway.guest_messages(
+        &ctx.agent_id,
+        ctx.transcript_scope.as_deref(),
+        &req.prompt,
+        req.transcript,
+    );
+    if guest.messages.is_empty() {
+        let err = LlmError::ProviderError("empty-messages".into());
+        gateway.observe_guest_visible_error(&ctx.agent_id, Some(&err));
+        return Ok(Err(err));
+    }
+    let mut params = req.params.unwrap_or_default();
+    let callables_selected =
+        match gateway.expand_callables(&ctx.agent_id, req.callables.as_ref(), &mut params) {
+            Ok(sel) => sel,
+            Err(e) => {
+                gateway.observe_guest_visible_error(&ctx.agent_id, Some(&e));
+                return Ok(Err(e));
+            }
+        };
+    let plan = gateway.plan_turn_call(
+        &ctx.agent_id,
+        ctx.transcript_scope.as_deref(),
+        req.transcript,
+    );
+    if plan.refused {
+        let err = turn_limit_reached();
+        gateway.observe_guest_visible_error(&ctx.agent_id, Some(&err));
+        return Ok(Err(err));
+    }
+    if plan.tools_off {
+        params.tools = None;
+    }
+    if let Some(note) = plan.note {
+        guest.messages.push(ChatMessage::new(ChatRole::User, note));
+    }
+    gateway.fit_guest_request_observed(
+        &ctx.agent_id,
+        attribution.task_id.as_deref(),
+        attribution.run_id.as_deref(),
+        ctx.iteration,
+        Some(ctx.trace_id.as_str()),
+        &mut guest,
+        &params,
+    );
+    let seed_len = guest.seed_len;
+    let llm_ctx = LlmRequestContext {
+        agent_id: ctx.agent_id.clone(),
+        task_id: attribution.task_id,
+        run_id: attribution.run_id,
+        iteration: ctx.iteration,
+        trace_id: Some(ctx.trace_id.clone()),
+        messages: guest.messages,
+        params,
+        output_schema: req.output_schema,
+        tee_live: true,
+        user_constraints: Vec::new(),
+        hard_task_class: false,
+        placement: None,
+        policy_source: Default::default(),
+        transcript_scope: ctx.transcript_scope.clone(),
+        guest_prompt: req.prompt,
+        prompt_in_seed: guest.prompt_in_seed,
+        transcript: req.transcript,
+        callables_selected,
+        caller: crate::gateway::Caller::AgentGuest,
+        execution_id: None,
+    };
+    let sent = llm_ctx.clone();
+    let mut result = gateway.generate(llm_ctx).await;
+    if matches!(result, Err(LlmError::ContextTooLong(_))) {
+        if let Some(smaller) = gateway.refit_after_overflow(sent, seed_len) {
+            result = gateway.generate(smaller).await;
+        }
+    }
+    gateway.observe_guest_visible_error(&ctx.agent_id, result.as_ref().err());
+    Ok(result)
+}
+
+/// Direct non-Wasmtime `agent-llm.generate` invocation for `Environment::Native`
+/// (`HostCapabilities::llm_generate`). Executes the exact same attribution,
+/// `TurnLoop` streak/limit plan, window fitting, overflow refit, and transcript
+/// recording as [`AgentLlmGenerateHandler`], with zero `wasmtime::component::Val`
+/// conversion.
+pub async fn generate_host_llm(
+    gateway: &Arc<LlmGateway>,
+    turn_cost: Option<&dyn TurnCostAttributionReadPort>,
+    ctx: &HostCallContext,
+    req: HostLlmRequest,
+) -> Result<Result<HostLlmResponse, HostLlmError>, HostCallError> {
+    let internal_req = sanitize_host_llm_request(req);
+    let outcome = execute_agent_llm_generate(gateway, turn_cost, ctx, internal_req).await?;
+    Ok(match outcome {
+        Ok(resp) => {
+            let parsed_output = resp
+                .parsed_output
+                .clone()
+                .or_else(|| crate::gateway::tool_calls_parsed_output(&resp.tool_calls));
+            let tool_calls = resp
+                .tool_calls
+                .into_iter()
+                .map(|tc| HostToolCall {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments_json: tc.arguments,
+                })
+                .collect();
+            Ok(HostLlmResponse {
+                text: resp.text,
+                model: resp.model,
+                input_tokens: resp.input_tokens,
+                output_tokens: resp.output_tokens,
+                finish_reason: resp.finish_reason,
+                parsed_output,
+                tool_calls,
+            })
+        }
+        Err(err) => Err(to_host_llm_error(&err)),
+    })
 }
 
 /// MODULE-009 — what a guest call past its turn's limit of model calls
@@ -609,111 +818,8 @@ impl HostFunctionHandler for AgentLlmGenerateHandler {
         let turn_cost = self.turn_cost.clone();
         Box::pin(async move {
             let req = decode_llm_request(&params).map_err(HostCallError::HandlerError)?;
-            let attribution = freeze_request_attribution(
-                &ctx,
-                req.task_id,
-                gateway.assembled_task_for(&ctx.agent_id),
-                turn_cost.as_deref(),
-            )?;
-            // Slice C (2026-05-09): run_id + iteration now plumbed through
-            // HostCallContext (CONTRACT-001 additive extension). They flow from
-            // ComponentCtx.run_id / ComponentCtx.iteration via
-            // ComponentCtx::to_host_call_context (capability_injector.rs).
-            // Producer-side wiring (M008 setting ComponentCtx.run_id at WASM
-            // Store construction) is still deferred — until then, public-surface
-            // WIT calls carry None for both, matching prior behavior.
-            // ADR 2026-10-24 D4 — seed (peek assembled) ++ transcript ++ prompt.
-            // Empty prompt omits the user message; so does a prompt the seed
-            // already ends with (sent once). `fresh` skips the transcript and
-            // records nothing. The transcript is keyed by the host-owned
-            // transcript scope, never by the trusted turn (which only feeds
-            // attribution above).
-            let mut guest = gateway.guest_messages(
-                &ctx.agent_id,
-                ctx.transcript_scope.as_deref(),
-                &req.prompt,
-                req.transcript,
-            );
-            if guest.messages.is_empty() {
-                let err = LlmError::ProviderError("empty-messages".into());
-                gateway.observe_guest_visible_error(&ctx.agent_id, Some(&err));
-                return Ok(vec![encode_llm_result(Err(err))]);
-            }
-            let mut params = req.params.unwrap_or_default();
-            let callables_selected = match gateway.expand_callables(
-                &ctx.agent_id,
-                req.callables.as_ref(),
-                &mut params,
-            ) {
-                Ok(sel) => sel,
-                Err(e) => {
-                    gateway.observe_guest_visible_error(&ctx.agent_id, Some(&e));
-                    return Ok(vec![encode_llm_result(Err(e))]);
-                }
-            };
-            // MODULE-009: the turn's tool loop stays within its bounds. The call that closes it
-            // goes without tools and ends with the note that says why; a streak's note rides on
-            // the call after it; a call past the turn's limit is not made.
-            let plan = gateway.plan_turn_call(
-                &ctx.agent_id,
-                ctx.transcript_scope.as_deref(),
-                req.transcript,
-            );
-            if plan.refused {
-                let err = turn_limit_reached();
-                gateway.observe_guest_visible_error(&ctx.agent_id, Some(&err));
-                return Ok(vec![encode_llm_result(Err(err))]);
-            }
-            if plan.tools_off {
-                params.tools = None;
-            }
-            if let Some(note) = plan.note {
-                guest.messages.push(ChatMessage::new(ChatRole::User, note));
-            }
-            // MODULE-010 S6: the request fits the model's window before it is sent.
-            gateway.fit_guest_request_observed(
-                &ctx.agent_id,
-                attribution.task_id.as_deref(),
-                attribution.run_id.as_deref(),
-                ctx.iteration,
-                Some(ctx.trace_id.as_str()),
-                &mut guest,
-                &params,
-            );
-            let seed_len = guest.seed_len;
-            let llm_ctx = LlmRequestContext {
-                agent_id: ctx.agent_id.clone(),
-                task_id: attribution.task_id,
-                run_id: attribution.run_id,
-                iteration: ctx.iteration,
-                trace_id: Some(ctx.trace_id.clone()),
-                messages: guest.messages,
-                params,
-                output_schema: req.output_schema,
-                tee_live: true,
-                user_constraints: Vec::new(),
-                hard_task_class: false,
-                placement: None,
-                policy_source: Default::default(),
-                transcript_scope: ctx.transcript_scope.clone(),
-                guest_prompt: req.prompt,
-                prompt_in_seed: guest.prompt_in_seed,
-                transcript: req.transcript,
-                callables_selected,
-                // The agent's own request: where it is served is where the agent chats.
-                caller: crate::gateway::Caller::AgentGuest,
-                execution_id: None,
-            };
-            // MODULE-010 S6: a request the provider refuses as too long is sent once more,
-            // fitted to 80 % of its size; a second refusal goes back to the guest.
-            let sent = llm_ctx.clone();
-            let mut result = gateway.generate(llm_ctx).await;
-            if matches!(result, Err(LlmError::ContextTooLong(_))) {
-                if let Some(smaller) = gateway.refit_after_overflow(sent, seed_len) {
-                    result = gateway.generate(smaller).await;
-                }
-            }
-            gateway.observe_guest_visible_error(&ctx.agent_id, result.as_ref().err());
+            let result =
+                execute_agent_llm_generate(&gateway, turn_cost.as_deref(), &ctx, req).await?;
             Ok(vec![encode_llm_result(result)])
         })
     }

@@ -3,9 +3,8 @@ wit_bindgen::generate!({
     world: "advance-host",
 });
 
-use advance::runtime::types::{ActionResult, ComponentConfig, Message, RunResult, RunStatus};
+use advance::runtime::types::{ActionResult, ComponentConfig, Message};
 use exports::advance::runtime::message_driven::Guest as MessageDrivenGuest;
-use exports::advance::runtime::runnable::Guest as RunnableGuest;
 
 const SENTINEL: &str = "legacy3-raw-secret-7f3a";
 
@@ -16,13 +15,7 @@ impl MessageDrivenGuest for SensitiveCapstone {
         Ok(Vec::new())
     }
 
-    fn handle_message(_message: Message, state: Vec<u8>) -> Result<ActionResult, String> {
-        Ok(ActionResult { new_state: state, actions: Vec::new() })
-    }
-}
-
-impl RunnableGuest for SensitiveCapstone {
-    fn run(_config: ComponentConfig) -> Result<RunResult, String> {
+    fn handle_message(_message: Message, _state: Vec<u8>) -> Result<ActionResult, String> {
         // The raw sentinel originates inside and is asserted by the real repository WASM guest.
         // Host-side tests must observe this exact JSON before proving every public/persisted clone
         // redacts its schema-declared parameter values.
@@ -30,12 +23,16 @@ impl RunnableGuest for SensitiveCapstone {
             "{{\"named_params\":{{\"api_key\":\"{0}\",\"id\":\"{0}\",\"event_type\":\"{0}\",\"run_id\":\"{0}\"}},\"nested\":[{{\"named_params\":{{\"api_key\":\"{0}\"}}}}],\"cap_params\":[{{\"key\":\"api_key\",\"value\":\"{0}\"}},{{\"key\":\"id\",\"value\":\"{0}\"}}]}}",
             SENTINEL
         );
-        if !output.as_bytes().windows(SENTINEL.len()).any(|window| window == SENTINEL.as_bytes()) {
-            return Err("sensitive sentinel did not reach runnable output".into());
+        if !output
+            .as_bytes()
+            .windows(SENTINEL.len())
+            .any(|window| window == SENTINEL.as_bytes())
+        {
+            return Err("sensitive sentinel did not reach guest output".into());
         }
-        Ok(RunResult {
-            status: RunStatus::Completed,
-            output: Some(output.into_bytes()),
+        Ok(ActionResult {
+            new_state: output.into_bytes(),
+            actions: Vec::new(),
         })
     }
 }

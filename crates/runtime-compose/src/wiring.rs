@@ -54,7 +54,6 @@ use advance_runtime::config::{
     RunBudgetConfig, RuntimeConfig, RuntimeConfigProvider, SecretsConfig,
 };
 use advance_runtime::register_agent_genui;
-use advance_scheduler::{ComponentSubmitApi, InMemoryComponentSubmitApi, SubmitSubsetGate};
 use advance_scheduler_auto_loop::DefaultAutoLoopDriver;
 use advance_shared_types::agent_tree::{
     AgentId, AgentKind, AgentNode, AgentStatus, AgentTreeReader, AgentTreeSnapshot, Capability,
@@ -91,15 +90,13 @@ use cap_http::{
 };
 use cap_lifecycle::spawn::{SpawnChildConfig, SpawnerSubsetGate};
 use cap_lifecycle::{
-    register_agent_checkpoints, register_agent_component_submit, register_agent_decomposition,
-    register_agent_spawn, AgentTreeStore, BuiltinTemplateRegistry, ComponentSubmitGate,
-    DefaultCheckpointController, DefaultDecompositionStore, DefaultRollbackController,
-    DefaultSpawner, SpawnError, SpawnObserver, Spawner, WorkspaceFileResidentPolicy,
-    RESERVED_AGENT_IDS,
+    register_agent_checkpoints, register_agent_decomposition, register_agent_spawn, AgentTreeStore,
+    BuiltinTemplateRegistry, DefaultCheckpointController, DefaultDecompositionStore,
+    DefaultRollbackController, DefaultSpawner, SpawnError, SpawnObserver, Spawner,
+    WorkspaceFileResidentPolicy, RESERVED_AGENT_IDS,
 };
 
 use crate::api::{log_keys, Admission, ClientApiOptions, ComposeError};
-use crate::component_submit_bridge::{CapGrantSubmitSubsetGate, SchedulerSubmitBridge};
 use crate::compose_log::LogHandle;
 use crate::effective_capabilities::{EffectiveCapabilities, EffectiveSubsetGate};
 use crate::extension::{CxParts, ExtensionSet, SecretPlan};
@@ -2213,9 +2210,8 @@ pub(crate) async fn wire_capabilities_inner(
     event_cfg.websocket_addr = "127.0.0.1:0".parse().expect("hard-coded literal");
     let public_leak_detector: Arc<dyn LeakDetector> = Arc::new(DefaultLeakDetector::new());
     event_cfg.leak_detector = Some(Arc::clone(&public_leak_detector));
-    event_cfg.trigger_bus_dispatch = Some(
-        Arc::clone(&trigger_bus) as Arc<dyn advance_scheduler::contracts::TriggerBusDispatch>,
-    );
+    event_cfg.trigger_bus_dispatch =
+        Some(Arc::clone(&trigger_bus) as Arc<dyn advance_scheduler::contracts::TriggerBusDispatch>);
     // CONTRACT-217 activation: this source is seeded from durable declarations
     // and dynamically updated by the scheduler bridge after admission.
     event_cfg.sensitive_params_source = Some(sensitive_params_source.clone());
@@ -2518,18 +2514,12 @@ pub(crate) async fn wire_capabilities_inner(
     };
 
     let turn_control = Arc::new(advance_scheduler::TurnControlRegistry::new());
-    turn_control.register_aliases(&[
-        root_uid.as_str(),
-        root.handle.as_str(),
-        root_colon.as_str(),
-    ]);
+    turn_control.register_aliases(&[root_uid.as_str(), root.handle.as_str(), root_colon.as_str()]);
     let run_manager = {
         let mut rm = RunManager::new(event_bus_dyn.clone())
             .with_cost_tracker(bus_concrete.cost_tracker_query())
-            .with_turn_cancel_port(
-                Arc::clone(&turn_control)
-                    as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
-            );
+            .with_turn_cancel_port(Arc::clone(&turn_control)
+                as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>);
         if let Some(driver) = auto_loop_driver.clone() {
             rm = rm.with_round_advancer(crate::auto_wiring::build_auto_round_advancer(driver));
         }
@@ -2574,7 +2564,10 @@ pub(crate) async fn wire_capabilities_inner(
     let cfg = builder.config();
     if cfg.genui.enabled {
         register_agent_genui(&*registry, cfg.genui.max_document_bytes);
-        crate::callables::register_genui_callables(&*builder.callable_registry(), &*registry);
+        crate::callables::register_genui_callables(
+            &*builder.callable_registry(),
+            cfg.genui.max_document_bytes,
+        );
     }
 
     // 5-spawn — 011 (Wave-11 Lane B, 2026-06-23): register the cap-lifecycle spawn
@@ -2611,44 +2604,6 @@ pub(crate) async fn wire_capabilities_inner(
     // attach it to the ROOT loop in `start.rs` (each spawned CHILD loop already gets
     // it via `PerChildLoopManager::with_crash_sink`).
     let mut perchild_crash_sink: Option<Arc<dyn advance_scheduler::hook::CrashCascadeSink>> = None;
-
-    // CONTRACT-217/041 atomic cutover: only the canonical v0.2 namespace is
-    // registered. The real scheduler owns admission, quota, subset validation,
-    // and durable ComponentRegistry persistence; the bridge owns only the WIT
-    // shape conversion plus post-commit declaration publication.
-    // Pack lane P2: the scheduler submit API the production
-    // `SchedulerWorkflowExecutor` submits pack workflow components through.
-    let mut pack_submit_api: Option<Arc<dyn ComponentSubmitApi>> = None;
-    // Concrete handle to the bound executor so the lifecycle terminate cascade
-    // (built later, in the agents-family block) can be installed on it.
-    let mut pack_executor: Option<Arc<crate::pack_production::SchedulerWorkflowExecutor>> = None;
-    if let Some(component_registry) = component_registry.as_ref() {
-        let subset_gate: Arc<dyn SubmitSubsetGate> = Arc::new(match agent_tree.as_ref() {
-            Some(tree) => {
-                CapGrantSubmitSubsetGate::new(Arc::clone(&cap_grant.store)).with_tree(tree.clone())
-            }
-            None => CapGrantSubmitSubsetGate::new(Arc::clone(&cap_grant.store)),
-        });
-        let api = Arc::new(
-            match contract218_runtime.as_ref() {
-                Some(runtime) => InMemoryComponentSubmitApi::new().with_observation_provider(
-                    Arc::clone(&runtime.provider),
-                    Arc::clone(&runtime.ready_issuer),
-                ),
-                None => {
-                    InMemoryComponentSubmitApi::new().with_registry(Arc::clone(component_registry))
-                }
-            }
-            .with_subset_gate(subset_gate),
-        );
-        pack_submit_api = Some(Arc::clone(&api) as Arc<dyn ComponentSubmitApi>);
-        let mut bridge = SchedulerSubmitBridge::new(api, Arc::clone(&sensitive_params_source));
-        if let Some(projector) = contract219_projector.as_ref() {
-            bridge = bridge.with_contract219(Arc::clone(projector));
-        }
-        let submit_gate: Arc<dyn ComponentSubmitGate> = Arc::new(bridge);
-        register_agent_component_submit(&*registry, submit_gate);
-    }
 
     if let Some(tree) = agent_tree.as_ref() {
         // Pack lane P1: the chained resolver — a guest `spawn-child`
@@ -2735,29 +2690,6 @@ pub(crate) async fn wire_capabilities_inner(
             Arc::new(spawner_concrete)
         };
         agent_spawner = Some(Arc::clone(&spawner));
-        // Pack lane P2: the production `WorkflowExecutor` —
-        // `spawn-child` through THIS spawner (template-resolving, observer-bearing),
-        // `submit-component` through the scheduler submit API, `register-mcp-server`
-        // through the trust-gated MCP bridge into the control-plane sink — bound
-        // into the pack materializer's slot so `apply_workflow` stops failing closed
-        // with `NotImplemented`. Without a scheduler API (no component registry) the
-        // slot stays unbound.
-        if let Some(submit) = pack_submit_api.as_ref() {
-            let executor = Arc::new(crate::pack_production::SchedulerWorkflowExecutor::new(
-                Arc::clone(&spawner),
-                Arc::clone(tree),
-                AgentId(root_uid.clone()),
-                Arc::clone(submit),
-                root_uid.as_str(),
-                pack_wiring.registry.clone() as Arc<dyn advance_pack_manager::PackRegistry>,
-                pack_wiring.secret_store.clone() as Arc<dyn advance_pack_manager::SecretStore>,
-                Arc::clone(&mcp_sink) as Arc<dyn crate::pack_bridges::McpEntrySink>,
-            ));
-            let _ = pack_wiring
-                .workflow_executor
-                .bind(Arc::clone(&executor) as Arc<dyn advance_pack_manager::WorkflowExecutor>);
-            pack_executor = Some(executor);
-        }
         register_agent_spawn(&*registry, spawner);
         // Git-family PR-4: bind DefaultCheckpointController so the checkpoint /
         // rollback-to-checkpoint / list-checkpoints WIT fns run on the same
@@ -2930,10 +2862,8 @@ pub(crate) async fn wire_capabilities_inner(
         } else {
             None
         };
-    let wants_git_queue = declares_fs
-        || declares_skills
-        || files_served
-        || contractors_surface_active;
+    let wants_git_queue =
+        declares_fs || declares_skills || files_served || contractors_surface_active;
     let git_config: Arc<dyn GitConfigProvider> = {
         let git = &builder.config().git;
         match StaticGitConfigProvider::new(git.gc_interval_hours, git.max_tracked_file_mb) {
@@ -2997,7 +2927,7 @@ pub(crate) async fn wire_capabilities_inner(
             Arc::clone(&atomic_writer),
         ));
         meta_maintainer = Some(Arc::clone(&maintainer));
-        register_agent_fs_with_maintainer(
+        let direct_fs = register_agent_fs_with_maintainer(
             &*registry,
             Arc::clone(&resolver),
             event_bus_dyn.clone(),
@@ -3014,7 +2944,7 @@ pub(crate) async fn wire_capabilities_inner(
         let page_gateway = Arc::clone(&read_page_gateway);
         crate::callables::register_fs_callables(
             &*builder.callable_registry(),
-            &*registry,
+            &direct_fs,
             crate::callables::FsReadPaging {
                 resolver: Arc::clone(&resolver),
                 emitter: event_bus_dyn.clone(),
@@ -3312,7 +3242,7 @@ pub(crate) async fn wire_capabilities_inner(
         // scan-budget exhaustion); the other 4 memory handlers are unaffected.
         let producer_boundary_policy: Arc<dyn advance_shared_types::traits::RememberContentPolicy> =
             Arc::new(WorkspaceFileResidentPolicy::rooted(workspace.to_path_buf()));
-        register_agent_memory_with_rollback(
+        let direct_memory = register_agent_memory_with_rollback(
             &*registry,
             store.clone(),
             event_bus_dyn.clone(),
@@ -3332,7 +3262,7 @@ pub(crate) async fn wire_capabilities_inner(
             },
             Some(producer_boundary_policy),
         );
-        crate::callables::register_memory_callables(&*builder.callable_registry(), &*registry);
+        crate::callables::register_memory_callables(&*builder.callable_registry(), &direct_memory);
     }
 
     // 5e — cap-grant agent-grant WIT host fns. The global default resolver
@@ -3745,10 +3675,9 @@ pub(crate) async fn wire_capabilities_inner(
         }
         probe_record!(probe, |record| record.llm_gateway =
             Some(Arc::downgrade(&gateway)));
-        gateway.set_turn_cancel_port(
-            Arc::clone(&turn_control)
-                as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
-        );
+        gateway
+            .set_turn_cancel_port(Arc::clone(&turn_control)
+                as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>);
         #[cfg(feature = "test-support")]
         if let Some(p) = probe.as_ref() {
             p.set_gateway_catalog(Arc::downgrade(&gateway.catalog()));
@@ -3848,10 +3777,9 @@ pub(crate) async fn wire_capabilities_inner(
         let tools_concrete: Arc<LazyToolRegistry> =
             Arc::new(LazyToolRegistry::new_with_engine(tools_cfg, engine));
         lazy_tools_concrete = Some(Arc::clone(&tools_concrete));
-        tools_concrete.set_turn_cancel_port(
-            Arc::clone(&turn_control)
-                as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
-        );
+        tools_concrete
+            .set_turn_cancel_port(Arc::clone(&turn_control)
+                as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>);
         probe_record!(probe, |record| record.lazy_tool_registry =
             Some(Arc::downgrade(&tools_concrete)));
         // Wave-14 (SYS-AC-080) — L2 skill→tool-registry bridge. Populate the
@@ -4222,14 +4150,13 @@ pub(crate) async fn wire_capabilities_inner(
             .into_iter()
             .map(|r| r.capability.as_str().to_owned())
             .collect();
-    let execution_authority_gate = Arc::new(
-        crate::program_executor::RuntimeExecutionAuthorityGate::new(
+    let execution_authority_gate =
+        Arc::new(crate::program_executor::RuntimeExecutionAuthorityGate::new(
             root_uid.clone(),
             root_declared_cap_names,
             agent_tree.clone(),
             Arc::clone(&cap_grant.store),
-        ),
-    );
+        ));
     let execution_admission = Arc::new(
         advance_scheduler::execution_admission::ExecutionAdmissionEngine::new()
             .with_process_policy(processes)
@@ -4283,14 +4210,13 @@ pub(crate) async fn wire_capabilities_inner(
             tokio_util::sync::CancellationToken::new(),
         )
         .with_event_bus(event_bus_dyn.clone())
-        .with_webhook_registrar(
-            Arc::clone(&webhook_router)
-                as Arc<dyn advance_scheduler::execution_reconciler::WebhookRouteRegistrar>,
-        )
-        .with_sensitive_params_sink(
-            Arc::clone(&sensitive_params_source)
-                as Arc<dyn advance_scheduler::execution_reconciler::SensitiveParamsUpdateSink>,
-        ),
+        .with_webhook_registrar(Arc::clone(&webhook_router)
+            as Arc<dyn advance_scheduler::execution_reconciler::WebhookRouteRegistrar>)
+        .with_sensitive_params_sink(Arc::clone(&sensitive_params_source)
+            as Arc<dyn advance_scheduler::execution_reconciler::SensitiveParamsUpdateSink>)
+        .with_execution_breaker_gate(Arc::new(RuntimeExecutionBreakerGate {
+            bus: host.circuit_breaker_bus(),
+        })),
     );
     started.execution_reconciler = Some(Arc::clone(&execution_reconciler));
     if let Err(err) = execution_reconciler.reconcile_boot().await {
@@ -4327,13 +4253,11 @@ pub(crate) async fn wire_capabilities_inner(
                             as crate::client_api_agents::MailboxFlushCheck
                     });
                 let resolver_for_control = Arc::clone(&resolver);
-                let exec_cascade = Arc::new(cap_lifecycle::ExecutionTerminateCascade::new(
-                    Arc::new(
-                        advance_scheduler::execution_reconciler::ExecutionReconcilerCascadeHandle::new(
-                            Arc::clone(&execution_reconciler),
-                        ),
-                    ),
-                ));
+                let exec_cascade = Arc::new(cap_lifecycle::ExecutionTerminateCascade::new(Arc::new(
+                advance_scheduler::execution_reconciler::ExecutionReconcilerCascadeHandle::new(
+                    Arc::clone(&execution_reconciler),
+                ),
+            )));
                 let terminator: Arc<dyn cap_lifecycle::TerminateController> = Arc::new(
                     crate::client_api_agents::build_agent_terminate_controller_with_executions(
                         (**tree).clone(),
@@ -4347,11 +4271,27 @@ pub(crate) async fn wire_capabilities_inner(
                         Some(exec_cascade),
                     ),
                 );
-                // Pack lane P2: the pack workflow executor compensates a
-                // spawn through this SAME cascade (loop abort, run cancel, mailbox flush,
-                // grant revoke, tree removal), not a bare tree removal.
-                if let Some(executor) = pack_executor.as_ref() {
+                // Pack lane P2: bind the production `SchedulerWorkflowExecutor` over the live
+                // 4-axis `ExecutionReconciler` and install the lifecycle terminate cascade so
+                // workflow compensations tear down spawned children cleanly.
+                if declares_lifecycle {
+                    let executor =
+                        Arc::new(crate::pack_production::SchedulerWorkflowExecutor::new(
+                            Arc::clone(spawner),
+                            Arc::clone(tree),
+                            AgentId(root_uid.clone()),
+                            Arc::clone(&execution_reconciler),
+                            root_uid.as_str(),
+                            pack_wiring.registry.clone()
+                                as Arc<dyn advance_pack_manager::PackRegistry>,
+                            pack_wiring.secret_store.clone()
+                                as Arc<dyn advance_pack_manager::SecretStore>,
+                            Arc::clone(&mcp_sink) as Arc<dyn crate::pack_bridges::McpEntrySink>,
+                        ));
                     let _ = executor.set_terminate_controller(Arc::clone(&terminator));
+                    let _ = pack_wiring
+                        .workflow_executor
+                        .bind(executor as Arc<dyn advance_pack_manager::WorkflowExecutor>);
                 }
                 let adapter = Arc::new(
                     crate::client_api_agents::AgentAdminAdapter::new(
@@ -4670,8 +4610,7 @@ pub(crate) async fn wire_capabilities_inner(
                         ),
                     )),
                     webhook_dispatch: Some(
-                        webhook_router_for_api
-                            as Arc<dyn advance_client_api::WebhookDispatchPort>,
+                        webhook_router_for_api as Arc<dyn advance_client_api::WebhookDispatchPort>,
                     ),
                     ..Default::default()
                 };
@@ -4941,6 +4880,20 @@ impl RepetitionGuardCheck for NotWiredRepetitionGuard {
     }
     fn record_output(&self, _agent_id: &str, _output_hash: OutputHash) -> RepetitionDecision {
         RepetitionDecision::Pass
+    }
+}
+
+struct RuntimeExecutionBreakerGate {
+    bus: Arc<dyn advance_runtime::circuit_breaker::CircuitBreakerBus>,
+}
+
+impl advance_scheduler::hook::ExecutionBreakerGate for RuntimeExecutionBreakerGate {
+    fn is_open_execution_kind(&self, kind: &str) -> Option<String> {
+        self.bus.is_open_execution_kind(kind)
+    }
+
+    fn is_open_agent(&self, agent_id: &str) -> Option<String> {
+        self.bus.is_open_agent(agent_id)
     }
 }
 

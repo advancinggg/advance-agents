@@ -22,12 +22,6 @@ interface agent-lifecycle {
     list-child-checkpoints: func(child-id: string) -> result<list<checkpoint-entry>, lifecycle-error>;
     terminate-child: func(child-id: string) -> result<_, lifecycle-error>;
 
-    /// 组件管理（动态创建 cron / daemon / watcher / task）
-    submit-component: func(config: component-submit-config) -> result<component-id, spawn-error>;
-    component-status: func(id: component-id) -> result<component-state, spawn-error>;
-    kill-component: func(id: component-id) -> result<_, spawn-error>;
-    list-components: func() -> result<list<component-info>, spawn-error>;
-
     /// 命名检查点（底层是 git annotated tag，tag message = JSON 仅携带 paths）
     checkpoint: func(label: string, paths: option<list<string>>) -> result<_, lifecycle-error>;
     rollback-to-checkpoint: func(label: string) -> result<_, lifecycle-error>;
@@ -65,7 +59,6 @@ interface agent-lifecycle {
     // ─── Types (PRD §9.5) ───────────────────────────────────────────────
 
     type agent-id = string;
-    type component-id = string;
 
     record file-entry { path: string, bytes: list<u8> }
     record checkpoint-entry { label: string, agent: string, timestamp: string, valid: bool }
@@ -88,97 +81,6 @@ interface agent-lifecycle {
     record cap-param { key: string, value: string }
     record grant-draft { capability: string, params: list<cap-param>, ttl: grant-ttl }
     variant grant-ttl { once, lifecycle, persistent, duration(u64), until(string) }
-
-    record component-submit-config {
-        id: string,
-        component-type: component-type,
-        binary: list<u8>,
-        capabilities: list<cap-request>,
-        output-dir: option<string>,
-        trigger: option<trigger-config>,
-        restart-policy: option<restart-policy>,
-        delay: option<duration>,
-        initial-grants: option<list<grant-draft>>,
-        preset: option<string>,
-        retry: option<retry-config>,
-        sensitive-params: list<string>,
-    }
-    variant component-type { cron, watcher, daemon, task }
-    // WIT forbids recursive value types. CONTRACT-217's recursive JSON shape
-    // is represented at the scheduler's eight-level admission bound rather
-    // than with an invalid self-reference. Every level has the same external
-    // tagged wire shape.
-    variant trigger-config {
-        schedule(string),
-        file-watch(string),
-        webhook(webhook-config),
-        any-of(list<trigger-config-depth-1>),
-        trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-1 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        any-of(list<trigger-config-depth-2>), trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-2 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        any-of(list<trigger-config-depth-3>), trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-3 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        any-of(list<trigger-config-depth-4>), trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-4 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        any-of(list<trigger-config-depth-5>), trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-5 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        any-of(list<trigger-config-depth-6>), trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-6 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        any-of(list<trigger-config-depth-7>), trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-7 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        any-of(list<trigger-config-depth-8>), trigger-event(trigger-subscription),
-    }
-    variant trigger-config-depth-8 {
-        schedule(string), file-watch(string), webhook(webhook-config),
-        trigger-event(trigger-subscription),
-    }
-    record webhook-config { path: string, secret: option<string> }
-    record trigger-subscription {
-        event-type: string,
-        filter: option<trigger-filter>,
-        debounce-ms: option<u32>,
-    }
-    record trigger-filter {
-        id: option<string>,
-        parent-id: option<string>,
-        child-id: option<string>,
-        agent-id: option<string>,
-        run-id: option<string>,
-        component-id: option<string>,
-        capability: option<string>,
-        trigger-type: option<string>,
-        component-type: option<component-type>,
-        spawned-kind: option<spawned-kind>,
-        affected-paths: option<list<string>>,
-    }
-    variant spawned-kind { child, sub, component }
-    variant restart-policy { never, on-failure, always }
-    type duration = u64;
-    record retry-config {
-        llm-max-retries: option<u32>,
-        llm-base-delay-ms: option<u32>,
-        llm-max-delay-ms: option<u32>,
-        tool-max-retries: option<u32>,
-        tool-base-delay-ms: option<u32>,
-        tool-max-delay-ms: option<u32>,
-    }
-    variant component-state { pending, running, completed, failed(string), killed }
-    record component-info { id: component-id, component-type: string, created-at: string }
 
     record agent-stats {
         active-tasks: u32,

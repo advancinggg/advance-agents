@@ -39,6 +39,20 @@ pub fn wit_memory_error_to_val(err: &WitMemoryError) -> Val {
     }
 }
 
+/// Encode a [`WitMemoryError`] directly to its canonical JSON representation
+/// without constructing a Wasmtime `Val`.
+pub fn wit_memory_error_to_json(err: &WitMemoryError) -> serde_json::Value {
+    let (case, payload) = match err {
+        WitMemoryError::NotFound(s) => ("not-found", s.as_str()),
+        WitMemoryError::StorageError(s) => ("storage-error", s.as_str()),
+        WitMemoryError::LimitExceeded(s) => ("limit-exceeded", s.as_str()),
+    };
+    serde_json::json!({
+        "case": case,
+        "payload": payload,
+    })
+}
+
 impl From<PostProcessorError> for WitMemoryError {
     fn from(e: PostProcessorError) -> Self {
         match e {

@@ -694,6 +694,103 @@ pub struct FsReadHandler {
     pub preview_max_bytes: Option<usize>,
 }
 
+/// Non-Wasmtime virtual path byte read helper (for host composition & product callers).
+pub async fn read_virtual_bytes(
+    reader: &FsReadHandler,
+    ctx: &HostCallContext,
+    vpath: &str,
+) -> Result<Vec<u8>, FsError> {
+    reader.read_virtual_bytes(ctx, vpath).await
+}
+
+async fn read_virtual_bytes_inner(
+    resolver: Arc<dyn VirtualPathResolver>,
+    concurrency: Arc<Semaphore>,
+    preview_budget: Option<usize>,
+    agent_id: &str,
+    path: &str,
+) -> Result<Vec<u8>, FsError> {
+    validate_path_param(path)?;
+    let _permit = concurrency
+        .acquire()
+        .await
+        .map_err(|_| FsError::IoError("fs.read concurrency semaphore closed".into()))?;
+
+    let territory_root = resolver.territory_root(agent_id);
+    let physical =
+        resolve_via_blocking(resolver, agent_id.to_owned(), path.to_owned(), false).await?;
+
+    let (std_file, file_len) = {
+        let root_owned = territory_root.clone();
+        let phys_owned = physical.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::nofollow_io::open_file_read_nofollow(root_owned.as_deref(), &phys_owned)
+        })
+        .await
+        .map_err(|e| FsError::IoError(format!("read open join error: {e}")))??
+    };
+    if preview_budget.is_none() && file_len > MAX_READ_BYTES as u64 {
+        return Err(FsError::IoError(format!(
+            "file size {file_len} exceeds MAX_READ_BYTES ({MAX_READ_BYTES})"
+        )));
+    }
+
+    let effective_cap = preview_budget.unwrap_or(MAX_READ_BYTES);
+    let file = tokio::fs::File::from_std(std_file);
+    let mut limited = file.take((effective_cap as u64) + 1);
+    let mut data = Vec::with_capacity(file_len.min(effective_cap as u64) as usize);
+    limited
+        .read_to_end(&mut data)
+        .await
+        .map_err(|e| map_io_error(&e))?;
+    match preview_budget {
+        Some(budget) => {
+            if data.len() > budget {
+                data.truncate(budget);
+            }
+        }
+        None => {
+            if data.len() > MAX_READ_BYTES {
+                return Err(FsError::IoError(format!(
+                    "file grew past MAX_READ_BYTES ({MAX_READ_BYTES}) during read"
+                )));
+            }
+        }
+    }
+    Ok(data)
+}
+
+impl FsReadHandler {
+    /// Read raw bytes from `vpath` under `ctx.agent_id`'s virtual territory without
+    /// any `wasmtime::component::Val` allocation or round-trip.
+    pub async fn read_virtual_bytes(
+        &self,
+        ctx: &HostCallContext,
+        vpath: &str,
+    ) -> Result<Vec<u8>, FsError> {
+        let data = read_virtual_bytes_inner(
+            Arc::clone(&self.resolver),
+            Arc::clone(&self.concurrency),
+            self.preview_max_bytes,
+            &ctx.agent_id,
+            vpath,
+        )
+        .await?;
+        emit_fs_event(
+            &*self.emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            FsEvent::Read {
+                agent_id: ctx.agent_id.clone(),
+                path: vpath.to_owned(),
+                source: FsSource::Private,
+                size: data.len(),
+            },
+        );
+        Ok(data)
+    }
+}
+
 impl HostFunctionHandler for FsReadHandler {
     fn call(
         &self,
@@ -719,78 +816,18 @@ impl HostFunctionHandler for FsReadHandler {
                     ));
                 }
             };
-            check_param!(validate_path_param(&path));
-
-            // Acquire FD-cap semaphore permit for the duration of the disk op.
-            // Permit is released on Drop (when this future completes), so even
-            // panics inside the disk op release the slot. Acquired AFTER param
-            // validation so cheap-rejection paths don't waste permits.
-            let _permit = concurrency.acquire().await.map_err(|_| {
-                HostCallError::HandlerError("fs.read concurrency semaphore closed".into())
-            })?;
-
-            let territory_root = resolver.territory_root(&ctx.agent_id);
-            let physical =
-                match resolve_via_blocking(resolver, ctx.agent_id.clone(), path.clone(), false)
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(e) => return Ok(ok_err_variant(&e)),
-                };
-
-            let (std_file, file_len) = {
-                let root_owned = territory_root.clone();
-                let phys_owned = physical.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::nofollow_io::open_file_read_nofollow(root_owned.as_deref(), &phys_owned)
-                })
-                .await
-                {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(e)) => return Ok(ok_err_variant(&e)),
-                    Err(e) => {
-                        return Ok(ok_err_variant(&FsError::IoError(format!(
-                            "read open join error: {e}"
-                        ))))
-                    }
-                }
+            let data = match read_virtual_bytes_inner(
+                resolver,
+                concurrency,
+                preview_budget,
+                &ctx.agent_id,
+                &path,
+            )
+            .await
+            {
+                Ok(d) => d,
+                Err(e) => return Ok(ok_err_variant(&e)),
             };
-            if preview_budget.is_none() && file_len > MAX_READ_BYTES as u64 {
-                return Ok(ok_err_variant(&FsError::IoError(format!(
-                    "file size {file_len} exceeds MAX_READ_BYTES ({MAX_READ_BYTES})"
-                ))));
-            }
-
-            let effective_cap = match preview_budget {
-                Some(b) => b,
-                None => MAX_READ_BYTES,
-            };
-            let file = tokio::fs::File::from_std(std_file);
-            let mut limited = file.take((effective_cap as u64) + 1);
-            let mut data = Vec::with_capacity(file_len.min(effective_cap as u64) as usize);
-            if let Err(e) = limited.read_to_end(&mut data).await {
-                return Ok(ok_err_variant(&map_io_error(&e)));
-            }
-            // L1 preview: truncate to the budget if file is larger than budget
-            // (limited reader returns up to budget+1 — the +1 sentinel signals
-            // the file is larger than budget, in which case truncate is the
-            // expected outcome, NOT an error). For full reads (preview = None),
-            // any data.len() > MAX_READ_BYTES means the file grew past the
-            // bound during read — that IS an error.
-            match preview_budget {
-                Some(budget) => {
-                    if data.len() > budget {
-                        data.truncate(budget);
-                    }
-                }
-                None => {
-                    if data.len() > MAX_READ_BYTES {
-                        return Ok(ok_err_variant(&FsError::IoError(format!(
-                            "file grew past MAX_READ_BYTES ({MAX_READ_BYTES}) during read"
-                        ))));
-                    }
-                }
-            }
 
             let size = data.len();
             emit_fs_event(
@@ -833,6 +870,230 @@ pub struct FsWriteHandler {
     pub git_sync: Option<Arc<dyn GitSync>>,
 }
 
+/// Non-Wasmtime virtual path byte write helper (for host composition & product callers).
+pub async fn write_virtual_bytes(
+    writer: &FsWriteHandler,
+    ctx: &HostCallContext,
+    vpath: &str,
+    data: &[u8],
+) -> Result<(), FsError> {
+    writer.write_virtual_bytes(ctx, vpath, data).await
+}
+
+struct WriteCommitFacts {
+    size: usize,
+    is_new_file: bool,
+    parent_dir: PathBuf,
+    file_name: String,
+    changed_fields: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_virtual_bytes_commit(
+    resolver: Arc<dyn VirtualPathResolver>,
+    emitter: Arc<dyn EventBusEmit>,
+    maintainer: Arc<MetaMaintainer>,
+    writer: Arc<dyn AtomicWriter>,
+    db_sync: Option<Arc<dyn SqliteSync>>,
+    workspace_root: Option<PathBuf>,
+    agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
+    git_sync: Option<Arc<dyn GitSync>>,
+    ctx: &HostCallContext,
+    path: String,
+    mut data: Vec<u8>,
+) -> Result<WriteCommitFacts, FsError> {
+    let territory_root = resolver.territory_root(&ctx.agent_id);
+    let physical = resolve_via_blocking(resolver, ctx.agent_id.clone(), path.clone(), true).await?;
+
+    let parent_dir = physical
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| FsError::IoError("no parent dir for write".into()))?;
+    let file_name = physical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| FsError::IoError("invalid file name".into()))?;
+
+    let schema = maintainer.schema();
+    if crate::meta_schema::is_markdown_name(&file_name) {
+        let root_owned = territory_root.clone();
+        let phys_owned = physical.clone();
+        let prev_bytes = tokio::task::spawn_blocking(move || {
+            crate::nofollow_io::read_bytes_nofollow(
+                root_owned.as_deref(),
+                &phys_owned,
+                MAX_READ_BYTES,
+            )
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+        let previous = prev_bytes.and_then(|bytes| {
+            crate::frontmatter::parse_frontmatter(&bytes)
+                .ok()
+                .flatten()
+                .map(|(doc, _)| doc)
+        });
+        let mut ids = crate::frontmatter::UlidIdSource;
+        data = crate::frontmatter::normalize(
+            &data,
+            previous.as_ref(),
+            &schema,
+            &mut ids,
+            chrono::Utc::now(),
+        )
+        .map_err(|e| FsError::IoError(format!("frontmatter: {e}")))?;
+    }
+
+    let is_new_file = tokio::fs::metadata(&physical).await.is_err();
+    let _meta_guard = maintainer.acquire().await;
+    let meta_pre = maintainer.load(&parent_dir).await?;
+    let (meta_new, changed_fields) =
+        maintainer.add_entry_for_write(meta_pre.clone(), &file_name, &data)?;
+    let meta_post_yaml = maintainer.write(&parent_dir, &meta_new).await?;
+
+    let mut rollback_guard = MetaRollbackGuard {
+        armed: true,
+        inner: Some(MetaRollbackInner {
+            maintainer: Arc::clone(&maintainer),
+            emitter: Arc::clone(&emitter),
+            parent_dir: parent_dir.clone(),
+            meta_pre: meta_pre.clone(),
+            meta_post_yaml,
+            agent_id: ctx.agent_id.clone(),
+            trace_id: ctx.trace_id.clone(),
+            vpath: path.clone(),
+            reason: "fs_write_meta_rollback_failed",
+        }),
+    };
+
+    if let Err(data_err) = writer
+        .write_in_territory(territory_root.as_deref(), &physical, &data)
+        .await
+    {
+        let rollback: Result<(), FsError> = match &meta_pre {
+            None => maintainer.delete_meta_file(&parent_dir).await,
+            Some(m_pre) => maintainer.write(&parent_dir, m_pre).await.map(|_| ()),
+        };
+        rollback_guard.disarm();
+        if let Err(rb_err) = rollback {
+            emit_runtime_degraded(
+                &*emitter,
+                &ctx.agent_id,
+                &ctx.trace_id,
+                "fs_write_meta_rollback_failed",
+                serde_json::json!({
+                    "vpath": path,
+                    "data_error": format!("{:?}", data_err),
+                    "rollback_error": format!("{:?}", rb_err),
+                }),
+            );
+        }
+        return Err(data_err);
+    }
+
+    rollback_guard.disarm();
+    let size = data.len();
+    let pending_git = git_enqueue_write(&git_sync, ctx, &path, &physical, &parent_dir).await;
+    drop(_meta_guard);
+
+    sqlite_sync_after_write(
+        &db_sync,
+        &workspace_root,
+        &agent_tree,
+        &*emitter,
+        ctx,
+        &path,
+        &physical,
+        &parent_dir,
+        &file_name,
+        &data,
+        &meta_new,
+        &schema,
+    )
+    .await;
+
+    git_finish(pending_git, &*emitter, ctx, &path, "write").await;
+    maintainer
+        .notify_record_file_changed(&ctx.agent_id, &path)
+        .await;
+
+    Ok(WriteCommitFacts {
+        size,
+        is_new_file,
+        parent_dir,
+        file_name,
+        changed_fields,
+    })
+}
+
+impl FsWriteHandler {
+    /// Atomically write `data` to `vpath` under `ctx.agent_id`'s virtual territory
+    /// (with `.meta.yaml`, SQLite index, git sync, and `FsEvent` emission) without
+    /// any `wasmtime::component::Val` allocation or round-trip.
+    pub async fn write_virtual_bytes(
+        &self,
+        ctx: &HostCallContext,
+        vpath: &str,
+        data: &[u8],
+    ) -> Result<(), FsError> {
+        if data.len() > MAX_WRITE_BYTES {
+            return Err(FsError::InvalidPath(format!(
+                "data length {} exceeds MAX_WRITE_BYTES ({MAX_WRITE_BYTES})",
+                data.len()
+            )));
+        }
+        if vpath.len() > MAX_PATH_BYTES {
+            return Err(FsError::InvalidPath(format!(
+                "path exceeds MAX_PATH_BYTES ({MAX_PATH_BYTES} bytes)"
+            )));
+        }
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| FsError::IoError("fs.write concurrency semaphore closed".into()))?;
+        let facts = write_virtual_bytes_commit(
+            Arc::clone(&self.resolver),
+            Arc::clone(&self.emitter),
+            Arc::clone(&self.maintainer),
+            Arc::clone(&self.writer),
+            self.db_sync.clone(),
+            self.workspace_root.clone(),
+            self.agent_tree.clone(),
+            self.git_sync.clone(),
+            ctx,
+            vpath.to_owned(),
+            data.to_vec(),
+        )
+        .await?;
+        emit_fs_event(
+            &*self.emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            FsEvent::Write {
+                agent_id: ctx.agent_id.clone(),
+                path: vpath.to_owned(),
+                size: facts.size,
+                is_new_file: facts.is_new_file,
+            },
+        );
+        emit_fs_event(
+            &*self.emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            FsEvent::MetaUpdated {
+                dir: facts.parent_dir.display().to_string(),
+                entry: facts.file_name,
+                source: MetaSource::FsWrite,
+                fields: facts.changed_fields,
+            },
+        );
+        Ok(())
+    }
+}
+
 impl HostFunctionHandler for FsWriteHandler {
     fn call(
         &self,
@@ -855,8 +1116,6 @@ impl HostFunctionHandler for FsWriteHandler {
                     "expected results_len == 1 for fs.write, got {results_len}"
                 )));
             }
-            // Step 1: bound the params on borrowed references — no clone, no
-            // materialization. This rejects oversized inputs cheaply.
             match params.as_slice() {
                 [Val::String(s), Val::List(d)] => {
                     if d.len() > MAX_WRITE_BYTES {
@@ -878,20 +1137,11 @@ impl HostFunctionHandler for FsWriteHandler {
                 }
             }
 
-            // Step 2: acquire the FD-cap semaphore BEFORE the heavy clone +
-            // u8 materialization. With a 16-permit cap, peak host allocation
-            // for cloning the bounded ≤MAX_WRITE_BYTES Val::List is now
-            // bounded to 16 × clone_size; without this ordering, an
-            // unbounded number of concurrent guests could each be cloning
-            // a near-MAX_WRITE_BYTES list before any reached the semaphore.
             let _permit = concurrency.acquire().await.map_err(|_| {
                 HostCallError::HandlerError("fs.write concurrency semaphore closed".into())
             })?;
 
-            // Step 3: under the semaphore, take an owning copy of the path
-            // and convert the Val::List into a Vec<u8>. The semaphore caps
-            // peak amplification.
-            let (path, mut data) = match params.as_slice() {
+            let (path, data) = match params.as_slice() {
                 [Val::String(s), Val::List(d)] => {
                     let path = s.clone();
                     let mut data = Vec::with_capacity(d.len());
@@ -910,239 +1160,24 @@ impl HostFunctionHandler for FsWriteHandler {
                 _ => unreachable!(),
             };
 
-            let territory_root = resolver.territory_root(&ctx.agent_id);
-            let physical = match resolve_via_blocking(
+            let facts = match write_virtual_bytes_commit(
                 resolver,
-                ctx.agent_id.clone(),
+                Arc::clone(&emitter),
+                maintainer,
+                writer,
+                db_sync,
+                workspace_root,
+                agent_tree,
+                git_sync,
+                &ctx,
                 path.clone(),
-                true,
+                data,
             )
             .await
             {
-                Ok(p) => p,
+                Ok(f) => f,
                 Err(e) => return Ok(ok_err_variant(&e)),
             };
-
-            // Slice B: meta-first atomic commit pattern (AC-10).
-            //
-            // 1) Capture pre-state of `.meta.yaml` as Option<MetaFile> (None if missing).
-            // 2) Compute new state via add_entry_for_write.
-            // 3) Write meta first.
-            // 4) Write data second.
-            // 5) On data-write failure, roll back meta to its pre-state.
-            let parent_dir = match physical.parent() {
-                Some(p) => p.to_path_buf(),
-                None => {
-                    return Ok(ok_err_variant(&FsError::IoError(
-                        "no parent dir for write".into(),
-                    )));
-                }
-            };
-            let file_name = match physical.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => {
-                    return Ok(ok_err_variant(&FsError::IoError(
-                        "invalid file name".into(),
-                    )));
-                }
-            };
-
-            // Entity-data lane E1: a Markdown write goes through the frontmatter codec
-            // (schema validation, host-assigned ids, status transitions, derived fields,
-            // `ensure`) BEFORE anything is committed. The block is rewritten in canonical
-            // form; the body bytes are preserved exactly. Fail-closed: an invalid record
-            // rejects the whole write and nothing on disk changes.
-            let schema = maintainer.schema();
-            if crate::meta_schema::is_markdown_name(&file_name) {
-                let root_owned = territory_root.clone();
-                let phys_owned = physical.clone();
-                let prev_bytes = tokio::task::spawn_blocking(move || {
-                    crate::nofollow_io::read_bytes_nofollow(
-                        root_owned.as_deref(),
-                        &phys_owned,
-                        MAX_READ_BYTES,
-                    )
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok());
-                let previous = prev_bytes.and_then(|bytes| {
-                    crate::frontmatter::parse_frontmatter(&bytes)
-                        .ok()
-                        .flatten()
-                        .map(|(doc, _)| doc)
-                });
-                let mut ids = crate::frontmatter::UlidIdSource;
-                match crate::frontmatter::normalize(
-                    &data,
-                    previous.as_ref(),
-                    &schema,
-                    &mut ids,
-                    chrono::Utc::now(),
-                ) {
-                    Ok(normalized) => data = normalized,
-                    Err(e) => {
-                        return Ok(ok_err_variant(&FsError::IoError(format!(
-                            "frontmatter: {e}"
-                        ))));
-                    }
-                }
-            }
-
-            // is_new_file: best-effort async pre-check. TOCTOU race acknowledged.
-            let is_new_file = tokio::fs::metadata(&physical).await.is_err();
-
-            let _meta_guard = maintainer.acquire().await;
-
-            let meta_pre = match maintainer.load(&parent_dir).await {
-                Ok(v) => v,
-                Err(e) => return Ok(ok_err_variant(&e)),
-            };
-
-            let (meta_new, changed_fields) =
-                match maintainer.add_entry_for_write(meta_pre.clone(), &file_name, &data) {
-                    Ok(v) => v,
-                    Err(e) => return Ok(ok_err_variant(&e)),
-                };
-
-            // Step 5: meta first.
-            let meta_post_yaml = match maintainer.write(&parent_dir, &meta_new).await {
-                Ok(bytes) => bytes,
-                // Meta write failed — no rollback needed (nothing committed yet).
-                Err(e) => return Ok(ok_err_variant(&e)),
-            };
-
-            // Arm cancellation-safe rollback. From here until data write
-            // completes (success → disarm; error → inline rollback then
-            // disarm AFTER the rollback await), the guard is responsible for
-            // ensuring .meta.yaml is rolled back. Drop spawns a detached task
-            // that compares on-disk bytes to meta_post_yaml; if they diverge
-            // (intervening op already superseded our commit), the rollback
-            // is skipped instead of stomping on legitimate later state.
-            let mut rollback_guard = MetaRollbackGuard {
-                armed: true,
-                inner: Some(MetaRollbackInner {
-                    maintainer: Arc::clone(&maintainer),
-                    emitter: Arc::clone(&emitter),
-                    parent_dir: parent_dir.clone(),
-                    meta_pre: meta_pre.clone(),
-                    meta_post_yaml,
-                    agent_id: ctx.agent_id.clone(),
-                    trace_id: ctx.trace_id.clone(),
-                    vpath: path.clone(),
-                    reason: "fs_write_meta_rollback_failed",
-                }),
-            };
-
-            // Step 6: data second (fd-relative `O_NOFOLLOW` inside territory_root).
-            if let Err(data_err) = writer
-                .write_in_territory(territory_root.as_deref(), &physical, &data)
-                .await
-            {
-                // Inline rollback (sync with the error response). Keep the
-                // guard armed during the rollback await so cancellation
-                // mid-await still triggers the detached Drop path. The
-                // detached path's byte-compare makes double-rollback
-                // idempotent (after our successful write of meta_pre, the
-                // detached task sees current_yaml != meta_post_yaml and
-                // skips). Disarm only AFTER the rollback completes.
-                let rollback: Result<(), FsError> = match &meta_pre {
-                    None => maintainer.delete_meta_file(&parent_dir).await,
-                    Some(m_pre) => maintainer.write(&parent_dir, m_pre).await.map(|_| ()),
-                };
-                rollback_guard.disarm();
-                if let Err(rb_err) = rollback {
-                    emit_runtime_degraded(
-                        &*emitter,
-                        &ctx.agent_id,
-                        &ctx.trace_id,
-                        "fs_write_meta_rollback_failed",
-                        serde_json::json!({
-                            "vpath": path,
-                            "data_error": format!("{:?}", data_err),
-                            "rollback_error": format!("{:?}", rb_err),
-                        }),
-                    );
-                }
-                return Ok(ok_err_variant(&data_err));
-            }
-
-            // Data write succeeded — disarm the cancellation guard so its
-            // Drop won't roll back a successful commit.
-            rollback_guard.disarm();
-
-            let size = data.len();
-
-            // Adversarial-round-1 fix (C2): release the global meta_lock
-            // BEFORE the SQL leg. The SQL leg only uses
-            // `physical`/`parent_dir`/`file_name`/`data`/`meta_new` — none
-            // of which require the lock for correctness — and each upsert
-            // dispatches to `tokio::task::spawn_blocking` for an
-            // `Immediate` rusqlite transaction. Holding the lock through
-            // those awaits would serialise EVERY runtime fs.write /
-            // fs.delete / fs.update-* through one rusqlite-write window,
-            // collapsing fs.write effective concurrency from 16 (the
-            // semaphore permit count) to 1. M004's CONTRACT-030 already
-            // serialises concurrent SQL upserts at the SQLite level
-            // (last-writer-wins on the row id), so the cap-fs lock is
-            // unnecessary for the SQL leg.
-            //
-            // Adversarial-round-2 acknowledged trade-off: releasing the
-            // lock before the SQL leg admits a narrow same-path same-agent
-            // SQL ordering race — if a guest issues two concurrent fs.write
-            // calls to the same vpath, both serialize through the meta_lock
-            // for the FS+meta legs (correct order preserved on disk) but
-            // their SQL upserts may then run in a different order through
-            // `spawn_blocking` → SQLite's TransactionBehavior::Immediate
-            // window. Final SQL row content reflects whichever upsert
-            // acquired the SQLite write lock LAST, which may not be the
-            // newest-on-disk version. Recovery: the next-boot
-            // `IndexRebuild::rebuild_full()` (CONTRACT-033) re-reads the
-            // FS source-of-truth and overwrites any drifted rows. The race
-            // window is bounded by `spawn_blocking` queue + Immediate-tx
-            // duration (sub-ms in healthy state), and realistic WASM
-            // guests issue fs.write sequentially per agent task — so the
-            // race manifests only under pathological per-agent
-            // concurrency. A future hardening slice may add per-path
-            // serialization or a last_modified compare-and-swap in
-            // CONTRACT-030 to close this window without re-introducing
-            // the global lock contention.
-            // R-c: enqueue the git commit WHILE L1 is still held, then drop.
-            let pending_git =
-                git_enqueue_write(&git_sync, &ctx, &path, &physical, &parent_dir).await;
-            drop(_meta_guard);
-
-            // Slice C: SQLite triple sync. Runs BEFORE event emission (matches
-            // INTEGRATED R-c: meta-first → data → git enqueue → unlock → SQLite
-            // → await git → events).
-            // The SQL leg is awaited inline (NEVER spawned) so fs.write returns
-            // Ok() only after the SQL leg has either succeeded or emitted a
-            // runtime.degraded event. SQL failures emit
-            // runtime.degraded.sqlite_sync_failed but the FsEvent::Write +
-            // MetaUpdated still fire — FS source-of-truth is committed;
-            // reconciliation (CONTRACT-033) is the recovery path.
-            sqlite_sync_after_write(
-                &db_sync,
-                &workspace_root,
-                &agent_tree,
-                &*emitter,
-                &ctx,
-                &path,
-                &physical,
-                &parent_dir,
-                &file_name,
-                &data,
-                &meta_new,
-                &schema,
-            )
-            .await;
-
-            git_finish(pending_git, &*emitter, &ctx, &path, "write").await;
-
-            // A raw Markdown write changes records too: let the entity index follow it.
-            maintainer
-                .notify_record_file_changed(&ctx.agent_id, &path)
-                .await;
 
             emit_fs_event(
                 &*emitter,
@@ -1151,8 +1186,8 @@ impl HostFunctionHandler for FsWriteHandler {
                 FsEvent::Write {
                     agent_id: ctx.agent_id.clone(),
                     path: path.clone(),
-                    size,
-                    is_new_file,
+                    size: facts.size,
+                    is_new_file: facts.is_new_file,
                 },
             );
             emit_fs_event(
@@ -1160,14 +1195,13 @@ impl HostFunctionHandler for FsWriteHandler {
                 &ctx.agent_id,
                 &ctx.trace_id,
                 FsEvent::MetaUpdated {
-                    dir: parent_dir.display().to_string(),
-                    entry: file_name.clone(),
+                    dir: facts.parent_dir.display().to_string(),
+                    entry: facts.file_name,
                     source: MetaSource::FsWrite,
-                    fields: changed_fields,
+                    fields: facts.changed_fields,
                 },
             );
 
-            // WIT `result<_, fs-error>` — unit OK arm lowers to Val::Result(Ok(None)).
             Ok(vec![Val::Result(Ok(None))])
         })
     }
@@ -1183,6 +1217,55 @@ pub struct FsListHandler {
     /// construct with a small value (e.g. 8) to exercise the over-limit path
     /// without creating 65537 inodes.
     pub max_entries: usize,
+}
+
+impl FsListHandler {
+    /// List virtual directory entries without constructing Wasmtime `Val` records.
+    pub async fn list_virtual(
+        &self,
+        ctx: &HostCallContext,
+        vpath: &str,
+    ) -> Result<Vec<Entry>, FsError> {
+        validate_path_param(vpath)?;
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| FsError::IoError("fs.list concurrency semaphore closed".into()))?;
+        let territory_root = self.resolver.territory_root(&ctx.agent_id);
+        let physical = resolve_via_blocking(
+            Arc::clone(&self.resolver),
+            ctx.agent_id.clone(),
+            vpath.to_owned(),
+            false,
+        )
+        .await?;
+        let target_is_agent_dir = is_agent_dir(&physical);
+        let max_entries = self.max_entries;
+        let entries = tokio::task::spawn_blocking(move || {
+            crate::nofollow_io::list_dir_nofollow(
+                territory_root.as_deref(),
+                &physical,
+                target_is_agent_dir,
+                max_entries,
+            )
+        })
+        .await
+        .map_err(|e| FsError::IoError(format!("list join error: {e}")))??;
+
+        emit_fs_event(
+            &*self.emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            FsEvent::List {
+                agent_id: ctx.agent_id.clone(),
+                path: vpath.to_owned(),
+                source: FsSource::Private,
+                count: entries.len(),
+            },
+        );
+        Ok(entries)
+    }
 }
 
 impl HostFunctionHandler for FsListHandler {
@@ -1282,6 +1365,184 @@ pub struct FsDeleteHandler {
     /// Slice D: optional CONTRACT-020 git commit queue surface — mirror of
     /// FsWriteHandler. Independent of the slice C trio.
     pub git_sync: Option<Arc<dyn GitSync>>,
+}
+
+struct DeleteCommitFacts {
+    emit_meta_updated: bool,
+    parent_dir: PathBuf,
+    file_name: String,
+    changed_fields: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn delete_virtual_commit(
+    resolver: Arc<dyn VirtualPathResolver>,
+    emitter: Arc<dyn EventBusEmit>,
+    maintainer: Arc<MetaMaintainer>,
+    db_sync: Option<Arc<dyn SqliteSync>>,
+    workspace_root: Option<PathBuf>,
+    agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
+    git_sync: Option<Arc<dyn GitSync>>,
+    ctx: &HostCallContext,
+    path: String,
+) -> Result<DeleteCommitFacts, FsError> {
+    let territory_root = resolver.territory_root(&ctx.agent_id);
+    let physical = resolve_via_blocking(resolver, ctx.agent_id.clone(), path.clone(), true).await?;
+
+    let parent_dir = physical
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| FsError::IoError("no parent dir for delete".into()))?;
+    let file_name = physical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| FsError::IoError("invalid file name".into()))?;
+
+    let _meta_guard = maintainer.acquire().await;
+    let meta_pre = maintainer.load(&parent_dir).await?;
+
+    let mut emit_meta_updated = false;
+    let mut changed_fields_for_emit: Vec<String> = Vec::new();
+    let mut meta_post_yaml: Vec<u8> = Vec::new();
+    if let Some(ref m_pre) = meta_pre {
+        let (meta_new, fields) = maintainer.remove_entry(m_pre.clone(), &file_name);
+        if !fields.is_empty() {
+            meta_post_yaml = maintainer.write(&parent_dir, &meta_new).await?;
+            emit_meta_updated = true;
+            changed_fields_for_emit = fields;
+        }
+    }
+
+    let mut rollback_guard = MetaRollbackGuard {
+        armed: emit_meta_updated,
+        inner: if emit_meta_updated {
+            Some(MetaRollbackInner {
+                maintainer: Arc::clone(&maintainer),
+                emitter: Arc::clone(&emitter),
+                parent_dir: parent_dir.clone(),
+                meta_pre: meta_pre.clone(),
+                meta_post_yaml,
+                agent_id: ctx.agent_id.clone(),
+                trace_id: ctx.trace_id.clone(),
+                vpath: path.clone(),
+                reason: "fs_delete_meta_rollback_failed",
+            })
+        } else {
+            None
+        },
+    };
+
+    let del_res = {
+        let root_owned = territory_root.clone();
+        let phys_owned = physical.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::nofollow_io::unlink_file_nofollow(root_owned.as_deref(), &phys_owned)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => Err(FsError::IoError(format!("delete join error: {e}"))),
+        }
+    };
+    if let Err(fs_err) = del_res {
+        if emit_meta_updated {
+            if let Some(ref m_pre) = meta_pre {
+                if let Err(rb_err) = maintainer.write(&parent_dir, m_pre).await {
+                    emit_runtime_degraded(
+                        &*emitter,
+                        &ctx.agent_id,
+                        &ctx.trace_id,
+                        "fs_delete_meta_rollback_failed",
+                        serde_json::json!({
+                            "vpath": path,
+                            "remove_error": format!("{:?}", fs_err),
+                            "rollback_error": format!("{:?}", rb_err),
+                        }),
+                    );
+                }
+            }
+        }
+        rollback_guard.disarm();
+        return Err(fs_err);
+    }
+
+    rollback_guard.disarm();
+    let pending_git = git_enqueue_delete(&git_sync, ctx, &path, &physical, &parent_dir).await;
+    drop(_meta_guard);
+
+    sqlite_sync_after_delete(
+        &db_sync,
+        &workspace_root,
+        &agent_tree,
+        &*emitter,
+        ctx,
+        &path,
+        &physical,
+        &parent_dir,
+        &file_name,
+    )
+    .await;
+
+    git_finish(pending_git, &*emitter, ctx, &path, "delete").await;
+    maintainer
+        .notify_record_file_changed(&ctx.agent_id, &path)
+        .await;
+
+    Ok(DeleteCommitFacts {
+        emit_meta_updated,
+        parent_dir,
+        file_name,
+        changed_fields: changed_fields_for_emit,
+    })
+}
+
+impl FsDeleteHandler {
+    /// Delete a virtual file under `ctx.agent_id`'s territory without Wasmtime `Val`.
+    pub async fn delete_virtual(&self, ctx: &HostCallContext, vpath: &str) -> Result<(), FsError> {
+        validate_path_param(vpath)?;
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| FsError::IoError("fs.delete concurrency semaphore closed".into()))?;
+        let facts = delete_virtual_commit(
+            Arc::clone(&self.resolver),
+            Arc::clone(&self.emitter),
+            Arc::clone(&self.maintainer),
+            self.db_sync.clone(),
+            self.workspace_root.clone(),
+            self.agent_tree.clone(),
+            self.git_sync.clone(),
+            ctx,
+            vpath.to_owned(),
+        )
+        .await?;
+
+        emit_fs_event(
+            &*self.emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            FsEvent::Delete {
+                agent_id: ctx.agent_id.clone(),
+                path: vpath.to_owned(),
+            },
+        );
+        if facts.emit_meta_updated {
+            emit_fs_event(
+                &*self.emitter,
+                &ctx.agent_id,
+                &ctx.trace_id,
+                FsEvent::MetaUpdated {
+                    dir: facts.parent_dir.display().to_string(),
+                    entry: facts.file_name,
+                    source: MetaSource::FsDelete,
+                    fields: facts.changed_fields,
+                },
+            );
+        }
+        Ok(())
+    }
 }
 
 impl HostFunctionHandler for FsDeleteHandler {
@@ -1650,6 +1911,46 @@ pub struct FsScanHandler {
     pub concurrency: Arc<Semaphore>,
     pub maintainer: Arc<MetaMaintainer>,
     pub max_entries: usize,
+}
+
+impl FsScanHandler {
+    /// Scan a virtual directory and `.meta.yaml` without constructing Wasmtime `Val` records.
+    pub async fn scan_virtual(
+        &self,
+        ctx: &HostCallContext,
+        vpath: &str,
+    ) -> Result<ScanResult, FsError> {
+        validate_path_param(vpath)?;
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| FsError::IoError("fs.scan concurrency semaphore closed".into()))?;
+        let physical = resolve_via_blocking(
+            Arc::clone(&self.resolver),
+            ctx.agent_id.clone(),
+            vpath.to_owned(),
+            false,
+        )
+        .await?;
+        let meta = {
+            let _scan_guard = self.maintainer.acquire().await;
+            self.maintainer.load(&physical).await?
+        };
+        let result = build_scan_result(&physical, meta, self.max_entries).await?;
+        emit_fs_event(
+            &*self.emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            FsEvent::Scan {
+                agent_id: ctx.agent_id.clone(),
+                path: vpath.to_owned(),
+                source: FsSource::Private,
+                children_count: result.children.len(),
+            },
+        );
+        Ok(result)
+    }
 }
 
 impl HostFunctionHandler for FsScanHandler {
@@ -3114,6 +3415,46 @@ fn mkdir_prefixes(vpath: &str) -> Result<Vec<String>, FsError> {
     Ok(prefixes)
 }
 
+impl FsMkdirHandler {
+    /// Create a virtual directory path component-by-component without Wasmtime `Val`.
+    pub async fn mkdir_virtual(&self, ctx: &HostCallContext, vpath: &str) -> Result<(), FsError> {
+        validate_path_param(vpath)?;
+        let prefixes = mkdir_prefixes(vpath)?;
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| FsError::IoError("fs.mkdir concurrency semaphore closed".into()))?;
+        let territory_root = self.resolver.territory_root(&ctx.agent_id);
+        for prefix in &prefixes {
+            let physical = resolve_via_blocking(
+                Arc::clone(&self.resolver),
+                ctx.agent_id.clone(),
+                prefix.clone(),
+                true,
+            )
+            .await?;
+            let root_owned = territory_root.clone();
+            let phys_owned = physical.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::nofollow_io::mkdir_ensure_dir_nofollow(root_owned.as_deref(), &phys_owned)
+            })
+            .await
+            .map_err(|e| FsError::IoError(format!("mkdir join error: {e}")))??;
+        }
+        emit_fs_event(
+            &*self.emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            FsEvent::Mkdir {
+                agent_id: ctx.agent_id.clone(),
+                path: vpath.to_owned(),
+            },
+        );
+        Ok(())
+    }
+}
+
 impl HostFunctionHandler for FsMkdirHandler {
     fn call(
         &self,
@@ -3230,6 +3571,19 @@ impl HostFunctionHandler for FsMkdirHandler {
 /// (slice C wiring) or all-None (slice A/B compatibility). Mixing produces a
 /// panic at registration time. `register_agent_fs_default` is the convenience
 /// wrapper that passes None for all three.
+/// Direct non-Wasmtime handles for the core model-facing filesystem operations,
+/// shared with [`HostRegistry`] so Layer-3 callables invoke `cap-fs` directly
+/// without round-tripping through `wasmtime::component::Val`.
+#[derive(Clone)]
+pub struct DirectFsHandlers {
+    pub read: Arc<FsReadHandler>,
+    pub write: Arc<FsWriteHandler>,
+    pub list: Arc<FsListHandler>,
+    pub delete: Arc<FsDeleteHandler>,
+    pub mkdir: Arc<FsMkdirHandler>,
+    pub scan: Arc<FsScanHandler>,
+}
+
 pub fn register_agent_fs(
     registry: &dyn HostRegistry,
     resolver: Arc<dyn VirtualPathResolver>,
@@ -3242,7 +3596,7 @@ pub fn register_agent_fs(
     workspace_root: Option<PathBuf>,
     agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
     git_sync: Option<Arc<dyn GitSync>>,
-) {
+) -> DirectFsHandlers {
     let maintainer = Arc::new(MetaMaintainer::new(
         Arc::clone(&schema),
         Arc::clone(&atomic_writer),
@@ -3260,7 +3614,7 @@ pub fn register_agent_fs(
         agent_tree,
         git_sync,
         maintainer,
-    );
+    )
 }
 
 /// [`register_agent_fs`] with a caller-owned [`MetaMaintainer`] (entity-data lane E1): the
@@ -3281,17 +3635,7 @@ pub fn register_agent_fs_with_maintainer(
     agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
     git_sync: Option<Arc<dyn GitSync>>,
     maintainer: Arc<MetaMaintainer>,
-) {
-    // Slice C invariant: db_sync, workspace_root, agent_tree must be all-Some
-    // or all-None. Caller-side configuration error → panic at registration
-    // time (matches slice A/B's policy of asserting invariants on registration
-    // arguments rather than threading errors through every call site).
-    //
-    // Slice D `git_sync` is INDEPENDENT of the slice C trio — a runtime can
-    // wire git attribution without SQL (or vice versa). The trio invariant is
-    // preserved exactly as-is; `git_sync` is checked separately (no assertion
-    // — `None` is the silent-skip case identical to the slice C trio's None
-    // mode).
+) -> DirectFsHandlers {
     assert!(
         db_sync.is_some() == workspace_root.is_some() && db_sync.is_some() == agent_tree.is_some(),
         "register_agent_fs: db_sync, workspace_root, and agent_tree must all be Some \
@@ -3299,82 +3643,89 @@ pub fn register_agent_fs_with_maintainer(
     );
     let concurrency = Arc::new(Semaphore::new(DEFAULT_FS_CONCURRENCY));
     let cap = "fs".to_string();
-    // Versioned (`@0.1.0`) to match the canonical WIT package `advance:runtime@0.1.0`: a
-    // wit-bindgen guest built against that package emits *versioned* import paths
-    // (`advance:runtime/agent-fs@0.1.0`), and Wasmtime's component linker only satisfies an
-    // import from a matching (versioned) `Linker::instance` name. An unversioned registration
-    // is unreachable from any real guest (the reply-tracker `agent-messaging@0.1.0`
-    // registration is the working precedent). See MODULE-001 §3.6 namespace-version discovery.
     let ns = "advance:runtime/agent-fs@0.1.0".to_string();
     let _ = &schema;
+
+    let read_handler = Arc::new(FsReadHandler {
+        resolver: Arc::clone(&resolver),
+        emitter: Arc::clone(&emitter),
+        concurrency: Arc::clone(&concurrency),
+        preview_max_bytes,
+    });
+    let write_handler = Arc::new(FsWriteHandler {
+        resolver: Arc::clone(&resolver),
+        emitter: Arc::clone(&emitter),
+        concurrency: Arc::clone(&concurrency),
+        maintainer: Arc::clone(&maintainer),
+        writer: Arc::clone(&atomic_writer),
+        db_sync: db_sync.clone(),
+        workspace_root: workspace_root.clone(),
+        agent_tree: agent_tree.clone(),
+        git_sync: git_sync.clone(),
+    });
+    let list_handler = Arc::new(FsListHandler {
+        resolver: Arc::clone(&resolver),
+        emitter: Arc::clone(&emitter),
+        concurrency: Arc::clone(&concurrency),
+        max_entries: DEFAULT_MAX_LIST_ENTRIES,
+    });
+    let delete_handler = Arc::new(FsDeleteHandler {
+        resolver: Arc::clone(&resolver),
+        emitter: Arc::clone(&emitter),
+        concurrency: Arc::clone(&concurrency),
+        maintainer: Arc::clone(&maintainer),
+        db_sync: db_sync.clone(),
+        workspace_root: workspace_root.clone(),
+        agent_tree: agent_tree.clone(),
+        git_sync: git_sync.clone(),
+    });
+    let mkdir_handler = Arc::new(FsMkdirHandler {
+        resolver: Arc::clone(&resolver),
+        emitter: Arc::clone(&emitter),
+        concurrency: Arc::clone(&concurrency),
+    });
+    let scan_handler = Arc::new(FsScanHandler {
+        resolver: Arc::clone(&resolver),
+        emitter: Arc::clone(&emitter),
+        concurrency: Arc::clone(&concurrency),
+        maintainer: Arc::clone(&maintainer),
+        max_entries: DEFAULT_MAX_LIST_ENTRIES,
+    });
 
     // ---- core 4 (slice A) ----
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "read".to_string(),
-        handler: Arc::new(FsReadHandler {
-            resolver: Arc::clone(&resolver),
-            emitter: Arc::clone(&emitter),
-            concurrency: Arc::clone(&concurrency),
-            preview_max_bytes,
-        }),
+        handler: Arc::clone(&read_handler) as Arc<dyn HostFunctionHandler>,
         idempotent: true,
     });
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "write".to_string(),
-        handler: Arc::new(FsWriteHandler {
-            resolver: Arc::clone(&resolver),
-            emitter: Arc::clone(&emitter),
-            concurrency: Arc::clone(&concurrency),
-            maintainer: Arc::clone(&maintainer),
-            writer: Arc::clone(&atomic_writer),
-            db_sync: db_sync.clone(),
-            workspace_root: workspace_root.clone(),
-            agent_tree: agent_tree.clone(),
-            git_sync: git_sync.clone(),
-        }),
+        handler: Arc::clone(&write_handler) as Arc<dyn HostFunctionHandler>,
         idempotent: false,
     });
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "list".to_string(),
-        handler: Arc::new(FsListHandler {
-            resolver: Arc::clone(&resolver),
-            emitter: Arc::clone(&emitter),
-            concurrency: Arc::clone(&concurrency),
-            max_entries: DEFAULT_MAX_LIST_ENTRIES,
-        }),
+        handler: Arc::clone(&list_handler) as Arc<dyn HostFunctionHandler>,
         idempotent: true,
     });
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "delete".to_string(),
-        handler: Arc::new(FsDeleteHandler {
-            resolver: Arc::clone(&resolver),
-            emitter: Arc::clone(&emitter),
-            concurrency: Arc::clone(&concurrency),
-            maintainer: Arc::clone(&maintainer),
-            db_sync: db_sync.clone(),
-            workspace_root: workspace_root.clone(),
-            agent_tree: agent_tree.clone(),
-            git_sync: git_sync.clone(),
-        }),
+        handler: Arc::clone(&delete_handler) as Arc<dyn HostFunctionHandler>,
         idempotent: false,
     });
     registry.register(HostFunctionSpec {
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "mkdir".to_string(),
-        handler: Arc::new(FsMkdirHandler {
-            resolver: Arc::clone(&resolver),
-            emitter: Arc::clone(&emitter),
-            concurrency: Arc::clone(&concurrency),
-        }),
+        handler: Arc::clone(&mkdir_handler) as Arc<dyn HostFunctionHandler>,
         idempotent: false,
     });
 
@@ -3383,13 +3734,7 @@ pub fn register_agent_fs_with_maintainer(
         capability: cap.clone(),
         namespace: ns.clone(),
         name: "scan".to_string(),
-        handler: Arc::new(FsScanHandler {
-            resolver: Arc::clone(&resolver),
-            emitter: Arc::clone(&emitter),
-            concurrency: Arc::clone(&concurrency),
-            maintainer: Arc::clone(&maintainer),
-            max_entries: DEFAULT_MAX_LIST_ENTRIES,
-        }),
+        handler: Arc::clone(&scan_handler) as Arc<dyn HostFunctionHandler>,
         idempotent: true,
     });
 
@@ -3556,6 +3901,15 @@ pub fn register_agent_fs_with_maintainer(
         }),
         idempotent: false,
     });
+
+    DirectFsHandlers {
+        read: read_handler,
+        write: write_handler,
+        list: list_handler,
+        delete: delete_handler,
+        mkdir: mkdir_handler,
+        scan: scan_handler,
+    }
 }
 
 /// Convenience wrapper that registers all 19 handlers using `DefaultAtomicWriter`
@@ -3568,7 +3922,7 @@ pub fn register_agent_fs_default(
     emitter: Arc<dyn EventBusEmit>,
     schema: Arc<MetaSchemaLoader>,
     preview_max_bytes: Option<usize>,
-) {
+) -> DirectFsHandlers {
     register_agent_fs(
         registry,
         resolver,
@@ -3581,5 +3935,5 @@ pub fn register_agent_fs_default(
         None, // workspace_root
         None, // agent_tree
         None, // git_sync (slice D)
-    );
+    )
 }

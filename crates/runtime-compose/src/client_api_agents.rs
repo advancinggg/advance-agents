@@ -138,8 +138,7 @@ pub struct AgentAdminAdapter {
     runtime_control: Option<AgentRuntimeControlDeps>,
     /// Optional live executions reconciler for `automation_count` / `service_count` /
     /// `running_service_count` projections (`CONTRACT-260`).
-    execution_reconciler:
-        Option<Arc<advance_scheduler::execution_reconciler::ExecutionReconciler>>,
+    execution_reconciler: Option<Arc<advance_scheduler::execution_reconciler::ExecutionReconciler>>,
 }
 
 impl AgentAdminAdapter {
@@ -246,7 +245,11 @@ impl AgentAdminAdapter {
         }
     }
 
-    fn project_activity(&self, node: &AgentNode, handle: &str) -> (ClientAgentActivityState, Option<String>) {
+    fn project_activity(
+        &self,
+        node: &AgentNode,
+        handle: &str,
+    ) -> (ClientAgentActivityState, Option<String>) {
         if node.status == AgentStatus::Failed {
             return (ClientAgentActivityState::Degraded, None);
         }
@@ -263,9 +266,8 @@ impl AgentAdminAdapter {
             return (ClientAgentActivityState::Paused, active_turn_id);
         }
         let colon_key = (rc.mailbox_resolver)(&node.id.0);
-        let matches_caller = |caller: &str| {
-            caller == node.id.0 || caller == handle || caller == colon_key
-        };
+        let matches_caller =
+            |caller: &str| caller == node.id.0 || caller == handle || caller == colon_key;
         let mut any_run_paused = false;
         let mut any_run_suspended = false;
         for run in rc.run_manager.list_runs() {
@@ -282,7 +284,11 @@ impl AgentAdminAdapter {
             return (ClientAgentActivityState::Paused, active_turn_id);
         }
         if let Some(intake) = rc.grant_intake.as_ref() {
-            if intake.list_pending().iter().any(|p| matches_caller(&p.caller)) {
+            if intake
+                .list_pending()
+                .iter()
+                .any(|p| matches_caller(&p.caller))
+            {
                 return (ClientAgentActivityState::AwaitingApproval, active_turn_id);
             }
         }
@@ -328,7 +334,6 @@ impl AgentAdminAdapter {
             .map(|c| self.handle_of(&AgentId(c.clone())))
             .collect();
         children.sort();
-        let agent_dir = node.workspace_path.join(AGENT_DIR);
         ClientAgentDetail {
             agent: self.summary(node),
             config: project_config_with(
@@ -341,8 +346,6 @@ impl AgentAdminAdapter {
                 .map(|c| c.id.as_str().to_string())
                 .collect(),
             children,
-            driver_present: is_regular_file(&agent_dir.join("behavior.component.wasm"))
-                || is_regular_file(&agent_dir.join("behavior.wasm")),
         }
     }
 
@@ -576,10 +579,9 @@ impl AgentAdminAdapter {
         }
     }
 
-    fn create_agent_with_driver_policy(
+    fn create_agent_internal(
         &self,
         request: &ClientCreateAgentRequest,
-        force_default_driver: bool,
         initial_instructions: Option<&str>,
     ) -> Result<ClientAgentDetail, ProviderError> {
         let _guard = self.mutation.lock().unwrap_or_else(|p| p.into_inner());
@@ -594,7 +596,7 @@ impl AgentAdminAdapter {
             return Err(ProviderError::InvalidRequest("sub parent".into()));
         }
         let handle = self.settle_handle(request)?;
-        let template = self
+        let _template = self
             .templates
             .resolve(&request.template_ref)
             .map_err(|_| ProviderError::InvalidRequest("template".into()))?;
@@ -631,14 +633,6 @@ impl AgentAdminAdapter {
                 params: CapParams::empty(),
             })
             .collect();
-        let parent_agent_dir = parent.workspace_path.join(AGENT_DIR);
-        let parent_has_driver = is_regular_file(&parent_agent_dir.join("behavior.component.wasm"))
-            || is_regular_file(&parent_agent_dir.join("behavior.wasm"));
-        let child_has_llm = request.capabilities.iter().any(|c| c == "llm");
-        let binary = (template.behavior_wasm.is_none()
-            && child_has_llm
-            && (force_default_driver || parent_has_driver))
-            .then(|| advance_home::create_driver_bytes().to_vec());
 
         let persisted = self.record_declared_child(
             &parent_handle,
@@ -654,7 +648,7 @@ impl AgentAdminAdapter {
             child_workspace_path: PathBuf::from(&relative),
             capabilities,
             template_ref: Some(request.template_ref.clone()),
-            binary,
+            binary: None,
         };
         if let Err(e) = self.spawner.spawn_child(cfg) {
             if persisted {
@@ -778,7 +772,7 @@ impl AgentAdminAdapter {
             config_yaml: None,
             llm: None,
         };
-        let detail = self.create_agent_with_driver_policy(&req, true, instructions.as_deref())?;
+        let detail = self.create_agent_internal(&req, instructions.as_deref())?;
         Ok(CallerSpawnOutcome {
             detail,
             omitted_capabilities,
@@ -801,7 +795,7 @@ impl AgentAdminAdapter {
             ));
         }
         let tpl_name = template_ref.unwrap_or_else(|| "general-purpose".to_string());
-        let template = self
+        let _template = self
             .templates
             .resolve(&tpl_name)
             .map_err(|_| ProviderError::InvalidRequest("template".into()))?;
@@ -813,7 +807,6 @@ impl AgentAdminAdapter {
             .collect();
         let (cap_names, omitted_capabilities) =
             settle_delegated_capabilities(&caller_caps, requested_caps, false);
-        let sub_has_llm = cap_names.iter().any(|c| c == "llm");
         let capabilities: Vec<Capability> = cap_names
             .iter()
             .map(|c| Capability {
@@ -833,14 +826,6 @@ impl AgentAdminAdapter {
             .tree
             .get_node(&sub_id)
             .ok_or_else(|| ProviderError::NotFound("sub-agent".into()))?;
-        if template.behavior_wasm.is_none() && sub_has_llm {
-            let driver_path = sub_node
-                .workspace_path
-                .join(AGENT_DIR)
-                .join("behavior.wasm");
-            atomic_write(&driver_path, advance_home::create_driver_bytes())
-                .map_err(|_| ProviderError::Unavailable("sub driver write".into()))?;
-        }
         if let Some(md) = instructions.as_deref() {
             if !md.trim().is_empty() {
                 write_agents_document(&sub_node.workspace_path, md)?;
@@ -973,9 +958,7 @@ impl AgentAdminAdapter {
         };
         let reason = request.reason.as_deref().unwrap_or("operator_pause");
         rc.turn_control.set_agent_paused(&node.id.0, true);
-        let stopped_turn_id = rc
-            .turn_control
-            .cancel_active_turn(&node.id.0, None, reason);
+        let stopped_turn_id = rc.turn_control.cancel_active_turn(&node.id.0, None, reason);
         if let Some(reaper) = rc.stream_reaper.as_ref() {
             reaper.cancel_agent_streams(&node.id.0);
         }
@@ -1034,12 +1017,18 @@ impl AgentAdminAdapter {
                     reason: reason_owned,
                 },
             ),
-            AgentControlAction::Pause => {
-                self.execute_pause_node(&node, &ClientAgentControlRequest { reason: reason_owned })
-            }
-            AgentControlAction::Resume => {
-                self.execute_resume_node(&node, &ClientAgentControlRequest { reason: reason_owned })
-            }
+            AgentControlAction::Pause => self.execute_pause_node(
+                &node,
+                &ClientAgentControlRequest {
+                    reason: reason_owned,
+                },
+            ),
+            AgentControlAction::Resume => self.execute_resume_node(
+                &node,
+                &ClientAgentControlRequest {
+                    reason: reason_owned,
+                },
+            ),
         }
     }
 }
@@ -1066,7 +1055,7 @@ impl AgentAdminProvider for AgentAdminAdapter {
         &self,
         request: &ClientCreateAgentRequest,
     ) -> Result<ClientAgentDetail, ProviderError> {
-        self.create_agent_with_driver_policy(request, false, None)
+        self.create_agent_internal(request, None)
     }
 
     fn update_agent(
@@ -1711,12 +1700,6 @@ fn check_hierarchy_capabilities_with(
 fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
-}
-
-fn is_regular_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_file())
         .unwrap_or(false)
 }
 

@@ -28,13 +28,8 @@
 //!   fail-closed by design (per-family param-key whitelist; rejects
 //!   unrecognized keys, non-object params, non-scalar values, identity-
 //!   destroying CSV elements, non-integer numbers).
-//! - [`SubsetCheckedComponentSubmit`] — Slice E Rust-API wrapper around
-//!   any `ComponentSubmitGate` + `SpawnerSubsetGate` that performs the
-//!   subset check BEFORE delegating; closes the M005-AC-06 submit-component
-//!   enforcement point at the cap-lifecycle library layer. WIT-level
-//!   submit-component continues to pass `Vec::new()` capabilities until
-//!   `advance.wit`'s submit-component signature lifts capabilities in a
-//!   future slice.
+//! - [`ExecutionTerminateCascade`] — cascades Agent termination to cancel and
+//!   delete all owned 4-axis executions (`ExecutionSpec`s).
 //! - [`init_child_workspace`] — `.agent/` skeleton materializer.
 //! - [`atomic_write`] — sync write-tmp + rename (≤ 64 KiB).
 //! - Errors: [`SpawnError`], [`LifecycleError`].
@@ -68,7 +63,6 @@ pub mod auto_bootstrap;
 pub mod cap_grant_adapter;
 pub mod cascade_adapters;
 pub mod checkpoint;
-pub mod component_submit;
 pub mod decomposition;
 pub mod error;
 /// Decomposition observability event builders (`task.decomposed` /
@@ -99,17 +93,13 @@ pub use auto_bootstrap::{
     BootstrapEvent, BootstrapKind, BootstrapReport, MAX_BOOTSTRAP_ENTRIES,
     MAX_BOOTSTRAP_INPUT_BYTES,
 };
-pub use cap_grant_adapter::{CapGrantSubsetAdapter, SubsetCheckedComponentSubmit};
+pub use cap_grant_adapter::CapGrantSubsetAdapter;
 pub use cascade_adapters::{
     task_history_left, ExecutionTerminateCascade, FsMemoryArchiver, FsWorkspaceCleanup,
     GrantRevokeCascade, MailboxFlushCascade, RunManagerCascade,
 };
 pub use checkpoint::{
     CheckpointController, CheckpointEntry, DefaultCheckpointController, NamedCheckpointGate,
-};
-pub use component_submit::{
-    admit_runnable_binary, ComponentId, ComponentInfo, ComponentState, ComponentSubmitConfig,
-    ComponentSubmitConfigV2, ComponentSubmitGate,
 };
 pub use decomposition::{
     DecompositionPlan, DecompositionReceipt, DecompositionState, DecompositionStore,
@@ -130,9 +120,9 @@ pub use terminate::{
     RunCascade, TerminateController, WorkspaceCleanup,
 };
 pub use wit_impl::{
-    register_agent_checkpoints, register_agent_component_submit, register_agent_decomposition,
-    register_agent_lifecycle, register_agent_spawn, AgentLifecycleBundle,
-    AGENT_LIFECYCLE_CAPABILITY, AGENT_LIFECYCLE_NAMESPACE,
+    register_agent_checkpoints, register_agent_decomposition, register_agent_lifecycle,
+    register_agent_spawn, AgentLifecycleBundle, AGENT_LIFECYCLE_CAPABILITY,
+    AGENT_LIFECYCLE_NAMESPACE,
 };
 // sat/pack-template-bridge (2026-06-15): pack-sourced TemplateResolver.
 pub use pack_template_resolver::PackTemplateResolver;

@@ -19,7 +19,6 @@ use advance_runtime::host_registry::{
     InMemoryHostRegistry,
 };
 use advance_shared_types::capability::{CapParams, CapRequest, GrantDecision};
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::traits::GrantCheck;
 use wasmtime::component::Val;
 
@@ -109,7 +108,7 @@ impl CircuitBreakerBus for MockBreakerBus {
             BreakerPolicy::CapabilityOpen(r) => Some(r.clone()),
         }
     }
-    fn is_open_component_type(&self, _kind: ComponentType) -> Option<String> {
+    fn is_open_execution_kind(&self, _kind: &str) -> Option<String> {
         None
     }
     fn is_open_agent(&self, _agent_id: &str) -> Option<String> {

@@ -54,7 +54,7 @@ fn hex(bytes: &[u8]) -> String {
 fn c218_fixture() -> (PrevisibleProofVerifierRole, TrustedObservationIdentity) {
     let (_, verifier, _, _, _) =
         contract218_roles([0x11; 16], [0x22; 16], 1, [0x33; 32], [0x44; 32]).unwrap();
-    let identity = mint_identity(&verifier, "component-a", 1);
+    let identity = mint_identity(&verifier, "agent-a", 1);
     (verifier, identity)
 }
 
@@ -67,7 +67,7 @@ fn c218_persisted_fixture() -> (
 ) {
     let (_, mut verifier, _, _, _) =
         contract218_roles([0x11; 16], [0x22; 16], 1, [0x33; 32], [0x44; 32]).unwrap();
-    let identity = mint_identity(&verifier, "component-a", 1);
+    let identity = mint_identity(&verifier, "agent-a", 1);
     let keyring =
         persisted_identity_keyring_role(&mut verifier, [0x11; 16], 1, [0x44; 32], [1; 32]).unwrap();
     let signing = keyring.signing_key_capability().unwrap();
@@ -80,13 +80,13 @@ fn mint_identity(
     exact_id: &str,
     incarnation: u64,
 ) -> TrustedObservationIdentity {
-    let declaration = SensitiveParamDeclaration::component(vec!["api_key".into()]).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(vec!["api_key".into()]).unwrap();
     let claims = ObservationIdentityClaims {
         exact_id: exact_id.into(),
-        expected_class: ObservationIdentityClass::Component,
+        expected_class: ObservationIdentityClass::Agent,
         incarnation,
         declaration_digest: declaration
-            .digest_for(exact_id, ObservationIdentityClass::Component, incarnation)
+            .digest_for(exact_id, ObservationIdentityClass::Agent, incarnation)
             .unwrap(),
     };
     let handle = verifier.issue_live_source(claims).unwrap();
@@ -198,11 +198,11 @@ fn proof_v1_digest_segments_match_normative_literals() {
             .try_into()
             .unwrap();
     let expected_authority: [u8; 32] =
-        decode_hex("4fd237806d73e546e66685463e9700fb1dc6d0c8dbb0fb5d89dba7fed4a0276c")
+        decode_hex("9aeab846c0b5375b4464598089269550f7cb84beef6193126a5a3bb48f4dce0c")
             .try_into()
             .unwrap();
     let expected_mac: [u8; 32] =
-        decode_hex("da23693ae4eb88f71f788ae88e70ac8bb1649af8c9f062f2b65f0ada9ab8e115")
+        decode_hex("d13dc9a8a32b0e52f22fef8100f76000ea813fde43ec1cc6f5c54db58d5b6ba3")
             .try_into()
             .unwrap();
 
@@ -221,13 +221,13 @@ fn proof_v1_digest_segments_match_normative_literals() {
     );
 
     // Independent C218 exact source-binding KAT for
-    // (component-a, Component, incarnation 1, declaration digest below).
+    // (agent-a, Agent, incarnation 1, declaration digest below).
     let declaration_digest =
-        decode_hex("5b12d8b137e3a4210e930bc3f6b16406b5d6700d8173796c0d317b68697b65be");
+        decode_hex("f96cdd68470921389d8bcf861e10b9a5361f4f5a8f5465f26d22234a9de88cfe");
     let mut source_binding = b"advance.contract218.source-binding.v1\0".to_vec();
-    source_binding.extend_from_slice(&11u32.to_be_bytes());
-    source_binding.extend_from_slice(b"component-a");
-    source_binding.push(1);
+    source_binding.extend_from_slice(&7u32.to_be_bytes());
+    source_binding.extend_from_slice(b"agent-a");
+    source_binding.push(2);
     source_binding.extend_from_slice(&1u64.to_be_bytes());
     source_binding.extend_from_slice(&declaration_digest);
     assert_eq!(

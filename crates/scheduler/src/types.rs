@@ -34,8 +34,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use advance_shared_types::capability::CapRequest;
-use advance_shared_types::component::ComponentType;
 use serde::{Deserialize, Deserializer, Serialize};
 
 // ---- Slice D timestamp helpers (used by submit.rs admission + registry.rs) ----
@@ -173,27 +171,6 @@ where
     Ok(n)
 }
 
-/// Slice C adversarial round 2 fix (W5): cap `ComponentSubmitConfig.delay`
-/// at Deserialize time so an attacker submitting `delay: u64::MAX` cannot
-/// pin a TaskRunner task indefinitely (`Duration::from_millis(u64::MAX)`
-/// ≈ 584 million years). 7-day ceiling matches the practical
-/// operational ceiling for delayed-task admission.
-fn deserialize_bounded_delay<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let n: Option<u64> = Option::deserialize(deserializer)?;
-    if let Some(ms) = n {
-        if ms > MAX_TASK_DELAY_MS {
-            return Err(serde::de::Error::custom(format!(
-                "delay {} ms exceeds MAX_TASK_DELAY_MS {}",
-                ms, MAX_TASK_DELAY_MS
-            )));
-        }
-    }
-    Ok(n)
-}
-
 fn deserialize_bounded_paths<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -216,99 +193,6 @@ where
                 )));
             }
         }
-    }
-    Ok(v)
-}
-
-fn deserialize_bounded_capabilities<'de, D>(deserializer: D) -> Result<Vec<CapRequest>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v: Vec<CapRequest> = Vec::deserialize(deserializer)?;
-    if v.len() > MAX_CAPABILITIES {
-        return Err(serde::de::Error::custom(format!(
-            "capabilities length {} exceeds MAX_CAPABILITIES {}",
-            v.len(),
-            MAX_CAPABILITIES
-        )));
-    }
-    for c in &v {
-        // CapabilityId is `#[serde(transparent)]` over `String` in
-        // shared-types; the scheduler enforces a length cap here per
-        // adversarial Round 2 finding W6 (shared-types lacks the cap
-        // and Slice B may push it upstream).
-        if c.capability.as_ref().len() > MAX_CAPABILITY_ID_LEN {
-            return Err(serde::de::Error::custom(format!(
-                "capabilities[].capability length {} exceeds MAX_CAPABILITY_ID_LEN {}",
-                c.capability.as_ref().len(),
-                MAX_CAPABILITY_ID_LEN
-            )));
-        }
-    }
-    Ok(v)
-}
-
-/// Wave-20 (MODULE-012-AC-10 source): bounded deserialize for
-/// `ComponentSubmitConfig.sensitive_params`. Mirrors the
-/// `deserialize_bounded_capabilities` discipline — fail-closed caps on BOTH the
-/// list width ([`MAX_SENSITIVE_PARAMS`]) and per-entry name length
-/// ([`MAX_SENSITIVE_PARAM_NAME_LEN`]), rejecting oversize at deserialize time
-/// (NOT truncating). This externally-supplied wire field would otherwise allow
-/// unbounded `Vec<String>` allocation before any admission code runs.
-fn deserialize_bounded_sensitive_params<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v: Vec<String> = Vec::deserialize(deserializer)?;
-    if v.len() > MAX_SENSITIVE_PARAMS {
-        return Err(serde::de::Error::custom(format!(
-            "sensitive_params length {} exceeds MAX_SENSITIVE_PARAMS {}",
-            v.len(),
-            MAX_SENSITIVE_PARAMS
-        )));
-    }
-    for name in &v {
-        if name.len() > MAX_SENSITIVE_PARAM_NAME_LEN {
-            return Err(serde::de::Error::custom(format!(
-                "sensitive_params[].name length {} exceeds MAX_SENSITIVE_PARAM_NAME_LEN {}",
-                name.len(),
-                MAX_SENSITIVE_PARAM_NAME_LEN
-            )));
-        }
-    }
-    Ok(v)
-}
-
-fn deserialize_bounded_initial_grants<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<GrantDraft>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v: Option<Vec<GrantDraft>> = Option::deserialize(deserializer)?;
-    if let Some(ref grants) = v {
-        if grants.len() > MAX_INITIAL_GRANTS {
-            return Err(serde::de::Error::custom(format!(
-                "initial_grants length {} exceeds MAX_INITIAL_GRANTS {}",
-                grants.len(),
-                MAX_INITIAL_GRANTS
-            )));
-        }
-    }
-    Ok(v)
-}
-
-fn deserialize_bounded_any_of<'de, D>(deserializer: D) -> Result<Vec<TriggerConfig>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v: Vec<TriggerConfig> = Vec::deserialize(deserializer)?;
-    if v.len() > MAX_ANY_OF {
-        return Err(serde::de::Error::custom(format!(
-            "any_of length {} exceeds MAX_ANY_OF {}",
-            v.len(),
-            MAX_ANY_OF
-        )));
     }
     Ok(v)
 }
@@ -637,84 +521,7 @@ pub enum RunStatus {
     Failed(String),
 }
 
-// ---- PRD §9.5 agent-lifecycle types ----
-
-/// PRD §9.5 `component-submit-config`. **Slice A deviations**: see
-/// module-level rustdoc — `component_type` allows the `Agent` variant
-/// at wire-shape level despite PRD forbidding it; `capabilities` uses
-/// the 1-field shared-types `CapRequest`; `initial_grants` / `retry`
-/// collapse to opaque JSON newtypes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ComponentSubmitConfig {
-    #[serde(deserialize_with = "deserialize_bounded_string")]
-    pub id: String,
-    pub component_type: ComponentType,
-    #[serde(deserialize_with = "deserialize_bounded_bytes")]
-    pub binary: Vec<u8>,
-    #[serde(deserialize_with = "deserialize_bounded_capabilities")]
-    pub capabilities: Vec<CapRequest>,
-    #[serde(deserialize_with = "deserialize_bounded_string_opt", default)]
-    pub output_dir: Option<String>,
-    pub trigger: Option<TriggerConfig>,
-    pub restart_policy: Option<RestartPolicy>,
-    #[serde(deserialize_with = "deserialize_bounded_delay", default)]
-    pub delay: Option<u64>,
-    #[serde(deserialize_with = "deserialize_bounded_initial_grants", default)]
-    pub initial_grants: Option<Vec<GrantDraft>>,
-    #[serde(deserialize_with = "deserialize_bounded_string_opt", default)]
-    pub preset: Option<String>,
-    pub retry: Option<RetryConfig>,
-    /// Wave-20 (MODULE-012-AC-10 source): parameter names whose values are
-    /// redacted to `[REDACTED]` on the MODULE-019 EventBus observability sinks
-    /// (debug-logs / audit-records / dashboard-events). Additive + back-compat:
-    /// absent in older configs → empty default under `deny_unknown_fields`.
-    /// Bounded-deserialized (width + per-name length). CONTRACT-217 v0.2 carries
-    /// the list through the M005 WIT boundary; the production scheduler bridge
-    /// persists it and publishes the committed declaration to EventBus.
-    #[serde(deserialize_with = "deserialize_bounded_sensitive_params", default)]
-    pub sensitive_params: Vec<String>,
-}
-
-/// PRD §9.5 `trigger-config` variant.
-///
-/// Clippy's `large_enum_variant` lint is silenced here: the WIT wire
-/// shape declared in PRD §9.5 is unboxed (5 sibling variants forming
-/// the `trigger-config` sum type), and boxing `TriggerEvent` to
-/// shrink the enum would change the serde representation in a way
-/// that breaks round-trip compatibility with PRD-spec'd JSON. Slice B
-/// may revisit if the size pressure (≈256 bytes per variant) becomes
-/// measurable in production; the smaller of two evils is to keep
-/// the wire shape faithful and accept the discriminator size.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TriggerConfig {
-    Schedule(String),
-    FileWatch(String),
-    Webhook(WebhookConfig),
-    AnyOf(#[serde(deserialize_with = "deserialize_bounded_any_of")] Vec<TriggerConfig>),
-    TriggerEvent(TriggerSubscription),
-}
-
-/// PRD §9.5 `webhook-config`.
-///
-/// **`secret` is redacted in Debug** (adversarial Round 1 finding W6)
-/// — the field is excluded via a custom Debug impl so accidental
-/// logging via `tracing` / `eprintln!("{:?}", config)` does not leak
-/// the HMAC secret to stdout / stderr / log aggregators. Slice B may
-/// upgrade to `secrecy::SecretString` if the workspace adds that dep.
-///
-/// **Serialize is NOT redacted** (adversarial Round 3 finding W3,
-/// accepted-with-rustdoc-warning): the PRD §9.5 wire shape includes
-/// `secret`, so `serde_json::to_string(&config)` must round-trip
-/// faithfully for component-registry persistence (Slice B). The
-/// asymmetry — Debug redacts but Serialize doesn't — means callers
-/// must NOT serialize a `WebhookConfig` to a transport that does
-/// not enforce ciphertext-at-rest. Production code paths that
-/// persist or transmit `ComponentSubmitConfig` MUST encrypt the
-/// payload BEFORE Serialize, or Slice B must move the secret into
-/// a separate vault-backed reference.
+/// Webhook configuration with redacted `Debug` implementation.
 #[allow(clippy::doc_markdown)]
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -734,9 +541,7 @@ impl std::fmt::Debug for WebhookConfig {
     }
 }
 
-/// PRD §9.5 `trigger-subscription` (verbatim field set — no
-/// `component_id` field; the MODULE-014 §1.4.3 pseudocode reference to
-/// `sub.component_id` is reconciled in Slice B).
+/// TriggerBus subscription record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TriggerSubscription {
@@ -747,9 +552,8 @@ pub struct TriggerSubscription {
     pub debounce_ms: Option<u32>,
 }
 
-/// PRD §9.5 `trigger-filter`. All fields optional per the canonical
-/// record shape. All string fields and the `affected_paths` list are
-/// bounded at Deserialize time (adversarial Round 1 findings C1 / W7).
+/// TriggerBus subscription filter. All string fields and `affected_paths` are
+/// bounded at Deserialize time.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TriggerFilter {
@@ -769,13 +573,11 @@ pub struct TriggerFilter {
     pub capability: Option<String>,
     #[serde(deserialize_with = "deserialize_bounded_string_opt", default)]
     pub trigger_type: Option<String>,
-    pub component_type: Option<ComponentType>,
-    pub spawned_kind: Option<SpawnedKind>,
     #[serde(deserialize_with = "deserialize_bounded_paths", default)]
     pub affected_paths: Option<Vec<String>>,
 }
 
-/// PRD §9.5 `restart-policy`.
+/// Serving/supervisor restart policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RestartPolicy {
@@ -784,18 +586,7 @@ pub enum RestartPolicy {
     Always,
 }
 
-/// PRD §9.5 `component-state`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ComponentState {
-    Pending,
-    Running,
-    Completed,
-    Failed(String),
-    Killed,
-}
-
-/// PRD §9.5 `spawn-error`. All 5 variants per the canonical shape.
+/// Admission and spawn error variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SpawnError {
@@ -819,83 +610,6 @@ impl std::fmt::Display for SpawnError {
 }
 
 impl std::error::Error for SpawnError {}
-
-/// PRD §9.5 `component-info`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ComponentInfo {
-    pub id: ComponentId,
-    pub component_type: ComponentType,
-    pub status: ComponentState,
-    #[serde(deserialize_with = "deserialize_bounded_string")]
-    pub created_at: String,
-}
-
-/// PRD §9.5 `spawned-kind` (used by `component.spawned` event filter).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SpawnedKind {
-    Child,
-    Sub,
-    Component,
-}
-
-// ---- Slice A nested-record placeholders ----
-
-/// Slice A placeholder for PRD §9.5 `grant-draft`. Real shape reconciles
-/// with MODULE-013 in Slice B.
-///
-/// **Custom Deserialize bounds the opaque Value payload at
-/// `MAX_OPAQUE_VALUE_BYTES` (16 KiB serialized)** — without the cap an
-/// attacker could submit a multi-GB nested JSON value at Deserialize
-/// time (adversarial Round 3 finding C1).
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct GrantDraft(pub serde_json::Value);
-
-impl<'de> Deserialize<'de> for GrantDraft {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let v = serde_json::Value::deserialize(deserializer)?;
-        let size = v.to_string().len();
-        if size > MAX_OPAQUE_VALUE_BYTES {
-            return Err(serde::de::Error::custom(format!(
-                "GrantDraft payload size {} exceeds MAX_OPAQUE_VALUE_BYTES {}",
-                size, MAX_OPAQUE_VALUE_BYTES
-            )));
-        }
-        Ok(GrantDraft(v))
-    }
-}
-
-/// Slice A placeholder for PRD §9.5 `retry-config`. Real shape
-/// reconciles with MODULE-009 cap-llm `retry-config` in Slice B.
-///
-/// **Custom Deserialize bounds the opaque Value payload at
-/// `MAX_OPAQUE_VALUE_BYTES` (16 KiB serialized)** — same rationale as
-/// `GrantDraft`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct RetryConfig(pub serde_json::Value);
-
-impl<'de> Deserialize<'de> for RetryConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let v = serde_json::Value::deserialize(deserializer)?;
-        let size = v.to_string().len();
-        if size > MAX_OPAQUE_VALUE_BYTES {
-            return Err(serde::de::Error::custom(format!(
-                "RetryConfig payload size {} exceeds MAX_OPAQUE_VALUE_BYTES {}",
-                size, MAX_OPAQUE_VALUE_BYTES
-            )));
-        }
-        Ok(RetryConfig(v))
-    }
-}
 
 // ---- Placeholder types for trait parameters ----
 

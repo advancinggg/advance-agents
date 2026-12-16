@@ -770,7 +770,8 @@ fn join_bounded(readers: &mut Vec<JoinHandle<()>>, budget: Duration) -> bool {
 /// The last step of the pre-move boot sequence before `advance start` parks (the readiness
 /// walk).
 fn boot_complete(t: &Transcript) -> bool {
-    t.has_line("advance: continuous component reconciliation wired")
+    t.has_line("advance: continuous execution reconciliation wired")
+        || t.has_line("advance: continuous component reconciliation wired")
         || t.has_line("advance: readiness walk did not run")
         || t.has_line("advance: skipping readiness walk")
 }

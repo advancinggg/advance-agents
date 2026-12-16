@@ -449,10 +449,7 @@ pub struct ToolsConfig {
     /// injects a trap point and bounds runaway execution even without
     /// epoch interruption. Recommended operator action: set this in
     /// adversarial-tool scenarios.
-    #[serde(
-        rename = "tool-fuel-per-call",
-        default = "default_tool_fuel_per_call"
-    )]
+    #[serde(rename = "tool-fuel-per-call", default = "default_tool_fuel_per_call")]
     pub tool_fuel_per_call: Option<u64>,
     /// Slice m017-C (2026-05-16, adversarial round 1 fix for C4) —
     /// timeout for the `tool-exports.describe()` call during cold-load.
@@ -1429,7 +1426,7 @@ pub struct GitConfig {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub enum CircuitBreakerScope {
     Capability,
-    ComponentType,
+    ExecutionKind,
     Agent,
 }
 

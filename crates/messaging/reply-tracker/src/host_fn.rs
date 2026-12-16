@@ -502,7 +502,7 @@ impl SendHandler {
 
 /// Completes an open `AwaitSession` slot when a served child/sub agent finishes
 /// an awaited inter-agent turn via a direct `ActionResult` reply (such as the
-/// default `CREATE_DRIVER` forwarder guest) instead of calling `agent-messaging::send`.
+/// default `Environment::Native` behavior loop) instead of calling `agent-messaging::send`.
 ///
 /// Holds a `Weak<AwaitSessionManagerImpl>` so the outbound action sink forms no
 /// ownership cycle with the messaging composition graph. Never falls back to

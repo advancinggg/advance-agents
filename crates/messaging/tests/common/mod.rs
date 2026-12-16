@@ -306,7 +306,6 @@ pub fn full_context() -> MessageContext {
 use advance_runtime::circuit_breaker::{
     BreakerError, BreakerEvent, BreakerScope, CircuitBreaker, CircuitBreakerBus,
 };
-use advance_shared_types::component::ComponentType;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -347,9 +346,9 @@ impl CircuitBreakerBus for MockCircuitBreakerBus {
         )
     }
 
-    fn is_open_component_type(&self, _kind: ComponentType) -> Option<String> {
+    fn is_open_execution_kind(&self, _kind: &str) -> Option<String> {
         unimplemented!(
-            "MockCircuitBreakerBus does not implement is_open_component_type — \
+            "MockCircuitBreakerBus does not implement is_open_execution_kind — \
              slice-C tests only exercise the agent-scope Layer-1 gate"
         )
     }

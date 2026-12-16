@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS observation_identity_operations (
         length(CAST(operation_id AS BLOB)) BETWEEN 1 AND 256
     ),
     kind TEXT NOT NULL CHECK (
-        kind IN ('register-agent','register-component','terminate-agents','terminate-component')
+        kind IN ('register-agent','terminate-agents')
     ),
     phase TEXT NOT NULL CHECK (phase IN ('prepared','committed')),
     is_active INTEGER NOT NULL CHECK (is_active IN (0,1)),
@@ -15,17 +15,17 @@ CREATE TABLE IF NOT EXISTS observation_identity_operations (
     ),
     CHECK ((phase='prepared' AND is_active=1) OR
            (phase='committed' AND is_active=0)),
-    CHECK ((kind IN ('register-agent','register-component') AND retain_until_ms IS NULL) OR
-           (kind IN ('terminate-agents','terminate-component') AND
+    CHECK ((kind='register-agent' AND retain_until_ms IS NULL) OR
+           (kind='terminate-agents' AND
             retain_until_ms IS NOT NULL AND retain_until_ms >= 0)),
     CHECK ((termination_emission_receipt_set_digest IS NOT NULL) =
-           (kind IN ('terminate-agents','terminate-component'))),
+           (kind='terminate-agents')),
     UNIQUE(operation_id,kind)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS observation_identities (
     id TEXT PRIMARY KEY CHECK (length(CAST(id AS BLOB)) BETWEEN 1 AND 256),
-    class TEXT NOT NULL CHECK (class IN ('component','agent','host')),
+    class TEXT NOT NULL CHECK (class IN ('agent','host')),
     incarnation INTEGER NOT NULL CHECK (incarnation > 0),
     declaration_digest BLOB NOT NULL CHECK (
         typeof(declaration_digest)='blob' AND length(declaration_digest)=32
@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS observation_identities (
     operation_id TEXT,
     tombstoned_at_ms INTEGER,
     retain_until_ms INTEGER,
+    sensitive_params BLOB NOT NULL DEFAULT X'00000000' CHECK (
+        typeof(sensitive_params)='blob' AND
+        length(sensitive_params) BETWEEN 4 AND 8452
+    ),
     CHECK (
       (lifecycle_state IN ('pending','live','permanent') AND
        tombstoned_at_ms IS NULL AND retain_until_ms IS NULL) OR
@@ -54,6 +58,7 @@ CREATE TABLE IF NOT EXISTS observation_identities (
     CHECK (lifecycle_state NOT IN ('pending','terminating','tombstoned') OR
            operation_id IS NOT NULL),
     CHECK (class!='host' OR operation_id IS NULL),
+    CHECK (class!='host' OR sensitive_params=X'00000000'),
     UNIQUE(id,class,incarnation,declaration_digest),
     FOREIGN KEY(operation_id) REFERENCES observation_identity_operations(operation_id)
       ON DELETE RESTRICT
@@ -61,7 +66,7 @@ CREATE TABLE IF NOT EXISTS observation_identities (
 
 CREATE TABLE IF NOT EXISTS observation_identity_authority (
     id TEXT PRIMARY KEY CHECK (length(CAST(id AS BLOB)) BETWEEN 1 AND 256),
-    class TEXT NOT NULL CHECK (class IN ('component','agent','host')),
+    class TEXT NOT NULL CHECK (class IN ('agent','host')),
     last_incarnation INTEGER NOT NULL CHECK (last_incarnation > 0),
     last_declaration_digest BLOB NOT NULL CHECK (
         typeof(last_declaration_digest)='blob' AND length(last_declaration_digest)=32
@@ -71,7 +76,7 @@ CREATE TABLE IF NOT EXISTS observation_identity_authority (
 CREATE TABLE IF NOT EXISTS observation_identity_operation_members (
     operation_id TEXT NOT NULL,
     identity_id TEXT NOT NULL,
-    identity_class TEXT NOT NULL CHECK (identity_class IN ('component','agent','host')),
+    identity_class TEXT NOT NULL CHECK (identity_class IN ('agent','host')),
     identity_incarnation INTEGER NOT NULL CHECK (identity_incarnation > 0),
     declaration_digest BLOB NOT NULL CHECK (
         typeof(declaration_digest)='blob' AND length(declaration_digest)=32
@@ -154,17 +159,17 @@ CREATE TABLE IF NOT EXISTS observation_previsible_activations (
     registry_instance_id BLOB NOT NULL CHECK (
         typeof(registry_instance_id)='blob' AND length(registry_instance_id)=16
     ),
-    role INTEGER NOT NULL CHECK (role IN (1,2)),
+    role INTEGER NOT NULL CHECK (role IN (2)),
     operation_id TEXT NOT NULL CHECK (
         length(CAST(operation_id AS BLOB)) BETWEEN 1 AND 256
     ),
     operation_kind TEXT NOT NULL CHECK (
-        operation_kind IN ('register-agent','register-component')
+        operation_kind IN ('register-agent')
     ),
     identity_id TEXT NOT NULL CHECK (
         length(CAST(identity_id AS BLOB)) BETWEEN 1 AND 256
     ),
-    identity_class TEXT NOT NULL CHECK (identity_class IN ('component','agent')),
+    identity_class TEXT NOT NULL CHECK (identity_class IN ('agent')),
     identity_incarnation INTEGER NOT NULL CHECK (identity_incarnation > 0),
     declaration_digest BLOB NOT NULL CHECK (
         typeof(declaration_digest)='blob' AND length(declaration_digest)=32
@@ -285,7 +290,7 @@ CREATE TABLE IF NOT EXISTS observation_termination_finalizations (
         length(CAST(operation_id AS BLOB)) BETWEEN 1 AND 256
     ),
     operation_kind TEXT NOT NULL CHECK (
-        operation_kind IN ('terminate-agents','terminate-component')
+        operation_kind IN ('terminate-agents')
     ),
     registry_instance_id BLOB NOT NULL CHECK (
         typeof(registry_instance_id)='blob' AND length(registry_instance_id)=16
@@ -527,7 +532,7 @@ CREATE TABLE IF NOT EXISTS observation_retained_carrier_metadata (
     event_id TEXT NOT NULL CHECK (length(CAST(event_id AS BLOB)) BETWEEN 1 AND 256),
     cursor TEXT NOT NULL CHECK (cursor=event_id),
     identity_id TEXT NOT NULL,
-    identity_class TEXT NOT NULL CHECK (identity_class IN ('component','agent','host')),
+    identity_class TEXT NOT NULL CHECK (identity_class IN ('agent','host')),
     identity_incarnation INTEGER NOT NULL CHECK (identity_incarnation > 0),
     declaration_digest BLOB NOT NULL CHECK (
         typeof(declaration_digest)='blob' AND length(declaration_digest)=32
@@ -568,7 +573,7 @@ CREATE TABLE IF NOT EXISTS observation_identity_ledger (
 ) STRICT;
 
 -- The marker root and manifest epoch participate in the authenticated head,
--- but not in the eleven-table recursive state root or seven-field ledger
+-- but not in the ten-table recursive state root or seven-field ledger
 -- tuple.  This singleton is scheduler-private recovery metadata used to reject
 -- caller-reported tag-6 context that disagrees with the last durable commit.
 CREATE TABLE IF NOT EXISTS observation_registry_head_context (

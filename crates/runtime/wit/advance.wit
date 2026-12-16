@@ -15,16 +15,6 @@ interface types {
         chain-depth: u32,
     }
 
-    record run-result {
-        status: run-status,
-        output: option<list<u8>>,
-    }
-
-    variant run-status {
-        completed,
-        failed(string),
-    }
-
     /// v1 minimal-payload shape — pending MODULE-006 messaging finalized record extension.
     record message {
         payload: list<u8>,
@@ -47,13 +37,6 @@ interface message-driven {
 
     init: func(config: component-config) -> result<list<u8>, string>;
     handle-message: func(msg: message, state: list<u8>) -> result<action-result, string>;
-}
-
-/// Runnable component (Cron / Watcher / Daemon / Task implement this interface).
-interface runnable {
-    use types.{component-config, run-result};
-
-    run: func(config: component-config) -> result<run-result, string>;
 }
 
 /// LLM gateway WIT interface. Per MODULE-009 §1.4.1.
@@ -729,7 +712,6 @@ interface agent-genui {
 
 world advance-host {
     export message-driven;
-    export runnable;
 }
 
 /// Slice m001-slice-bootstrap (2026-05-28) — sibling world to `advance-host`
@@ -758,5 +740,16 @@ world advance-host-with-capabilities {
     // §3.6/§3.7).
     import notify;
     export message-driven;
-    export runnable;
+}
+
+/// CONTRACT-261 Dual-Layer Isomorphism behavior world (`Environment::Wasm`).
+///
+/// Imports ONLY the 5 narrowed Layer-3 / LLM host functions isomorphic to
+/// `HostCapabilities` (`agent-llm::{generate, stream, poll-stream}` and
+/// `agent-callables::{list-callables, invoke-callable}`) and exports ONLY
+/// `message-driven`.
+world advance-behavior {
+    import agent-llm;
+    import agent-callables;
+    export message-driven;
 }

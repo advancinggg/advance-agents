@@ -11,9 +11,6 @@ use advance_client_api::{
 use advance_database::{R2d2SqliteIndexHandle, SqliteIndexHandle};
 use advance_event_bus::{Event, EventBus, EventBusConfig};
 use advance_scheduler::registry::ComponentRegistry;
-use advance_scheduler::types::ComponentSubmitConfig;
-use advance_scheduler::{ComponentSubmitApi, InMemoryComponentSubmitApi};
-use advance_shared_types::component::ComponentType;
 use advance_shared_types::sensitive_observation::{ObservationNode, RedactionDisposition};
 use advance_shared_types::traits::{EventBusEmit, LeakDetector};
 use cap_grant::{
@@ -51,36 +48,18 @@ async fn real_c218_c219_carriers_drive_public_history_and_pending_projection() {
         .await
         .expect("register caller identity");
 
-    let submit = InMemoryComponentSubmitApi::new().with_observation_provider(
-        Arc::clone(&runtime.provider),
-        Arc::clone(&runtime.ready_issuer),
-    );
-    submit
-        .submit_component(
-            "root",
-            ComponentSubmitConfig {
-                id: "legacy3-sensitive".to_owned(),
-                component_type: ComponentType::Task,
-                binary: Vec::new(),
-                capabilities: Vec::new(),
-                output_dir: None,
-                trigger: None,
-                restart_policy: None,
-                delay: None,
-                initial_grants: None,
-                preset: None,
-                retry: None,
-                sensitive_params: vec![
-                    "api_key".to_owned(),
-                    "event_type".to_owned(),
-                    "id".to_owned(),
-                    "run_id".to_owned(),
-                ],
-            },
+    projector
+        .register_agent_with_sensitive_params(
+            "legacy3-sensitive",
+            vec![
+                "api_key".to_owned(),
+                "event_type".to_owned(),
+                "id".to_owned(),
+                "run_id".to_owned(),
+            ],
         )
         .await
-        .expect("anchored component admission");
-    projector.refresh_sources().await.expect("source refresh");
+        .expect("anchored agent admission");
 
     let mut config = EventBusConfig::new(
         workspace.path().join("events-jsonl"),

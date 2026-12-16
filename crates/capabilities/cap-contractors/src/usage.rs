@@ -576,18 +576,17 @@ fn inspect_codex_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
             let Some(claims) = decode_jwt_payload_json(jwt) else {
                 continue;
             };
-            let auth_ns = claims
-                .get("https://api.openai.com/auth")
-                .unwrap_or(&claims);
+            let auth_ns = claims.get("https://api.openai.com/auth").unwrap_or(&claims);
             let plan_raw = auth_ns.get("chatgpt_plan_type").and_then(Value::as_str);
             let (plan_tier, monthly_price_usd) = map_codex_plan(plan_raw);
-            let expires_or_renews_at = auth_ns
-                .get("chatgpt_subscription_active_until")
-                .and_then(|v| {
-                    v.as_str()
-                        .and_then(|s| sanitize_short_label(s, 64))
-                        .or_else(|| v.as_i64().and_then(epoch_secs_to_rfc3339))
-                });
+            let expires_or_renews_at =
+                auth_ns
+                    .get("chatgpt_subscription_active_until")
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| sanitize_short_label(s, 64))
+                            .or_else(|| v.as_i64().and_then(epoch_secs_to_rfc3339))
+                    });
             if plan_tier.is_some() || expires_or_renews_at.is_some() {
                 return LocalPlanMetadata {
                     plan_tier,
@@ -648,12 +647,7 @@ fn extract_codex_bearer(sign_in_dir: &Path) -> Option<EphemeralBearer> {
 }
 
 pub fn map_codex_plan(plan_type: Option<&str>) -> (Option<String>, Option<f64>) {
-    match plan_type
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    match plan_type.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "plus" => (Some("ChatGPT Plus".to_owned()), Some(20.0)),
         "pro" => (Some("ChatGPT Pro".to_owned()), Some(200.0)),
         "prolite" | "pro_lite" => (Some("ChatGPT Pro Lite".to_owned()), Some(100.0)),
@@ -680,18 +674,14 @@ fn inspect_grok_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
             .or_else(|| val.get("subscription_tier"))
             .or_else(|| val.get("tier"))
             .and_then(Value::as_str);
-        let (plan_tier, monthly_price_usd) = match raw_plan
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "supergrok" | "super_grok" | "pro" => (Some("SuperGrok".to_owned()), Some(30.0)),
-            "supergrok_heavy" | "heavy" => (Some("SuperGrok Heavy".to_owned()), Some(300.0)),
-            "x_premium_plus" | "premium_plus" => (Some("X Premium+".to_owned()), Some(40.0)),
-            "free" => (Some("Grok Free".to_owned()), Some(0.0)),
-            _ => (None, None),
-        };
+        let (plan_tier, monthly_price_usd) =
+            match raw_plan.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                "supergrok" | "super_grok" | "pro" => (Some("SuperGrok".to_owned()), Some(30.0)),
+                "supergrok_heavy" | "heavy" => (Some("SuperGrok Heavy".to_owned()), Some(300.0)),
+                "x_premium_plus" | "premium_plus" => (Some("X Premium+".to_owned()), Some(40.0)),
+                "free" => (Some("Grok Free".to_owned()), Some(0.0)),
+                _ => (None, None),
+            };
         let expires_or_renews_at = val
             .get("expires_at")
             .or_else(|| val.get("renews_at"))

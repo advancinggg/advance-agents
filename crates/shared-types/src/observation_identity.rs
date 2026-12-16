@@ -7,7 +7,7 @@
 //! fields, do not implement `Clone` or Serde, and can only be stamped by the
 //! provider role defined in [`crate::contract218_previsible`].
 //!
-//! CONTRACT-218 has exactly six object-safe host ports.  The external
+//! CONTRACT-218 has exactly five object-safe host ports.  The external
 //! monotonic-anchor transaction is scheduler-internal and is intentionally not
 //! declared here.
 
@@ -37,7 +37,6 @@ const SOURCE_BINDING_DOMAIN: &[u8] = b"advance.contract218.source-binding.v1\0";
 /// through an authority API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObservationIdentityClass {
-    Component,
     Agent,
     Host,
 }
@@ -45,7 +44,6 @@ pub enum ObservationIdentityClass {
 impl ObservationIdentityClass {
     pub(crate) const fn tag(self) -> u8 {
         match self {
-            Self::Component => 1,
             Self::Agent => 2,
             Self::Host => 3,
         }
@@ -53,7 +51,6 @@ impl ObservationIdentityClass {
 
     pub(crate) fn from_tag(tag: u8) -> Result<Self, SensitiveParamCatalogError> {
         match tag {
-            1 => Ok(Self::Component),
             2 => Ok(Self::Agent),
             3 => Ok(Self::Host),
             _ => Err(SensitiveParamCatalogError::InvalidIdentity),
@@ -89,7 +86,7 @@ impl HostEmitterId {
     }
 }
 
-/// Fail-closed errors shared by all six CONTRACT-218 ports.
+/// Fail-closed errors shared by all five CONTRACT-218 ports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SensitiveParamCatalogError {
     UnknownIdentity,
@@ -147,13 +144,13 @@ impl fmt::Debug for DeclarationDigest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DeclarationKind {
-    Component,
+    AgentWithNames,
     AgentKnownEmpty,
     Host(HostEmitterId),
 }
 
-/// A validated declaration whose component names have set semantics and are
-/// stored in stable unsigned UTF-8 byte order.
+/// A validated declaration whose sensitive parameter names have set semantics
+/// and are stored in stable unsigned UTF-8 byte order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SensitiveParamDeclaration {
     kind: DeclarationKind,
@@ -161,8 +158,11 @@ pub struct SensitiveParamDeclaration {
 }
 
 impl SensitiveParamDeclaration {
-    /// Validate a component declaration before any registry mutation.
-    pub fn component(mut names: Vec<String>) -> Result<Self, SensitiveParamCatalogError> {
+    /// Validate an Agent declaration before any registry mutation.
+    pub fn agent(mut names: Vec<String>) -> Result<Self, SensitiveParamCatalogError> {
+        if names.is_empty() {
+            return Ok(Self::agent_known_empty());
+        }
         if names.len() > MAX_SENSITIVE_PARAM_NAMES {
             return Err(SensitiveParamCatalogError::CapacityExceeded);
         }
@@ -181,7 +181,7 @@ impl SensitiveParamDeclaration {
             return Err(SensitiveParamCatalogError::InvalidIdentity);
         }
         Ok(Self {
-            kind: DeclarationKind::Component,
+            kind: DeclarationKind::AgentWithNames,
             names: names.into(),
         })
     }
@@ -217,8 +217,10 @@ impl SensitiveParamDeclaration {
             return Err(SensitiveParamCatalogError::InvalidIdentity);
         }
         match (&self.kind, class) {
-            (DeclarationKind::Component, ObservationIdentityClass::Component)
-            | (DeclarationKind::AgentKnownEmpty, ObservationIdentityClass::Agent) => {}
+            (
+                DeclarationKind::AgentWithNames | DeclarationKind::AgentKnownEmpty,
+                ObservationIdentityClass::Agent,
+            ) => {}
             (DeclarationKind::Host(host), ObservationIdentityClass::Host)
                 if host.canonical_id() == exact_id => {}
             _ => return Err(SensitiveParamCatalogError::InvalidIdentity),
@@ -246,7 +248,7 @@ impl SensitiveParamDeclaration {
         bytes.push(class.tag());
         bytes.extend_from_slice(&incarnation.to_be_bytes());
         match &self.kind {
-            DeclarationKind::Component => {
+            DeclarationKind::AgentWithNames => {
                 bytes.push(1);
                 put_u32_len(&mut bytes, self.names.len())?;
                 for name in self.names.iter() {
@@ -347,7 +349,7 @@ impl SensitiveParamSnapshot {
         {
             return Err(SensitiveParamCatalogError::InvalidIdentity);
         }
-        if self.identity_class != ObservationIdentityClass::Component && !self.names.is_empty() {
+        if self.identity_class == ObservationIdentityClass::Host && !self.names.is_empty() {
             return Err(SensitiveParamCatalogError::InvalidIdentity);
         }
         if self.revision == 0 || self.revision > i64::MAX as u64 {
@@ -358,10 +360,9 @@ impl SensitiveParamSnapshot {
         // them back to the exact id/class/incarnation tuple instead of merely
         // trusting a provider-returned digest beside an unrelated name list.
         let declaration = match self.identity_class {
-            ObservationIdentityClass::Component => {
-                SensitiveParamDeclaration::component(self.names.to_vec())?
+            ObservationIdentityClass::Agent => {
+                SensitiveParamDeclaration::agent(self.names.to_vec())?
             }
-            ObservationIdentityClass::Agent => SensitiveParamDeclaration::agent_known_empty(),
             ObservationIdentityClass::Host => {
                 let host = match self.canonical_component_id.as_str() {
                     "__sys:runtime" => HostEmitterId::Runtime,
@@ -715,20 +716,6 @@ pub(crate) struct DecodedPersistedObservationIdentity {
     pub(crate) mac_input_len: usize,
 }
 
-/// Opaque receipt proving a component row/tuple committed while still hidden.
-pub struct CommittedComponentSourceReceipt {
-    pub(crate) claims: ObservationIdentityClaims,
-    pub(crate) operation_id: String,
-    pub(crate) registry_sequence: u64,
-    pub(crate) mac: [u8; 32],
-}
-
-impl fmt::Debug for CommittedComponentSourceReceipt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CommittedComponentSourceReceipt(<opaque>)")
-    }
-}
-
 /// Opaque receipt emitted only after complete boot reconciliation.
 pub struct CompletedIdentityHydrationReceipt {
     pub(crate) registry_instance: [u8; 16],
@@ -744,7 +731,7 @@ impl fmt::Debug for CompletedIdentityHydrationReceipt {
     }
 }
 
-/// Port 1/6 — bounded catalog lookup and token verification.
+/// Port 1/5 — bounded catalog lookup and token verification.
 pub trait SensitiveParamCatalog: Send + Sync {
     fn lookup(
         &self,
@@ -759,7 +746,7 @@ pub trait SensitiveParamCatalog: Send + Sync {
     fn subscribe(&self) -> tokio::sync::watch::Receiver<u64>;
 }
 
-/// Port 2/6 — sole live-token mint and retained-carrier reconstruction path.
+/// Port 2/5 — sole live-token mint and retained-carrier reconstruction path.
 pub trait ObservationIdentityAuthority: Send + Sync {
     fn mint_live_identity(
         &self,
@@ -784,7 +771,7 @@ pub trait ObservationIdentityAuthority: Send + Sync {
     ) -> Result<ObservationIdentityClaims, SensitiveParamCatalogError>;
 }
 
-/// Port 3/6 — M019-only persisted carrier sealing/rotation surface.
+/// Port 3/5 — M019-only persisted carrier sealing/rotation surface.
 pub trait ObservationIdentityPersistenceSealer: Send + Sync {
     fn seal_persisted_identity(
         &self,
@@ -800,46 +787,35 @@ pub trait ObservationIdentityPersistenceSealer: Send + Sync {
 }
 
 // The lifecycle DTOs below are declared in the sibling module.  Keeping the
-// imports explicit makes the six-port inventory mechanically visible here.
+// imports explicit makes the five-port inventory mechanically visible here.
 pub use crate::contract218_previsible::{
-    AgentAbortBundle, AgentPublicationRecoveryHandle, AgentPublicationResult, ComponentAbortBundle,
-    ComponentPublicationRecoveryHandle, ComponentPublicationResult, PrevisibleActivationReadyProof,
-    PrevisibleObservationActivation, TerminationCleanupCompleteReceipt,
-    TerminationFinalizeRecoveryHandle, TerminationFinalizeResult, TerminationPrepareCommitAck,
-    TerminationPrepareFailure, TerminationPrepareRecoveryHandle, VerifiedGrantSubjectDrainToken,
+    AgentAbortBundle, AgentPublicationRecoveryHandle, AgentPublicationResult,
+    PrevisibleActivationReadyProof, PrevisibleObservationActivation,
+    TerminationCleanupCompleteReceipt, TerminationFinalizeRecoveryHandle,
+    TerminationFinalizeResult, TerminationPrepareCommitAck, TerminationPrepareFailure,
+    TerminationPrepareRecoveryHandle, VerifiedGrantSubjectDrainToken,
     VerifiedSourceEmissionQuiesceReceipt,
 };
 
-/// Port 4/6 — component-only hidden activation/publication surface.
-pub trait ComponentObservationSourceIssuer: Send + Sync {
-    fn issue_component_source(
-        &self,
-        receipt: &CommittedComponentSourceReceipt,
-    ) -> Result<PrevisibleObservationActivation, SensitiveParamCatalogError>;
-
-    fn publish_component_source(
-        &self,
-        activation: PrevisibleObservationActivation,
-        ready: PrevisibleActivationReadyProof,
-    ) -> ComponentPublicationResult;
-
-    fn recover_component_publication(
-        &self,
-        recovery: ComponentPublicationRecoveryHandle,
-    ) -> ComponentPublicationResult;
-
-    fn abort_component_source(
-        &self,
-        clean: ComponentAbortBundle,
-    ) -> Result<(), SensitiveParamCatalogError>;
-}
-
-/// Port 5/6 — agent-only journaled registration/termination surface.
+/// Port 4/5 — agent-only journaled registration/termination surface.
 pub trait AgentObservationIdentityRegistrar: Send + Sync {
     fn begin_agent_registration(
         &self,
         operation_id: &str,
         exact_agent_id: &str,
+    ) -> Result<(), SensitiveParamCatalogError> {
+        self.begin_agent_registration_with_sensitive_params(
+            operation_id,
+            exact_agent_id,
+            Vec::new(),
+        )
+    }
+
+    fn begin_agent_registration_with_sensitive_params(
+        &self,
+        operation_id: &str,
+        exact_agent_id: &str,
+        sensitive_params: Vec<String>,
     ) -> Result<(), SensitiveParamCatalogError>;
 
     fn activate_agent_unpublished(
@@ -890,7 +866,7 @@ pub trait AgentObservationIdentityRegistrar: Send + Sync {
     ) -> TerminationFinalizeResult;
 }
 
-/// Port 6/6 — closed host inventory and boot-hydration reissue surface.
+/// Port 5/5 — closed host inventory and boot-hydration reissue surface.
 pub trait HostObservationIdentityRegistrar: Send + Sync {
     fn register_host(
         &self,
@@ -1034,40 +1010,44 @@ mod tests {
     #[test]
     fn declaration_digest_literal_kat() {
         let declaration =
-            SensitiveParamDeclaration::component(vec!["token".to_owned(), "api_key".to_owned()])
+            SensitiveParamDeclaration::agent(vec!["token".to_owned(), "api_key".to_owned()])
                 .unwrap();
         let canonical = declaration
-            .canonical_bytes("comp-a", ObservationIdentityClass::Component, 7)
+            .canonical_bytes("agent-a", ObservationIdentityClass::Agent, 7)
             .unwrap();
         assert_eq!(
             hex(&canonical),
-            "616476616e63652e636f6e74726163743231382e6465636c61726174696f6e2e76310000000006636f6d702d610100000000000000070100000002000000076170695f6b657900000005746f6b656e"
+            "616476616e63652e636f6e74726163743231382e6465636c61726174696f6e2e763100000000076167656e742d610200000000000000070100000002000000076170695f6b657900000005746f6b656e"
         );
         assert_eq!(
             hex(declaration
-                .digest_for("comp-a", ObservationIdentityClass::Component, 7)
+                .digest_for("agent-a", ObservationIdentityClass::Agent, 7)
                 .unwrap()
                 .as_bytes()),
-            "61740ecea4d91975079b8cd0e44b6896849833c0af7c4a9cac1f976dcc67a5bb"
+            "e3a5aa183a954ca04041fb28ff7d1588bd7f43b3fc1dd69dbe203b62da6b3ac2"
         );
     }
 
     #[test]
     fn declaration_bounds_reject_before_digest() {
         assert_eq!(
-            SensitiveParamDeclaration::component(vec![String::new()]),
+            SensitiveParamDeclaration::agent(vec![]),
+            Ok(SensitiveParamDeclaration::agent_known_empty())
+        );
+        assert_eq!(
+            SensitiveParamDeclaration::agent(vec![String::new()]),
             Err(SensitiveParamCatalogError::InvalidIdentity)
         );
         assert_eq!(
-            SensitiveParamDeclaration::component(vec!["dup".into(), "dup".into()]),
+            SensitiveParamDeclaration::agent(vec!["dup".into(), "dup".into()]),
             Err(SensitiveParamCatalogError::InvalidIdentity)
         );
         assert_eq!(
-            SensitiveParamDeclaration::component(vec!["x".repeat(129)]),
+            SensitiveParamDeclaration::agent(vec!["x".repeat(129)]),
             Err(SensitiveParamCatalogError::InvalidIdentity)
         );
         assert_eq!(
-            SensitiveParamDeclaration::component(
+            SensitiveParamDeclaration::agent(
                 (0..65).map(|index| format!("name-{index}")).collect()
             ),
             Err(SensitiveParamCatalogError::CapacityExceeded)

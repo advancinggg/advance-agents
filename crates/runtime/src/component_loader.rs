@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::component_spec::ComponentSpec;
 use crate::config::WasmConfig;
 
 /// Slice AB — cooperative-yield cadence expressed in epoch ticks.
@@ -652,17 +651,6 @@ impl ComponentRuntime {
         Self::parse_component(&self.tool_engine, bytes)
     }
 
-    /// Compile a `ComponentSpec` (PRD §3.1 Component primitive) into a
-    /// `LoadedComponent`, using the spec's `binary` bytes. The framework-level
-    /// `id` / `type` / `capabilities` fields are preserved on the spec side
-    /// and not consumed by the Wasmtime parser.
-    pub fn load_component_spec(
-        &self,
-        spec: &ComponentSpec,
-    ) -> Result<LoadedComponent, ComponentLoadError> {
-        self.load_component(&spec.binary)
-    }
-
     fn parse_component(
         engine: &wasmtime::Engine,
         bytes: &[u8],
@@ -678,9 +666,8 @@ impl ComponentRuntime {
     /// Slice X — instantiate a Component implementing the `advance-host` world.
     ///
     /// Returns the bindgen-generated `AdvanceHost` handle plus the owning Store.
-    /// `AdvanceHost` exposes both world-exported interfaces via accessors:
+    /// `AdvanceHost` exposes the world-exported interface via accessor:
     ///   * `bindings.advance_runtime_message_driven()` -> `&exports::advance::runtime::message_driven::Guest`
-    ///   * `bindings.advance_runtime_runnable()` -> `&exports::advance::runtime::runnable::Guest`
     ///
     /// The dispatch method does NOT call `add_wasi_to_linker` — the `advance-host`
     /// world declares no WASI imports. Callers needing WASI must wait for a future
@@ -1027,11 +1014,16 @@ mod tests {
 
         let tool_handle = runtime.tool_engine_handle();
         let keepalive = tool_handle.ensure_epoch_ticker();
-        let ticker_ptr_from_tool = Arc::as_ptr(runtime.host_ticker.get().expect("shared ticker started"));
+        let ticker_ptr_from_tool =
+            Arc::as_ptr(runtime.host_ticker.get().expect("shared ticker started"));
 
         let bytes = empty_component_bytes();
-        let loaded = runtime.load_component(&bytes).expect("load empty component");
-        let _ = runtime.instantiate_advance_host_async(&loaded, ab_ctx()).await;
+        let loaded = runtime
+            .load_component(&bytes)
+            .expect("load empty component");
+        let _ = runtime
+            .instantiate_advance_host_async(&loaded, ab_ctx())
+            .await;
         let ticker_ptr_after_host = Arc::as_ptr(runtime.host_ticker.get().unwrap());
         assert_eq!(
             ticker_ptr_from_tool, ticker_ptr_after_host,

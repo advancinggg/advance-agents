@@ -246,7 +246,7 @@ enum SecretsCmd {
 #[derive(Subcommand)]
 enum BreakerCmd {
     Open {
-        /// "<scope>:<target>" — scope ∈ {capability, component-type, agent}.
+        /// "<scope>:<target>" — scope ∈ {capability, execution-kind, agent}.
         scope_target: String,
         #[arg(long)]
         reason: String,

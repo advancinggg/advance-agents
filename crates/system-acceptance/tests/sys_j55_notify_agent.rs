@@ -9,14 +9,10 @@
 //! path maps the host-fn sender to `system`; no test calls the notify host-fn
 //! directly.
 
-use std::time::Duration;
-
-use advance_scheduler::cron::CronDriver;
-use advance_scheduler::hook::{HookError, RunnableHook};
-use advance_scheduler::types::{ComponentConfig, RunResult};
-use async_trait::async_trait;
+use advance_scheduler::hook::MessageHandler;
+use advance_scheduler::types::ComponentConfig;
+use advance_shared_types::mailbox::{Message, MessageKind};
 use system_acceptance::{Cap, SystemUnderTest};
-use tokio_util::sync::CancellationToken;
 
 const NOTIFY_BYTES: &[u8] =
     include_bytes!("../../runtime/tests/fixtures/guest-rust-notify.core.wasm");
@@ -38,79 +34,30 @@ fn mailbox_depth(sut: &SystemUnderTest, agent: &str) -> usize {
         .unwrap_or(0)
 }
 
-struct CancelAfterRunHook {
-    inner: std::sync::Arc<dyn RunnableHook>,
-    cancel: CancellationToken,
-}
-
-#[async_trait]
-impl RunnableHook for CancelAfterRunHook {
-    async fn run_once(&self, config: ComponentConfig) -> Result<RunResult, HookError> {
-        let result = self.inner.run_once(config).await;
-        self.cancel.cancel();
-        result
-    }
-}
-
 async fn drive_notify_cron(sut: &SystemUnderTest, id: &str, branch: &[u8]) -> Option<Vec<u8>> {
-    let hook = sut.wasm_runnable_hook(id);
-    let emitter = sut.event_emitter();
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-    let hook: std::sync::Arc<dyn RunnableHook> = std::sync::Arc::new(CancelAfterRunHook {
-        inner: hook,
-        cancel: cancel.clone(),
-    });
-    let id_owned = id.to_string();
-    let outdir = tempfile::tempdir().expect("cron output dir");
-    let out_path = outdir.path().to_path_buf();
-    let cfg = ComponentConfig {
-        id: id.to_string(),
-        config_data: Some(branch.to_vec()),
-        trigger_context: None,
-    };
-    let handle = tokio::spawn(async move {
-        // Tokio's first interval tick is immediate. Keep the following tick well
-        // beyond one witness run so a slow/contended first invocation cannot
-        // leave both cancellation and an overdue second tick ready at once.
-        CronDriver::run_periodic_with_emitter(
-            &id_owned,
-            Duration::from_secs(60),
-            hook,
-            cfg,
-            Some(out_path),
-            Some(emitter),
-            cancel_clone,
-        )
+    let handler = sut
+        .wasm_message_handler(id)
+        .with_notify_sender_override("system");
+    let init_state = handler
+        .init(ComponentConfig {
+            id: id.to_string(),
+            config_data: Some(branch.to_vec()),
+            trigger_context: None,
+        })
         .await
-    });
-
-    for _ in 0..2000 {
-        let terminal = sut.events().iter().any(|e| {
-            (e.event_type == "component.finished" || e.event_type == "component.error")
-                && e.payload.get("id").and_then(|v| v.as_str()) == Some(id)
-        });
-        if terminal {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    cancel.cancel();
-    let _ = handle.await;
-    let output = std::fs::read(outdir.path().join("result.bin")).ok();
-    if output.is_none() {
-        let errors: Vec<_> = sut
-            .events()
-            .into_iter()
-            .filter(|e| {
-                e.event_type == "component.error"
-                    && e.payload.get("id").and_then(|v| v.as_str()) == Some(id)
-            })
-            .map(|e| e.payload)
-            .collect();
-        panic!("cron {id} produced no result.bin; component.error payloads={errors:?}");
-    }
-    output
+        .ok()?;
+    let msg = Message {
+        id: format!("notify-turn-{id}"),
+        kind: MessageKind::System,
+        from: "system".to_owned(),
+        to: id.to_owned(),
+        payload: Vec::new(),
+        context: None,
+        timestamp: std::time::SystemTime::now(),
+        origin: None,
+    };
+    let res = handler.handle_message(&msg, init_state).await.ok()?;
+    Some(res.new_state)
 }
 
 /// SYS-AC-173 — a scheduled non-agent notify-agent to the target delivers into its

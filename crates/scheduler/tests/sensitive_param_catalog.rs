@@ -23,18 +23,15 @@ use advance_scheduler::sensitive_params::{
     ObservationProviderConfig, ObservationProviderError, PersistedKeyringCustody,
     PreparedPersistedKeyringCustodyMutation, RegistrySensitiveParamProvider,
 };
-use advance_scheduler::{ComponentRegistry, ComponentSubmitConfig};
-use advance_shared_types::component::ComponentType;
+use advance_scheduler::ComponentRegistry;
 use advance_shared_types::contract218_previsible::{
-    AgentPublicationResult, ComponentPublicationResult, PrevisibleProofIssuerRole,
-    PrevisibleProofVerifierRole, TerminationCleanupReceiptIssuerRole,
-    TerminationCleanupReceiptVerifierRole, TerminationStateMachineRole,
-    VerifiedPersistedKeyRetirementScanSet,
+    AgentPublicationResult, PrevisibleProofIssuerRole, PrevisibleProofVerifierRole,
+    TerminationCleanupReceiptIssuerRole, TerminationCleanupReceiptVerifierRole,
+    TerminationStateMachineRole, VerifiedPersistedKeyRetirementScanSet,
 };
 use advance_shared_types::observation_identity::{
-    AgentObservationIdentityRegistrar, ComponentObservationSourceIssuer, HostEmitterId,
-    HostObservationIdentityRegistrar, ObservationIdentityAuthority, SensitiveParamCatalog,
-    SensitiveParamCatalogError,
+    AgentObservationIdentityRegistrar, HostEmitterId, HostObservationIdentityRegistrar,
+    ObservationIdentityAuthority, SensitiveParamCatalog, SensitiveParamCatalogError,
 };
 use advance_shared_types::test_support::{
     contract218_roles, persisted_identity_keyring_role_for_binding, previsible_ready_receipts,
@@ -386,23 +383,6 @@ fn cross_database_and_workspace_recovery_capability_rejects() {
     );
 }
 
-fn component(id: &str, sensitive_params: Vec<String>) -> ComponentSubmitConfig {
-    ComponentSubmitConfig {
-        id: id.into(),
-        component_type: ComponentType::Task,
-        binary: Vec::new(),
-        capabilities: Vec::new(),
-        output_dir: None,
-        trigger: None,
-        restart_policy: None,
-        delay: None,
-        initial_grants: None,
-        preset: None,
-        retry: None,
-        sensitive_params,
-    }
-}
-
 type Roles = (
     PrevisibleProofIssuerRole,
     PrevisibleProofVerifierRole,
@@ -473,37 +453,28 @@ async fn provider_keeps_hidden_rows_invisible_and_publishes_exact_typed_sources(
     .unwrap();
 
     let tags_before_invalid = anchor.operation_tags();
-    assert!(matches!(
-        provider
-            .commit_component_unpublished(
-                "bad-component".into(),
-                "test".into(),
-                component("bad", vec!["duplicate".into(), "duplicate".into()]),
-                None,
-            )
-            .await,
-        Err(ObservationProviderError::IdentityConflict)
-            | Err(ObservationProviderError::InvalidInput(_))
-    ));
+    assert!(provider
+        .begin_agent_registration_with_sensitive_params(
+            "bad-agent",
+            "bad",
+            vec!["duplicate".into(), "duplicate".into()],
+        )
+        .is_err());
     assert_eq!(anchor.operation_tags(), tags_before_invalid);
 
-    let receipt = provider
-        .commit_component_unpublished(
-            "component-admit".into(),
-            "test".into(),
-            component("comp-a", vec!["token".into(), "api_key".into()]),
-            None,
+    provider
+        .begin_agent_registration_with_sensitive_params(
+            "agent-admit",
+            "comp-a",
+            vec!["token".into(), "api_key".into()],
         )
-        .await
         .unwrap();
-    assert!(registry.get("comp-a").await.unwrap().is_none());
     assert_eq!(
         provider.lookup("comp-a"),
         Err(SensitiveParamCatalogError::UnknownIdentity)
     );
 
-    let activation = provider.issue_component_source(&receipt).unwrap();
-    assert!(registry.get("comp-a").await.unwrap().is_none());
+    let activation = provider.activate_agent_unpublished("agent-admit").unwrap();
     let ready = issuer
         .issue_ready_proof(
             &activation,
@@ -511,10 +482,9 @@ async fn provider_keeps_hidden_rows_invisible_and_publishes_exact_typed_sources(
         )
         .unwrap();
     assert!(matches!(
-        provider.publish_component_source(activation, ready),
-        ComponentPublicationResult::Published(_)
+        provider.publish_agent_activation(activation, ready),
+        AgentPublicationResult::Published(_)
     ));
-    assert!(registry.get("comp-a").await.unwrap().is_some());
     assert_eq!(
         provider.lookup("comp-a").unwrap().names.as_ref(),
         &["api_key".to_owned(), "token".to_owned()]
@@ -593,7 +563,7 @@ async fn provider_keeps_hidden_rows_invisible_and_publishes_exact_typed_sources(
 
     assert_eq!(
         anchor.operation_tags(),
-        vec![1, 3, 3, 3, 3, 2, 3, 3, 3, 3, 6]
+        vec![2, 3, 3, 3, 3, 2, 3, 3, 3, 3, 6]
     );
     anchor.force_same_sequence_fork();
     assert!(matches!(
@@ -602,26 +572,37 @@ async fn provider_keeps_hidden_rows_invisible_and_publishes_exact_typed_sources(
     ));
     assert!(!provider.is_ready());
     drop(provider);
-    assert!(matches!(
-        registry
-            .insert("test", &component("raw", Vec::new()), None)
-            .await,
-        Err(advance_scheduler::RegistryError::ObservationState(_))
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_anchor_cannot_re_greenfield_a_nonempty_registry() {
     let temp = tempfile::tempdir().unwrap();
+    {
+        let conn = rusqlite::Connection::open(temp.path().join("components.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE components (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                component_type TEXT NOT NULL,
+                submit_config_json TEXT NOT NULL,
+                submitter TEXT NOT NULL,
+                submitted_at_ms INTEGER NOT NULL,
+                interval_ms INTEGER,
+                expected_next_fire_at_ms INTEGER,
+                last_fire_at_ms INTEGER
+             );
+             INSERT INTO components
+               (id,component_type,submit_config_json,submitter,submitted_at_ms,
+                interval_ms,expected_next_fire_at_ms,last_fire_at_ms)
+             VALUES ('legacy','task','{\"id\":\"legacy\"}','legacy-owner',1,NULL,NULL,NULL);",
+        )
+        .unwrap();
+    }
     let registry = Arc::new(
         ComponentRegistry::open_in(temp.path(), "components.db")
             .await
             .unwrap(),
     );
-    registry
-        .insert("legacy", &component("legacy", Vec::new()), None)
-        .await
-        .unwrap();
     let anchor = Arc::new(MemoryAnchor::default());
     let (_issuer, mut verifier, termination, _cleanup_issuer, cleanup_verifier) = roles();
     let config = ObservationProviderConfig::greenfield(

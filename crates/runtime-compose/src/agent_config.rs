@@ -286,6 +286,92 @@ pub fn yaml_capability_preset(yaml: Option<&[u8]>) -> Option<String> {
     None
 }
 
+/// Configured execution mode for an Agent's main `Target::Behavior` dialogue loop
+/// (`CONTRACT-261` Dual-Layer Isomorphism).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentBehaviorMode {
+    /// Default (`behavior:` omitted): load custom `.agent/behavior[.component].wasm`
+    /// if present on disk, otherwise execute first-party `Environment::Native`
+    /// (`crates/agent-behavior-native`).
+    Auto,
+    /// Explicitly execute first-party `Environment::Native`.
+    Native,
+    /// Explicitly execute `Environment::Wasm` (optionally from a custom `.agent/`-relative path).
+    Wasm { path: Option<String> },
+    /// Explicitly park without spawning an Agent behavior loop (`behavior: none` / `false`).
+    Disabled,
+}
+
+/// Parse the optional top-level `behavior:` key from `<workspace>/.agent/config.yaml`.
+pub fn parse_agent_behavior_mode(yaml: Option<&[u8]>) -> Result<AgentBehaviorMode, String> {
+    let Some(bytes) = yaml else {
+        return Ok(AgentBehaviorMode::Auto);
+    };
+    let Ok(v) = serde_yml::from_slice::<serde_yml::Value>(bytes) else {
+        return Ok(AgentBehaviorMode::Auto);
+    };
+    let Some(map) = v.as_mapping() else {
+        return Ok(AgentBehaviorMode::Auto);
+    };
+    let Some(beh) = map.get(serde_yml::Value::String("behavior".into())) else {
+        return Ok(AgentBehaviorMode::Auto);
+    };
+    match beh {
+        serde_yml::Value::Null | serde_yml::Value::Bool(false) => Ok(AgentBehaviorMode::Disabled),
+        serde_yml::Value::Bool(true) => Ok(AgentBehaviorMode::Native),
+        serde_yml::Value::String(s) => {
+            let trimmed = s.trim();
+            match trimmed {
+                "none" | "off" | "disabled" => Ok(AgentBehaviorMode::Disabled),
+                "native" => Ok(AgentBehaviorMode::Native),
+                "wasm" => Ok(AgentBehaviorMode::Wasm { path: None }),
+                "auto" => Ok(AgentBehaviorMode::Auto),
+                other if other.ends_with(".wasm") => Ok(AgentBehaviorMode::Wasm {
+                    path: Some(other.to_string()),
+                }),
+                other => Err(format!(
+                    "invalid `.agent/config.yaml` behavior mode {other:?} (expected native, wasm, or none)"
+                )),
+            }
+        }
+        serde_yml::Value::Mapping(m) => {
+            if m.get(serde_yml::Value::String("enabled".into()))
+                == Some(&serde_yml::Value::Bool(false))
+            {
+                return Ok(AgentBehaviorMode::Disabled);
+            }
+            let path = ["path", "wasm", "binary"].into_iter().find_map(|k| {
+                m.get(serde_yml::Value::String(k.into()))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            let env_str = ["environment", "type"]
+                .into_iter()
+                .find_map(|k| {
+                    m.get(serde_yml::Value::String(k.into()))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::trim);
+            match env_str {
+                Some("none" | "off" | "disabled") => Ok(AgentBehaviorMode::Disabled),
+                Some("native") => Ok(AgentBehaviorMode::Native),
+                Some("wasm" | "embedded") => Ok(AgentBehaviorMode::Wasm { path }),
+                None if path.is_some() => Ok(AgentBehaviorMode::Wasm { path }),
+                Some(other) => Err(format!(
+                    "invalid `.agent/config.yaml` behavior.environment {other:?}"
+                )),
+                None => Err(
+                    "invalid `.agent/config.yaml` behavior mapping (missing environment or path)"
+                        .into(),
+                ),
+            }
+        }
+        _ => Err("invalid `.agent/config.yaml` behavior value".into()),
+    }
+}
+
 /// The per-value rule of [`yaml_declares_active_capability`]: first matching
 /// key; `false` inactive, `true` / any mapping active, other inactive.
 fn declares_active_in(caps: &serde_yml::Mapping, cap: &str) -> bool {

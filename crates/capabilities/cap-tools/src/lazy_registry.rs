@@ -384,10 +384,7 @@ impl LazyToolRegistry {
 
     /// Late-bind a [`TurnCancelPort`] on an already-constructed registry.
     pub fn set_turn_cancel_port(&self, port: Arc<dyn TurnCancelPort>) {
-        *self
-            .turn_cancel
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(port);
+        *self.turn_cancel.write().unwrap_or_else(|e| e.into_inner()) = Some(port);
     }
 
     fn turn_cancel_port(&self) -> Option<Arc<dyn TurnCancelPort>> {
@@ -1441,13 +1438,8 @@ async fn execute_in_wasm_with(
     use wasmtime::component::Val;
 
     let engine = handle.engine().clone();
-    let mut store = make_tool_store_with(
-        &handle,
-        deterministic.as_ref(),
-        timeout,
-        fuel,
-        cancel_check,
-    );
+    let mut store =
+        make_tool_store_with(&handle, deterministic.as_ref(), timeout, fuel, cancel_check);
 
     let linker = make_tool_linker(&engine)?;
 

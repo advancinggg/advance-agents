@@ -6,10 +6,9 @@ use advance_shared_types::contract218_previsible::{
     TerminationCleanupReceiptIssuerRole, TerminationOperationRecord, VerificationKeyCapability,
 };
 use advance_shared_types::observation_identity::{
-    AgentObservationIdentityRegistrar, AuthenticatedObservationSourceHandle,
-    ComponentObservationSourceIssuer, HostEmitterId, HostObservationIdentityRegistrar,
-    ObservationIdentityAuthority, ObservationIdentityClaims, ObservationIdentityClass,
-    ObservationIdentityPersistenceSealer, PersistedObservationBinding,
+    AgentObservationIdentityRegistrar, AuthenticatedObservationSourceHandle, HostEmitterId,
+    HostObservationIdentityRegistrar, ObservationIdentityAuthority, ObservationIdentityClaims,
+    ObservationIdentityClass, ObservationIdentityPersistenceSealer, PersistedObservationBinding,
     PersistedObservationIdentity, SensitiveParamCatalog, SensitiveParamCatalogError,
     SensitiveParamDeclaration, SourceBindingDigest, TrustedObservationIdentity,
 };
@@ -78,13 +77,13 @@ fn decode_hex(value: &str) -> Vec<u8> {
 }
 
 fn termination_member(exact_id: &str, incarnation: u64) -> ObservationIdentityClaims {
-    let declaration = SensitiveParamDeclaration::component(vec!["token".into()]).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(vec!["token".into()]).unwrap();
     ObservationIdentityClaims {
         exact_id: exact_id.into(),
-        expected_class: ObservationIdentityClass::Component,
+        expected_class: ObservationIdentityClass::Agent,
         incarnation,
         declaration_digest: declaration
-            .digest_for(exact_id, ObservationIdentityClass::Component, incarnation)
+            .digest_for(exact_id, ObservationIdentityClass::Agent, incarnation)
             .unwrap(),
     }
 }
@@ -129,15 +128,14 @@ fn factory_splits_once_and_moves_exact_roles() {
 }
 
 #[test]
-fn six_host_ports_are_separate_and_object_safe() {
+fn five_host_ports_are_separate_and_object_safe() {
     fn catalog(_: &dyn SensitiveParamCatalog) {}
     fn authority(_: &dyn ObservationIdentityAuthority) {}
     fn sealer(_: &dyn ObservationIdentityPersistenceSealer) {}
-    fn component(_: &dyn ComponentObservationSourceIssuer) {}
     fn agent(_: &dyn AgentObservationIdentityRegistrar) {}
     fn host(_: &dyn HostObservationIdentityRegistrar) {}
 
-    let _ = (catalog, authority, sealer, component, agent, host);
+    let _ = (catalog, authority, sealer, agent, host);
     let source = include_str!("../src/observation_identity.rs");
     assert_eq!(
         source.matches("pub trait SensitiveParamCatalog:").count(),
@@ -159,7 +157,7 @@ fn six_host_ports_are_separate_and_object_safe() {
         source
             .matches("pub trait ComponentObservationSourceIssuer:")
             .count(),
-        1
+        0
     );
     assert_eq!(
         source
@@ -179,50 +177,47 @@ fn six_host_ports_are_separate_and_object_safe() {
 #[test]
 fn declaration_and_source_digest_kats() {
     let declaration =
-        SensitiveParamDeclaration::component(vec!["token".to_owned(), "api_key".to_owned()])
-            .unwrap();
+        SensitiveParamDeclaration::agent(vec!["token".to_owned(), "api_key".to_owned()]).unwrap();
     let digest = declaration
-        .digest_for("comp-a", ObservationIdentityClass::Component, 7)
+        .digest_for("agent-a", ObservationIdentityClass::Agent, 7)
         .unwrap();
     assert_eq!(
         hex(digest.as_bytes()),
-        "61740ecea4d91975079b8cd0e44b6896849833c0af7c4a9cac1f976dcc67a5bb"
+        "e3a5aa183a954ca04041fb28ff7d1588bd7f43b3fc1dd69dbe203b62da6b3ac2"
     );
 
     let claims = ObservationIdentityClaims {
-        exact_id: "comp-a".into(),
-        expected_class: ObservationIdentityClass::Component,
+        exact_id: "agent-a".into(),
+        expected_class: ObservationIdentityClass::Agent,
         incarnation: 7,
         declaration_digest: digest,
     };
     assert_eq!(
         hex(SourceBindingDigest::for_claims(&claims).unwrap().as_bytes()),
-        "b15f7c082d0c879c25221f854d83d1050418df5148fce89fcce8b8f9ae989dab"
+        "a2573947f138f188a0abbb93e81d9691621d29b5bfe116afe52f654bdffa3e3b"
     );
 }
 
 #[test]
 fn declaration_empty_control_duplicate_and_plus_one_reject_before_mutation() {
     assert_eq!(
-        SensitiveParamDeclaration::component(vec![String::new()]),
+        SensitiveParamDeclaration::agent(vec![String::new()]),
         Err(SensitiveParamCatalogError::InvalidIdentity)
     );
     assert_eq!(
-        SensitiveParamDeclaration::component(vec!["line\nbreak".into()]),
+        SensitiveParamDeclaration::agent(vec!["line\nbreak".into()]),
         Err(SensitiveParamCatalogError::InvalidIdentity)
     );
     assert_eq!(
-        SensitiveParamDeclaration::component(vec!["x".into(), "x".into()]),
+        SensitiveParamDeclaration::agent(vec!["x".into(), "x".into()]),
         Err(SensitiveParamCatalogError::InvalidIdentity)
     );
     assert_eq!(
-        SensitiveParamDeclaration::component(
-            (0..65).map(|index| format!("param-{index}")).collect()
-        ),
+        SensitiveParamDeclaration::agent((0..65).map(|index| format!("param-{index}")).collect()),
         Err(SensitiveParamCatalogError::CapacityExceeded)
     );
     assert_eq!(
-        SensitiveParamDeclaration::component(vec!["x".repeat(129)]),
+        SensitiveParamDeclaration::agent(vec!["x".repeat(129)]),
         Err(SensitiveParamCatalogError::InvalidIdentity)
     );
 }
@@ -252,13 +247,13 @@ fn carrier_binds_event_cursor_safe_digest_and_exact_identity() {
         persisted_identity_keyring_role(&mut verifier, [0x11; 16], 1, [0x44; 32], [1; 32]).unwrap();
     let signing = keyring.signing_key_capability().unwrap();
     let verification = keyring.verification_key_capability(1).unwrap();
-    let declaration = SensitiveParamDeclaration::component(vec!["secret".into()]).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(vec!["secret".into()]).unwrap();
     let claims = ObservationIdentityClaims {
         exact_id: "a".into(),
-        expected_class: ObservationIdentityClass::Component,
+        expected_class: ObservationIdentityClass::Agent,
         incarnation: 1,
         declaration_digest: declaration
-            .digest_for("a", ObservationIdentityClass::Component, 1)
+            .digest_for("a", ObservationIdentityClass::Agent, 1)
             .unwrap(),
     };
     let source = verifier.issue_live_source(claims.clone()).unwrap();
@@ -404,13 +399,13 @@ fn authority_carriers_are_non_clone_non_serde() {
 fn snapshot_names_recompute_declaration_digest() {
     let (_, verifier, _, _, _) =
         contract218_roles([0x11; 16], [0x22; 16], 1, [0x33; 32], [0x44; 32]).unwrap();
-    let declaration = SensitiveParamDeclaration::component(vec!["api_key".into()]).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(vec!["api_key".into()]).unwrap();
     let claims = ObservationIdentityClaims {
-        exact_id: "component-snapshot".into(),
-        expected_class: ObservationIdentityClass::Component,
+        exact_id: "agent-snapshot".into(),
+        expected_class: ObservationIdentityClass::Agent,
         incarnation: 3,
         declaration_digest: declaration
-            .digest_for("component-snapshot", ObservationIdentityClass::Component, 3)
+            .digest_for("agent-snapshot", ObservationIdentityClass::Agent, 3)
             .unwrap(),
     };
     let mut snapshot = verifier
@@ -427,21 +422,22 @@ fn snapshot_names_recompute_declaration_digest() {
 fn typed_ready_source_emission_and_six_owner_cleanup_reject_cross_operation() {
     let (mut proof_issuer, verifier, termination, cleanup_issuer, cleanup_verifier) =
         contract218_roles([0x11; 16], [0x22; 16], 1, [0x33; 32], [0x44; 32]).unwrap();
-    let declaration = SensitiveParamDeclaration::component(vec!["token".into()]).unwrap();
+    let declaration = SensitiveParamDeclaration::agent(vec!["token".into()]).unwrap();
     let claims = ObservationIdentityClaims {
-        exact_id: "component-cleanup".into(),
-        expected_class: ObservationIdentityClass::Component,
+        exact_id: "agent-cleanup".into(),
+        expected_class: ObservationIdentityClass::Agent,
         incarnation: 5,
         declaration_digest: declaration
-            .digest_for("component-cleanup", ObservationIdentityClass::Component, 5)
+            .digest_for("agent-cleanup", ObservationIdentityClass::Agent, 5)
             .unwrap(),
     };
-    let committed = verifier
-        .issue_committed_component_receipt(claims.clone(), "activate-a".into(), 7)
+    let activation_a = verifier
+        .begin_agent_activation("activate-a".into(), claims.clone(), 7)
         .unwrap();
-    let activation_a = verifier.begin_component_activation(&committed).unwrap();
     let ready_for_a = previsible_ready_receipts(&proof_issuer, &activation_a).unwrap();
-    let activation_b = verifier.begin_component_activation(&committed).unwrap();
+    let activation_b = verifier
+        .begin_agent_activation("activate-a".into(), claims.clone(), 7)
+        .unwrap();
     assert!(proof_issuer
         .issue_ready_proof(&activation_b, ready_for_a)
         .is_err());
@@ -595,39 +591,39 @@ fn termination_prepare_cross_operation_emission_set_rejects() {
 fn prepared_recovery_rehydrates_exact_activation_nonce_and_role() {
     let (_, verifier, _, _, _) =
         contract218_roles([0x11; 16], [0x22; 16], 1, [0x33; 32], [0x44; 32]).unwrap();
-    let claims = termination_member("component:recover", 1);
-    let committed = verifier
-        .issue_committed_component_receipt(claims, "activate-recover".into(), 31)
+    let claims = termination_member("agent:recover", 1);
+    let activation = verifier
+        .begin_agent_activation("activate-recover".into(), claims, 31)
         .unwrap();
-    let activation = verifier.begin_component_activation(&committed).unwrap();
-    let record = verifier.inspect_component_activation(&activation).unwrap();
-    let recovered = verifier.rehydrate_component_activation(&record).unwrap();
+    let record = verifier.inspect_agent_activation(&activation).unwrap();
+    let recovered = verifier.rehydrate_agent_activation(&record).unwrap();
     assert_eq!(
-        verifier.inspect_component_activation(&recovered).unwrap(),
+        verifier.inspect_agent_activation(&recovered).unwrap(),
         record
     );
-    assert!(verifier.rehydrate_agent_activation(&record).is_err());
+    let mut bad_record = record;
+    bad_record.activation_nonce = [0; 32];
+    assert!(verifier.rehydrate_agent_activation(&bad_record).is_err());
 }
 
 #[test]
 fn verified_ready_and_abort_metadata_supply_provider_authenticated_nonces() {
     let (proof_issuer, verifier, _, _, _) =
         contract218_roles([0x11; 16], [0x22; 16], 1, [0x33; 32], [0x44; 32]).unwrap();
-    let claims = termination_member("component:nonce", 1);
-    let committed = verifier
-        .issue_committed_component_receipt(claims, "activate-nonce".into(), 32)
-        .unwrap();
+    let claims = termination_member("agent:nonce", 1);
 
-    let ready_activation = verifier.begin_component_activation(&committed).unwrap();
+    let ready_activation = verifier
+        .begin_agent_activation("activate-nonce".into(), claims.clone(), 32)
+        .unwrap();
     let ready_receipts = previsible_ready_receipts(&proof_issuer, &ready_activation).unwrap();
     let ready_proof = proof_issuer
         .issue_ready_proof(&ready_activation, ready_receipts)
         .unwrap();
-    let ready_metadata = match verifier.verify_component_ready(ready_activation, ready_proof) {
-        advance_shared_types::contract218_previsible::ComponentReadyVerification::Verified(
+    let ready_metadata = match verifier.verify_agent_ready(ready_activation, ready_proof) {
+        advance_shared_types::contract218_previsible::AgentReadyVerification::Verified(
             verified,
         ) => verified.proof_metadata().clone(),
-        advance_shared_types::contract218_previsible::ComponentReadyVerification::Rejected(_) => {
+        advance_shared_types::contract218_previsible::AgentReadyVerification::Rejected(_) => {
             panic!("authenticated ready proof rejected")
         }
     };
@@ -636,7 +632,9 @@ fn verified_ready_and_abort_metadata_supply_provider_authenticated_nonces() {
     assert_ne!(rejection_nonce, [0; 32]);
     assert_ne!(ready_metadata.recovery_nonce, rejection_nonce);
 
-    let abort_activation = verifier.begin_component_activation(&committed).unwrap();
+    let abort_activation = verifier
+        .begin_agent_activation("activate-nonce".into(), claims, 32)
+        .unwrap();
     let abort_receipts = previsible_abort_receipts(&proof_issuer, &abort_activation).unwrap();
     let abort_proof = proof_issuer
         .issue_abort_proof(&abort_activation, abort_receipts)
@@ -644,10 +642,8 @@ fn verified_ready_and_abort_metadata_supply_provider_authenticated_nonces() {
     let abort_bundle = verifier
         .verify_abort_proof(abort_activation, abort_proof)
         .unwrap();
-    let PrevisibleAbortBundle::Component(abort_bundle) = abort_bundle else {
-        panic!("component abort changed role")
-    };
-    let (_, abort_metadata) = verifier.inspect_component_abort(&abort_bundle).unwrap();
+    let PrevisibleAbortBundle::Agent(abort_bundle) = abort_bundle;
+    let (_, abort_metadata) = verifier.inspect_agent_abort(&abort_bundle).unwrap();
     assert_eq!(abort_metadata.rejection_nonce, None);
     assert_ne!(abort_metadata.recovery_nonce, [0; 32]);
     assert_ne!(abort_metadata.recovery_nonce, ready_metadata.recovery_nonce);

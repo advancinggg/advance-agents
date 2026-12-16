@@ -174,6 +174,7 @@ dependencies = [
  "advance-scheduler",
  "advance-scheduler-auto-loop",
  "advance-shared-types",
+ "agent-behavior-native",
  "cap-channel",
  "cap-contractors",
  "cap-fs",
@@ -478,6 +479,7 @@ dependencies = [
  "advance-scheduler",
  "advance-scheduler-auto-loop",
  "advance-shared-types",
+ "agent-behavior-native",
  "async-trait",
  "axum",
  "base64",
@@ -633,6 +635,16 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+]
+
+[[package]]
+name = "agent-behavior-native"
+version = "0.1.82"
+dependencies = [
+ "advance-shared-types",
+ "async-trait",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1290,7 +1302,6 @@ dependencies = [
  "cap-fs",
  "cap-grant",
  "cap-memory",
- "cap-tools",
  "chrono",
  "libc",
  "rusqlite",

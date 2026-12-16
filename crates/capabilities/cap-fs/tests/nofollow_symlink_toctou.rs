@@ -91,14 +91,20 @@ fn resolver_and_nofollow_leaf_ops_refuse_symlinks_escaping_workspace_and_post_re
     );
     assert!(resolver.resolve_read("root", "escape_leaf.txt").is_err());
     assert!(resolver.resolve_write("root", "escape_leaf.txt").is_err());
-    assert!(resolver.resolve_read("root", "escape_dir/secret.txt").is_err());
-    assert!(resolver.resolve_write("root", "escape_dir/pwn.txt").is_err());
+    assert!(resolver
+        .resolve_read("root", "escape_dir/secret.txt")
+        .is_err());
+    assert!(resolver
+        .resolve_write("root", "escape_dir/pwn.txt")
+        .is_err());
 
     assert!(open_file_read_nofollow(Some(&agent_ws), &agent_ws.join("escape_leaf.txt")).is_err());
-    assert!(
-        atomic_write_nofollow(Some(&agent_ws), &agent_ws.join("escape_leaf.txt"), b"overwrite")
-            .is_err()
-    );
+    assert!(atomic_write_nofollow(
+        Some(&agent_ws),
+        &agent_ws.join("escape_leaf.txt"),
+        b"overwrite"
+    )
+    .is_err());
     assert!(unlink_file_nofollow(Some(&agent_ws), &agent_ws.join("escape_leaf.txt")).is_err());
     assert_eq!(
         std::fs::read(&outside_secret).unwrap(),

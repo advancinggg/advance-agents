@@ -196,7 +196,7 @@ async fn run_callables_guest_with(
         emitter: bus.clone(),
         page_tokens: Arc::new(|_: &str| read_page_tokens(None)),
     };
-    register_agent_fs(
+    let direct_fs = register_agent_fs(
         &*registry,
         resolver,
         bus.clone(),
@@ -209,14 +209,14 @@ async fn run_callables_guest_with(
         None,
         None,
     );
-    register_agent_memory(
+    let direct_memory = register_agent_memory(
         &*registry,
         Arc::new(MemoryStore::new()),
         bus.clone(),
         Arc::new(L6CursorStore::new()),
     );
-    register_fs_callables(&*callable_reg, &*registry, read_paging);
-    register_memory_callables(&*callable_reg, &*registry);
+    register_fs_callables(&*callable_reg, &direct_fs, read_paging);
+    register_memory_callables(&*callable_reg, &direct_memory);
 
     let dispatcher = Arc::new(CallableDispatcher::new(
         callable_reg,

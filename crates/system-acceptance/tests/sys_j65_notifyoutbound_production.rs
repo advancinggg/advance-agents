@@ -9,19 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use advance_cli::agent_loop::WasmMessageHandler;
 use advance_cli::commands::start::{spawn_test_agent_loop, TestServeLoop};
-use advance_cli::runnable_hook_factory::WasmRunnableHookFactory;
 use advance_cli::wiring::{wire_capabilities, WiringHandles};
 use advance_messaging::MailboxStore;
 use advance_runtime::bootstrap::{RuntimeHost, RuntimeHostBuilder};
-use advance_scheduler::cron::CronDriver;
-use advance_scheduler::hook::{HookError, RunnableHook, RunnableHookFactory};
-use advance_scheduler::types::{ComponentConfig, RunResult};
+use advance_scheduler::hook::MessageHandler;
+use advance_scheduler::types::ComponentConfig;
 use advance_shared_types::capability::{CapRequest, CapabilityId};
-use async_trait::async_trait;
+use advance_shared_types::mailbox::{Message, MessageKind};
 use cap_grant::{Grant, GrantId, GrantIssuer, GrantProvenance, GrantStatus, GrantTtl};
 use tempfile::TempDir;
-use tokio_util::sync::CancellationToken;
 use wit_component::ComponentEncoder;
 
 const SKELETON_CORE: &[u8] =
@@ -91,20 +89,6 @@ impl Drop for ProdHarness {
         if let Some(manager) = self._handles.perchild_manager.as_ref() {
             manager.unbind();
         }
-    }
-}
-
-struct CancelAfterRunHook {
-    inner: Arc<dyn RunnableHook>,
-    cancel: CancellationToken,
-}
-
-#[async_trait]
-impl RunnableHook for CancelAfterRunHook {
-    async fn run_once(&self, config: ComponentConfig) -> Result<RunResult, HookError> {
-        let result = self.inner.run_once(config).await;
-        self.cancel.cancel();
-        result
     }
 }
 
@@ -197,57 +181,46 @@ fn grant_messaging(h: &ProdHarness, component_id: &str) {
 
 async fn drive_notify_cron(h: &ProdHarness, id: &str, branch: &[u8]) -> Vec<u8> {
     grant_messaging(h, id);
-    let factory =
-        WasmRunnableHookFactory::new(h.host.component_runtime(), h.host.capability_injector());
     let caps = vec![CapRequest {
         capability: CapabilityId::from("messaging"),
     }];
-    let hook = factory
-        .build(&component_bytes(NOTIFY_CORE), id, &caps)
+    let loaded = h
+        .host
+        .component_runtime()
+        .load_component(&component_bytes(NOTIFY_CORE))
+        .expect("load notify guest component");
+    let handler = WasmMessageHandler::new(
+        h.host.component_runtime(),
+        loaded,
+        h.host.capability_injector(),
+        caps,
+        id.to_string(),
+        "trace-j65".to_string(),
+    )
+    .with_notify_sender_override("system");
+    let init_state = handler
+        .init(ComponentConfig {
+            id: id.to_string(),
+            config_data: Some(branch.to_vec()),
+            trigger_context: None,
+        })
         .await
-        .expect("production runnable hook builds");
-    let outdir = tempfile::tempdir().expect("cron output dir");
-    let out_path = outdir.path().to_path_buf();
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
-    let hook: Arc<dyn RunnableHook> = Arc::new(CancelAfterRunHook {
-        inner: hook,
-        cancel: cancel.clone(),
-    });
-    let id_owned = id.to_string();
-    let cfg = ComponentConfig {
-        id: id.to_string(),
-        config_data: Some(branch.to_vec()),
-        trigger_context: None,
+        .expect("init notify guest");
+    let msg = Message {
+        id: format!("notify-j65-{id}"),
+        kind: MessageKind::System,
+        from: "system".to_owned(),
+        to: id.to_owned(),
+        payload: Vec::new(),
+        context: None,
+        timestamp: std::time::SystemTime::now(),
+        origin: None,
     };
-    let handle = tokio::spawn(async move {
-        CronDriver::run_periodic_with_emitter(
-            &id_owned,
-            Duration::from_millis(10),
-            hook,
-            cfg,
-            Some(out_path),
-            None,
-            cancel_clone,
-        )
+    let res = handler
+        .handle_message(&msg, init_state)
         .await
-    });
-
-    let result_path = outdir.path().join("result.bin");
-    for _ in 0..2000 {
-        if result_path.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    cancel.cancel();
-    let _ = handle.await;
-    std::fs::read(&result_path).unwrap_or_else(|e| {
-        panic!(
-            "cron {id} did not produce result.bin at {}: {e}",
-            result_path.display()
-        )
-    })
+        .expect("run notify guest turn");
+    res.new_state
 }
 
 async fn poll_file_eq(path: &Path, expected: &[u8]) -> bool {

@@ -387,7 +387,6 @@ fn agent_detail_json(detail: &advance_client_api::agents::ClientAgentDetail) -> 
         "workspace_path": detail.agent.workspace_path,
         "capabilities": detail.capabilities,
         "children": detail.children,
-        "driver_present": detail.driver_present,
     })
 }
 

@@ -55,10 +55,11 @@ pub use atomic::{
 };
 pub use entity_projection::{dir_of_index, project_bytes, project_entities, SchemaEntityProjector};
 pub use entry::{
-    child_meta_to_val, entry_to_val, scan_result_to_val, scope_meta_to_val, version_entry_to_val,
-    ChildMeta, Entry, ScanResult, ScopeMeta, VersionEntry,
+    child_meta_to_json, child_meta_to_val, entry_to_json, entry_to_val, scan_result_to_json,
+    scan_result_to_val, scope_meta_to_json, scope_meta_to_val, version_entry_to_val, ChildMeta,
+    Entry, ScanResult, ScopeMeta, VersionEntry,
 };
-pub use error::{fs_error_to_val, sanitize_io_error, FsError};
+pub use error::{fs_error_to_json, fs_error_to_val, sanitize_io_error, FsError};
 pub use events::{
     emit_fs_event, emit_runtime_degraded, emit_schema_reloaded, event_type_for, FsEvent, FsSource,
     MetaSource, RebuildReportSummary, SCHEMA_RELOADED_EVENT_TYPE,
@@ -70,13 +71,14 @@ pub use frontmatter::{
 pub use git_sync::{Adv003GitSync, GitSync, GitSyncError, GitSyncOp, PendingFsCommit};
 pub use history_provider::{FileHistoryProvider, StubFileHistoryProvider};
 pub use host_fn::{
-    list_over_limit_msg, register_agent_fs, register_agent_fs_default,
-    register_agent_fs_with_maintainer, FsChildFileHistoryHandler, FsDeleteHandler,
-    FsFileHistoryHandler, FsListChildHandler, FsListHandler, FsListSlugHandler, FsMkdirHandler,
-    FsReadAtHandler, FsReadChildAtHandler, FsReadChildHandler, FsReadHandler, FsReadSlugHandler,
-    FsScanChildHandler, FsScanHandler, FsScanSlugHandler, FsSlugFileHistoryHandler,
-    FsUpdateEntryMetaHandler, FsUpdateScopeHandler, FsWriteHandler, DEFAULT_FS_CONCURRENCY,
-    DEFAULT_MAX_LIST_ENTRIES, MAX_PATH_BYTES, MAX_READ_BYTES,
+    list_over_limit_msg, read_virtual_bytes, register_agent_fs, register_agent_fs_default,
+    register_agent_fs_with_maintainer, write_virtual_bytes, DirectFsHandlers,
+    FsChildFileHistoryHandler, FsDeleteHandler, FsFileHistoryHandler, FsListChildHandler,
+    FsListHandler, FsListSlugHandler, FsMkdirHandler, FsReadAtHandler, FsReadChildAtHandler,
+    FsReadChildHandler, FsReadHandler, FsReadSlugHandler, FsScanChildHandler, FsScanHandler,
+    FsScanSlugHandler, FsSlugFileHistoryHandler, FsUpdateEntryMetaHandler, FsUpdateScopeHandler,
+    FsWriteHandler, DEFAULT_FS_CONCURRENCY, DEFAULT_MAX_LIST_ENTRIES, MAX_PATH_BYTES,
+    MAX_READ_BYTES,
 };
 pub use meta_maintainer::{
     DirMetaWrite, EntryMetaValues, MetaFile, MetaMaintainer, RecordChange, RecordObserver,

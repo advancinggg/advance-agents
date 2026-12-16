@@ -87,6 +87,15 @@ pub fn fs_error_to_val(err: &FsError) -> Val {
     )
 }
 
+/// Encode an [`FsError`] directly into its canonical JSON object (`{"case": ..., "payload": ...}`)
+/// without constructing a Wasmtime `Val`.
+pub fn fs_error_to_json(err: &FsError) -> serde_json::Value {
+    serde_json::json!({
+        "case": err.case_name(),
+        "payload": err.payload(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

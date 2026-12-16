@@ -48,11 +48,11 @@ fn rust_guest_component_bytes() -> Vec<u8> {
         .expect("component encoded")
 }
 
-async fn call_run_with_config_data(
+async fn call_init_with_config_data(
     runtime: &ComponentRuntime,
     max_pages: u32,
     config_data: Option<Vec<u8>>,
-) -> Result<wit_types::RunResult, String> {
+) -> Result<Vec<u8>, String> {
     let _ = max_pages; // currently carried via the outer runtime; kept for traceability
     let component_bytes = rust_guest_component_bytes();
     let loaded = runtime
@@ -69,10 +69,10 @@ async fn call_run_with_config_data(
         trigger_context: None,
     };
     bindings
-        .advance_runtime_runnable()
-        .call_run(&mut store, &cfg)
+        .advance_runtime_message_driven()
+        .call_init(&mut store, &cfg)
         .await
-        .expect("call_run returns")
+        .expect("call_init returns")
 }
 
 fn decode_le_i32(bytes: &[u8]) -> i32 {
@@ -86,15 +86,10 @@ fn decode_le_i32(bytes: &[u8]) -> i32 {
 async fn module_001_t53_memory_grow_beyond_cap_rejected() {
     let runtime = ComponentRuntime::new(&wasm_cfg_with_pages(256)).expect("runtime");
 
-    let run_result = call_run_with_config_data(&runtime, 256, Some(b"grow:300".to_vec()))
+    let output = call_init_with_config_data(&runtime, 256, Some(b"grow:300".to_vec()))
         .await
-        .expect("run returns Ok");
+        .expect("init returns Ok");
 
-    assert!(
-        matches!(run_result.status, wit_types::RunStatus::Completed),
-        "status should be Completed (guest returns Ok even on grow failure)"
-    );
-    let output = run_result.output.expect("output bytes present");
     let grow_result = decode_le_i32(&output);
     assert_eq!(
         grow_result, -1,
@@ -106,12 +101,10 @@ async fn module_001_t53_memory_grow_beyond_cap_rejected() {
 async fn module_001_t54_memory_grow_within_cap_permitted() {
     let runtime = ComponentRuntime::new(&wasm_cfg_with_pages(256)).expect("runtime");
 
-    let run_result = call_run_with_config_data(&runtime, 256, Some(b"grow:100".to_vec()))
+    let output = call_init_with_config_data(&runtime, 256, Some(b"grow:100".to_vec()))
         .await
-        .expect("run returns Ok");
+        .expect("init returns Ok");
 
-    assert!(matches!(run_result.status, wit_types::RunStatus::Completed));
-    let output = run_result.output.expect("output bytes present");
     let grow_result = decode_le_i32(&output);
     assert!(
         grow_result >= 0,
@@ -204,8 +197,8 @@ fn module_001_t55_tight_loop_cooperative_yield() {
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(3),
                     bindings
-                        .advance_runtime_runnable()
-                        .call_run(&mut store, &cfg),
+                        .advance_runtime_message_driven()
+                        .call_init(&mut store, &cfg),
                 )
                 .await;
 

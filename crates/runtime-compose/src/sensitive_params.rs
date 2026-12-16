@@ -103,7 +103,10 @@ impl RegistrySensitiveParamsSource {
     /// Publish a just-committed CONTRACT-217 declaration to the EventBus hot
     /// path. The scheduler bridge calls this only after durable admission.
     pub fn publish_component(&self, id: String, names: Vec<String>) {
-        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         let set: HashSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
         if set.is_empty() {
             inner.components.remove(&id);
@@ -114,7 +117,10 @@ impl RegistrySensitiveParamsSource {
     }
 
     pub fn remove_component(&self, id: &str) {
-        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         inner.components.remove(id);
         inner.recompute_for(id);
     }
@@ -122,7 +128,10 @@ impl RegistrySensitiveParamsSource {
     /// Publish the union of `ExecutionSpec.sensitive_params` owned by `owner_agent_id`
     /// (`CONTRACT-261` C219 continuity with zero `OBSERVATION_SCHEMA_FINGERPRINT` churn).
     pub fn publish_execution_union(&self, owner_agent_id: String, names: Vec<String>) {
-        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         let set: HashSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
         if set.is_empty() {
             inner.executions.remove(&owner_agent_id);
@@ -134,7 +143,10 @@ impl RegistrySensitiveParamsSource {
 
     /// Bulk-hydrate per-owner execution sensitive-parameter unions at boot.
     pub fn hydrate_execution_unions(&self, snapshot: HashMap<String, Vec<String>>) {
-        let mut inner = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         for (owner, names) in snapshot {
             let set: HashSet<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
             if set.is_empty() {
@@ -224,31 +236,44 @@ mod tests {
         assert!(src.names_for("comp-live").is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn from_registry_reads_declared_sensitive_params() {
-        // The POPULATED hook: a component declaring sensitive_params surfaces in
-        // the source (the same boot-hydration mechanism production uses).
-        use advance_scheduler::types::ComponentSubmitConfig;
-        use advance_shared_types::component::ComponentType;
+        use crate::contract218_bootstrap::bootstrap_contract218;
+        use advance_shared_types::contract218_previsible::AgentPublicationResult;
+        use advance_shared_types::observation_identity::AgentObservationIdentityRegistrar;
+        use advance_shared_types::test_support::previsible_ready_receipts;
+
         let tmp = tempfile::tempdir().unwrap();
-        let reg = ComponentRegistry::open_in(tmp.path(), "components.db")
+        let reg = Arc::new(
+            ComponentRegistry::open_in(tmp.path(), "components.db")
+                .await
+                .unwrap(),
+        );
+        let c218 = bootstrap_contract218(tmp.path(), Arc::clone(&reg))
             .await
             .unwrap();
-        let cfg = ComponentSubmitConfig {
-            id: "comp-secretful".to_string(),
-            component_type: ComponentType::Task,
-            binary: Vec::new(),
-            capabilities: Vec::new(),
-            output_dir: None,
-            trigger: None,
-            restart_policy: None,
-            delay: None,
-            initial_grants: None,
-            preset: None,
-            retry: None,
-            sensitive_params: vec!["api_key".to_string(), "password".to_string()],
-        };
-        reg.insert("submitter", &cfg, None).await.unwrap();
+        c218.provider
+            .begin_agent_registration_with_sensitive_params(
+                "register-comp-secretful",
+                "comp-secretful",
+                vec!["api_key".to_string(), "password".to_string()],
+            )
+            .unwrap();
+        let activation = c218
+            .provider
+            .activate_agent_unpublished("register-comp-secretful")
+            .unwrap();
+        let ready = c218
+            .ready_issuer
+            .issue_ready_proof(
+                &activation,
+                previsible_ready_receipts(&c218.ready_issuer, &activation).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            c218.provider.publish_agent_activation(activation, ready),
+            AgentPublicationResult::Published(_)
+        ));
         let src = RegistrySensitiveParamsSource::from_registry(&reg)
             .await
             .unwrap();

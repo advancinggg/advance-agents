@@ -312,10 +312,10 @@ impl ScaffoldHome {
             advance_home::AGENT_CONFIG_STARTER,
             "the default agent config declares fs + llm and no messaging"
         );
-        assert_eq!(
-            std::fs::read(home.join(".agent/behavior.wasm")).expect("default driver"),
-            CALLABLES_CORE,
-            "the default driver is the callables guest"
+        assert!(
+            !home.join(".agent/behavior.wasm").exists()
+                && !home.join(".agent/behavior.component.wasm").exists(),
+            "the default scaffold home writes zero .agent/behavior[.component].wasm and runs Environment::Native"
         );
         let entry: serde_yml::Value =
             serde_yml::from_str(&scripted_entry_mapping(extra_entry_keys)).expect("entry yaml");

@@ -779,9 +779,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
                 }
                 if let Ok(contents) = fs::read_to_string(&capture_file) {
                     if let Some(u) = extract_verified_https_url(&contents, &hosts_file) {
-                        if let Some(tx) =
-                            tx_file.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        {
+                        if let Some(tx) = tx_file.lock().unwrap_or_else(|e| e.into_inner()).take() {
                             let _ = tx.send(Some(u));
                         }
                         return;

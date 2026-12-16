@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::contract::{CreateError, RecognizeClass, WorkspaceHomeHandle};
 use crate::recognize::{open, recognize};
-use crate::scaffold::{write_create_driver, write_recognizable_home_with_mode, SecretsMode};
+use crate::scaffold::{write_recognizable_home_with_mode, SecretsMode};
 
 /// File secrets mode (the pre-existing `create`).
 pub fn create(parent: &Path, name: &str) -> Result<WorkspaceHomeHandle, CreateError> {
@@ -42,10 +42,6 @@ pub fn create_with_secrets_mode(
         }
     }
     write_recognizable_home_with_mode(&target, mode).map_err(|_| CreateError::Io)?;
-    if write_create_driver(&target).is_err() {
-        rollback_created_home(&target);
-        return Err(CreateError::Io);
-    }
     match open(&target) {
         Ok(handle) => Ok(handle),
         Err(_) => {

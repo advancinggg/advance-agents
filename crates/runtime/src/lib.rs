@@ -19,7 +19,6 @@ pub mod callable_registry;
 pub mod capability_injector;
 pub mod circuit_breaker;
 pub mod component_loader;
-pub mod component_spec;
 pub mod config;
 pub mod host_registry;
 mod process_probe;
@@ -43,7 +42,6 @@ pub use callable_registry::{
     CallableDefinition, CallableError, CallableHandler, CallableOutcome, CallableRegistry,
     CallableSource, CallableSpec, InMemoryCallableRegistry,
 };
-pub use component_spec::ComponentSpec;
 pub use host_registry::{
     HostCallContext, HostCallError, HostFunctionHandler, HostFunctionSpec, HostRegistry,
     InMemoryHostRegistry,

@@ -54,7 +54,6 @@ use crate::compose_log::LogHandle;
 use crate::daemon::{ComposedGraph, Listener};
 use crate::extension::{ExtensionBoard, ExtensionSet};
 use crate::registry::HomeReservation;
-use crate::runnable_walk::ContinuousReadinessWalk;
 use crate::wiring::{HoldStoppers, WiringHandles};
 
 /// Budget of the Client API's drain: its serve task, its upgraded WebSockets and its
@@ -102,7 +101,7 @@ pub const TEARDOWN_ORDER: &[&str] = &[
     "loops.perchild",
     "loops.mcp",
     "loops.auto_tick",
-    "loops.readiness_walk",
+    "loops.execution_reconciler",
     "loops.llm_stream_reaper",
     "extensions.hooks",
     "extensions.tasks",
@@ -291,9 +290,7 @@ impl RuntimeView {
         self.stream_reaper.as_ref().and_then(Weak::upgrade)
     }
 
-    pub(crate) fn agent_admin(
-        &self,
-    ) -> Option<Arc<crate::client_api_agents::AgentAdminAdapter>> {
+    pub(crate) fn agent_admin(&self) -> Option<Arc<crate::client_api_agents::AgentAdminAdapter>> {
         self.agent_admin.as_ref().and_then(Weak::upgrade)
     }
 }
@@ -325,7 +322,6 @@ pub(crate) struct Composition {
     root_loop: Option<JoinHandle<()>>,
     host_pump: Option<JoinHandle<()>>,
     auto_tick: Option<(CancellationToken, JoinHandle<()>)>,
-    readiness_walk: Option<ContinuousReadinessWalk>,
     // Step 3: the extensions, in registration order, and the tasks started for them;
     // the composition's only reference to each extension.
     extensions: Arc<ExtensionSet>,
@@ -361,7 +357,6 @@ impl Composition {
             agent_loop,
             msg_listener,
             auto_tick,
-            readiness_walk,
         } = graph;
         let git_queue = wiring_handles.git_queue_owner.take();
         let files_retry = if git_queue.is_some() {
@@ -414,7 +409,6 @@ impl Composition {
             root_loop,
             host_pump,
             auto_tick,
-            readiness_walk,
             extensions: ExtensionSet::empty(),
             selected_provider_task,
             config_watcher: Some(config_watcher),
@@ -446,7 +440,6 @@ impl Composition {
             root_loop: None,
             host_pump: None,
             auto_tick: None,
-            readiness_walk: None,
             extensions: ExtensionSet::empty(),
             selected_provider_task: None,
             config_watcher: config_watcher.map(|watcher| watcher as Arc<dyn StopConfigWatcher>),
@@ -608,9 +601,6 @@ impl Composition {
                 );
             }
         }
-        if let Some(reconciler) = self.stoppers.execution_reconciler.take() {
-            reconciler.shutdown().await;
-        }
         if let Some(manager) = self.stoppers.perchild_manager.as_ref() {
             manager.shutdown().await;
             self.steps.record("loops.perchild");
@@ -636,9 +626,9 @@ impl Composition {
             abort_and_join(task).await;
             self.steps.record("loops.auto_tick");
         }
-        if let Some(walk) = self.readiness_walk.take() {
-            walk.shutdown().await;
-            self.steps.record("loops.readiness_walk");
+        if let Some(reconciler) = self.stoppers.execution_reconciler.take() {
+            reconciler.shutdown().await;
+            self.steps.record("loops.execution_reconciler");
         }
         if let Some(reaper) = self.stoppers.llm_stream_reaper.as_ref() {
             // A turn the loops' stop cut short never reaches its own turn-end reap.

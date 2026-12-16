@@ -67,7 +67,9 @@ impl ParsedCron {
         }
 
         if minutes == 0 || hours_u64 == 0 || dom_u64 == 0 || months_u64 == 0 || dow == 0 {
-            return Err(format!("cron expression has empty field match set: {expr:?}"));
+            return Err(format!(
+                "cron expression has empty field match set: {expr:?}"
+            ));
         }
 
         Ok(Self {
@@ -227,7 +229,12 @@ fn parse_dow_name(token: &str) -> Option<u32> {
     }
 }
 
-fn parse_atom(token: &str, min: u32, max: u32, named: Option<fn(&str) -> Option<u32>>) -> Result<u32, String> {
+fn parse_atom(
+    token: &str,
+    min: u32,
+    max: u32,
+    named: Option<fn(&str) -> Option<u32>>,
+) -> Result<u32, String> {
     if let Some(f) = named {
         if let Some(v) = f(token) {
             if v >= min && v <= max {
@@ -239,9 +246,7 @@ fn parse_atom(token: &str, min: u32, max: u32, named: Option<fn(&str) -> Option<
         .parse()
         .map_err(|_| format!("invalid cron token {token:?} (expected {min}..={max})"))?;
     if v < min || v > max {
-        return Err(format!(
-            "cron value {v} out of bounds ({min}..={max})"
-        ));
+        return Err(format!("cron value {v} out of bounds ({min}..={max})"));
     }
     Ok(v)
 }
@@ -318,8 +323,14 @@ mod tests {
     fn parses_five_field_and_rejects_six_field_or_bad_tz() {
         assert!(ParsedCron::parse("*/15 9-17 * * MON-FRI", "America/Los_Angeles").is_ok());
         assert!(ParsedCron::parse("@daily", "UTC").is_ok());
-        assert!(ParsedCron::parse("0 0 * * * *", "UTC").is_err(), "6-field must reject");
-        assert!(ParsedCron::parse("60 0 * * *", "UTC").is_err(), "minute 60 must reject");
+        assert!(
+            ParsedCron::parse("0 0 * * * *", "UTC").is_err(),
+            "6-field must reject"
+        );
+        assert!(
+            ParsedCron::parse("60 0 * * *", "UTC").is_err(),
+            "minute 60 must reject"
+        );
         assert!(ParsedCron::parse("0 0 * * *", "Mars/Olympus_Mons").is_err());
     }
 

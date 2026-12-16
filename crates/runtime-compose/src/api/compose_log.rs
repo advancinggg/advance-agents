@@ -60,14 +60,10 @@ pub mod log_keys {
     pub const AUTO_TICK_FAILED: &str = "start.auto_tick_failed";
     /// stdout: the auto-mode scheduler tick loop is running.
     pub const AUTO_TICK_RUNNING: &str = "start.auto_tick_running";
-    /// stdout: continuous component reconciliation is wired.
+    /// stdout: continuous execution reconciliation is wired.
     pub const RECONCILIATION_WIRED: &str = "start.reconciliation_wired";
-    /// stderr: the readiness walk did not run.
-    pub const READINESS_WALK_FAILED: &str = "start.readiness_walk_failed";
     /// stderr: the readiness walk is skipped (the component registry did not open).
     pub const READINESS_WALK_SKIPPED: &str = "start.readiness_walk_skipped";
-    /// stderr: the readiness walk is skipped (the component registry open timed out).
-    pub const READINESS_WALK_TIMEOUT: &str = "start.readiness_walk_timeout";
     /// stdout: `advance: shutting down`.
     pub const SHUTTING_DOWN: &str = "start.shutting_down";
     /// stdout: the deployed agent component is loaded and its loop serves messages.
@@ -76,10 +72,6 @@ pub mod log_keys {
     pub const UI_DRIVER_REGISTERED: &str = "start.ui_driver";
     /// stdout: the `browser__*` / `screen__*` callables are registered for the declared surfaces.
     pub const UI_CALLABLES: &str = "start.ui_callables";
-    /// stdout: a lineage CREATE_DRIVER was replaced with the current default driver.
-    pub const DRIVER_UPGRADED: &str = "start.driver_upgraded";
-    /// stderr: replacing a lineage CREATE_DRIVER failed; the existing file was kept.
-    pub const DRIVER_UPGRADE_FAILED: &str = "start.driver_upgrade_failed";
     /// stdout: the `POST /msg` listener address.
     pub const MSG_LISTENER: &str = "start.msg_listener";
     /// stderr: the `POST /msg` listener stopped with an error.
@@ -169,8 +161,6 @@ pub mod log_keys {
     pub const PACKS_WARN: &str = "packs.warn";
     /// stderr: the packs dir changed but its rescan failed.
     pub const PACKS_RESCAN_FAILED: &str = "packs.rescan_failed";
-    /// stderr: a component registry reconciliation read failed.
-    pub const WALK_REGISTRY_READ_FAILED: &str = "walk.registry_read_failed";
 
     // Capability wiring.
     /// stderr: the workspace git repository is not on the single `main` branch (reported,
@@ -300,15 +290,11 @@ pub mod log_keys {
         AUTO_TICK_FAILED,
         AUTO_TICK_RUNNING,
         RECONCILIATION_WIRED,
-        READINESS_WALK_FAILED,
         READINESS_WALK_SKIPPED,
-        READINESS_WALK_TIMEOUT,
         SHUTTING_DOWN,
         AGENT_LOOP_WIRED,
         UI_DRIVER_REGISTERED,
         UI_CALLABLES,
-        DRIVER_UPGRADED,
-        DRIVER_UPGRADE_FAILED,
         MSG_LISTENER,
         MSG_LISTENER_STOPPED,
         MEMORY_INDEX_FALLBACK,
@@ -349,7 +335,6 @@ pub mod log_keys {
         DATA_OP_TOOL_MISSING,
         PACKS_WARN,
         PACKS_RESCAN_FAILED,
-        WALK_REGISTRY_READ_FAILED,
         GIT_REPO_NOT_MAIN,
         GIT_REPO_UNREADABLE,
         ROLLBACK_MEMORY_GIT_FAILED,

@@ -111,40 +111,6 @@ pub fn validate_tool_component(binary: &[u8]) -> Result<ValidationOutcome, ToolE
     Ok(outcome)
 }
 
-/// Validate a Component binary's exports against the **`runnable`** side of the
-/// `tool-exports` / `runnable` mutual-exclusion rule — the mirror of
-/// [`validate_tool_component`], for the `submit-component` admission point
-/// (MODULE-017 §2.7 AC-29 point 3; consumed by MODULE-005 cap-lifecycle).
-///
-/// **Success arm**: `has_runnable && !has_describe && !has_execute` →
-/// returns `Ok(ValidationOutcome)`.
-///
-/// **Error arms** (ordered to mirror [`validate_tool_component`] — the
-/// mutual-exclusion conflict is reported FIRST so a binary co-exporting
-/// `tool-exports` + `runnable` is never mis-reported as a plain
-/// "missing runnable export"):
-/// - both `runnable` and `tool-exports` exported →
-///   `ToolError::InvocationFailed("runnable + tool-exports mutual exclusion violated")`.
-/// - no `runnable` export →
-///   `ToolError::InvocationFailed("missing runnable export")`.
-/// - binary parse failure → `ToolError::InvocationFailed("invalid wasm: {err}")`.
-pub fn validate_runnable_component(binary: &[u8]) -> Result<ValidationOutcome, ToolError> {
-    let outcome = walk_component_exports(binary)
-        .map_err(|e| ToolError::InvocationFailed(format!("invalid wasm: {e}")))?;
-    let has_any_tool_export = outcome.has_describe || outcome.has_execute;
-    if outcome.has_runnable && has_any_tool_export {
-        return Err(ToolError::InvocationFailed(
-            "runnable + tool-exports mutual exclusion violated".into(),
-        ));
-    }
-    if !outcome.has_runnable {
-        return Err(ToolError::InvocationFailed(
-            "missing runnable export".into(),
-        ));
-    }
-    Ok(outcome)
-}
-
 fn walk_component_exports(
     binary: &[u8],
 ) -> Result<ValidationOutcome, wasmparser::BinaryReaderError> {

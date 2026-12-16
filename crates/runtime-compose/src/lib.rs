@@ -75,6 +75,7 @@ pub mod effective_capabilities;
 // cap-llm gateway, cached by file mtime.
 pub mod agent_llm_policy;
 pub mod agent_loop;
+pub mod turn_context;
 // await-leg B-2 (2026-06-22) — production composition glue for the await-replies ↔
 // M008 Run suspend/resume lifecycle: the RunManagerSuspendSink adapter +
 // build_await_messaging_chain helper. Closes MODULE-007 §3.6 R9. cli-only.
@@ -85,13 +86,11 @@ pub mod channel_egress;
 // that routes the auto-loop degrade/halt notification through cap-channel OUTBOUND
 // egress (OutboundTransport::send → channel.raw_sent), replacing the best-effort
 // EventBusNotifySink (auto.notify). cli-only (cap-channel src untouched); flips ZERO SYS-AC.
-pub mod breaker_gate;
 pub mod callables;
 pub mod capability_catalog;
 pub mod channel_notify_sink;
 pub mod channels_boot;
 pub mod child_context;
-pub mod component_submit_bridge;
 pub mod context_inspect;
 pub mod context_wiring;
 pub mod data_wiring;
@@ -200,9 +199,6 @@ pub mod program_executor;
 pub(crate) mod progress_lifecycle_activation;
 pub(crate) mod progress_lifecycle_bootstrap;
 pub mod reply;
-pub mod runnable_hook;
-pub mod runnable_hook_factory;
-pub mod runnable_walk;
 pub mod sensitive_params;
 pub mod vlm_indexer;
 // /dev Wave-18 Lane 2 (2026-06-26) — the M015→M017 SkillRollback production bridge

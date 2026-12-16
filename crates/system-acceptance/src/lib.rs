@@ -43,8 +43,6 @@ use advance_cli::agent_loop::{
 };
 use advance_cli::crash_cascade::build_crash_cascade_sink;
 use advance_cli::workspace_rollback::build_workspace_rollback_sink;
-// Sched-harvest 1B: the PRODUCTION RunnableHook (wasm `runnable.run(config)` bridge).
-use advance_cli::runnable_hook::WasmRunnableHook;
 // Backbone Step 2 (2026-06-07): the real ContextAssemblerImpl wiring helpers, so
 // the harness witnesses layered assembly (SYS-AC-007/010) on a real turn.
 use advance_cli::context_wiring::{
@@ -101,24 +99,23 @@ use advance_scheduler::agent_loop::AgentLoopDriverImpl;
 
 // CAPSTONE P3: the ADR D5 one-shot BoundClientEnvelope evidence surface.
 pub mod client_evidence;
-use advance_scheduler::hook::{HookError, MessageHandler, RunnableHook};
-use advance_scheduler::types::{
-    ComponentConfig, ComponentId, RunResult, RunStatus, TriggerContext, WasmInstance,
-};
-use advance_scheduler::AgentLoopDriver;
-// Harvest-triggers slice (SYS-AC 098-114): the REAL scheduler trigger subsystems wired
-// into the harness as an opt-in `.with_triggers()` axis (cron emit / trigger-bus dispatch /
-// submit admission / catch-up registry), mirroring the existing `drive_*` seam pattern.
 use advance_messaging::{
     BreakerSubscriber, ChannelNotifier, MailboxDispatcher, MailboxDispatcherImpl, MailboxStore,
     MessageTrace, OutboundActionSink, StaticChannelAdapterRegistry,
 };
-use advance_scheduler::cron::{compute_jitter, CronDriver};
+use advance_scheduler::cron::compute_jitter;
+use advance_scheduler::execution_admission::{ExecutionAdmissionEngine, StaticNativeCatalog};
+use advance_scheduler::execution_reconciler::{
+    AgentWorkspaceLookup, BehaviorExecutionDispatcher, ExecutionFireContext, ExecutionReconciler,
+    OneShotProgramDispatcher, PersistentProgramSupervisor,
+};
+use advance_scheduler::execution_store::ExecutionStateStore;
+use advance_scheduler::hook::{ExecutionBreakerGate, HookError, MessageHandler};
 use advance_scheduler::trigger_bus::TriggerBusDispatchImpl;
 use advance_scheduler::types::SpawnError as SchedSpawnError;
-use advance_scheduler::{
-    ComponentRegistry, InMemoryComponentSubmitApi, SubmitSubsetGate, COMPONENT_FINISHED_EVENT_TYPE,
-};
+use advance_scheduler::types::{ComponentConfig, ComponentId, WasmInstance};
+use advance_scheduler::AgentLoopDriver;
+use advance_scheduler::SubmitSubsetGate;
 use advance_shared_types::agent_tree::{
     AgentId, AgentKind, AgentNode, AgentStatus, AgentTreeReader, AgentTreeSnapshot,
     AgentTreeSnapshotData, Capability,
@@ -127,6 +124,7 @@ use advance_shared_types::capability::{
     CapParams, CapRequest, CapabilityId, GrantDecision, McpToolEntry, ToolEntry,
 };
 use advance_shared_types::event::Event;
+use advance_shared_types::execution::{BehaviorSessionMode, ExecutionSpec, ProgramEntrypoint};
 use advance_shared_types::mailbox::{
     AgentAction, DispatchError, Message, MessageContext, MessageKind,
 };
@@ -182,15 +180,9 @@ use cap_channel::{
     HttpMethod as ChannelHttpMethod, OutboundConfig, OutboundDispatcher, RawEvent, SubscriptionId,
     SubscriptionManager,
 };
-use cap_lifecycle::component_submit::{
-    ComponentId as LcComponentId, ComponentInfo as LcComponentInfo,
-    ComponentState as LcComponentState, ComponentSubmitConfig as LcComponentSubmitConfig,
-    ComponentSubmitGate,
-};
-use cap_lifecycle::SpawnError as LcSpawnError;
 use cap_lifecycle::{
     register_agent_decomposition, AgentTreeStore, CapGrantSubsetAdapter, DefaultDecompositionStore,
-    DefaultSpawner, SubsetCheckedComponentSubmit,
+    DefaultSpawner,
 };
 use cap_mcp::{
     register_mcp_client, McpClient, McpGate, McpServerEntry, McpServersConfig, McpTransport,
@@ -2853,50 +2845,9 @@ impl SystemUnderTestBuilder {
             grant_store = Some(handles.store.clone());
         }
 
-        // Harvest-triggers slice (SYS-AC 098-114): construct the REAL scheduler trigger
-        // subsystems sharing the SUT's event sink. `bus_dyn.clone()` is the SAME
-        // `Arc<CapturingBus>` that `events()` reads, so a real `CronDriver` fire's
-        // `trigger.fired` (emitted via this sink) is observable. The registry root MUST
-        // be created before `ComponentRegistry::open_in` (it canonicalizes the dir);
-        // `<ws>/.triggers` is independent of the event-sink `.runtime` path.
-        // (Sched-harvest 1A: block sits AFTER the grant-mode block so the opt-in
-        // `.with_submit_subset_gate()` can compose the real adapter over the SUT's
-        // own wired `GrantStore` — `triggers` is consumed only at SUT construction.)
-        let triggers = if self.with_triggers {
-            let trig_root = workspace_root.join(".triggers");
-            std::fs::create_dir_all(&trig_root).expect("create .triggers registry root");
-            let registry = Arc::new(
-                ComponentRegistry::open_in(&trig_root, "components.db")
-                    .await
-                    .expect("open trigger ComponentRegistry"),
-            );
-            let mut api = InMemoryComponentSubmitApi::new()
-                .with_registry(registry.clone())
-                .with_quota(20);
-            // Sched-harvest 1A (SYS-AC-110): inject the REAL submitter-grant
-            // subset gate (MODULE-014 §1.7 adapter recipe) over the SUT's own
-            // grant store. Submit admission rule 5 then rejects over-grant
-            // requests with `SpawnError::SubsetViolation` BEFORE any side
-            // effect (no quota slot, no registry row, no store row).
-            if self.submit_subset_gate {
-                let store = grant_store.clone().expect(
-                    ".with_submit_subset_gate() requires GrantMode::Real (the real GrantStore \
-                     is the adapter's grant source)",
-                );
-                api = api.with_subset_gate(Arc::new(CapGrantSubmitSubsetGate { grants: store }));
-            }
-            Some(TriggerHandles {
-                trigger_bus: Arc::new(TriggerBusDispatchImpl::new().with_max_chain_depth(10)),
-                submit_registry: registry,
-                submit_api: Arc::new(api),
-                emitter: bus_dyn.clone(),
-            })
-        } else {
-            None
-        };
-        if self.submit_subset_gate && triggers.is_none() {
+        if self.submit_subset_gate && !self.with_triggers {
             panic!(
-                ".with_submit_subset_gate() requires .with_triggers() (the submit admission seam)"
+                ".with_submit_subset_gate() requires .with_triggers() (the execution admission seam)"
             );
         }
 
@@ -3169,6 +3120,68 @@ impl SystemUnderTestBuilder {
             injector.clone(),
             cap_requests.clone(),
         );
+        let triggers = if self.with_triggers {
+            let trigger_bus = Arc::new(TriggerBusDispatchImpl::new().with_max_chain_depth(10));
+            let exec_store = Arc::new(
+                ExecutionStateStore::open_for_home(&workspace_root)
+                    .expect("open ExecutionStateStore"),
+            );
+            let mut admission = ExecutionAdmissionEngine::new()
+                .with_max_executions_per_agent(20)
+                .with_native_catalog(Arc::new(
+                    StaticNativeCatalog::new()
+                        .with_callables(["fs__read", "fs__list", "memory__recall", "harness__noop"])
+                        .with_services(["harness.service"]),
+                ));
+            if self.submit_subset_gate {
+                let store = grant_store.clone().expect(
+                    ".with_submit_subset_gate() requires GrantMode::Real (the real GrantStore \
+                     is the adapter's grant source)",
+                );
+                admission = admission
+                    .with_subset_gate(Arc::new(CapGrantSubmitSubsetGate { grants: store }));
+            }
+            let admission = Arc::new(admission);
+            let disp = Arc::new(HarnessExecutionDispatcher {
+                runtime: runtime.clone(),
+                loaded: loaded.clone(),
+                injector: injector.clone(),
+                caps: cap_requests.clone(),
+            });
+            let ws_lookup = Arc::new(HarnessWorkspaceLookup {
+                default_agent_id: self.agent_id.clone(),
+                workspace_path: workspace_root.clone(),
+            });
+            let cancel = CancellationToken::new();
+            let reconciler = Arc::new(
+                ExecutionReconciler::new(
+                    Arc::clone(&admission),
+                    Arc::clone(&exec_store),
+                    ws_lookup,
+                    Arc::clone(&trigger_bus),
+                    Arc::clone(&disp) as Arc<dyn BehaviorExecutionDispatcher>,
+                    Arc::clone(&disp) as Arc<dyn OneShotProgramDispatcher>,
+                    disp as Arc<dyn PersistentProgramSupervisor>,
+                    cancel.clone(),
+                )
+                .with_event_bus(bus_dyn.clone())
+                .with_execution_breaker_gate(Arc::new(
+                    HarnessExecutionBreakerGate {
+                        bus: breaker.clone(),
+                    },
+                )),
+            );
+            Some(TriggerHandles {
+                trigger_bus,
+                execution_store: exec_store,
+                execution_admission: admission,
+                execution_reconciler: reconciler,
+                emitter: bus_dyn.clone(),
+                cancel,
+            })
+        } else {
+            None
+        };
         let grant_run_session = if let Some(axis) = &first_party_axis {
             Some((Arc::clone(&axis.run_manager), first_party::run_config()))
         } else {
@@ -4812,15 +4825,220 @@ fn grant_to_capability(g: &CapGrant) -> Capability {
 /// Harvest-triggers slice (SYS-AC 098-114): the real scheduler trigger handles stored
 /// on the SUT when `.with_triggers()` is set. All are the production types from
 /// `advance-scheduler` (no harness reimplementation) — the witnesses drive these
-/// directly so the SYS-AC are exercised against real M014 product.
+/// Real 4-axis execution & trigger handles stored on the SUT when `.with_triggers()` is set.
 struct TriggerHandles {
     trigger_bus: Arc<TriggerBusDispatchImpl>,
-    submit_registry: Arc<ComponentRegistry>,
-    /// Arc since small-witness 2026-06-11 so the `SchedulerSubmitBridge`
-    /// (the SYS-AC-047 admission adapter) can hold the SAME api instance.
-    submit_api: Arc<InMemoryComponentSubmitApi>,
-    /// The SAME `Arc<CapturingBus>` handle `events()` reads (the cron `trigger.fired` sink).
+    execution_store: Arc<ExecutionStateStore>,
+    execution_admission: Arc<ExecutionAdmissionEngine>,
+    execution_reconciler: Arc<ExecutionReconciler>,
     emitter: Arc<dyn EventBusEmit>,
+    cancel: CancellationToken,
+}
+
+impl Drop for TriggerHandles {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+struct HarnessWorkspaceLookup {
+    default_agent_id: String,
+    workspace_path: PathBuf,
+}
+
+impl AgentWorkspaceLookup for HarnessWorkspaceLookup {
+    fn resolve_agent_workspace(&self, agent_id_or_handle: &str) -> Option<(String, PathBuf)> {
+        Some((agent_id_or_handle.to_owned(), self.workspace_path.clone()))
+    }
+
+    fn list_agent_workspaces(&self) -> Vec<(String, PathBuf)> {
+        vec![(self.default_agent_id.clone(), self.workspace_path.clone())]
+    }
+}
+
+struct HarnessExecutionBreakerGate {
+    bus: Arc<dyn CircuitBreakerBus>,
+}
+
+impl ExecutionBreakerGate for HarnessExecutionBreakerGate {
+    fn is_open_execution_kind(&self, kind: &str) -> Option<String> {
+        self.bus.is_open_execution_kind(kind)
+    }
+
+    fn is_open_agent(&self, agent_id: &str) -> Option<String> {
+        self.bus.is_open_agent(agent_id)
+    }
+}
+
+struct HarnessExecutionDispatcher {
+    runtime: Arc<ComponentRuntime>,
+    loaded: advance_runtime::LoadedComponent,
+    injector: Arc<CapabilityInjector>,
+    caps: Vec<CapRequest>,
+}
+
+#[async_trait::async_trait]
+impl BehaviorExecutionDispatcher for HarnessExecutionDispatcher {
+    async fn dispatch_behavior(
+        &self,
+        spec: &ExecutionSpec,
+        prompt: &str,
+        _session_mode: BehaviorSessionMode,
+        fire_ctx: &ExecutionFireContext,
+        _cancel: CancellationToken,
+    ) -> Result<serde_json::Value, HookError> {
+        let handler = WasmMessageHandler::new(
+            self.runtime.clone(),
+            self.loaded.clone(),
+            self.injector.clone(),
+            self.caps.clone(),
+            spec.owner_agent_id.clone(),
+            fire_ctx.trigger_chain_id.clone(),
+        );
+        let init_state = handler
+            .init(ComponentConfig {
+                id: spec.id.as_str().to_owned(),
+                config_data: None,
+                trigger_context: None,
+            })
+            .await?;
+        let msg = Message {
+            id: format!("exec-turn-{}", fire_ctx.slot_key),
+            kind: MessageKind::System,
+            from: "system".to_owned(),
+            to: spec.owner_agent_id.clone(),
+            payload: prompt.as_bytes().to_vec(),
+            context: Some(MessageContext {
+                task_id: None,
+                run_id: None,
+                execution_id: Some(spec.id.as_str().to_owned()),
+                trace_id: Some(fire_ctx.trigger_chain_id.clone()),
+                in_reply_to: None,
+                correlation_id: None,
+            }),
+            timestamp: SystemTime::now(),
+            origin: None,
+        };
+        let res = handler.handle_message(&msg, init_state).await?;
+        Ok(serde_json::json!({
+            "status": "completed",
+            "new_state_len": res.new_state.len(),
+            "trigger_kind": fire_ctx.trigger_kind,
+            "chain_id": fire_ctx.trigger_chain_id,
+            "chain_depth": fire_ctx.chain_depth,
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl OneShotProgramDispatcher for HarnessExecutionDispatcher {
+    async fn dispatch_oneshot_program(
+        &self,
+        spec: &ExecutionSpec,
+        entrypoint: &ProgramEntrypoint,
+        agent_workspace: &Path,
+        fire_ctx: &ExecutionFireContext,
+        _cancel: CancellationToken,
+    ) -> Result<serde_json::Value, HookError> {
+        match entrypoint {
+            ProgramEntrypoint::WasmProgram { program_ref, .. } => {
+                let raw_bytes = std::fs::read(agent_workspace.join(program_ref)).map_err(|e| {
+                    HookError::Failure(format!("read wasm program {program_ref}: {e}"))
+                })?;
+                let is_core_module =
+                    raw_bytes.len() >= 8 && &raw_bytes[0..4] == b"\0asm" && raw_bytes[4] == 0x01;
+                let component_bytes = if is_core_module {
+                    ComponentEncoder::default()
+                        .validate(true)
+                        .module(&raw_bytes)
+                        .map_err(|e| HookError::Failure(format!("encode core wasm: {e}")))?
+                        .encode()
+                        .map_err(|e| HookError::Failure(format!("finish component encode: {e}")))?
+                } else {
+                    raw_bytes
+                };
+                let loaded = self
+                    .runtime
+                    .load_component(&component_bytes)
+                    .map_err(|e| HookError::Failure(format!("load wasm program: {e:?}")))?;
+                let req_caps: Vec<CapRequest> = spec
+                    .capabilities
+                    .iter()
+                    .map(|c| CapRequest {
+                        capability: c.id.clone(),
+                    })
+                    .collect();
+                let handler = WasmMessageHandler::new(
+                    self.runtime.clone(),
+                    loaded,
+                    self.injector.clone(),
+                    req_caps,
+                    spec.owner_agent_id.clone(),
+                    fire_ctx.trigger_chain_id.clone(),
+                );
+                let init_state = handler
+                    .init(ComponentConfig {
+                        id: spec.id.as_str().to_owned(),
+                        config_data: None,
+                        trigger_context: None,
+                    })
+                    .await?;
+                let payload = serde_json::to_vec(&fire_ctx.trigger_payload).unwrap_or_default();
+                let msg = Message {
+                    id: format!("prog-turn-{}", fire_ctx.slot_key),
+                    kind: MessageKind::System,
+                    from: "system".to_owned(),
+                    to: spec.owner_agent_id.clone(),
+                    payload,
+                    context: Some(MessageContext {
+                        task_id: None,
+                        run_id: None,
+                        execution_id: Some(spec.id.as_str().to_owned()),
+                        trace_id: Some(fire_ctx.trigger_chain_id.clone()),
+                        in_reply_to: None,
+                        correlation_id: None,
+                    }),
+                    timestamp: SystemTime::now(),
+                    origin: None,
+                };
+                let res = handler.handle_message(&msg, init_state).await?;
+                Ok(serde_json::json!({
+                    "state_bytes": res.new_state,
+                    "trigger_kind": fire_ctx.trigger_kind,
+                    "chain_id": fire_ctx.trigger_chain_id,
+                    "chain_depth": fire_ctx.chain_depth,
+                }))
+            }
+            ProgramEntrypoint::Callable { name, args } => Ok(serde_json::json!({
+                "callable": name,
+                "args": args,
+                "trigger_kind": fire_ctx.trigger_kind,
+                "chain_id": fire_ctx.trigger_chain_id,
+                "chain_depth": fire_ctx.chain_depth,
+            })),
+            _ => Ok(serde_json::json!({
+                "ok": true,
+                "trigger_kind": fire_ctx.trigger_kind,
+                "chain_id": fire_ctx.trigger_chain_id,
+                "chain_depth": fire_ctx.chain_depth,
+            })),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PersistentProgramSupervisor for HarnessExecutionDispatcher {
+    async fn run_persistent_program(
+        &self,
+        _spec: &ExecutionSpec,
+        _entrypoint: &ProgramEntrypoint,
+        _agent_workspace: &Path,
+        _shutdown_grace_ms: u64,
+        cancel: CancellationToken,
+    ) -> Result<(), HookError> {
+        cancel.cancelled().await;
+        Ok(())
+    }
 }
 
 /// Lifecycle-harvest (SYS-AC 152-154/237) — the real M001 runtime-config
@@ -4883,141 +5101,6 @@ optional:
     type: list<string>
     default: []
 "#;
-
-/// Small-witness 2026-06-11 (SYS-AC-047) — the M005→M014 type bridge: implements
-/// cap-lifecycle's `ComponentSubmitGate` (the String-typed opaque seam) over the
-/// REAL scheduler `InMemoryComponentSubmitApi` (the enum-typed CONTRACT-130 api).
-/// Pure type-conversion glue — every behavioral decision (subset check, binary
-/// shape, Rules 1-3 admission, quota, registry persistence) is made by the real
-/// production code on either side.
-struct SchedulerSubmitBridge {
-    api: Arc<InMemoryComponentSubmitApi>,
-}
-
-impl SchedulerSubmitBridge {
-    fn parse_component_type(
-        s: &str,
-    ) -> Result<advance_shared_types::component::ComponentType, LcSpawnError> {
-        use advance_shared_types::component::ComponentType;
-        match s {
-            "agent" => Ok(ComponentType::Agent),
-            "cron" => Ok(ComponentType::Cron),
-            "watcher" => Ok(ComponentType::Watcher),
-            "daemon" => Ok(ComponentType::Daemon),
-            "task" => Ok(ComponentType::Task),
-            other => Err(LcSpawnError::InvalidConfig(format!(
-                "unknown component-type: {other}"
-            ))),
-        }
-    }
-
-    fn map_err(e: advance_scheduler::types::SpawnError) -> LcSpawnError {
-        use advance_scheduler::types::SpawnError as SchedErr;
-        match e {
-            SchedErr::SubsetViolation(m) => LcSpawnError::SubsetViolation(m),
-            SchedErr::InvalidConfig(m) => LcSpawnError::InvalidConfig(m),
-            SchedErr::AlreadyExists(m) => LcSpawnError::AlreadyExists(m),
-            SchedErr::CapabilityDenied(m) => {
-                LcSpawnError::InvalidConfig(format!("capability denied: {m}"))
-            }
-            SchedErr::ResourceLimit(m) => {
-                LcSpawnError::InvalidConfig(format!("resource limit: {m}"))
-            }
-        }
-    }
-
-    fn map_state(s: advance_scheduler::types::ComponentState) -> LcComponentState {
-        use advance_scheduler::types::ComponentState as SchedState;
-        match s {
-            SchedState::Pending => LcComponentState::Pending,
-            SchedState::Running => LcComponentState::Running,
-            SchedState::Completed => LcComponentState::Completed,
-            SchedState::Failed(m) => LcComponentState::Failed(m),
-            SchedState::Killed => LcComponentState::Killed,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl ComponentSubmitGate for SchedulerSubmitBridge {
-    async fn submit_component(
-        &self,
-        submitter: &str,
-        config: LcComponentSubmitConfig,
-    ) -> Result<LcComponentId, LcSpawnError> {
-        use advance_scheduler::ComponentSubmitApi;
-        let sched_config = advance_scheduler::types::ComponentSubmitConfig {
-            sensitive_params: Vec::new(),
-            id: config.id,
-            component_type: Self::parse_component_type(&config.component_type)?,
-            binary: config.binary,
-            capabilities: config
-                .capabilities
-                .into_iter()
-                .map(|s| CapRequest {
-                    capability: CapabilityId::from(s),
-                })
-                .collect(),
-            output_dir: config.output_dir,
-            trigger: None,
-            restart_policy: None,
-            delay: None,
-            initial_grants: None,
-            preset: None,
-            retry: None,
-        };
-        self.api
-            .submit_component(submitter, sched_config)
-            .await
-            .map(|id| LcComponentId(id.0))
-            .map_err(Self::map_err)
-    }
-
-    async fn kill_component(&self, id: &str) -> Result<(), LcSpawnError> {
-        use advance_scheduler::ComponentSubmitApi;
-        self.api.kill_component(id).await.map_err(Self::map_err)
-    }
-
-    async fn component_status(&self, id: &str) -> Result<LcComponentState, LcSpawnError> {
-        use advance_scheduler::ComponentSubmitApi;
-        self.api
-            .component_status(id)
-            .await
-            .map(Self::map_state)
-            .map_err(Self::map_err)
-    }
-
-    async fn list_components(&self) -> Vec<LcComponentInfo> {
-        use advance_scheduler::ComponentSubmitApi;
-        self.api
-            .list_components()
-            .await
-            .into_iter()
-            .map(|i| LcComponentInfo {
-                id: LcComponentId(i.id.0),
-                component_type: i.component_type.as_str().to_string(),
-                status: Self::map_state(i.status),
-                created_at: i.created_at,
-            })
-            .collect()
-    }
-}
-
-/// Harvest-triggers slice: a real `RunnableHook` that counts invocations — the fire
-/// witness for `drive_cron_fire` (a genuine hook execution, not a stub of the dispatch
-/// or emit path). Mirrors `crates/scheduler/tests/cron_trigger_fired_emit.rs`.
-struct CronCountingHook(Arc<std::sync::atomic::AtomicUsize>);
-
-#[async_trait::async_trait]
-impl RunnableHook for CronCountingHook {
-    async fn run_once(&self, _config: ComponentConfig) -> Result<RunResult, HookError> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(RunResult {
-            status: RunStatus::Completed,
-            output: None,
-        })
-    }
-}
 
 /// Stage-B harness embedder for the boot-reconcile index rebuild. Returns a
 /// fixed-dim (`DEFAULT_EMBEDDING_DIM` = 768) finite zero vector so
@@ -6198,27 +6281,7 @@ impl SystemUnderTest {
             .await
     }
 
-    // --- HF fast-follow: runnable driver (Tracks F/G) ---
-
-    /// Drive a runnable component's `run(config)` in-process (the same shape
-    /// `run_agent` uses for message-turns). Witnessed against a test `RunnableHook`;
-    /// the production WASM runnable path is the upstream `P-runnable` follow-up.
-    pub async fn drive_runnable(
-        &self,
-        hook: Arc<dyn RunnableHook>,
-        id: &str,
-        config_data: Option<Vec<u8>>,
-        trigger: Option<TriggerContext>,
-    ) -> Result<RunResult, HookError> {
-        hook.run_once(ComponentConfig {
-            id: id.to_string(),
-            config_data,
-            trigger_context: trigger,
-        })
-        .await
-    }
-
-    // --- Harvest-triggers slice (SYS-AC 098-114): scheduler trigger-chain drive surface ---
+    // --- 4-axis ExecutionReconciler + TriggerBus drive surface ---
 
     fn triggers(&self) -> &TriggerHandles {
         self.triggers
@@ -6226,213 +6289,59 @@ impl SystemUnderTest {
             .expect(".with_triggers() required for the trigger-chain drive surface")
     }
 
-    /// The real `TriggerBusDispatchImpl` (`.with_triggers()` only). Import
-    /// `advance_scheduler::TriggerBusDispatch` for the `subscribe`/`dispatch`/`unsubscribe`
-    /// trait methods; `drain_for_subscription` / `cycle_rejected_log` / `rejection_counts` /
-    /// `pending_total` / `visited_set_total` are inherent. Witnesses SYS-AC-101/102/103/104.
+    /// The real `TriggerBusDispatchImpl` (`.with_triggers()` only).
     pub fn trigger_bus(&self) -> &Arc<TriggerBusDispatchImpl> {
         &self.triggers().trigger_bus
     }
 
-    /// The real registry-backed `InMemoryComponentSubmitApi` (quota 20). Import the
-    /// `advance_scheduler::ComponentSubmitApi` trait for `submit_component`/`list_components`;
-    /// `list_components_persisted` (durable registry view) is inherent. Witnesses
-    /// SYS-AC-108/109/111.
-    pub fn submit_api(&self) -> &InMemoryComponentSubmitApi {
-        &self.triggers().submit_api
+    /// The real `ExecutionReconciler` (`.with_triggers()` only).
+    pub fn execution_reconciler(&self) -> &Arc<ExecutionReconciler> {
+        &self.triggers().execution_reconciler
     }
 
-    /// Small-witness 2026-06-11 (SYS-AC-047) — the REAL production submit-admission
-    /// composition: `cap_lifecycle::SubsetCheckedComponentSubmit` (capability-subset
-    /// gate → `admit_runnable_binary` → inner submit) whose subset gate is the REAL
-    /// `CapGrantSubsetAdapter` and whose inner gate bridges to THIS SUT's
-    /// registry-backed scheduler `InMemoryComponentSubmitApi` (the same instance
-    /// `submit_api()` / `list_components_persisted()` observe). `.with_triggers()`
-    /// required. Drive `submit_component_with_subset(submitter, config, parent_caps,
-    /// requested_caps)`: a super-parent request → `Err(SpawnError::SubsetViolation)`
-    /// BEFORE the inner api is touched; a true subset → admitted into the real
-    /// registry-backed api.
-    pub fn submit_admission(&self) -> SubsetCheckedComponentSubmit {
-        SubsetCheckedComponentSubmit::new(
-            Arc::new(SchedulerSubmitBridge {
-                api: self.triggers().submit_api.clone(),
-            }),
-            Arc::new(CapGrantSubsetAdapter::new()),
-        )
+    /// The real `ExecutionStateStore` behind `execution_reconciler()` (`.with_triggers()` only).
+    pub fn execution_store(&self) -> &Arc<ExecutionStateStore> {
+        &self.triggers().execution_store
     }
 
-    /// The real durable SQLite `ComponentRegistry` behind the submit API — also the
-    /// catch-up substrate (seed overdue rows via `insert` + `set_expected_next_fire`,
-    /// then `TaskRunner::run_expired_catchup`). Witnesses SYS-AC-112/113/114.
-    pub fn submit_registry(&self) -> &Arc<ComponentRegistry> {
-        &self.triggers().submit_registry
+    /// The real `ExecutionAdmissionEngine` behind `execution_reconciler()` (`.with_triggers()` only).
+    pub fn execution_admission(&self) -> &Arc<ExecutionAdmissionEngine> {
+        &self.triggers().execution_admission
     }
 
     /// The SUT's shared event sink as an `EventBusEmit` — the SAME `Arc<CapturingBus>`
-    /// instance `events()` reads (so cron `trigger.fired` is observable). `.with_triggers()`
-    /// only; requires the default `EventSink::Capturing`.
+    /// instance `events()` reads.
     pub fn event_emitter(&self) -> Arc<dyn EventBusEmit> {
         self.triggers().emitter.clone()
     }
 
-    /// Real `compute_jitter(id, schedule, period_ms, 0.1)` — the EXACT fn the `CronDriver`
-    /// calls for its anti-thundering-herd initial offset (cron.rs). Witnesses SYS-AC-100
-    /// (two ids on the same schedule → deterministically different bounded offsets).
+    /// Real `compute_jitter(id, schedule, period_ms, 0.1)`.
     pub fn cron_jitter(&self, id: &str, schedule: &str, period_ms: u64) -> std::time::Duration {
         compute_jitter(id, schedule, period_ms, 0.1)
     }
 
-    /// Drive ONE real cron fire: spawn the production `CronDriver::run_periodic_with_emitter`
-    /// over the SUT's shared event sink + a real counting `RunnableHook`, wait (bounded) for
-    /// the first `trigger.fired` to land in `events()`, then cancel. Returns the observed
-    /// `trigger.fired` count. Witnesses SYS-AC-099 (a cron fire emits `trigger.fired` with
-    /// `trigger_type=="cron"`). Requires `.with_triggers()` + the default `Capturing` sink.
-    ///
-    /// The returned quantity is the captured `trigger.fired` count — NOT the hook-invocation
-    /// counter. `run_periodic_with_emitter` emits BEFORE the hook (cron.rs) inside a
-    /// `select!` that races the hook against the cancel token, so the hook counter has a
-    /// (rare) emit-observed-but-hook-cancelled window; the emitted event is exactly the
-    /// SYS-AC-099 witness quantity and is race-free (it is what the poll-loop waited for).
-    pub async fn drive_cron_fire(&self, id: &str, interval: std::time::Duration) -> usize {
-        use std::sync::atomic::AtomicUsize;
-        let emitter = self.event_emitter();
-        // The hook is a REAL runnable the cron driver actually invokes; its count is not the
-        // returned witness (see method doc), only the trigger.fired event count is.
-        let counter = Arc::new(AtomicUsize::new(0));
-        let hook: Arc<dyn RunnableHook> = Arc::new(CronCountingHook(counter));
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        let id_owned = id.to_string();
-        let cfg = ComponentConfig {
-            id: id.to_string(),
-            config_data: None,
-            trigger_context: None,
-        };
-        let handle = tokio::spawn(async move {
-            CronDriver::run_periodic_with_emitter(
-                &id_owned,
-                interval,
-                hook,
-                cfg,
-                None,          // output_dir
-                Some(emitter), // shared CapturingBus → trigger.fired observable via events()
-                cancel_clone,
-            )
-            .await
-        });
-        // Bounded wait (~2s) for the first fire to be captured; the jitter is ≤ interval×0.1.
-        for _ in 0..400 {
-            if self
-                .events()
-                .iter()
-                .any(|e| e.event_type == "trigger.fired")
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        cancel.cancel();
-        let _ = handle.await;
-        self.events()
-            .iter()
-            .filter(|e| e.event_type == "trigger.fired")
-            .count()
-    }
-
-    /// Rollback-memory slice: the RETAINED `L6CursorStore` — the SAME `Arc`
-    /// the registered `rollback-memory` handler resets (`None` unless
-    /// `Cap::Memory`). `cursor_file_path(agent_id)` on it gives the on-disk
-    /// `_knowledge_cursor.yaml` location for file-level witnesses.
+    /// Rollback-memory slice: the RETAINED `L6CursorStore`.
     pub fn cursor_store(&self) -> Option<&Arc<L6CursorStore>> {
         self.cursor_store.as_ref()
     }
 
-    /// Sched-harvest 1B: mint a PRODUCTION [`WasmRunnableHook`] over THIS
-    /// SUT's guest — the real `runnable.run(config)` bridge (the P-runnable
-    /// edge): per-run fresh instantiation of the SAME loaded component /
-    /// runtime / `CapabilityInjector` / cap set the message-driven path uses,
-    /// with `component_id` stamped as the `ComponentCtx` attribution id.
-    /// Witnesses SYS-AC-098/101/109 drive scheduler loops with this hook so
-    /// `run(config)` genuinely executes in the real guest.
-    pub fn wasm_runnable_hook(&self, component_id: &str) -> Arc<dyn RunnableHook> {
+    /// Mint a real `WasmMessageHandler` over THIS SUT's loaded guest component,
+    /// runtime, `CapabilityInjector`, and capability set, stamped with `agent_id`.
+    pub fn wasm_message_handler(&self, agent_id: &str) -> WasmMessageHandler {
         let (runtime, loaded, injector, caps) = &self.runnable_parts;
-        Arc::new(WasmRunnableHook::new(
+        WasmMessageHandler::new(
             runtime.clone(),
             loaded.clone(),
             injector.clone(),
             caps.clone(),
-            component_id.to_string(),
+            agent_id.to_string(),
             "trace-harness".to_string(),
-        ))
+        )
     }
 
-    /// SYS-AC-109 run-leg: the `(runtime, injector)` pair needed to construct a
-    /// production `cli::WasmRunnableHookFactory` so the readiness-gated registry
-    /// walk materializes drivers FROM THE ADMITTED ROW'S BYTES (the factory loads
-    /// `row.binary` itself) — the SAME real runtime + `CapabilityInjector` the
-    /// message-driven path and [`Self::wasm_runnable_hook`] use. Additive
-    /// accessor: existing builds are byte-identical (no field/behaviour change).
+    /// The `(runtime, injector)` pair for constructing custom guest handlers in witnesses.
     pub fn runnable_factory_parts(&self) -> (Arc<ComponentRuntime>, Arc<CapabilityInjector>) {
         (self.runnable_parts.0.clone(), self.runnable_parts.2.clone())
-    }
-
-    /// Sched-harvest 1B (SYS-AC-098/109): drive a REAL `CronDriver` tick loop
-    /// with the supplied hook (typically [`Self::wasm_runnable_hook`]) and the
-    /// SUT event sink, waiting until at least one `component.finished` for
-    /// `id` is captured BEFORE cancelling the driver — the §3 sequencing
-    /// contract (an orphan `component.started` is the normal cancel-mid-hook
-    /// outcome; ordering is by sink emit order, never `Event.timestamp`).
-    /// The cron config carries `trigger_context: None` (the SYS-AC-098
-    /// criterion's cron shape). Returns the captured `component.finished`
-    /// count for `id`. Requires the default `Capturing` sink.
-    pub async fn drive_cron_run(
-        &self,
-        id: &str,
-        interval: std::time::Duration,
-        hook: Arc<dyn RunnableHook>,
-        output_dir: Option<std::path::PathBuf>,
-    ) -> usize {
-        let emitter = self.event_emitter();
-        let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        let id_owned = id.to_string();
-        let cfg = ComponentConfig {
-            id: id.to_string(),
-            config_data: None,
-            trigger_context: None,
-        };
-        let handle = tokio::spawn(async move {
-            CronDriver::run_periodic_with_emitter(
-                &id_owned,
-                interval,
-                hook,
-                cfg,
-                // Adversarial-round F12 (2026-06-13): output_dir is now
-                // caller-supplied so the SYS-AC-098 witness can OBSERVE the
-                // guest's None-context echo (no result.bin ⇒ the guest
-                // genuinely received trigger_context == None) instead of
-                // merely constructing the None input.
-                output_dir,
-                Some(emitter), // shared CapturingBus → component.* observable via events()
-                cancel_clone,
-            )
-            .await
-        });
-        // Bounded wait (~10s budget — a real WASM instantiate+run per tick) for the
-        // first component.finished of THIS id to be captured, then cancel.
-        let finished_for_id = |e: &Event| {
-            e.event_type == COMPONENT_FINISHED_EVENT_TYPE
-                && e.payload.get("id").and_then(|v| v.as_str()) == Some(id)
-        };
-        for _ in 0..2000 {
-            if self.events().iter().any(|e| finished_for_id(e)) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        cancel.cancel();
-        let _ = handle.await;
-        self.events().iter().filter(|e| finished_for_id(e)).count()
     }
 
     // ── Lifecycle-harvest accessors (SYS-AC 152-154/237 + 259-261) ────────

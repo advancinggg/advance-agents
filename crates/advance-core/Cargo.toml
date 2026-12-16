@@ -17,6 +17,7 @@ publish = false
 [dependencies]
 # ── seam layer (dependency-inversion home) ─────────────────────────────────
 advance-shared-types = { path = "../shared-types", version = "0.1.82" }
+agent-behavior-native = { path = "../agent-behavior-native", version = "0.1.82" }
 # ── runtime host ───────────────────────────────────────────────────────────
 advance-runtime = { path = "../runtime", version = "0.1.82" }
 advance-home = { path = "../advance-home", version = "0.1.82" }

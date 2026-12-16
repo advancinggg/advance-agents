@@ -47,11 +47,7 @@ pub async fn atomic_write_in_territory(
     let path_owned = path.to_path_buf();
     let data_owned = data.to_vec();
     tokio::task::spawn_blocking(move || {
-        crate::nofollow_io::atomic_write_nofollow(
-            root_owned.as_deref(),
-            &path_owned,
-            &data_owned,
-        )
+        crate::nofollow_io::atomic_write_nofollow(root_owned.as_deref(), &path_owned, &data_owned)
     })
     .await
     .map_err(|e| FsError::IoError(format!("atomic_write join error: {e}")))?

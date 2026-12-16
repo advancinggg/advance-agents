@@ -79,8 +79,8 @@ pub use extractor::{
 };
 pub use host_fn::{
     register_agent_memory, register_agent_memory_with_git,
-    register_agent_memory_with_git_and_policy, register_agent_memory_with_rollback, CAPABILITY,
-    NAMESPACE,
+    register_agent_memory_with_git_and_policy, register_agent_memory_with_rollback,
+    DirectMemoryHandlers, CAPABILITY, NAMESPACE,
 };
 pub use knowledge::{
     Freshness, LineRange, MemoryEntry, MemoryError, MemorySource, MemoryStatus, MemoryType,
@@ -156,4 +156,5 @@ pub use turn_index::{
     LogOffset, PreferenceSignal, ReadFileVersion, RecurringPattern, TurnEntry, TurnIndex,
     TurnIndexMeta, MECHANICAL_TURN_DIGEST,
 };
-pub use wit_error::{wit_memory_error_to_val, WitMemoryError};
+pub use wit_error::{wit_memory_error_to_json, wit_memory_error_to_val, WitMemoryError};
+pub use wit_impl::memory_entry_to_json;

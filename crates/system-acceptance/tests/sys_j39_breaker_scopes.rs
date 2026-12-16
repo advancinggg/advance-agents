@@ -23,27 +23,30 @@
 //! SYS-AC-125 flipped `passed` on this witness (ledger-only flip, as predicted).
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use advance_cli::runnable_walk::run_readiness_gated_walk_with_breaker_gate;
 use advance_messaging::MailboxDispatcher;
 use advance_runtime::circuit_breaker::{
     BreakerScope, BreakerState, CircuitBreaker, CircuitBreakerBus, DefaultCircuitBreakerBus,
 };
-use advance_scheduler::hook::{
-    FileWatchSource, HookError, RunnableHook, RunnableHookFactory, RuntimeReadiness, WebhookSource,
+use advance_scheduler::execution_admission::{ExecutionAdmissionEngine, StaticNativeCatalog};
+use advance_scheduler::execution_reconciler::{
+    BehaviorExecutionDispatcher, ExecutionFireContext, ExecutionReconciler,
+    OneShotProgramDispatcher, PersistentProgramSupervisor, SingleWorkspaceLookup,
 };
-use advance_scheduler::registry::ComponentRegistry;
+use advance_scheduler::execution_store::ExecutionStateStore;
+use advance_scheduler::hook::{ExecutionBreakerGate, HookError};
 use advance_scheduler::trigger_bus::TriggerBusDispatchImpl;
-use advance_scheduler::trigger_source::TriggerFireEvent;
-use advance_scheduler::types::{ComponentSubmitConfig, WebhookConfig};
-use advance_shared_types::capability::CapRequest;
-use advance_shared_types::component::ComponentType;
+use advance_shared_types::execution::{
+    BehaviorSessionMode, Environment, ExecutionControlAction, ExecutionId, ExecutionSpec,
+    Lifecycle, ProgramEntrypoint, Target, Trigger,
+};
 use advance_shared_types::mailbox::{Message, MessageKind, MessageOrigin, MsgError, NotifyError};
 use chrono::Utc;
 use system_acceptance::{Cap, SystemUnderTest};
@@ -332,235 +335,236 @@ async fn sys_ac_227_capability_scope_blocks_guest_host_fn_dispatch() {
 // ───────────────────── SYS-AC-228 component-type breaker (Wave-14 harvest) ─────────────────────
 //
 // SYS-AC-228 — after opening a component-type-scope breaker (scope=component-type, e.g. watcher),
-// NEW DISPATCH to components of that type is blocked while OTHER types continue, proving the
-// component-type scope is enforced independently of the agent scope.
-//
-// PRODUCTION e2e witness (Wave-14 — the prior "ZERO production dispatch consumer" deferral is now
-// STALE). Wave-13 Lane B wired the gate into the production boot: `advance start`
-// (crates/cli/src/commands/start.rs) calls `run_readiness_gated_walk_with_breaker_gate`, which
-// installs `DefaultComponentTypeBreakerGate(bus)` onto the `ComponentMaterializer`; the materializer
-// CONSULTS `is_open_component_type(row.component_type)` BEFORE the per-type match and BEFORE any
-// `factory.build`, Erring "dispatch blocked by component-type breaker: {reason}" for the open type.
-//
-// This witness drives that SAME production composition fn over a real `ComponentRegistry` + real
-// `DefaultCircuitBreakerBus`, observing the per-row `tokio::spawn`ed `JoinHandle` results — NOT a
-// direct `is_open_component_type` bus query (the sys_ac_228 witness-floor ban), and NOT the
-// `breaker_gate.rs` unit that drives `materialize` directly. It mirrors the build-lane
-// `crates/cli/tests/runnable_walk_breaker.rs` and follows the already-`passed` SYS-AC-109 precedent
-// (sys_j34_runleg drives `run_readiness_gated_walk` directly). Witness floor: the peripheral doubles
-// (ready probe / `UnreachableFactory` / no-op file+webhook sources) are NEVER load-bearing — the
-// gate fires before the factory, and the cron-proceeds discriminator + `UnreachableFactory` (Errs if
-// reached) prove the real production walk + materializer + breaker make the load-bearing decision.
+// Execution-kind scope (BreakerScope::ExecutionKind): opening a breaker for
+// `"program:oneshot"` blocks `"program:oneshot"` dispatch on ExecutionReconciler
+// while `"behavior"` dispatch continues independently; closing it restores
+// `"program:oneshot"` dispatch.
 
-struct ReadyProbe;
-#[async_trait]
-impl RuntimeReadiness for ReadyProbe {
-    async fn is_ready(&self) -> bool {
-        true
-    }
-}
-
-/// Every row must Err at the gate or at per-type config validation BEFORE `factory.build` — so
-/// reaching `build` is a test failure (anti-fake-green: a walk that dropped the gate would let the
-/// watcher reach the factory / proceed).
-struct UnreachableFactory;
-#[async_trait]
-impl RunnableHookFactory for UnreachableFactory {
-    async fn build(
-        &self,
-        _binary: &[u8],
-        _component_id: &str,
-        _caps: &[CapRequest],
-    ) -> Result<Arc<dyn RunnableHook>, HookError> {
-        Err(HookError::Failure(
-            "UnreachableFactory built unexpectedly".into(),
-        ))
-    }
-}
-
-struct NoopFileWatchSource;
-#[async_trait]
-impl FileWatchSource for NoopFileWatchSource {
-    async fn run(
-        &self,
-        _glob: String,
-        _tx: mpsc::Sender<TriggerFireEvent>,
-        cancel: CancellationToken,
-    ) -> Result<(), HookError> {
-        cancel.cancelled().await;
-        Ok(())
-    }
-}
-
-struct NoopWebhookSource;
-#[async_trait]
-impl WebhookSource for NoopWebhookSource {
-    async fn run(
-        &self,
-        _cfg: WebhookConfig,
-        _tx: mpsc::Sender<TriggerFireEvent>,
-        cancel: CancellationToken,
-    ) -> Result<(), HookError> {
-        cancel.cancelled().await;
-        Ok(())
-    }
-}
-
-/// A misconfigured submit config — once PAST the gate, each row Errs for its OWN reason (the
-/// type-discrimination signal): a Watcher has no `trigger` (Errs "trigger config"); a Cron seeded
-/// with `interval_ms = None` has no interval (Errs "interval_ms").
-fn submit_cfg(id: &str, ct: ComponentType) -> ComponentSubmitConfig {
-    ComponentSubmitConfig {
-        sensitive_params: Vec::new(),
-        id: id.to_owned(),
-        component_type: ct,
-        binary: b"x".to_vec(),
-        capabilities: Vec::new(),
-        output_dir: None,
-        trigger: None,
-        restart_policy: None,
-        delay: None,
-        initial_grants: None,
-        preset: None,
-        retry: None,
-    }
-}
-
-async fn open_registry() -> (tempfile::TempDir, ComponentRegistry) {
-    let dir = tempfile::TempDir::new().unwrap();
-    let registry = ComponentRegistry::open_in(dir.path(), "reg.db")
-        .await
-        .expect("open registry");
-    (dir, registry)
-}
-
-/// Drive the PRODUCTION walk variant (`run_readiness_gated_walk_with_breaker_gate`, the fn
-/// `advance start` calls at boot) over the seeded registry, and collect each spawned row's
-/// `JoinHandle` Err (as a debug string) keyed by component id.
-async fn walk_and_collect(
-    registry: &ComponentRegistry,
+struct BusExecutionBreakerGate {
     bus: Arc<dyn CircuitBreakerBus>,
-) -> HashMap<String, String> {
-    let cancel = CancellationToken::new();
-    let handles = run_readiness_gated_walk_with_breaker_gate(
-        registry,
-        Arc::new(ReadyProbe),
-        Arc::new(UnreachableFactory),
-        Arc::new(TriggerBusDispatchImpl::new()),
-        Arc::new(NoopFileWatchSource),
-        Arc::new(NoopWebhookSource),
-        bus,
-        cancel.clone(),
-    )
-    .await
-    .expect("ready walk returns Ok");
-
-    let mut out = HashMap::new();
-    for (id, handle) in handles {
-        let res = tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("materialize must resolve promptly (Err path), not hang")
-            .expect("spawned task did not panic");
-        out.insert(
-            id.as_str().to_owned(),
-            format!("{:?}", res.expect_err("row must Err in this test")),
-        );
-    }
-    out
 }
 
-/// SYS-AC-228 — an Open `watcher` component-type breaker, carried by the PRODUCTION
-/// `run_readiness_gated_walk_with_breaker_gate` onto the real materializer, BLOCKS the watcher row's
-/// dispatch (its `JoinHandle` Errs naming the component-type breaker) while the cron row PROCEEDS
-/// past the gate (Errs on its OWN missing interval) — type-discrimination through the product walk
-/// dispatch path, proving the component-type scope is enforced independently of the agent scope.
+impl ExecutionBreakerGate for BusExecutionBreakerGate {
+    fn is_open_execution_kind(&self, kind: &str) -> Option<String> {
+        self.bus.is_open_execution_kind(kind)
+    }
+
+    fn is_open_agent(&self, agent_id: &str) -> Option<String> {
+        self.bus.is_open_agent(agent_id)
+    }
+}
+
+#[derive(Default)]
+struct CountingExecDispatcher {
+    behavior_runs: AtomicUsize,
+    program_runs: AtomicUsize,
+}
+
+#[async_trait]
+impl BehaviorExecutionDispatcher for CountingExecDispatcher {
+    async fn dispatch_behavior(
+        &self,
+        _spec: &ExecutionSpec,
+        _prompt: &str,
+        _session_mode: BehaviorSessionMode,
+        _fire_ctx: &ExecutionFireContext,
+        _cancel: CancellationToken,
+    ) -> Result<serde_json::Value, HookError> {
+        self.behavior_runs.fetch_add(1, Ordering::SeqCst);
+        Ok(serde_json::json!({"ok": true}))
+    }
+}
+
+#[async_trait]
+impl OneShotProgramDispatcher for CountingExecDispatcher {
+    async fn dispatch_oneshot_program(
+        &self,
+        _spec: &ExecutionSpec,
+        _entrypoint: &ProgramEntrypoint,
+        _agent_workspace: &Path,
+        _fire_ctx: &ExecutionFireContext,
+        _cancel: CancellationToken,
+    ) -> Result<serde_json::Value, HookError> {
+        self.program_runs.fetch_add(1, Ordering::SeqCst);
+        Ok(serde_json::json!({"ok": true}))
+    }
+}
+
+#[async_trait]
+impl PersistentProgramSupervisor for CountingExecDispatcher {
+    async fn run_persistent_program(
+        &self,
+        _spec: &ExecutionSpec,
+        _entrypoint: &ProgramEntrypoint,
+        _agent_workspace: &Path,
+        _shutdown_grace_ms: u64,
+        cancel: CancellationToken,
+    ) -> Result<(), HookError> {
+        cancel.cancelled().await;
+        Ok(())
+    }
+}
+
+fn manual_program_spec(id: &str) -> ExecutionSpec {
+    ExecutionSpec {
+        id: ExecutionId(id.into()),
+        owner_agent_id: "agent:root".into(),
+        display_name: None,
+        enabled: true,
+        trigger: Trigger::Manual,
+        target: Target::Program {
+            entrypoint: ProgramEntrypoint::Callable {
+                name: "fs__list".into(),
+                args: serde_json::json!({}),
+            },
+            output_dir: None,
+        },
+        lifecycle: Lifecycle::OneShot {
+            timeout_ms: None,
+            retry: None,
+        },
+        environment: Environment::Native,
+        capabilities: Vec::new(),
+        requested_grants: Vec::new(),
+        sensitive_params: Vec::new(),
+        limits: None,
+        owner_device_id: None,
+    }
+}
+
+fn manual_behavior_spec(id: &str) -> ExecutionSpec {
+    ExecutionSpec {
+        id: ExecutionId(id.into()),
+        owner_agent_id: "agent:root".into(),
+        display_name: None,
+        enabled: true,
+        trigger: Trigger::Manual,
+        target: Target::Behavior {
+            prompt: "ping".into(),
+            session_mode: BehaviorSessionMode::IsolatedSubTurn,
+        },
+        lifecycle: Lifecycle::OneShot {
+            timeout_ms: None,
+            retry: None,
+        },
+        environment: Environment::Native,
+        capabilities: Vec::new(),
+        requested_grants: Vec::new(),
+        sensitive_params: Vec::new(),
+        limits: None,
+        owner_device_id: None,
+    }
+}
+
+fn build_breaker_reconciler(
+    dir: &Path,
+    bus: Arc<dyn CircuitBreakerBus>,
+) -> (
+    Arc<ExecutionReconciler>,
+    Arc<CountingExecDispatcher>,
+    CancellationToken,
+) {
+    let store = Arc::new(ExecutionStateStore::open_for_home(dir).unwrap());
+    let admission = Arc::new(
+        ExecutionAdmissionEngine::new().with_native_catalog(Arc::new(
+            StaticNativeCatalog::new().with_callables(["fs__list"]),
+        )),
+    );
+    let disp = Arc::new(CountingExecDispatcher::default());
+    let cancel = CancellationToken::new();
+    let rec = Arc::new(
+        ExecutionReconciler::new(
+            admission,
+            store,
+            Arc::new(SingleWorkspaceLookup {
+                owner_agent_id: "agent:root".into(),
+                workspace_path: dir.to_path_buf(),
+            }),
+            Arc::new(TriggerBusDispatchImpl::new()),
+            Arc::clone(&disp) as Arc<dyn BehaviorExecutionDispatcher>,
+            Arc::clone(&disp) as Arc<dyn OneShotProgramDispatcher>,
+            Arc::clone(&disp) as Arc<dyn PersistentProgramSupervisor>,
+            cancel.clone(),
+        )
+        .with_execution_breaker_gate(Arc::new(BusExecutionBreakerGate { bus })),
+    );
+    (rec, disp, cancel)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sys_ac_228_component_type_breaker_blocks_dispatch_through_walk() {
-    let (_dir, registry) = open_registry().await;
-    // Seed directly (bypasses admission, like the runnable_walk witness): a Watcher with no trigger
-    // + a Cron with no interval.
-    registry
-        .insert(
-            "agent:root",
-            &submit_cfg("w1", ComponentType::Watcher),
-            None,
-        )
-        .await
-        .expect("insert watcher");
-    registry
-        .insert("agent:root", &submit_cfg("c1", ComponentType::Cron), None)
-        .await
-        .expect("insert cron");
-
+    let dir = tempfile::TempDir::new().unwrap();
     let bus: Arc<dyn CircuitBreakerBus> = Arc::new(DefaultCircuitBreakerBus::new());
-    bus.open(open_spec(
-        BreakerScope::ComponentType,
-        ComponentType::Watcher.as_str(),
-    ))
-    .expect("open watcher breaker");
+    bus.open(open_spec(BreakerScope::ExecutionKind, "program:oneshot"))
+        .expect("open program:oneshot breaker");
 
-    let results = walk_and_collect(&registry, Arc::clone(&bus)).await;
+    let (rec, disp, cancel) = build_breaker_reconciler(dir.path(), Arc::clone(&bus));
+    rec.create_execution(manual_program_spec("p1"))
+        .await
+        .expect("admit program");
+    rec.create_execution(manual_behavior_spec("b1"))
+        .await
+        .expect("admit behavior");
 
-    let watcher = results.get("w1").expect("watcher row spawned by the walk");
-    assert!(
-        watcher.contains("component-type breaker"),
-        "open watcher breaker must BLOCK the watcher THROUGH the production walk, got: {watcher}"
-    );
+    let _ = rec
+        .control_execution("p1", ExecutionControlAction::RunNow)
+        .await;
+    let _ = rec
+        .control_execution("b1", ExecutionControlAction::RunNow)
+        .await;
+    for _ in 0..100 {
+        if disp.behavior_runs.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
-    let cron = results.get("c1").expect("cron row spawned by the walk");
-    assert!(
-        !cron.contains("component-type breaker"),
-        "cron must NOT be blocked by the watcher breaker (component-type scope is independent), got: {cron}"
+    assert_eq!(
+        disp.program_runs.load(Ordering::SeqCst),
+        0,
+        "open program:oneshot breaker must block program:oneshot dispatch"
     );
-    assert!(
-        cron.contains("interval_ms"),
-        "cron PROCEEDED past the gate and failed on its OWN missing interval, got: {cron}"
+    assert_eq!(
+        disp.behavior_runs.load(Ordering::SeqCst),
+        1,
+        "behavior execution proceeds independently of program:oneshot breaker"
     );
+    cancel.cancel();
 }
 
-/// SYS-AC-228 (close-recovery + fixture discriminator) — closing the watcher breaker lets the
-/// watcher PROCEED past the gate on a re-walk (its `JoinHandle` now Errs on its OWN missing trigger,
-/// NOT the breaker), proving the gate — not a broken fixture — caused the earlier block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sys_ac_228_close_lets_watcher_proceed() {
-    let (_dir, registry) = open_registry().await;
-    registry
-        .insert(
-            "agent:root",
-            &submit_cfg("w1", ComponentType::Watcher),
-            None,
-        )
-        .await
-        .expect("insert watcher");
-
+    let dir = tempfile::TempDir::new().unwrap();
     let bus: Arc<dyn CircuitBreakerBus> = Arc::new(DefaultCircuitBreakerBus::new());
-    bus.open(open_spec(
-        BreakerScope::ComponentType,
-        ComponentType::Watcher.as_str(),
-    ))
-    .expect("open watcher breaker");
+    bus.open(open_spec(BreakerScope::ExecutionKind, "program:oneshot"))
+        .expect("open program:oneshot breaker");
 
-    // Open: watcher blocked through the walk.
-    let blocked = walk_and_collect(&registry, Arc::clone(&bus)).await;
-    assert!(
-        blocked
-            .get("w1")
-            .expect("watcher spawned")
-            .contains("component-type breaker"),
-        "watcher must be breaker-blocked while open"
-    );
+    let (rec, disp, cancel) = build_breaker_reconciler(dir.path(), Arc::clone(&bus));
+    rec.create_execution(manual_program_spec("p1"))
+        .await
+        .expect("admit program");
 
-    // Close → re-walk → watcher PROCEEDS past the gate (fails on its own missing trigger).
-    bus.close(BreakerScope::ComponentType, ComponentType::Watcher.as_str())
-        .expect("close watcher breaker");
-    let after = walk_and_collect(&registry, Arc::clone(&bus)).await;
-    let w = after.get("w1").expect("watcher spawned");
-    assert!(
-        !w.contains("component-type breaker"),
-        "after close, the watcher must no longer be breaker-blocked, got: {w}"
+    let _ = rec
+        .control_execution("p1", ExecutionControlAction::RunNow)
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(disp.program_runs.load(Ordering::SeqCst), 0);
+
+    bus.close(BreakerScope::ExecutionKind, "program:oneshot")
+        .expect("close program:oneshot breaker");
+    let _ = rec
+        .control_execution("p1", ExecutionControlAction::RunNow)
+        .await;
+    for _ in 0..100 {
+        if disp.program_runs.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        disp.program_runs.load(Ordering::SeqCst),
+        1,
+        "closing program:oneshot breaker restores dispatch"
     );
-    assert!(
-        w.contains("trigger config"),
-        "watcher PROCEEDED past the gate and failed on its OWN missing trigger, got: {w}"
-    );
+    cancel.cancel();
 }

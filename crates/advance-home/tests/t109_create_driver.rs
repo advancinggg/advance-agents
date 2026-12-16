@@ -1,43 +1,48 @@
-//! MODULE-001-T109 — C243 create deploys a loader-resolvable behavior.wasm.
+//! MODULE-001-T109 (Phase 3 cutover) — C243 create materializes a driverless
+//! `Environment::Native` home (zero `.agent/behavior.wasm` written to user disk),
+//! and an idempotent second `create` opens the existing home without touching any
+//! operator-deployed custom WASM artifact.
 
 use std::fs;
 
 use advance_home::{HostWorkspaceHome, RecognizeClass, WorkspaceHomeFirstOpen};
 
 #[test]
-fn t109_create_writes_wasm_and_second_create_does_not_overwrite() {
+fn t109_create_materializes_driverless_native_home_and_preserves_custom_wasm() {
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path();
     let h = HostWorkspaceHome::production();
 
     let first = h.create(parent, "home-a").unwrap();
-    let driver = first.path().join(".agent").join("behavior.wasm");
+    let agent_dir = first.path().join(".agent");
+    assert!(agent_dir.join("config.yaml").is_file());
     assert!(
-        driver.is_file(),
-        "new-home create writes .agent/behavior.wasm"
+        !agent_dir.join("behavior.wasm").exists()
+            && !agent_dir.join("behavior.component.wasm").exists(),
+        "default new-home create must write zero .agent/behavior[.component].wasm files"
     );
-    let bytes = fs::read(&driver).unwrap();
-    assert!(bytes.len() >= 8, "driver is a wasm binary");
-    assert_eq!(&bytes[0..4], b"\0asm");
-    assert!(
-        bytes[4] == 0x01 || bytes[4] == 0x0d,
-        "core module 0x01 or encoded Component 0x0d, got {}",
-        bytes[4]
-    );
+
+    // Operator deploys an optional custom WASM behavior; idempotent `create` preserves it.
+    let custom = b"\0asm\x01\0\0\0custom-wasm";
+    let driver = agent_dir.join("behavior.wasm");
+    fs::write(&driver, custom).unwrap();
 
     let second = h.create(parent, "home-a").unwrap();
     assert_eq!(second.path(), first.path());
-    assert_eq!(fs::read(&driver).unwrap(), bytes);
+    assert!(matches!(
+        h.recognize(second.path()),
+        RecognizeClass::Recognized { .. }
+    ));
+    assert_eq!(fs::read(&driver).unwrap(), custom);
 }
 
 #[test]
-fn t109_rollback_delete_wasm_second_create_is_ac24_open() {
+fn t109_second_create_on_driverless_home_remains_driverless_open() {
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path();
     let h = HostWorkspaceHome::production();
     let first = h.create(parent, "home-b").unwrap();
     let driver = first.path().join(".agent").join("behavior.wasm");
-    fs::remove_file(&driver).unwrap();
     assert!(!driver.exists());
 
     let second = h.create(parent, "home-b").unwrap();
@@ -48,6 +53,6 @@ fn t109_rollback_delete_wasm_second_create_is_ac24_open() {
     ));
     assert!(
         !driver.exists(),
-        "create onto recognizable name must not rewrite the driver"
+        "idempotent create on recognizable home must never write .agent/behavior.wasm"
     );
 }

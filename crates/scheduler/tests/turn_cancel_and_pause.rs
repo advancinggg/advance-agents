@@ -223,8 +223,8 @@ fn cfg_and_inst() -> (ComponentConfig, WasmInstance) {
 }
 
 #[tokio::test]
-async fn user_stop_resolves_as_turn_outcome_cancelled_without_crash_or_rollback_and_serves_next_turn()
-{
+async fn user_stop_resolves_as_turn_outcome_cancelled_without_crash_or_rollback_and_serves_next_turn(
+) {
     let mailbox = Arc::new(QueueMailbox::new());
     let spy = Arc::new(SpyCrashAndRollback::default());
     let observer = Arc::new(RecordingObserver::default());
@@ -403,4 +403,9 @@ async fn agent_pause_gates_mailbox_dequeue_until_resume() {
 }
 
 #[allow(dead_code)]
-struct UnusedBoundaryCheck(Option<Arc<dyn ProtectedTurnExecutionBoundary>>, Option<DequeuedTurnGuard>, Option<MailboxTurnIdentity>, Option<TurnStartOutcome>);
+struct UnusedBoundaryCheck(
+    Option<Arc<dyn ProtectedTurnExecutionBoundary>>,
+    Option<DequeuedTurnGuard>,
+    Option<MailboxTurnIdentity>,
+    Option<TurnStartOutcome>,
+);

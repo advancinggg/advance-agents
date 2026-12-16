@@ -860,8 +860,7 @@ pub fn conformance_vectors() -> Value {
                             "llm": { "provider": "local", "model": "tiny", "constraint": "always-local" }
                         },
                         "capabilities": ["llm"],
-                        "children": [],
-                        "driver_present": false
+                        "children": []
                     },
                     "error": null,
                     "warnings": []

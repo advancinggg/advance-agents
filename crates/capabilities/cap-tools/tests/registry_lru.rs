@@ -297,52 +297,6 @@ fn sb_19_validator_runnable_export_detected() {
 }
 
 // ────────────────────────────────────────────────────────────────────
-// AC-29 — `validate_runnable_component` matcher (submit-component side,
-// m017-slice-l). Mirror of SB-19; pins the four arms that MODULE-005
-// cap-lifecycle's `admit_runnable_binary` + MODULE-017 §2.7 point 3 rely on.
-// ────────────────────────────────────────────────────────────────────
-#[test]
-fn ac29_validate_runnable_component_matcher() {
-    // Runnable component → Ok (has_runnable, no tool-exports).
-    let runnable = build_dummy_component(WIT_RUNNABLE, "runnable-world");
-    let outcome = cap_tools::validate_runnable_component(&runnable).expect("runnable accepted");
-    assert!(outcome.has_runnable);
-    assert!(!outcome.has_describe && !outcome.has_execute);
-
-    // Tool-exports component (not runnable) → Err("missing runnable export").
-    let tool = build_dummy_component(WIT_TOOL_EXPORTS, "tool-world");
-    let err = cap_tools::validate_runnable_component(&tool).expect_err("tool rejected");
-    match err {
-        ToolError::InvocationFailed(msg) => assert!(
-            msg.contains("missing runnable export"),
-            "expected missing-runnable, got: {msg}"
-        ),
-        other => panic!("expected InvocationFailed got {other:?}"),
-    }
-
-    // Tool + runnable co-export → mutual-exclusion (reported FIRST).
-    let both = build_dummy_component(WIT_TOOL_PLUS_RUNNABLE, "both-world");
-    let err = cap_tools::validate_runnable_component(&both).expect_err("hybrid rejected");
-    match err {
-        ToolError::InvocationFailed(msg) => assert!(
-            msg.contains("runnable + tool-exports mutual exclusion"),
-            "expected mutual-exclusion, got: {msg}"
-        ),
-        other => panic!("expected InvocationFailed got {other:?}"),
-    }
-
-    // Non-component / unparseable bytes → Err("invalid wasm").
-    let err = cap_tools::validate_runnable_component(&[0, 0, 0, 0]).expect_err("garbage rejected");
-    match err {
-        ToolError::InvocationFailed(msg) => assert!(
-            msg.contains("invalid wasm"),
-            "expected invalid-wasm, got: {msg}"
-        ),
-        other => panic!("expected InvocationFailed got {other:?}"),
-    }
-}
-
-// ────────────────────────────────────────────────────────────────────
 // AC-29 point 2 — ToolRegistry cold load rejects a NON-tool (runnable-only)
 // component before caching, and accepts a tool-exports component. Witnesses
 // the `bring_up_tool` validator gate that has enforced this since Slice B.

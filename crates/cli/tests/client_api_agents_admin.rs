@@ -199,7 +199,6 @@ async fn aa01_crud_over_production_wiring() {
     assert_eq!(root.config.capabilities[0].name, "fs");
     assert!(root.config.capabilities[0].enabled);
     assert!(root.children.is_empty());
-    assert!(!root.driver_present);
 
     // templates: the four runtime built-ins.
     let env = get(&api, "/client/agent-templates");
@@ -236,7 +235,11 @@ async fn aa01_crud_over_production_wiring() {
     assert_eq!(d.agent.template_ref.as_deref(), Some("explorer"));
     assert_eq!(d.agent.display_name.as_deref(), Some("Research Desk"));
     assert_eq!(d.agent.status, "active");
-    assert!(!d.driver_present, "builtin templates ship no driver");
+    assert!(
+        !ws.join("research/.agent/behavior.wasm").exists()
+            && !ws.join("research/.agent/behavior.component.wasm").exists(),
+        "default created child agents materialize zero .agent/behavior.wasm"
+    );
     assert!(
         !env.warnings
             .iter()
@@ -1249,7 +1252,9 @@ async fn aa07_stop_pause_resume_and_activity_over_production_wiring() {
     assert!(env.is_ok(), "{:?}", env.error);
     let paused: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
     assert_eq!(paused.activity_state, ClientAgentActivityState::Paused);
-    assert!(handles.turn_control.is_agent_paused(&handles.root_mailbox_id));
+    assert!(handles
+        .turn_control
+        .is_agent_paused(&handles.root_mailbox_id));
     assert!(handles.turn_control.is_agent_paused(&handles.root_agent_id));
 
     let env = get(&api, "/client/agents");
@@ -1259,9 +1264,16 @@ async fn aa07_stop_pause_resume_and_activity_over_production_wiring() {
     assert_eq!(agents[0].status, "paused");
 
     // Resume ungates turn dispatch and restores active/idle state.
-    let env = post(&api, "/client/agents/root:resume", Value::Null, "k-aa07-resume");
+    let env = post(
+        &api,
+        "/client/agents/root:resume",
+        Value::Null,
+        "k-aa07-resume",
+    );
     assert!(env.is_ok(), "{:?}", env.error);
     let resumed: ClientAgentControlResult = serde_json::from_value(env.data.unwrap()).unwrap();
     assert_eq!(resumed.activity_state, ClientAgentActivityState::Idle);
-    assert!(!handles.turn_control.is_agent_paused(&handles.root_mailbox_id));
+    assert!(!handles
+        .turn_control
+        .is_agent_paused(&handles.root_mailbox_id));
 }

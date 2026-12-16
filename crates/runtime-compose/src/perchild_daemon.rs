@@ -51,7 +51,8 @@ use cap_lifecycle::{AgentTreeStore, SpawnObserver};
 use tokio::sync::watch;
 
 use crate::agent_loop::{
-    build_agent_loop, build_agent_loop_with_prebuilt_dispatcher, WasmMessageHandler,
+    build_agent_loop, build_agent_loop_with_prebuilt_dispatcher, NativeMessageHandler,
+    WasmMessageHandler,
 };
 use crate::api::log_keys;
 use crate::compose_log::LogHandle;
@@ -1686,60 +1687,112 @@ impl SpawnObserver for PerChildLoopManager {
             );
             return;
         };
-        let bytes = match crate::daemon::resolve_driver_component_bytes(workspace) {
-            Ok(Some((_, bytes))) => bytes,
-            Ok(None) => {
+        let child_yaml = crate::agent_config::read_agent_yaml(workspace);
+        let behavior_mode =
+            match crate::agent_config::parse_agent_behavior_mode(child_yaml.as_deref()) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.log.err(
+                        log_keys::PERCHILD_DRIVER_RESOLVE_FAILED,
+                        format!("perchild: child {child_bare} behavior config failed: {e}"),
+                    );
+                    return;
+                }
+            };
+        let resolved_behavior =
+            match crate::daemon::resolve_agent_behavior(workspace, child_yaml.as_deref()) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.log.err(
+                        log_keys::PERCHILD_DRIVER_RESOLVE_FAILED,
+                        format!("perchild: child {child_bare} driver resolve failed: {e}"),
+                    );
+                    return;
+                }
+            };
+        let context_deps = lock(&self.context_deps).clone();
+        // BARE cap-id (the L1 grant grantee + `send` `from` body), COLON serve key.
+        let handler: Arc<dyn MessageHandler> = match resolved_behavior {
+            crate::daemon::ResolvedAgentBehavior::Wasm { bytes, .. } => {
+                let loaded = match runtime.load_component(&bytes) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.log.err(
+                            log_keys::PERCHILD_LOAD_FAILED,
+                            format!("perchild: child {child_bare} load failed: {e:?}"),
+                        );
+                        return;
+                    }
+                };
+                if let Some(tc) = self.turn_control.as_ref() {
+                    let child_handle = self
+                        .tree
+                        .handle(&AgentId(child_bare.to_string()))
+                        .unwrap_or_else(|| child_bare.to_string());
+                    tc.register_aliases(&[child_bare, child_handle.as_str(), child_colon.as_str()]);
+                }
+                let mut h = WasmMessageHandler::new(
+                    runtime,
+                    loaded,
+                    injector,
+                    caps,
+                    child_bare.to_string(),
+                    format!("trace-child-{child_bare}"),
+                )
+                .with_log(self.log.clone());
+                if let Some(deps) = context_deps.as_ref() {
+                    h = h.with_llm_gateway(deps.gateway.clone());
+                }
+                if let Some(tc) = self.turn_control.as_ref() {
+                    h = h.with_turn_cancel_port(Arc::clone(tc)
+                        as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>);
+                }
+                Arc::new(h)
+            }
+            crate::daemon::ResolvedAgentBehavior::Native
+            | crate::daemon::ResolvedAgentBehavior::Parked
+                if !matches!(
+                    behavior_mode,
+                    crate::agent_config::AgentBehaviorMode::Disabled
+                ) && context_deps.is_some() =>
+            {
+                let deps = context_deps.expect("checked Some above");
+                if let Some(tc) = self.turn_control.as_ref() {
+                    let child_handle = self
+                        .tree
+                        .handle(&AgentId(child_bare.to_string()))
+                        .unwrap_or_else(|| child_bare.to_string());
+                    tc.register_aliases(&[child_bare, child_handle.as_str(), child_colon.as_str()]);
+                }
+                let mut h = NativeMessageHandler::new(
+                    deps.grant_check.clone(),
+                    deps.breaker.clone(),
+                    caps,
+                    child_bare.to_string(),
+                    format!("trace-child-{child_bare}"),
+                )
+                .with_llm_gateway(deps.gateway.clone())
+                .with_log(self.log.clone());
+                if let Some(tc) = deps.turn_cost.as_ref() {
+                    h = h.with_turn_cost(tc.clone());
+                }
+                if let Some(disp) = deps.callable_dispatcher.as_ref() {
+                    h = h.with_callable_dispatcher(disp.clone());
+                }
+                if let Some(tc) = self.turn_control.as_ref() {
+                    h = h.with_turn_cancel_port(Arc::clone(tc)
+                        as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>);
+                }
+                Arc::new(h)
+            }
+            crate::daemon::ResolvedAgentBehavior::Native
+            | crate::daemon::ResolvedAgentBehavior::Parked => {
                 self.log.err(
                     log_keys::PERCHILD_NO_DRIVER,
                     format!("perchild: child {child_bare} has no driver; not served"),
                 );
                 return;
             }
-            Err(e) => {
-                self.log.err(
-                    log_keys::PERCHILD_DRIVER_RESOLVE_FAILED,
-                    format!("perchild: child {child_bare} driver resolve failed: {e}"),
-                );
-                return;
-            }
-        };
-        let loaded = match runtime.load_component(&bytes) {
-            Ok(l) => l,
-            Err(e) => {
-                self.log.err(
-                    log_keys::PERCHILD_LOAD_FAILED,
-                    format!("perchild: child {child_bare} load failed: {e:?}"),
-                );
-                return;
-            }
-        };
-        if let Some(tc) = self.turn_control.as_ref() {
-            let child_handle = self
-                .tree
-                .handle(&AgentId(child_bare.to_string()))
-                .unwrap_or_else(|| child_bare.to_string());
-            tc.register_aliases(&[child_bare, child_handle.as_str(), child_colon.as_str()]);
-        }
-        // BARE cap-id (the L1 grant grantee + `send` `from` body), COLON serve key.
-        let handler: Arc<dyn MessageHandler> = {
-            let mut h = WasmMessageHandler::new(
-                runtime,
-                loaded,
-                injector,
-                caps,
-                child_bare.to_string(),
-                format!("trace-child-{child_bare}"),
-            )
-            .with_log(self.log.clone());
-            if let Some(deps) = lock(&self.context_deps).clone() {
-                h = h.with_llm_gateway(deps.gateway.clone());
-            }
-            if let Some(tc) = self.turn_control.as_ref() {
-                h = h.with_turn_cancel_port(
-                    Arc::clone(tc) as Arc<dyn advance_shared_types::turn_cancel::TurnCancelPort>,
-                );
-            }
-            Arc::new(h)
         };
         // Tee slice T3, observer path (ii): fan out to the recording observer AND
         // the turn-end reap. Recording runs first so existing MODULE-001-AC-22

@@ -153,7 +153,6 @@ pub use chrono;
 pub mod agent_tree;
 pub mod await_session;
 pub mod capability;
-pub mod component;
 pub mod context;
 pub mod contract218_previsible;
 pub mod cost;
@@ -161,6 +160,7 @@ pub mod entity;
 pub mod event;
 pub mod execution;
 pub mod file_identity;
+pub mod host_capabilities;
 pub mod inference;
 pub mod mailbox;
 pub mod mcp;
@@ -192,7 +192,6 @@ pub mod web_search;
 pub mod workspace_path;
 pub mod yaml_guard;
 
-pub use component::ComponentType;
 // Vault files lane: the stat identity is a crate-root type (ADR 2026-10-15;
 // client-api's `FilesProvider` port and advance-git's `PathState` re-export it).
 pub use file_identity::FileIdentity;
@@ -233,5 +232,11 @@ pub use execution::{
     ExecutionPauseReason, ExecutionRuntimeStatus, ExecutionSpec, ExecutionTerminatePort,
     ExecutionsDocument, Lifecycle, MisfirePolicy, ProgramEntrypoint, RestartBackoffConfig,
     RestartPolicy, Target, TimeTrigger, Trigger, TriggerCardinality, TriggerFilter,
+    EXECUTION_KIND_TARGETS,
+};
+pub use host_capabilities::{
+    CancelProbe, HostCallableError, HostCallableOutcome, HostCallableSelection, HostCapabilities,
+    HostLlmError, HostLlmParams, HostLlmRequest, HostLlmResponse, HostToolCall, HostTranscriptMode,
+    HostTrap, IsomorphicCallableEntry, NoopCancelProbe,
 };
 pub use turn_cancel::{AgentControlAction, ClientAgentActivityState, TurnCancelPort};

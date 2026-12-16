@@ -223,7 +223,7 @@ delegated_to = "advance_cap_channel::egress::HttpEgress::send"
 [[handler]]
 crate = "cap-lifecycle"
 struct = "LifecycleHandler"
-reason = "Mixed coverage, transitive through the free `dispatch` fn (the lint walks only the handler call body, so this entry must remain): submit-decomposition / update-subtask-status emit task.decomposed / task.subtask_updated (decomp-satellite 2026-06-10) — these decomposition emits are now factored into `wit_impl::dispatch_decomposition` (which `dispatch` calls; extracted Wave-12 Lane C 2026-06-23) — and terminate-child / terminate-agent emit lifecycle.terminate_child / lifecycle.terminate_agent (lifecycle-harvest 2026-06-12, MODULE-005-AC-28) via the bundle's EventBusEmit still inside `wit_impl::dispatch`. The remaining mutating ops (spawn-child / spawn-sub / spawn-agent-from-template / checkpoint / rollback-* / submit-component / kill-component) and read-only ops still emit nothing — their per-op events stay pending."
+reason = "Mixed coverage, transitive through the free `dispatch` fn (the lint walks only the handler call body, so this entry must remain): submit-decomposition / update-subtask-status emit task.decomposed / task.subtask_updated (decomp-satellite 2026-06-10) — these decomposition emits are now factored into `wit_impl::dispatch_decomposition` (which `dispatch` calls; extracted Wave-12 Lane C 2026-06-23) — and terminate-child / terminate-agent emit lifecycle.terminate_child / lifecycle.terminate_agent (lifecycle-harvest 2026-06-12, MODULE-005-AC-28) via the bundle's EventBusEmit still inside `wit_impl::dispatch`. The remaining mutating ops (spawn-child / spawn-sub / spawn-agent-from-template / checkpoint / rollback-*) and read-only ops still emit nothing — their per-op events stay pending."
 pending_wiring_slice = "MODULE-005 observability follow-up (remaining ops: agent.spawned / checkpoint.created / rollback.applied per-op emits)"
 
 # 011 (Wave-11 Lane B, 2026-06-23) added the narrow production `SpawnHandler` —
@@ -250,17 +250,6 @@ crate = "cap-lifecycle"
 struct = "CheckpointHostHandler"
 reason = "351eafc3 narrow checkpoint-only handler: dispatches checkpoint / rollback-to-checkpoint / list-checkpoints / list-child-checkpoints / rollback-child-to-checkpoint via the shared `dispatch_checkpoints` free fn (the lint walks only the handler call body). The per-op checkpoint.created / rollback.applied emits are still pending, identical to the checkpoint ops the sibling LifecycleHandler row documents; the list ops are read-only queries."
 pending_wiring_slice = "MODULE-005 observability follow-up (remaining ops: agent.spawned / checkpoint.created / rollback.applied per-op emits)"
-
-# Legacy-3 CONTRACT-217 split the production v0.2 component surface out of the
-# shared LifecycleHandler into this narrow handler. The handler intentionally
-# owns only WIT lifting/lowering and delegates the admitted production write to
-# the composition-root SchedulerSubmitBridge; durable observation publication
-# and CONTRACT-219 source refresh happen there after scheduler admission.
-[[handler]]
-crate = "cap-lifecycle"
-struct = "ComponentSubmitHandler"
-reason = "Legacy-3 CONTRACT-217 narrow component handler: the lint walks only HostFunctionHandler::call, which delegates through dispatch_component_submit and the ComponentSubmitGate port. The production registration binds that port to SchedulerSubmitBridge::submit_component_v2; the bridge performs scheduler admission, publishes the committed sensitive-name source, and refreshes the CONTRACT-219 observation projector. Keeping observation at that composition boundary avoids a duplicate or pre-commit WIT-boundary event. Read-only status/list operations intentionally emit nothing."
-delegated_to = "advance_cli::component_submit_bridge::SchedulerSubmitBridge::submit_component_v2"
 
 # Wave-12 Lane C (2026-06-23) added the narrow production `DecompositionHandler` —
 # `register_agent_decomposition` registers submit-decomposition / update-subtask-status /

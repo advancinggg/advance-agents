@@ -367,7 +367,14 @@ mod tests {
         let cancel_child = cancel.clone();
         let handle = tokio::spawn(async move {
             NotifyFileWatchSource::new()
-                .run_for_workspace(ws_path, vec![".".into()], Some("*.md".into()), 120, tx, cancel_child)
+                .run_for_workspace(
+                    ws_path,
+                    vec![".".into()],
+                    Some("*.md".into()),
+                    120,
+                    tx,
+                    cancel_child,
+                )
                 .await
         });
 
@@ -391,7 +398,10 @@ mod tests {
         assert_eq!(ev.trigger_type, "file-watch");
         let payload: serde_json::Value =
             serde_json::from_slice(&ev.trigger_context.unwrap().payload).unwrap();
-        assert_eq!(payload["affected_paths"], serde_json::json!(["notes/todo.md"]));
+        assert_eq!(
+            payload["affected_paths"],
+            serde_json::json!(["notes/todo.md"])
+        );
 
         cancel.cancel();
         handle.await.unwrap().unwrap();

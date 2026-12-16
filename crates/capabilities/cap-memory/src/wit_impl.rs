@@ -202,6 +202,21 @@ fn memory_status_to_string(s: &MemoryStatus) -> String {
     }
 }
 
+/// Encode a [`MemoryEntry`] directly to its canonical WIT-field JSON representation
+/// without constructing a Wasmtime `Val`.
+pub fn memory_entry_to_json(e: &MemoryEntry) -> serde_json::Value {
+    serde_json::json!({
+        "content": e.content,
+        "created-at": e.created_at,
+        "id": e.id,
+        "score": serde_json::Value::Null,
+        "status": memory_status_to_string(&e.status),
+        "tags": e.tags,
+        "task-origin": e.task_origin,
+        "type": memory_type_to_string(&e.entry_type),
+    })
+}
+
 pub struct RememberHandler {
     store: Arc<MemoryStore>,
     event_bus: Arc<dyn EventBusEmit + Send + Sync>,
@@ -272,6 +287,73 @@ impl RememberHandler {
             policy,
             scan_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SCANS)),
         }
+    }
+
+    /// Direct non-Wasmtime `remember` invocation for Layer-3 callables.
+    pub async fn remember_direct(
+        &self,
+        ctx: &HostCallContext,
+        content: String,
+        tags: Vec<String>,
+    ) -> Result<String, WitMemoryError> {
+        if content.len() > MAX_CONTENT_BYTES {
+            return Err(WitMemoryError::LimitExceeded(format!(
+                "remember: content size {} exceeds MAX_CONTENT_BYTES ({})",
+                content.len(),
+                MAX_CONTENT_BYTES
+            )));
+        }
+        if tags.len() > MAX_TAGS_COUNT {
+            return Err(WitMemoryError::LimitExceeded(format!(
+                "remember: tags count {} exceeds MAX_TAGS_COUNT ({})",
+                tags.len(),
+                MAX_TAGS_COUNT
+            )));
+        }
+        for s in &tags {
+            if s.len() > MAX_TAG_BYTES {
+                return Err(WitMemoryError::LimitExceeded(format!(
+                    "remember: tag length {} exceeds MAX_TAG_BYTES ({})",
+                    s.len(),
+                    MAX_TAG_BYTES
+                )));
+            }
+        }
+        if let Some(p) = &self.policy {
+            if let Ok(_permit) = Arc::clone(&self.scan_permits).try_acquire_owned() {
+                let p = Arc::clone(p);
+                let agent = ctx.agent_id.clone();
+                let content_for_policy = content.clone();
+                let decision = tokio::task::spawn_blocking(move || {
+                    p.check_content(&agent, &content_for_policy)
+                })
+                .await
+                .unwrap_or(RememberDecision::Allow);
+                if let RememberDecision::Reject(reason) = decision {
+                    return Err(WitMemoryError::StorageError(reason));
+                }
+            }
+        }
+        let remember_ev = events::memory_remember_event(ctx, &content, &tags);
+        let entry = MemoryEntry {
+            id: Uuid::new_v4().to_string(),
+            agent_id: ctx.agent_id.clone(),
+            entry_type: MemoryType::Fact,
+            content,
+            tags,
+            created_at: created_at_now(self.clock.as_ref()),
+            task_origin: None,
+            is_active: true,
+            superseded_by: None,
+            status: MemoryStatus::Active,
+            supersession_reason: None,
+            cluster_id: None,
+            sources: vec![MemorySource::manual()],
+        };
+        let id = self.store.insert(&ctx.agent_id, entry)?;
+        self.store.note_remembered(&ctx.agent_id, &id);
+        self.event_bus.emit(remember_ev);
+        Ok(id)
     }
 }
 
@@ -414,6 +496,31 @@ impl RecallHandler {
     pub fn new(store: Arc<MemoryStore>, event_bus: Arc<dyn EventBusEmit + Send + Sync>) -> Self {
         Self { store, event_bus }
     }
+
+    /// Direct non-Wasmtime `recall` invocation for Layer-3 callables.
+    pub fn recall_direct(
+        &self,
+        ctx: &HostCallContext,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MemoryEntry>, WitMemoryError> {
+        if query.len() > MAX_QUERY_BYTES {
+            return Err(WitMemoryError::LimitExceeded(format!(
+                "recall: query length {} exceeds MAX_QUERY_BYTES ({})",
+                query.len(),
+                MAX_QUERY_BYTES
+            )));
+        }
+        let capped = if limit == 0 || limit > MAX_RECALL_LIMIT {
+            MAX_RECALL_LIMIT
+        } else {
+            limit
+        };
+        let hits = self.store.recall(&ctx.agent_id, query, capped);
+        self.event_bus
+            .emit(events::memory_recall_event(ctx, query, hits.len()));
+        Ok(hits)
+    }
 }
 
 impl HostFunctionHandler for RecallHandler {
@@ -470,6 +577,18 @@ pub struct ForgetHandler {
 impl ForgetHandler {
     pub fn new(store: Arc<MemoryStore>, event_bus: Arc<dyn EventBusEmit + Send + Sync>) -> Self {
         Self { store, event_bus }
+    }
+
+    /// Direct non-Wasmtime `forget` invocation for Layer-3 callables.
+    pub fn forget_direct(&self, ctx: &HostCallContext, id: &str) -> Result<(), WitMemoryError> {
+        match self.store.forget(&ctx.agent_id, id) {
+            Ok(()) => {
+                self.event_bus.emit(events::memory_forget_event(ctx, id));
+                Ok(())
+            }
+            Err(ForgetError::NotFound(msg)) => Err(WitMemoryError::NotFound(msg)),
+            Err(ForgetError::Invalid(msg)) => Err(WitMemoryError::StorageError(msg)),
+        }
     }
 }
 
@@ -831,6 +950,37 @@ pub struct CompleteTaskHandler {
 impl CompleteTaskHandler {
     pub fn new(cursor_store: Arc<L6CursorStore>) -> Self {
         Self { cursor_store }
+    }
+
+    /// Direct non-Wasmtime `complete-task` invocation for Layer-3 callables.
+    pub fn complete_task_direct(
+        &self,
+        ctx: &HostCallContext,
+        requested: Option<&str>,
+    ) -> Result<String, WitMemoryError> {
+        let validated = match requested {
+            None => None,
+            Some(raw) => {
+                let root = self.cursor_store.tasks_root_of(&ctx.agent_id);
+                Some(validate_named_task_for_caller(
+                    root.as_deref(),
+                    &ctx.agent_id,
+                    raw,
+                )?)
+            }
+        };
+        let label = validated
+            .clone()
+            .unwrap_or_else(|| "current-task".to_string());
+        self.cursor_store.queue_pending_completion(
+            &ctx.agent_id,
+            crate::l6::cursor::PendingTaskCompletion {
+                task_id: validated,
+                trace_id: ctx.trace_id.clone(),
+                run_id: ctx.run_id.clone(),
+            },
+        );
+        Ok(label)
     }
 }
 
