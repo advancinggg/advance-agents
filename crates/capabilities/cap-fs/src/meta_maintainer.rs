@@ -21,9 +21,13 @@ use crate::error::{sanitize_io_error, FsError};
 use crate::meta_schema::{entity_type, parse_frontmatter_type, FieldType, MetaSchemaLoader};
 
 /// Per-entry metadata in a `.meta.yaml`. Maps the WIT `record entry` shape PLUS
-/// schema-extension fields stored in `extra`.
+/// unified entity `id` and schema-extension fields stored in `extra`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryMetaValues {
+    /// Unified entity `id` (`e-<ULID>`), shared 1:1 with `.md` frontmatter `id` and
+    /// `SqliteEntityIndex` across both Markdown and non-Markdown workspace resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub slug: String,
     pub description: String,
@@ -190,10 +194,9 @@ impl MetaMaintainer {
     }
 
     /// C3: notify with attribution (`event_agent` / `op`).
+    /// Fires for both Markdown and non-Markdown resources so the unified entity index stays
+    /// synchronized with `.meta.yaml` and frontmatter across all workspace files.
     pub async fn notify_record_change(&self, change: RecordChange<'_>) {
-        if !crate::meta_schema::is_markdown_name(change.index_path) {
-            return;
-        }
         if let Some(observer) = self.record_observer.get() {
             observer.record_file_changed_from(change).await;
         }
@@ -284,28 +287,82 @@ impl MetaMaintainer {
         if file_name == "_scope" {
             return Ok((meta, Vec::new()));
         }
+        let parsed_fm = if crate::meta_schema::is_markdown_name(file_name) {
+            crate::frontmatter::parse_frontmatter(body_for_extract)
+                .ok()
+                .flatten()
+                .map(|(doc, _)| doc)
+        } else {
+            None
+        };
+        let fm_single_line = |doc: &crate::frontmatter::FrontmatterDoc, key: &str, cap: usize| -> Option<String> {
+            doc.fields
+                .get(serde_yml::Value::String(key.to_string()))
+                .and_then(serde_yml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= cap && !s.contains('\n') && !s.contains('\r'))
+                .map(str::to_string)
+        };
+        let fm_tags = |doc: &crate::frontmatter::FrontmatterDoc| -> Option<Vec<String>> {
+            let seq = doc
+                .fields
+                .get(serde_yml::Value::String("tags".to_string()))?
+                .as_sequence()?;
+            if seq.len() > MAX_TAGS_COUNT {
+                return None;
+            }
+            let mut out = Vec::with_capacity(seq.len());
+            for item in seq {
+                let s = item.as_str()?.trim();
+                if s.is_empty() || s.len() > MAX_TAG_BYTES {
+                    return None;
+                }
+                out.push(s.to_string());
+            }
+            Some(out)
+        };
+        let fm_lifecycle = |doc: &crate::frontmatter::FrontmatterDoc| -> Option<String> {
+            let s = doc
+                .fields
+                .get(serde_yml::Value::String("lifecycle".to_string()))?
+                .as_str()?
+                .trim();
+            match s {
+                "draft" | "active" | "archived" => Some(s.to_string()),
+                _ => None,
+            }
+        };
+
         if !meta.entries.contains_key(file_name) {
-            // New entry — auto-populate required fields.
-            let name = schema
-                .auto_generate("name", file_name, body_for_extract)
+            let fm_id = parsed_fm
+                .as_ref()
+                .and_then(|d| d.id())
+                .filter(|s| crate::frontmatter::is_valid_entity_id_str(s))
+                .map(str::to_string);
+            let id = fm_id.or_else(|| schema.auto_generate("id", file_name, body_for_extract));
+
+            // New entry — auto-populate required fields, preferring explicit frontmatter core fields.
+            let name = parsed_fm
+                .as_ref()
+                .and_then(|d| fm_single_line(d, "name", 512).or_else(|| fm_single_line(d, "title", 512)))
+                .or_else(|| schema.auto_generate("name", file_name, body_for_extract))
                 .unwrap_or_else(|| file_name.to_string());
-            let slug = schema
-                .auto_generate("slug", file_name, body_for_extract)
+            let slug = parsed_fm
+                .as_ref()
+                .and_then(|d| fm_single_line(d, "slug", 512))
+                .or_else(|| schema.auto_generate("slug", file_name, body_for_extract))
                 .unwrap_or_default();
-            let description_raw = schema
-                .auto_generate("description", file_name, body_for_extract)
+            let description_raw = parsed_fm
+                .as_ref()
+                .and_then(|d| fm_single_line(d, "description", MAX_DESCRIPTION_BYTES))
+                .or_else(|| schema.auto_generate("description", file_name, body_for_extract))
                 .unwrap_or_default();
             let description = if description_raw.is_empty() {
                 format!("[pending] {file_name}")
             } else {
                 description_raw
             };
-            // Entity `type` FILE default (ADR 2026-06-29 Decision 1). Always a
-            // FILE here (fs.write / reconcile-file paths); the directory →
-            // `collection` case is set explicitly at the directory sites.
-            // `auto_generate` uses the schema's EntityTypeDefault rule when the
-            // schema declares `type`; the fallback covers a custom schema that
-            // does not (the entry is still a first-class-typed value).
+            // Entity `type` FILE default (ADR 2026-06-29 Decision 1).
             let r#type = schema
                 .auto_generate("type", file_name, body_for_extract)
                 .unwrap_or_else(|| {
@@ -322,15 +379,6 @@ impl MetaMaintainer {
             let mut extra: BTreeMap<String, serde_yml::Value> = BTreeMap::new();
             for (field_name, spec) in &schema.optional {
                 if let Some(default) = &spec.default {
-                    // Adversarial-round-2 W6 closure: apply the same per-
-                    // field byte cap to ALL schema-optional defaults
-                    // (`tags`, `status`, AND extension fields). The
-                    // round-1 fix only covered the `extra` flow; oversized
-                    // tags/status defaults in a misconfigured schema could
-                    // still inflate every entry's `.meta.yaml`. Reject
-                    // oversized defaults uniformly — the per-field cap
-                    // matches MAX_DESCRIPTION_BYTES so optional-field
-                    // budgets cannot exceed required-field budgets.
                     if !extra_field_within_cap(default) {
                         continue;
                     }
@@ -357,8 +405,17 @@ impl MetaMaintainer {
                     }
                 }
             }
+            if let Some(doc) = parsed_fm.as_ref() {
+                if let Some(t) = fm_tags(doc) {
+                    tags = t;
+                }
+                if let Some(lc) = fm_lifecycle(doc) {
+                    status = Some(lc);
+                }
+            }
 
             let entry = EntryMetaValues {
+                id,
                 name,
                 slug,
                 description,
@@ -372,8 +429,66 @@ impl MetaMaintainer {
             changed_fields.push("slug".to_string());
             changed_fields.push("description".to_string());
             changed_fields.push("type".to_string());
+        } else if let (Some(doc), Some(entry)) = (parsed_fm.as_ref(), meta.entries.get_mut(file_name)) {
+            // Existing Markdown entry WITH frontmatter: keep `.meta.yaml` synchronized with
+            // frontmatter so there is never a dual-track split on id/type/name/description/tags.
+            if let Some(fm_id) = doc
+                .id()
+                .filter(|s| crate::frontmatter::is_valid_entity_id_str(s))
+            {
+                if entry.id.as_deref() != Some(fm_id) {
+                    entry.id = Some(fm_id.to_string());
+                    changed_fields.push("id".to_string());
+                }
+            } else if entry.id.is_none() {
+                entry.id = schema.auto_generate("id", file_name, body_for_extract);
+                if entry.id.is_some() {
+                    changed_fields.push("id".to_string());
+                }
+            }
+            let next_type = entity_type(
+                file_name,
+                false,
+                parse_frontmatter_type(body_for_extract).as_deref(),
+            );
+            if !next_type.is_empty() && entry.r#type != next_type {
+                entry.r#type = next_type;
+                changed_fields.push("type".to_string());
+            }
+            if let Some(next_name) =
+                fm_single_line(doc, "name", 512).or_else(|| fm_single_line(doc, "title", 512))
+            {
+                if entry.name != next_name {
+                    entry.name = next_name;
+                    changed_fields.push("name".to_string());
+                }
+            }
+            if let Some(next_slug) = fm_single_line(doc, "slug", 512) {
+                if entry.slug != next_slug {
+                    entry.slug = next_slug;
+                    changed_fields.push("slug".to_string());
+                }
+            }
+            if let Some(next_desc) = fm_single_line(doc, "description", MAX_DESCRIPTION_BYTES) {
+                if entry.description != next_desc {
+                    entry.description = next_desc;
+                    changed_fields.push("description".to_string());
+                }
+            }
+            if let Some(next_tags) = fm_tags(doc) {
+                if entry.tags != next_tags {
+                    entry.tags = next_tags;
+                    changed_fields.push("tags".to_string());
+                }
+            }
+            if let Some(next_lc) = fm_lifecycle(doc) {
+                if entry.lifecycle.as_deref() != Some(next_lc.as_str()) {
+                    entry.lifecycle = Some(next_lc);
+                    changed_fields.push("lifecycle".to_string());
+                }
+            }
         }
-        // Existing entry: do NOT re-auto-populate (preserve user-set values).
+        // Existing entry without frontmatter: preserve user/VLM-set values.
         Ok((meta, changed_fields))
     }
 
@@ -702,6 +817,14 @@ fn serialize_meta_yaml(meta: &MetaFile) -> Result<String, FsError> {
             continue;
         }
         let mut em = serde_yml::Mapping::new();
+        if let Some(id) = &entry.id {
+            if !id.is_empty() {
+                em.insert(
+                    serde_yml::Value::String("id".to_string()),
+                    serde_yml::Value::String(id.clone()),
+                );
+            }
+        }
         em.insert(
             serde_yml::Value::String("name".to_string()),
             serde_yml::Value::String(entry.name.clone()),
@@ -885,6 +1008,7 @@ fn parse_entry_block(_name: &str, v: serde_yml::Value) -> Result<EntryMetaValues
             ))
         }
     };
+    let mut id: Option<String> = None;
     let mut name = String::new();
     let mut slug = String::new();
     let mut description = String::new();
@@ -899,6 +1023,13 @@ fn parse_entry_block(_name: &str, v: serde_yml::Value) -> Result<EntryMetaValues
             _ => continue,
         };
         match key_str.as_str() {
+            "id" => {
+                if let serde_yml::Value::String(s) = val {
+                    if crate::frontmatter::is_valid_entity_id_str(&s) {
+                        id = Some(s);
+                    }
+                }
+            }
             "name" => {
                 if let serde_yml::Value::String(s) = val {
                     name = s;
@@ -943,6 +1074,7 @@ fn parse_entry_block(_name: &str, v: serde_yml::Value) -> Result<EntryMetaValues
         }
     }
     Ok(EntryMetaValues {
+        id,
         name,
         slug,
         description,
@@ -982,6 +1114,7 @@ mod tests {
         meta.entries.insert(
             "x.md".into(),
             EntryMetaValues {
+                id: None,
                 name: "x".into(),
                 slug: "x".into(),
                 description: "the x file".into(),
@@ -1138,6 +1271,7 @@ mod tests {
             m.entries.insert(
                 "_scope".into(),
                 EntryMetaValues {
+                    id: None,
                     name: "stolen".into(),
                     slug: String::new(),
                     description: "x".into(),

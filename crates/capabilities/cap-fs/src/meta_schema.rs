@@ -445,9 +445,14 @@ fn filename_to_slug(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// First non-empty line, optionally stripping leading `# ` (markdown heading prefix),
-/// capped at `max_chars`. Returns `[pending] {file_name}` for binary / empty bodies
-/// — but only if the body is not valid UTF-8 OR has no extractable line.
+/// First non-empty line after any leading YAML frontmatter (`--- ... ---`), optionally
+/// stripping leading `# ` (markdown heading prefix), capped at `max_chars`.
+///
+/// If the body begins with a valid YAML frontmatter block:
+/// 1. An explicit non-empty string `description` in frontmatter wins immediately.
+/// 2. Otherwise extraction scans the Markdown body *after* the closing `---` line.
+/// 3. If the body after frontmatter is empty (e.g. a pure frontmatter container such as
+///    `agenda.md`), falls back to frontmatter `title` or `name` — never returning `"---"`.
 fn content_extract(body: &[u8], max_chars: usize) -> String {
     // Heuristic: if the bytes are not UTF-8 OR contain control characters that aren't
     // \t / \n / \r, treat as binary.
@@ -460,7 +465,24 @@ fn content_extract(body: &[u8], max_chars: usize) -> String {
     {
         return String::new();
     }
-    for line in s.lines() {
+    let mut scan_str = s;
+    let mut fm_fallback_title: Option<String> = None;
+    if let Ok(Some((doc, body_offset))) = crate::frontmatter::parse_frontmatter(body) {
+        let str_field = |k: &str| -> Option<String> {
+            doc.fields
+                .get(serde_yml::Value::String(k.to_string()))
+                .and_then(serde_yml::Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.contains('\n') && !v.contains('\r'))
+                .map(str::to_string)
+        };
+        if let Some(desc) = str_field("description") {
+            return desc.chars().take(max_chars).collect();
+        }
+        fm_fallback_title = str_field("title").or_else(|| str_field("name"));
+        scan_str = &s[body_offset.min(s.len())..];
+    }
+    for line in scan_str.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -475,8 +497,12 @@ fn content_extract(body: &[u8], max_chars: usize) -> String {
         } else {
             trimmed
         };
-        let truncated: String = extracted.chars().take(max_chars).collect();
-        return truncated;
+        if !extracted.is_empty() {
+            return extracted.chars().take(max_chars).collect();
+        }
+    }
+    if let Some(fallback) = fm_fallback_title {
+        return fallback.chars().take(max_chars).collect();
     }
     String::new()
 }

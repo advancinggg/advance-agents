@@ -50,7 +50,10 @@ pub mod sqlite_sync;
 
 pub use advance_git::GitFileHistoryProvider;
 pub use atomic::{atomic_write, AtomicWriter, DefaultAtomicWriter, MAX_WRITE_BYTES};
-pub use entity_projection::{dir_of_index, project_bytes, project_entities, SchemaEntityProjector};
+pub use entity_projection::{
+    deterministic_meta_entity_id, dir_of_index, project_bytes, project_entities,
+    project_entry_with_meta, SchemaEntityProjector,
+};
 pub use entry::{
     child_meta_to_val, entry_to_val, scan_result_to_val, scope_meta_to_val, version_entry_to_val,
     ChildMeta, Entry, ScanResult, ScopeMeta, VersionEntry,
@@ -61,8 +64,9 @@ pub use events::{
     MetaSource, RebuildReportSummary, SCHEMA_RELOADED_EVENT_TYPE,
 };
 pub use frontmatter::{
-    canonicalize, normalize, normalize_doc, parse_frontmatter, FrontmatterDoc, FrontmatterError,
-    IdSource, UlidIdSource, MAX_FRONTMATTER_BLOCK_BYTES, MAX_ITEMS_PER_FILE,
+    canonicalize, is_valid_entity_id_str, normalize, normalize_doc, normalize_with_preferred_id,
+    parse_frontmatter, FrontmatterDoc, FrontmatterError, IdSource, UlidIdSource,
+    MAX_FRONTMATTER_BLOCK_BYTES, MAX_ITEMS_PER_FILE,
 };
 pub use git_sync::{Adv003GitSync, GitSync, GitSyncError, GitSyncOp, PendingFsCommit};
 pub use history_provider::{FileHistoryProvider, StubFileHistoryProvider};

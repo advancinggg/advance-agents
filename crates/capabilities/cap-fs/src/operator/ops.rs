@@ -536,11 +536,24 @@ impl OperatorFiles {
                         Err(e) => return Err(e),
                     }
                 }
-                let body_for_meta = if create {
-                    Some(
-                        std::fs::read(lock.core.files_state.join(STAGING_DIR).join(&staging_name))
-                            .map_err(io)?,
-                    )
+                let sync_meta = create || crate::meta_schema::is_markdown_name(&leaf);
+                let body_for_meta = if sync_meta {
+                    let stage_path = lock.core.files_state.join(STAGING_DIR).join(&staging_name);
+                    if create {
+                        Some(std::fs::read(&stage_path).map_err(io)?)
+                    } else {
+                        // Bounded head read on edit so multi-MB Markdown files only read up to
+                        // MAX_FRONTMATTER_BLOCK_BYTES + 1 KiB to synchronize frontmatter fields.
+                        use std::io::Read as _;
+                        let mut f = std::fs::File::open(&stage_path).map_err(io)?;
+                        let mut buf =
+                            Vec::with_capacity(crate::frontmatter::MAX_FRONTMATTER_BLOCK_BYTES + 1024);
+                        let _ = (&mut f)
+                            .take((crate::frontmatter::MAX_FRONTMATTER_BLOCK_BYTES + 1024) as u64)
+                            .read_to_end(&mut buf)
+                            .map_err(io)?;
+                        Some(buf)
+                    }
                 } else {
                     None
                 };
@@ -559,25 +572,29 @@ impl OperatorFiles {
                 };
                 let mut changes = vec![put];
                 let mut metas = Vec::new();
-                if create {
+                if sync_meta {
                     if let Some(m) = lock.core.maintainer.as_ref() {
                         let parent_abs = abs_rel(lock.core, &parent_rel);
                         let body = body_for_meta.unwrap_or_default();
                         let pre = load_meta_file(&parent_abs);
-                        if let Ok((meta_new, _)) = m.add_entry_for_write(pre, &leaf, &body) {
-                            store_meta_file(&parent_abs, &meta_new)?;
-                            let yaml =
-                                std::fs::read(parent_abs.join(META_SIDECAR_NAME)).map_err(io)?;
-                            if !yaml.is_empty() {
-                                changes.push(sidecar_put_role(
-                                    &parent_rel,
-                                    yaml,
-                                    ChangeRole::Sidecar,
-                                )?);
-                                metas.push(JournalMeta {
-                                    dir_rel: parent_rel.clone(),
-                                    post_oid: String::new(),
-                                });
+                        if let Ok((meta_new, changed_fields)) =
+                            m.add_entry_for_write(pre, &leaf, &body)
+                        {
+                            if create || !changed_fields.is_empty() {
+                                store_meta_file(&parent_abs, &meta_new)?;
+                                let yaml =
+                                    std::fs::read(parent_abs.join(META_SIDECAR_NAME)).map_err(io)?;
+                                if !yaml.is_empty() {
+                                    changes.push(sidecar_put_role(
+                                        &parent_rel,
+                                        yaml,
+                                        ChangeRole::Sidecar,
+                                    )?);
+                                    metas.push(JournalMeta {
+                                        dir_rel: parent_rel.clone(),
+                                        post_oid: String::new(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -1556,6 +1573,7 @@ impl OperatorFiles {
             inner: lock,
             last_prepare: Some(prep),
         };
+        let is_delete_op = matches!(typed, TypedOp::Delete);
         let mut record = JournalRecord::new(ext.op_id.clone(), ext.actor.initiator(), typed);
         record.items = placeholder_items(&touch);
         record.disk_changed = true;
@@ -1607,6 +1625,25 @@ impl OperatorFiles {
             }
             CommitState::Pending | CommitState::Failed => {
                 self.notify_retry();
+            }
+        }
+        if applied.disk_changed {
+            if let Some(m) = self.maintainer.as_ref() {
+                let user_agent = format!("user:{}", actor.principal_id);
+                let op_label = if is_delete_op {
+                    "user_delete"
+                } else {
+                    "user_write"
+                };
+                for p in &touch {
+                    m.notify_record_change(crate::meta_maintainer::RecordChange {
+                        index_agent: "",
+                        index_path: p,
+                        event_agent: &user_agent,
+                        op: op_label,
+                    })
+                    .await;
+                }
             }
         }
         Ok(MutationResult {

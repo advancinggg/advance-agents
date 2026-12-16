@@ -388,24 +388,29 @@ where
         if !entry.file_type().is_file() {
             continue;
         }
-        let is_md = entry
-            .path()
+        let fname = entry.file_name().to_string_lossy();
+        if fname == ".meta.yaml" || fname.ends_with(".sqlite") || fname.contains(".sqlite-") {
+            continue;
+        }
+        files.push(entry.path().to_path_buf());
+    }
+    let now = Utc::now();
+    for path in files {
+        let is_md = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
             .unwrap_or(false);
-        if is_md {
-            files.push(entry.path().to_path_buf());
-        }
-    }
-    let now = Utc::now();
-    for path in files {
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                report.push_error(format!("read entity source {}: {e}", path.display()));
-                continue;
+        let bytes = if is_md {
+            match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    report.push_error(format!("read entity source {}: {e}", path.display()));
+                    continue;
+                }
             }
+        } else {
+            Vec::new()
         };
         let ws_path = normalize_workspace_path(workspace_root, &path);
         let entity_path = ws_path.trim_start_matches('/').to_string();

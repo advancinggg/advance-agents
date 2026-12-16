@@ -190,6 +190,7 @@ mod tests {
 
     fn dummy_entry(name: &str) -> EntryMetaValues {
         EntryMetaValues {
+            id: None,
             name: name.to_string(),
             slug: name.to_string(),
             description: format!("desc {name}"),

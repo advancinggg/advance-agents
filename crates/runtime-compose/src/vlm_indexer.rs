@@ -229,8 +229,17 @@ impl DescriptionIndexer for VlmDescriptionIndexer {
             return None;
         }
         let description = truncate_to_bytes(description, MAX_DESCRIPTION_BYTES);
-        // 072 / 066: write the description back to `.meta.yaml` (best-effort).
+        // 072 / 066: write the description back to `.meta.yaml` (best-effort), then notify
+        // the unified entity index so `data.query` immediately sees the enriched description.
         self.writeback_meta(&abs, &bytes, &description).await;
+        self.meta
+            .notify_record_change(cap_fs::RecordChange {
+                index_agent: agent_id,
+                index_path: &vpath,
+                event_agent: agent_id,
+                op: "vlm_meta_writeback",
+            })
+            .await;
         Some(IndexedDescription { vpath, description })
     }
 }

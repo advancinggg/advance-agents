@@ -376,9 +376,29 @@ pub fn normalize(
     ids: &mut dyn IdSource,
     now: DateTime<Utc>,
 ) -> Result<Vec<u8>, FrontmatterError> {
+    normalize_with_preferred_id(body, previous, None, schema, ids, now)
+}
+
+/// [`normalize`] with an optional preferred file-level `id` (from an existing `.meta.yaml`
+/// entry so adding frontmatter to an already-indexed `.md` file preserves its single entity id).
+pub fn normalize_with_preferred_id(
+    body: &[u8],
+    previous: Option<&FrontmatterDoc>,
+    preferred_id: Option<&str>,
+    schema: &MetaSchema,
+    ids: &mut dyn IdSource,
+    now: DateTime<Utc>,
+) -> Result<Vec<u8>, FrontmatterError> {
     let Some((mut doc, body_offset)) = parse_frontmatter(body)? else {
         return Ok(body.to_vec());
     };
+    let id_key = Value::String(ID_KEY.into());
+    if !doc.fields.contains_key(&id_key) {
+        if let Some(pid) = preferred_id.filter(|s| is_valid_entity_id_str(s)) {
+            doc.fields
+                .insert(id_key, Value::String(pid.to_string()));
+        }
+    }
     normalize_doc(&mut doc, previous, schema, ids, now)?;
     let mut out = Vec::with_capacity(body.len() + 64);
     out.extend_from_slice(b"---\n");
@@ -386,6 +406,16 @@ pub fn normalize(
     out.extend_from_slice(b"---\n");
     out.extend_from_slice(&body[body_offset..]);
     Ok(out)
+}
+
+/// True when `id` conforms to the `e-` prefixed entity id format.
+pub fn is_valid_entity_id_str(id: &str) -> bool {
+    id.starts_with(ENTITY_ID_PREFIX)
+        && id.len() > ENTITY_ID_PREFIX.len()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The in-place half of [`normalize`]: ids, validation, transitions, derive, ensure on `doc`.
