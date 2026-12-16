@@ -195,9 +195,26 @@ pub struct ContractorRecipeView {
     #[serde(default)]
     pub uses_isolated_keychain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ContractorUsageView>,
+}
+
+fn default_sync_session_history() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedSessionHistoryView {
+    /// Escaped plain-text vendor session / conversation / thread identifier.
+    pub session_id: String,
+    /// Human-readable destination label (e.g. `Antigravity.app & agy CLI`, `Claude Code TUI`).
+    pub target_label: String,
+    /// Ready-to-copy terminal command to review the archived session in its native TUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -213,6 +230,8 @@ pub struct ContractorSettings {
     pub custom_recipes: Vec<ContractorRecipe>,
     #[serde(default)]
     pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
+    #[serde(default = "default_sync_session_history")]
+    pub sync_session_history: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -227,6 +246,8 @@ pub struct ContractorSettingsPatch {
     pub job_deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_plans: Option<BTreeMap<String, VendorPlanOverride>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_session_history: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -244,6 +265,8 @@ pub struct ContractorSettingsView {
     pub job_deadline_secs: u64,
     #[serde(default)]
     pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
+    #[serde(default = "default_sync_session_history")]
+    pub sync_session_history: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -261,6 +284,36 @@ pub struct VendorSignInStatusView {
     pub credential_files_present: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ContractorUsageView>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VendorInstallState {
+    #[default]
+    Idle,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorInstallStatusView {
+    pub vendor: String,
+    pub state: VendorInstallState,
+    pub progress_percent: u8,
+    pub phase_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub log_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,12 +374,64 @@ pub struct JobEventView {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn default_vault_importable() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedDeliverableFile {
     pub name: String,
     pub size_bytes: u64,
     pub sha256: String,
     pub imported: bool,
+    #[serde(default = "default_vault_importable")]
+    pub vault_importable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_skip_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeliverableConflictPolicy {
+    #[default]
+    Fail,
+    Overwrite,
+    Skip,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverableImportOptions {
+    /// Selected relative file or folder names in the staged deliverable manifest (`None` = all).
+    #[serde(default)]
+    pub selected_names: Option<Vec<String>>,
+    /// Target Vault relative directory (`""` or `"/"` = Vault root; `None` = `"contractors/<job_id>"`).
+    #[serde(default)]
+    pub destination_dir: Option<String>,
+    /// Optional leading folder prefix to strip from selected staged paths.
+    #[serde(default)]
+    pub strip_prefix: Option<String>,
+    /// How existing Vault files at the target relative path should be handled.
+    #[serde(default)]
+    pub conflict_policy: DeliverableConflictPolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDeliverableFile {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedDeliverableSliceView {
+    pub job_id: String,
+    pub path: String,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub length: usize,
+    pub eof: bool,
+    pub sha256: String,
+    pub content_type: String,
+    pub base64: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -341,6 +446,8 @@ pub struct ContractorJobSummary {
     pub finished_at_ms: Option<u64>,
     pub staged_file_count: usize,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_session: Option<SyncedSessionHistoryView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -360,6 +467,10 @@ pub struct DeliverableImportReceipt {
     pub vault_directory: String,
     pub imported_files: Vec<String>,
     pub commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<SkippedDeliverableFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overwritten_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

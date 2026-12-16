@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use advance_core::runtime_compose::{
     async_trait, compose, launch_reasons, log_keys, method_label, provider_or_unavailable,
-    scan_client_text, Admission, AgentControlAction, BoxFuture, BrowserDriverPort, CapParams,
-    CapabilityRefusal, ClientAgentActivityState, ClientAgentControlRequest,
-    ClientAgentControlResult, ClientApiCheck, ClientApiEndpoint, ClientApiOptions,
-    ClientApiRebindError, ClientError, ClientErrorCode, ClientFamilyRegistrar,
+    scan_client_text, vault_maintenance_for, Admission, AgentControlAction, BoxFuture,
+    BrowserDriverPort, CapParams, CapabilityRefusal, ClientAgentActivityState,
+    ClientAgentControlRequest, ClientAgentControlResult, ClientApiCheck, ClientApiEndpoint,
+    ClientApiOptions, ClientApiRebindError, ClientError, ClientErrorCode, ClientFamilyRegistrar,
     ClientStopAgentRequest, ClientWarning, ComponentFunc, ComposeCx, ComposeError,
     ComposeExtension, ComposeLog, ComposeLogLine, ComposeOptions, ComposeProfile, ComposedRuntime,
     ConfigView, DuplicateOf, EmitError, EmitReceipt, ExtensionCursorCodec, ExtensionEmitter,
@@ -38,7 +38,8 @@ use advance_core::runtime_compose::{
     RuntimePhase, Scope, ScreenDriverPort, SecretViewError, ShutdownHandle, StartedCx,
     TaskRunStatus, TaskSpawner, ToolDescription, ToolError, ToolRefusal, ToolRegistrar,
     TurnCancelPort, UiDriverRefusal, UiDriverRegistrar, UnknownPlatform, Unsupported, Val,
-    ViewError, WasmEngine, Zeroizing,
+    VaultMaintenanceHandle, VaultMaintenanceStatus, VaultReconcileSummary, ViewError, WasmEngine,
+    Zeroizing,
 };
 
 /// The CONTRACT-244 API: every name `api/mod.rs` may re-export, and must.
@@ -159,6 +160,10 @@ const ALLOWED: &[&str] = &[
     "ScreenDriverPort",
     "UiDriverRefusal",
     "UiDriverRegistrar",
+    "vault_maintenance_for",
+    "VaultMaintenanceHandle",
+    "VaultMaintenanceStatus",
+    "VaultReconcileSummary",
 ];
 
 /// The one façade line.
@@ -297,6 +302,9 @@ fn uses_the_api_through_the_facade(home: std::path::PathBuf) {
     let _: Option<ClientAgentControlResult> = None;
     let _: Option<ClientStopAgentRequest> = None;
     let _: Option<Arc<dyn TurnCancelPort>> = None;
+    let _: fn(&std::path::Path) -> Option<Arc<VaultMaintenanceHandle>> = vault_maintenance_for;
+    let _: Option<VaultMaintenanceStatus> = None;
+    let _: Option<VaultReconcileSummary> = None;
 }
 
 #[test]

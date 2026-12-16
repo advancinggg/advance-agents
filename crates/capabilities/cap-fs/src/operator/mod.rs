@@ -41,8 +41,8 @@ pub use list::{
 pub use ops::{
     CommitState, CopyItem, FileUploadHandle, FileUploadSink, FileWriteTarget, FilesActor,
     FilesCommitBatch, FilesDelete, FilesDeleteItem, FilesExternalItem, FilesMkdir, FilesMoveItem,
-    FilesRestore, FilesRestoreItem, FilesSaveVersion, MutationResult, VersionResult, WriteCheck,
-    WriteIntent, WriteResult,
+    FilesRestore, FilesRestoreItem, FilesSaveVersion, MutationResult, VaultReconcileOptions,
+    VaultReconcileResult, VersionResult, WriteCheck, WriteIntent, WriteResult,
 };
 pub use policy::{
     allows, check_create_name, classify_h1, classify_stored_path, portable_keys_collide,

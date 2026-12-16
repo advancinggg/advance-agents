@@ -7,6 +7,8 @@
 //! - `POST /client/contractors/vendors/{vendor}:sign-in`
 //! - `GET  /client/contractors/vendors/{vendor}/status`
 //! - `POST /client/contractors/vendors/{vendor}:sign-out`
+//! - `POST /client/contractors/vendors/{vendor}:install`
+//! - `GET  /client/contractors/vendors/{vendor}/install`
 //! - `GET  /client/contractors/approvals`
 //! - `POST /client/contractors/approvals/{approval_id}:decide`
 //! - `GET  /client/contractors/jobs`
@@ -15,6 +17,7 @@
 //! - `POST /client/contractors/jobs/{job_id}:follow-up`
 //! - `POST /client/contractors/jobs/{job_id}:cancel`
 //! - `POST /client/contractors/jobs/{job_id}:import`
+//! - `POST /client/contractors/jobs/{job_id}:read-deliverable`
 
 use std::sync::Arc;
 
@@ -32,6 +35,9 @@ pub const PATH_CONTRACTORS_SETTINGS_UPDATE: &str = "/client/contractors/settings
 pub const TPL_CONTRACTORS_VENDOR_SIGN_IN: &str = "/client/contractors/vendors/{vendor}:sign-in";
 pub const TPL_CONTRACTORS_VENDOR_STATUS: &str = "/client/contractors/vendors/{vendor}/status";
 pub const TPL_CONTRACTORS_VENDOR_SIGN_OUT: &str = "/client/contractors/vendors/{vendor}:sign-out";
+pub const TPL_CONTRACTORS_VENDOR_INSTALL: &str = "/client/contractors/vendors/{vendor}:install";
+pub const TPL_CONTRACTORS_VENDOR_INSTALL_STATUS: &str =
+    "/client/contractors/vendors/{vendor}/install";
 pub const PATH_CONTRACTORS_APPROVALS: &str = "/client/contractors/approvals";
 pub const TPL_CONTRACTORS_APPROVAL_DECIDE: &str =
     "/client/contractors/approvals/{approval_id}:decide";
@@ -41,6 +47,8 @@ pub const PATH_CONTRACTORS_JOBS_COMMISSION: &str = "/client/contractors/jobs:com
 pub const TPL_CONTRACTORS_JOB_FOLLOW_UP: &str = "/client/contractors/jobs/{job_id}:follow-up";
 pub const TPL_CONTRACTORS_JOB_CANCEL: &str = "/client/contractors/jobs/{job_id}:cancel";
 pub const TPL_CONTRACTORS_JOB_IMPORT: &str = "/client/contractors/jobs/{job_id}:import";
+pub const TPL_CONTRACTORS_JOB_READ_DELIVERABLE: &str =
+    "/client/contractors/jobs/{job_id}:read-deliverable";
 
 /// Sync client-api port over the host's `ContractorsManager` (`CONTRACT-255`).
 pub trait ContractorsProvider: Send + Sync + 'static {
@@ -58,6 +66,27 @@ pub trait ContractorsProvider: Send + Sync + 'static {
     fn follow_up_job(&self, job_id: &str, body: &Value) -> Result<Value, ClientError>;
     fn cancel_job(&self, job_id: &str) -> Result<Value, ClientError>;
     fn import_deliverables(&self, job_id: &str, body: &Value) -> Result<Value, ClientError>;
+    fn read_deliverable(&self, job_id: &str, body: &Value) -> Result<Value, ClientError> {
+        let _ = (job_id, body);
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "deliverable byte reader unavailable",
+        ))
+    }
+    fn start_vendor_install(&self, vendor: &str) -> Result<Value, ClientError> {
+        let _ = vendor;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "vendor CLI installer unavailable",
+        ))
+    }
+    fn get_vendor_install_status(&self, vendor: &str) -> Result<Value, ClientError> {
+        let _ = vendor;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "vendor CLI installer unavailable",
+        ))
+    }
 }
 
 /// Map a typed `cap-contractors` error string (`"<token>: <reason>"`) onto a safe [`ClientError`]
@@ -71,12 +100,15 @@ pub fn map_contractor_error(err: &str) -> ClientError {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
 
     let code = match raw_token {
-        "job_not_found" | "approval_not_found" | "unknown_vendor_or_recipe" | "unknown_recipe" => {
-            ClientErrorCode::NotFound
-        }
-        "egress_leak_blocked" | "input_not_in_approved_roots" | "input_symlink_refused" => {
-            ClientErrorCode::Forbidden
-        }
+        "job_not_found"
+        | "approval_not_found"
+        | "unknown_vendor_or_recipe"
+        | "unknown_recipe"
+        | "deliverable_not_found" => ClientErrorCode::NotFound,
+        "egress_leak_blocked"
+        | "input_not_in_approved_roots"
+        | "input_symlink_refused"
+        | "target_dir_symlink_refused" => ClientErrorCode::Forbidden,
         "contractors_disabled"
         | "consent_required"
         | "relay_requires_pinned"
@@ -87,11 +119,14 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         | "import_integrity_mismatch"
         | "import_staging_folder_swapped"
         | "import_name_collision"
+        | "import_directory_collision"
+        | "import_duplicate_target"
         | "free_space_below_floor" => ClientErrorCode::InvalidState,
         "unsupported_platform"
         | "process_forbidden"
         | "binary_not_found"
-        | "agy_upgrade_required" => ClientErrorCode::ModuleUnavailable,
+        | "agy_upgrade_required"
+        | "unsupported_vendor_install" => ClientErrorCode::ModuleUnavailable,
         _ => ClientErrorCode::InvalidRequest,
     };
 
@@ -105,7 +140,21 @@ pub fn map_contractor_error(err: &str) -> ClientError {
 
     let ce = ClientError::new(code, msg);
     if token_valid {
-        ce.with_details(vec![raw_token.to_owned()])
+        let mut details = vec![raw_token.to_owned()];
+        if raw_token == "import_name_collision" {
+            if let Some((_, rest)) = err.split_once(':') {
+                for item in rest.split('|').take(64) {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty()
+                        && trimmed.len() <= 240
+                        && !trimmed.chars().any(|c| c.is_control())
+                    {
+                        details.push(format!("conflict:{trimmed}"));
+                    }
+                }
+            }
+        }
+        ce.with_details(details)
     } else {
         ce
     }
@@ -187,6 +236,32 @@ pub fn register_contractors_family(
                 p.sign_out_vendor(&vendor)
             })
             .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_VENDOR_INSTALL,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.start_vendor_install(&vendor)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Get,
+            TPL_CONTRACTORS_VENDOR_INSTALL_STATUS,
+            HandlerSpec::read(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.get_vendor_install_status(&vendor)
+            })
+            .with_scopes(read_scopes()),
         )?;
     }
 
@@ -288,6 +363,19 @@ pub fn register_contractors_family(
                 p.import_deliverables(&job_id, &ctx.body)
             })
             .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_JOB_READ_DELIVERABLE,
+            HandlerSpec::post_read(true, move |ctx: &HandlerCtx| {
+                let job_id = ctx.path_param("job_id")?;
+                p.read_deliverable(&job_id, &ctx.body)
+            })
+            .with_scopes(read_scopes()),
         )?;
     }
 

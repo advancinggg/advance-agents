@@ -14,6 +14,10 @@ mod tools;
 mod ui;
 
 pub use crate::compose::compose;
+pub use crate::vault_maintenance::vault_maintenance_for;
+pub use crate::vault_maintenance::VaultMaintenanceHandle;
+pub use crate::vault_maintenance::VaultMaintenanceStatus;
+pub use crate::vault_maintenance::VaultReconcileSummary;
 pub use advance_client_api::families::method_label;
 pub use advance_client_api::families::ClientFamilyRegistrar;
 pub use advance_client_api::families::DuplicateOf;

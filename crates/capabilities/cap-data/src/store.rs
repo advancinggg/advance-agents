@@ -10,7 +10,7 @@ use advance_shared_types::entity::{
 use advance_shared_types::event::Event;
 use advance_shared_types::traits::EventBusEmit;
 use async_trait::async_trait;
-use cap_fs::entity_projection::project_entities;
+use cap_fs::entity_projection::{project_entities, project_entry_with_meta};
 use cap_fs::frontmatter::{
     canonicalize, normalize_doc, parse_frontmatter, FrontmatterDoc, FrontmatterError, IdSource,
     MAX_ITEMS_PER_FILE,
@@ -111,6 +111,11 @@ pub enum ReceiptKind {
 #[async_trait]
 pub trait WorkspaceFs: Send + Sync {
     async fn read(&self, agent: &str, path: &str) -> Result<Option<Vec<u8>>, DataError>;
+    /// Optional `.meta.yaml` entry lookup for `path`, enabling unified single-track entity
+    /// projection across Frontmatter `.md`, plain `.md`, and non-`.md` (`asset`) files.
+    async fn read_entry_meta(&self, _agent: &str, _path: &str) -> Option<cap_fs::EntryMetaValues> {
+        None
+    }
     /// Atomic write + commit; `message` is the commit message (carries the op trailer).
     async fn write(
         &self,
@@ -573,7 +578,10 @@ impl DataStore {
             .fs
             .write(agent, path, &bytes, &commit_message(op, path))
             .await?;
-        let rows = project_entities(&doc, &schema, agent, path, now);
+        let meta_entry = self.fs.read_entry_meta(agent, path).await;
+        let rows =
+            project_entry_with_meta(Some(&bytes), meta_entry.as_ref(), &schema, agent, path, now)
+                .unwrap_or_else(|_| project_entities(&doc, &schema, agent, path, now));
         self.index
             .replace_path(agent, path, rows.clone())
             .await
@@ -595,14 +603,23 @@ impl DataStore {
             Ok(b) => b,
             Err(_) => return,
         };
-        let rows = match &bytes {
-            Some(bytes) => match parse_frontmatter(bytes) {
-                Ok(Some((doc, _))) => {
-                    project_entities(&doc, &self.schema(), agent, path, self.clock.now())
-                }
-                _ => Vec::new(),
-            },
-            None => Vec::new(),
+        let meta_entry = if bytes.is_some() {
+            self.fs.read_entry_meta(agent, path).await
+        } else {
+            None
+        };
+        let rows = if bytes.is_some() {
+            project_entry_with_meta(
+                bytes.as_deref(),
+                meta_entry.as_ref(),
+                &self.schema(),
+                agent,
+                path,
+                self.clock.now(),
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let ids: Vec<EntityId> = rows.iter().map(|r| r.id.clone()).collect();
         let outcome = if rows.is_empty() {
@@ -638,14 +655,23 @@ impl DataStore {
         let _guard = self.lock_for(&path);
         let _guard = _guard.lock().await;
         let bytes = read();
-        let rows = match &bytes {
-            Some(bytes) => match parse_frontmatter(bytes) {
-                Ok(Some((doc, _))) => {
-                    project_entities(&doc, &self.schema(), index_agent, &path, self.clock.now())
-                }
-                _ => Vec::new(),
-            },
-            None => Vec::new(),
+        let meta_entry = if bytes.is_some() {
+            self.fs.read_entry_meta(index_agent, &path).await
+        } else {
+            None
+        };
+        let rows = if bytes.is_some() {
+            project_entry_with_meta(
+                bytes.as_deref(),
+                meta_entry.as_ref(),
+                &self.schema(),
+                index_agent,
+                &path,
+                self.clock.now(),
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let mut kept = Vec::new();
         for row in rows {
@@ -1050,6 +1076,14 @@ impl DataStore {
         if !fields.contains_key(Yaml::String("id".into())) {
             fields.insert(Yaml::String("id".into()), Yaml::String(self.ids.next_id()));
         }
+        let file_name = path.rsplit('/').next().unwrap_or(path.as_str());
+        cap_fs::frontmatter::backfill_file_core_fields(
+            &mut fields,
+            file_name,
+            body.as_bytes(),
+            None,
+            &self.schema(),
+        );
         let id = EntityId(
             fields
                 .get(Yaml::String("id".into()))

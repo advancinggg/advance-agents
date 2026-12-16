@@ -473,7 +473,8 @@ async fn v15_mkdir_then_write_and_symlink_refused() {
         .unwrap();
     unwrap_ok_none(out);
     let body = std::fs::read_to_string(f.agent_workspace.join("notes/x.md")).unwrap();
-    assert_eq!(body, "hello");
+    assert!(body.starts_with("---\nid: e-"), "{body}");
+    assert!(body.ends_with("---\nhello"), "{body}");
 
     let nested = mkdir
         .call(ctx(), vec![Val::String("notes/a/b".into())], 1)

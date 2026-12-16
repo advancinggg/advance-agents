@@ -208,10 +208,28 @@ impl EntityIndex for MemoryEntityIndex {
     }
     async fn delete_path(&self, agent_id: &str, path: &str) -> Result<(), EntityIndexError> {
         let path = path.trim_start_matches('/');
+        let prefix = if path.is_empty() {
+            None
+        } else {
+            Some(format!("{path}/"))
+        };
         self.rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .retain(|r| !(r.agent_id == agent_id && r.path == path));
+            .retain(|r| {
+                if r.agent_id != agent_id {
+                    return true;
+                }
+                if r.path == path {
+                    return false;
+                }
+                if let Some(pref) = prefix.as_deref() {
+                    if r.path.starts_with(pref) {
+                        return false;
+                    }
+                }
+                true
+            });
         Ok(())
     }
     async fn get(

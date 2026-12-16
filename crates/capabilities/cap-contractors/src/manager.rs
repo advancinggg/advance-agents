@@ -28,23 +28,27 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::channels::drive_channel_turn;
+use crate::history_sync::export_post_exit_session_history;
 use crate::intake::{
-    copy_inputs_into_workspace, import_staged_deliverables_to_vault, stage_outbox_deliverables,
-    validate_and_scan_inputs,
+    classify_vault_deliverable_eligibility, copy_inputs_into_workspace,
+    import_staged_deliverables_with_options, read_staged_deliverable_slice,
+    stage_outbox_deliverables, validate_and_scan_inputs,
 };
 use crate::model::{
     escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, ContractorJobDetail,
     ContractorJobState, ContractorJobSummary, ContractorNetworkMode, ContractorRecipe,
     ContractorRecipeView, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
-    ContractorUsageView, ContractorVendor, DeliverableImportReceipt, JobEventView,
-    PendingCommissionView, VendorSignInSessionView, VendorSignInStatusView,
+    ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
+    DeliverableImportReceipt, JobEventView, PendingCommissionView, StagedDeliverableSliceView,
+    VendorInstallState, VendorInstallStatusView, VendorSignInSessionView, VendorSignInStatusView,
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
-    collect_binary_read_roots, prepare_job_home_and_symlinks, recipe_status_note,
-    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark,
-    verify_antigravity_cli_version,
+    collect_binary_path_dirs, collect_binary_read_roots_with_extras,
+    discover_user_toolchain_bin_dirs, prepare_job_home_and_symlinks, recipe_install_command,
+    recipe_status_note, resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark,
+    unlock_isolated_keychain, verify_antigravity_cli_version,
 };
 use crate::usage::{
     compose_vendor_usage, fetch_live_vendor_usage_blocking, sanitize_vendor_plan_override,
@@ -64,6 +68,7 @@ pub struct ContractorsManagerConfig {
     pub leak_detector: Arc<dyn LeakDetector>,
     pub events: Option<Arc<dyn EventBusEmit>>,
     pub git_queue: Option<Arc<dyn advance_git::GitCommitQueue>>,
+    pub maintainer: Option<Arc<cap_fs::MetaMaintainer>>,
     /// Deterministic test override for the 4-sign relay detector.
     pub relay_override: Option<RelayReport>,
 }
@@ -104,6 +109,12 @@ struct ManagerState {
     active_sign_ins: BTreeMap<ContractorVendor, SandboxMark>,
     /// Cached live quota telemetry per vendor key (`"claude"`, `"codex"`, `"antigravity"`, ...).
     usage_cache: BTreeMap<String, ContractorUsageView>,
+    /// Managed in-app CLI installer status per vendor.
+    install_states: BTreeMap<ContractorVendor, VendorInstallStatusView>,
+    /// Active CLI installer child process-group leader PIDs per vendor for clean teardown.
+    active_install_pids: BTreeMap<ContractorVendor, i32>,
+    /// Deterministic test-only installer script overrides (never set in production).
+    test_install_scripts: BTreeMap<ContractorVendor, String>,
 }
 
 pub struct ContractorsManager {
@@ -148,6 +159,9 @@ impl ContractorsManager {
                 daily_counts: BTreeMap::new(),
                 active_sign_ins: BTreeMap::new(),
                 usage_cache,
+                install_states: BTreeMap::new(),
+                active_install_pids: BTreeMap::new(),
+                test_install_scripts: BTreeMap::new(),
             }),
             notify: Notify::new(),
             rt_handle: tokio::runtime::Handle::try_current().ok(),
@@ -173,7 +187,11 @@ impl ContractorsManager {
     }
 
     pub fn shutdown_all(&self) {
-        let (running_marks, signin_marks): (Vec<(String, Option<String>)>, Vec<SandboxMark>) = {
+        let (running_marks, signin_marks, install_pids): (
+            Vec<(String, Option<String>)>,
+            Vec<SandboxMark>,
+            Vec<i32>,
+        ) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut marks = Vec::new();
             let root = guard.settings.contractor_root.clone();
@@ -189,7 +207,10 @@ impl ContractorsManager {
             let sin = std::mem::take(&mut guard.active_sign_ins)
                 .into_values()
                 .collect();
-            (marks, sin)
+            let ipids = std::mem::take(&mut guard.active_install_pids)
+                .into_values()
+                .collect();
+            (marks, sin, ipids)
         };
         for (_job_id, mark_opt) in running_marks {
             if let Some(mark_id) = mark_opt {
@@ -200,6 +221,16 @@ impl ContractorsManager {
         for sm in signin_marks {
             let _ = kill_marked_tree(&sm, Duration::from_millis(80));
         }
+        #[cfg(unix)]
+        for pid in install_pids {
+            if pid > 1 {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGTERM);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = install_pids;
         self.notify.notify_waiters();
     }
 
@@ -299,6 +330,9 @@ impl ContractorsManager {
                 }
             }
         }
+        if let Some(sync_hist) = patch.sync_session_history {
+            next.sync_session_history = sync_hist;
+        }
 
         save_settings(&next.contractor_root, &next)?;
         guard.settings = next;
@@ -327,6 +361,7 @@ impl ContractorsManager {
                     &guard.settings.approved_toolchain_roots,
                 );
                 let status_note = recipe_status_note(&r, resolved_path.as_deref());
+                let install_command = recipe_install_command(r.vendor).map(str::to_owned);
                 let resolved = resolved_path.map(|p| p.to_string_lossy().into_owned());
                 let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
                 let jobs_today = guard
@@ -360,6 +395,7 @@ impl ContractorsManager {
                     jobs_today,
                     daily_limit: guard.settings.daily_limit_per_vendor,
                     uses_isolated_keychain: r.uses_isolated_keychain,
+                    install_command,
                     status_note,
                     usage,
                 }
@@ -563,6 +599,457 @@ impl ContractorsManager {
         self.vendor_status(vendor_or_recipe)
     }
 
+    /// Deterministic test hook overriding a vendor's CLI installation script so integration suites
+    /// can exercise live progress, ANSI stripping, and post-install binary resolution offline.
+    pub fn set_test_install_script(&self, vendor: ContractorVendor, script: String) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.test_install_scripts.insert(vendor, script);
+    }
+
+    /// Inspect current in-app CLI installation status for `vendor_or_recipe`.
+    pub fn vendor_cli_install_status(
+        &self,
+        vendor_or_recipe: &str,
+    ) -> Result<VendorInstallStatusView, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let recipe = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+        let current_resolved = resolve_recipe_binary(
+            &recipe,
+            self.cfg.real_user_home.as_deref(),
+            &guard.settings.approved_toolchain_roots,
+        )
+        .map(|p| p.to_string_lossy().into_owned());
+
+        if let Some(st) = guard.install_states.get_mut(&recipe.vendor) {
+            if st.state != VendorInstallState::Running && st.resolved_binary.is_none() {
+                st.resolved_binary = current_resolved;
+            }
+            return Ok(st.clone());
+        }
+
+        let is_installed = current_resolved.is_some();
+        Ok(VendorInstallStatusView {
+            vendor: recipe.vendor.as_str().to_owned(),
+            state: VendorInstallState::Idle,
+            progress_percent: if is_installed { 100 } else { 0 },
+            phase_label: if is_installed {
+                "Installed".into()
+            } else {
+                "Not installed".into()
+            },
+            command: recipe_install_command(recipe.vendor).map(str::to_owned),
+            log_lines: Vec::new(),
+            resolved_binary: current_resolved,
+            error: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+        })
+    }
+
+    /// Launch the official vendor CLI installer in the background with live progress & log capture,
+    /// verifying binary detection upon completion. Idempotent while an install for that vendor is running.
+    pub fn start_vendor_cli_install(
+        self: &Arc<Self>,
+        vendor_or_recipe: &str,
+    ) -> Result<VendorInstallStatusView, String> {
+        if self.cfg.process_policy == ProcessPolicy::Forbid {
+            return Err("process_forbidden: process execution is disabled".into());
+        }
+        let real_home = self.cfg.real_user_home.clone().ok_or_else(|| {
+            "unsupported_platform: user home directory is unavailable for CLI installation"
+                .to_owned()
+        })?;
+
+        let (recipe, toolchains, custom_test_script, initial_view) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+            if let Some(existing) = guard.install_states.get(&r.vendor) {
+                if existing.state == VendorInstallState::Running {
+                    return Ok(existing.clone());
+                }
+            }
+            let test_script = guard.test_install_scripts.get(&r.vendor).cloned();
+            let display_cmd = recipe_install_command(r.vendor).map(str::to_owned);
+            if test_script.is_none() && display_cmd.is_none() {
+                return Err(
+                    "unsupported_vendor_install: no official CLI installer registered for custom recipe"
+                        .into(),
+                );
+            }
+            let brand_title = vendor_brand_display_name(r.vendor);
+            let cmd_line = display_cmd
+                .clone()
+                .unwrap_or_else(|| "custom-installer".into());
+            let init = VendorInstallStatusView {
+                vendor: r.vendor.as_str().to_owned(),
+                state: VendorInstallState::Running,
+                progress_percent: 10,
+                phase_label: format!("Preparing {brand_title} CLI installer…"),
+                command: Some(cmd_line.clone()),
+                log_lines: vec![format!("$ {cmd_line}")],
+                resolved_binary: None,
+                error: None,
+                started_at_ms: Some(now_ms()),
+                finished_at_ms: None,
+            };
+            guard.install_states.insert(r.vendor, init.clone());
+            (
+                r,
+                guard.settings.approved_toolchain_roots.clone(),
+                test_script,
+                init,
+            )
+        };
+
+        let mgr = Arc::clone(self);
+        std::thread::spawn(move || {
+            mgr.run_vendor_cli_install_worker(recipe, real_home, toolchains, custom_test_script);
+        });
+
+        Ok(initial_view)
+    }
+
+    fn run_vendor_cli_install_worker(
+        self: Arc<Self>,
+        recipe: ContractorRecipe,
+        real_home: PathBuf,
+        initial_toolchains: Vec<PathBuf>,
+        custom_test_script: Option<String>,
+    ) {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+
+        let vendor = recipe.vendor;
+        let brand_title = vendor_brand_display_name(vendor);
+
+        let mut path_entries: Vec<String> =
+            discover_user_toolchain_bin_dirs(Some(&real_home), &initial_toolchains)
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+        if let Some(sys_path) = std::env::var_os("PATH") {
+            let sys_str = sys_path.to_string_lossy().into_owned();
+            if !sys_str.is_empty() {
+                path_entries.push(sys_str);
+            }
+        }
+        let enriched_path = path_entries.join(":");
+
+        let script = if let Some(ov) = custom_test_script {
+            ov
+        } else {
+            build_vetted_vendor_install_script(vendor)
+        };
+
+        self.update_install_progress(
+            vendor,
+            20,
+            format!("Downloading & installing {brand_title} CLI…"),
+            None,
+        );
+
+        let mut cmd = Command::new("/bin/zsh");
+        cmd.args(["-c", &script])
+            .current_dir(&real_home)
+            .env("HOME", &real_home)
+            .env("PATH", &enriched_path)
+            .env("TERM", "dumb")
+            .env("NO_COLOR", "1")
+            .env("FORCE_COLOR", "0")
+            .env("CI", "1")
+            .env("NPM_CONFIG_FUND", "false")
+            .env("NPM_CONFIG_AUDIT", "false")
+            .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.finish_install_failed(
+                    vendor,
+                    format!("Failed to launch installer shell: {e}"),
+                );
+                return;
+            }
+        };
+
+        let child_pid = child.id() as i32;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_install_pids.insert(vendor, child_pid);
+        }
+
+        enum StreamChunk {
+            Line { text: String, is_cr_update: bool },
+            Closed,
+        }
+
+        let (tx, rx) = mpsc::channel::<StreamChunk>();
+        let spawn_reader = |mut stream: Box<dyn Read + Send>, sender: mpsc::Sender<StreamChunk>| {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let mut pending = Vec::<u8>::new();
+                let mut last_was_cr = false;
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            if !pending.is_empty() {
+                                let s = String::from_utf8_lossy(&pending).into_owned();
+                                let _ = sender.send(StreamChunk::Line {
+                                    text: s,
+                                    is_cr_update: last_was_cr,
+                                });
+                            }
+                            let _ = sender.send(StreamChunk::Closed);
+                            break;
+                        }
+                        Ok(n) => {
+                            for &b in &buf[..n] {
+                                if b == b'\n' || b == b'\r' {
+                                    if !pending.is_empty() || b == b'\n' {
+                                        let s = String::from_utf8_lossy(&pending).into_owned();
+                                        pending.clear();
+                                        if !s.trim().is_empty() {
+                                            let _ = sender.send(StreamChunk::Line {
+                                                text: s,
+                                                is_cr_update: last_was_cr,
+                                            });
+                                        }
+                                    }
+                                    last_was_cr = b == b'\r';
+                                } else if pending.len() < 4096 {
+                                    pending.push(b);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        };
+
+        let mut open_streams = 0usize;
+        if let Some(out) = child.stdout.take() {
+            open_streams += 1;
+            spawn_reader(Box::new(out), tx.clone());
+        }
+        if let Some(err) = child.stderr.take() {
+            open_streams += 1;
+            spawn_reader(Box::new(err), tx.clone());
+        }
+        drop(tx);
+
+        let started = std::time::Instant::now();
+        let timeout = Duration::from_secs(300);
+        let mut pct: u8 = 22;
+        let mut timed_out = false;
+
+        while open_streams > 0 {
+            if started.elapsed() > timeout {
+                timed_out = true;
+                #[cfg(unix)]
+                if child_pid > 1 {
+                    unsafe {
+                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                break;
+            }
+
+            match rx.recv_timeout(Duration::from_millis(550)) {
+                Ok(StreamChunk::Line { text, is_cr_update }) => {
+                    let clean = strip_ansi_and_sanitize_install_line(&text);
+                    if !clean.is_empty() {
+                        if let Some(parsed_pct) = extract_percent_hint(&clean) {
+                            let mapped =
+                                22u8.saturating_add(((parsed_pct as u16 * 64) / 100) as u8);
+                            pct = pct.max(mapped.min(88));
+                        } else if pct < 84 {
+                            pct = (pct + 3).min(84);
+                        }
+                        let phase = infer_install_phase_label(vendor, &clean);
+                        self.append_install_log_line(vendor, pct, phase, clean, is_cr_update);
+                    }
+                }
+                Ok(StreamChunk::Closed) => {
+                    open_streams = open_streams.saturating_sub(1);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if pct < 82 {
+                        pct = (pct + 2).min(82);
+                        self.update_install_progress(
+                            vendor,
+                            pct,
+                            format!("Downloading & installing {brand_title} CLI…"),
+                            None,
+                        );
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        let exit_status = child.wait().ok();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_install_pids.remove(&vendor);
+        }
+
+        if timed_out {
+            self.finish_install_failed(
+                vendor,
+                format!("{brand_title} CLI installer timed out after 5 minutes."),
+            );
+            return;
+        }
+
+        self.update_install_progress(
+            vendor,
+            94,
+            format!("Verifying {brand_title} CLI binary…"),
+            None,
+        );
+
+        let latest_toolchains = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settings.approved_toolchain_roots.clone()
+        };
+        let resolved = resolve_recipe_binary(&recipe, Some(&real_home), &latest_toolchains);
+        let exit_code = exit_status.and_then(|s| s.code()).unwrap_or(1);
+
+        if exit_code == 0 {
+            if let Some(bin_path) = resolved {
+                let bin_str = bin_path.to_string_lossy().into_owned();
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(st) = guard.install_states.get_mut(&vendor) {
+                        st.state = VendorInstallState::Succeeded;
+                        st.progress_percent = 100;
+                        st.phase_label = format!("{brand_title} CLI installed");
+                        st.resolved_binary = Some(bin_str.clone());
+                        st.error = None;
+                        st.finished_at_ms = Some(now_ms());
+                        st.log_lines.push(format!(
+                            "Verified binary: {}",
+                            escape_untrusted_display_text(&bin_str)
+                        ));
+                    }
+                }
+                self.emit_event(
+                    "contractors.vendor_cli_installed",
+                    "operator",
+                    json!({
+                        "vendor": vendor.as_str(),
+                        "resolved_binary": bin_str,
+                    }),
+                );
+                self.notify.notify_waiters();
+                return;
+            }
+            self.finish_install_failed(
+                vendor,
+                format!(
+                    "Installer exited 0, but {brand_title} CLI binary was not detected in standard macOS toolchain directories. Add its folder under Approved External Folders › Read-only toolchains."
+                ),
+            );
+        } else {
+            let tail_err = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.install_states.get(&vendor).and_then(|st| {
+                    st.log_lines
+                        .iter()
+                        .rev()
+                        .find(|ln| !ln.starts_with("$ ") && !ln.trim().is_empty())
+                        .cloned()
+                })
+            };
+            let msg = match tail_err {
+                Some(last_ln) => format!("Installer exited with status {exit_code}: {last_ln}"),
+                None => format!("Installer exited with status {exit_code}."),
+            };
+            self.finish_install_failed(vendor, msg);
+        }
+    }
+
+    fn update_install_progress(
+        &self,
+        vendor: ContractorVendor,
+        pct: u8,
+        phase: String,
+        extra_line: Option<String>,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.install_states.get_mut(&vendor) {
+            st.progress_percent = st.progress_percent.max(pct.min(99));
+            st.phase_label = phase;
+            if let Some(ln) = extra_line {
+                if st.log_lines.len() >= 80 {
+                    st.log_lines.remove(1.min(st.log_lines.len() - 1));
+                }
+                st.log_lines.push(ln);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn append_install_log_line(
+        &self,
+        vendor: ContractorVendor,
+        pct: u8,
+        phase: Option<String>,
+        line: String,
+        replace_progress_tail: bool,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.install_states.get_mut(&vendor) {
+            st.progress_percent = st.progress_percent.max(pct.min(95));
+            if let Some(ph) = phase {
+                st.phase_label = ph;
+            }
+            if replace_progress_tail && st.log_lines.len() > 1 {
+                if let Some(last) = st.log_lines.last_mut() {
+                    *last = line;
+                    self.notify.notify_waiters();
+                    return;
+                }
+            }
+            if st.log_lines.len() >= 80 {
+                st.log_lines.remove(1);
+            }
+            st.log_lines.push(line);
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn finish_install_failed(&self, vendor: ContractorVendor, raw_err: String) {
+        let clean_err = escape_untrusted_display_text(&raw_err);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = guard.install_states.get_mut(&vendor) {
+                st.state = VendorInstallState::Failed;
+                st.phase_label = "Installation failed".into();
+                st.error = Some(clean_err.clone());
+                st.finished_at_ms = Some(now_ms());
+                if st.log_lines.last() != Some(&clean_err) {
+                    if st.log_lines.len() >= 80 {
+                        st.log_lines.remove(1);
+                    }
+                    st.log_lines.push(clean_err);
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
     /// Queue a new commission behind the mandatory human-review confirmation gate (`policy = always`,
     /// `Q1/Q2`, `D8 step 1–2`). Scans outbound brief and text inputs with `LeakDetector` first.
     pub fn queue_commission(
@@ -675,6 +1162,7 @@ impl ContractorsManager {
             finished_at_ms: None,
             staged_file_count: 0,
             error: None,
+            synced_session: None,
         };
         let record = StoredJobRecord {
             detail: ContractorJobDetail {
@@ -986,10 +1474,61 @@ impl ContractorsManager {
         Ok(summary)
     }
 
+    pub fn read_deliverable_slice(
+        &self,
+        job_id: &str,
+        rel_path: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<StagedDeliverableSliceView, String> {
+        let (contractor_root, expected_staging_id, expected_files) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| format!("job_not_found: {job_id}"))?;
+            let staging_id = rec
+                .staging_dev_ino
+                .ok_or_else(|| "import_no_staging: job has no staged deliverables".to_owned())?;
+            (
+                guard.settings.contractor_root.clone(),
+                staging_id,
+                rec.detail.staged_files.clone(),
+            )
+        };
+        let staging_dir = contractor_root.join("staging").join(job_id);
+        read_staged_deliverable_slice(
+            &staging_dir,
+            expected_staging_id,
+            &expected_files,
+            job_id,
+            rel_path,
+            offset,
+            max_bytes,
+        )
+    }
+
     pub async fn import_deliverables(
         &self,
         job_id: &str,
         selected_names: Option<Vec<String>>,
+    ) -> Result<DeliverableImportReceipt, String> {
+        self.import_deliverables_with_options(
+            job_id,
+            DeliverableImportOptions {
+                selected_names,
+                destination_dir: None,
+                strip_prefix: None,
+                conflict_policy: DeliverableConflictPolicy::Fail,
+            },
+        )
+        .await
+    }
+
+    pub async fn import_deliverables_with_options(
+        &self,
+        job_id: &str,
+        options: DeliverableImportOptions,
     ) -> Result<DeliverableImportReceipt, String> {
         let (contractor_root, recipe_id, expected_staging_id, expected_files) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1015,32 +1554,64 @@ impl ContractorsManager {
         };
 
         let staging_dir = contractor_root.join("staging").join(job_id);
-        let receipt = import_staged_deliverables_to_vault(
+        let strip_pfx = options
+            .strip_prefix
+            .as_deref()
+            .map(|s| s.trim().trim_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{s}/"));
+        let receipt = import_staged_deliverables_with_options(
             &staging_dir,
             expected_staging_id,
             &expected_files,
-            selected_names.as_deref(),
+            &options,
             &self.cfg.vault_home,
             job_id,
             &recipe_id,
             self.cfg.git_queue.as_deref(),
+            self.cfg.maintainer.as_ref(),
         )
         .await?;
 
-        {
+        if !receipt.imported_files.is_empty() {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let root = guard.settings.contractor_root.clone();
             if let Some(rec) = guard.jobs.get_mut(job_id) {
+                let imported_folded: BTreeSet<String> = receipt
+                    .imported_files
+                    .iter()
+                    .map(|p| p.to_lowercase())
+                    .collect();
                 for f in &mut rec.detail.staged_files {
-                    let rel = format!("contractors/{job_id}/{}", f.name);
-                    if receipt.imported_files.contains(&rel) {
+                    let rel_in_target = if let Some(ref pfx) = strip_pfx {
+                        f.name
+                            .strip_prefix(pfx.as_str())
+                            .filter(|rest| !rest.is_empty())
+                            .unwrap_or(f.name.as_str())
+                    } else {
+                        f.name.as_str()
+                    };
+                    let candidate = if receipt.vault_directory.is_empty() {
+                        rel_in_target.to_lowercase()
+                    } else {
+                        format!("{}/{rel_in_target}", receipt.vault_directory).to_lowercase()
+                    };
+                    if imported_folded.contains(&candidate) {
                         f.imported = true;
                     }
                 }
+                let dest_disp = if receipt.vault_directory.is_empty() {
+                    "/"
+                } else {
+                    receipt.vault_directory.as_str()
+                };
                 push_job_event(
                     &mut rec.detail,
                     "imported",
-                    &format!("imported {} file(s) to vault", receipt.imported_files.len()),
+                    &format!(
+                        "imported {} file(s) to vault ({dest_disp})",
+                        receipt.imported_files.len()
+                    ),
                 );
                 let _ = persist_job_record(&root, rec);
             }
@@ -1056,23 +1627,71 @@ impl ContractorsManager {
         let outcome = self.execute_job_inner(&entry, &mark).await;
 
         // Unconditionally sweep the 4-part mark before reading `outbox/` (`D8 step 4`, `D10`).
-        let _ = kill_marked_tree(&mark, Duration::from_millis(120));
+        // Give child language servers (e.g. `agy acp`, `codex app-server`) 650ms on SIGTERM to
+        // flush & checkpoint SQLite session history cleanly before any SIGKILL fallback.
+        let _ = kill_marked_tree(&mark, Duration::from_millis(650));
 
-        let contractor_root = {
+        let (contractor_root, sync_history_enabled, recipe_vendor) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.settings.contractor_root.clone()
+            let vendor = find_recipe(&guard.settings, &entry.view.recipe_id)
+                .map(|r| r.vendor)
+                .unwrap_or(ContractorVendor::CustomAcp);
+            (
+                guard.settings.contractor_root.clone(),
+                guard.settings.sync_session_history,
+                vendor,
+            )
         };
         let job_dir = contractor_root.join("jobs").join(&job_id);
         let workspace = job_dir.join("workspace");
         let job_home = job_dir.join("home");
         let staging_dir = contractor_root.join("staging").join(&job_id);
+        let zero_lingering = count_marked_processes(&mark) == 0;
 
-        // Clean `job_home` immediately after process exit so credential symlinks & scratch never linger.
+        let hint_sid = match &outcome {
+            Ok((_, sid)) => sid.clone(),
+            Err(_) => None,
+        };
+        let (synced_history, sync_warning): (
+            Option<crate::model::SyncedSessionHistoryView>,
+            Option<String>,
+        ) = if zero_lingering && sync_history_enabled {
+            if let Some(real_home) = self.cfg.real_user_home.clone() {
+                let jh = job_home.clone();
+                let ws = workspace.clone();
+                let homes = self.cfg.along_homes.clone();
+                let brief_disp = entry.view.display_brief.clone();
+                match tokio::task::spawn_blocking(move || {
+                    export_post_exit_session_history(
+                        recipe_vendor,
+                        &jh,
+                        &ws,
+                        &real_home,
+                        &homes,
+                        &brief_disp,
+                        hint_sid.as_deref(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(opt)) => (opt, None),
+                    Ok(Err(e)) => (None, Some(e)),
+                    Err(e) => (None, Some(format!("history_sync_join: {e}"))),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        // Clean `job_home` immediately after process exit & clean-room transcript export so
+        // credential symlinks & scratch never linger.
         let _ = fs::remove_dir_all(&job_home);
 
         match outcome {
-            Ok(final_answer) => {
-                let staged_res = if count_marked_processes(&mark) == 0 {
+            Ok((final_answer, _)) => {
+                let staged_res = if zero_lingering {
                     stage_outbox_deliverables(&workspace, &staging_dir)
                 } else {
                     Err("lingering_marked_process: refused post-exit outbox intake".into())
@@ -1081,6 +1700,19 @@ impl ContractorsManager {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let root = guard.settings.contractor_root.clone();
                 if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                    if let Some(synced) = synced_history {
+                        push_job_event(
+                            &mut rec.detail,
+                            "history_synced",
+                            &format!(
+                                "session {} archived to {}",
+                                synced.session_id, synced.target_label
+                            ),
+                        );
+                        rec.detail.summary.synced_session = Some(synced);
+                    } else if let Some(ref warn) = sync_warning {
+                        push_job_event(&mut rec.detail, "history_sync_skipped", warn);
+                    }
                     if rec.detail.summary.state == ContractorJobState::Cancelled {
                         // Keep cancelled state set by `cancel_job`.
                     } else {
@@ -1111,11 +1743,30 @@ impl ContractorsManager {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let root = guard.settings.contractor_root.clone();
                 if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                    if let Some(synced) = synced_history {
+                        push_job_event(
+                            &mut rec.detail,
+                            "history_synced",
+                            &format!(
+                                "session {} archived to {}",
+                                synced.session_id, synced.target_label
+                            ),
+                        );
+                        rec.detail.summary.synced_session = Some(synced);
+                    }
                     if rec.detail.summary.state != ContractorJobState::Cancelled {
                         rec.detail.summary.state = ContractorJobState::Failed;
                         rec.detail.summary.finished_at_ms = Some(now_ms());
-                        rec.detail.summary.error = Some(escape_untrusted_display_text(&err_msg));
-                        push_job_event(&mut rec.detail, "failed", &err_msg);
+                        let escaped_err = escape_untrusted_display_text(&err_msg);
+                        let already_logged = rec
+                            .detail
+                            .events
+                            .last()
+                            .is_some_and(|ev| ev.kind == "failed" && ev.text == escaped_err);
+                        rec.detail.summary.error = Some(escaped_err);
+                        if !already_logged {
+                            push_job_event(&mut rec.detail, "failed", &err_msg);
+                        }
                     }
                     let _ = persist_job_record(&root, rec);
                 }
@@ -1134,7 +1785,7 @@ impl ContractorsManager {
         &self,
         entry: &PendingApprovalEntry,
         mark: &SandboxMark,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>), String> {
         let job_id = &entry.view.job_id;
         let relay = self.current_relay_report(true);
         if relay.detected && entry.view.network_mode != ContractorNetworkMode::Pinned {
@@ -1223,10 +1874,11 @@ impl ContractorsManager {
         let job_ports = allocate_ephemeral_port_pair();
 
         let mut ro_roots = toolchains.clone();
-        for br in collect_binary_read_roots(
+        for br in collect_binary_read_roots_with_extras(
             &binary,
             &self.cfg.along_homes,
             self.cfg.real_user_home.as_deref(),
+            &toolchains,
         ) {
             if !ro_roots.contains(&br) {
                 ro_roots.push(br);
@@ -1283,13 +1935,27 @@ impl ContractorsManager {
         .map_err(|e| e.to_string())?;
 
         let mut env_map = build_contractor_env(&recipe, &job_home, &toolchains, proxy_port);
-        if let Some(bin_dir) = binary.parent() {
-            if let Some(existing_path) = env_map.get("PATH").cloned() {
-                env_map.insert(
-                    "PATH".into(),
-                    format!("{}:{existing_path}", bin_dir.to_string_lossy()),
-                );
+        {
+            let mut prepend: Vec<String> =
+                collect_binary_path_dirs(&binary, self.cfg.real_user_home.as_deref(), &toolchains)
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+            if !prepend.is_empty() {
+                if let Some(existing_path) = env_map.get("PATH").cloned() {
+                    prepend.push(existing_path);
+                    env_map.insert("PATH".into(), prepend.join(":"));
+                }
             }
+        }
+        if recipe.uses_isolated_keychain {
+            unlock_isolated_keychain(
+                self.cfg.process_policy,
+                &profile,
+                &job_home,
+                &env_map,
+                &workspace,
+            );
         }
         if recipe.vendor == ContractorVendor::Antigravity {
             verify_antigravity_cli_version(
@@ -1347,7 +2013,7 @@ impl ContractorsManager {
         keeper.stop();
 
         match turn_res {
-            Ok(Ok(turn)) => Ok(turn.final_answer),
+            Ok(Ok(turn)) => Ok((turn.final_answer, turn.vendor_session_id)),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(format!(
                 "job_timeout: exceeded {deadline_secs}s wall-clock deadline"
@@ -1417,6 +2083,7 @@ fn build_settings_view(
         daily_limit_per_vendor: settings.daily_limit_per_vendor,
         job_deadline_secs: settings.job_deadline_secs,
         vendor_plans: settings.vendor_plans.clone(),
+        sync_session_history: settings.sync_session_history,
     }
 }
 
@@ -1529,6 +2196,7 @@ fn load_or_init_settings(root: &Path) -> Result<ContractorSettings, String> {
         job_deadline_secs: DEFAULT_JOB_DEADLINE_SECS,
         custom_recipes: Vec::new(),
         vendor_plans: BTreeMap::new(),
+        sync_session_history: true,
     };
     save_settings(root, &defaults)?;
     Ok(defaults)
@@ -1599,7 +2267,12 @@ fn load_stored_jobs(root: &Path) -> BTreeMap<String, StoredJobRecord> {
             continue;
         }
         if let Ok(bytes) = fs::read(&p) {
-            if let Ok(rec) = serde_json::from_slice::<StoredJobRecord>(&bytes) {
+            if let Ok(mut rec) = serde_json::from_slice::<StoredJobRecord>(&bytes) {
+                for f in &mut rec.detail.staged_files {
+                    let (ok, reason) = classify_vault_deliverable_eligibility(&f.name);
+                    f.vault_importable = ok;
+                    f.vault_skip_reason = reason;
+                }
                 map.insert(rec.detail.summary.job_id.clone(), rec);
             }
         }
@@ -1628,12 +2301,24 @@ fn sweep_orphans_on_boot(root: &Path, jobs: &mut BTreeMap<String, StoredJobRecor
 }
 
 fn push_job_event(detail: &mut ContractorJobDetail, kind: &str, text: &str) {
+    let escaped = escape_untrusted_display_text(text);
+    // Coalesce consecutive streaming `message` token chunks so the event log renders coherent
+    // message blocks instead of splitting mid-word / mid-path across hundreds of tiny rows.
+    if kind == "message" {
+        if let Some(last) = detail.events.last_mut() {
+            if last.kind == "message" && last.text.len() + escaped.len() <= 16 * 1024 {
+                last.text.push_str(&escaped);
+                last.timestamp_ms = now_ms();
+                return;
+            }
+        }
+    }
     let seq = detail.events.len() as u64 + 1;
     detail.events.push(JobEventView {
         seq,
         timestamp_ms: now_ms(),
         kind: kind.to_owned(),
-        text: escape_untrusted_display_text(text),
+        text: escaped,
     });
 }
 
@@ -1704,4 +2389,146 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn vendor_brand_display_name(vendor: ContractorVendor) -> &'static str {
+    match vendor {
+        ContractorVendor::Claude => "Claude Code",
+        ContractorVendor::Codex => "Codex",
+        ContractorVendor::Grok => "Grok",
+        ContractorVendor::Antigravity => "Antigravity",
+        ContractorVendor::CustomAcp => "Custom ACP",
+    }
+}
+
+fn build_vetted_vendor_install_script(vendor: ContractorVendor) -> String {
+    match vendor {
+        ContractorVendor::Claude => [
+            "set -eo pipefail",
+            "mkdir -p \"$HOME/.local/bin\"",
+            "echo 'Downloading official Claude Code installer from claude.ai…'",
+            "curl -fsSL https://claude.ai/install.sh | bash",
+        ]
+        .join("\n"),
+        ContractorVendor::Codex => [
+            "set -eo pipefail",
+            "if command -v npm >/dev/null 2>&1; then",
+            "  npm_prefix=\"$(npm prefix -g 2>/dev/null || true)\"",
+            "  if [ -n \"$npm_prefix\" ] && [ ! -w \"$npm_prefix\" ] && [ ! -w \"$npm_prefix/lib\" ]; then",
+            "    mkdir -p \"$HOME/.npm-global\"",
+            "    export NPM_CONFIG_PREFIX=\"$HOME/.npm-global\"",
+            "    echo \"Using user-writable npm prefix: $NPM_CONFIG_PREFIX\"",
+            "  fi",
+            "  echo 'Installing @openai/codex via npm…'",
+            "  npm install -g @openai/codex",
+            "elif command -v bun >/dev/null 2>&1; then",
+            "  echo 'npm not found; installing @openai/codex via bun…'",
+            "  bun install -g @openai/codex",
+            "else",
+            "  echo 'Node.js (npm) or Bun was not found on this Mac. Install Node.js (brew install node or https://nodejs.org) first, then click Install again.' >&2",
+            "  exit 127",
+            "fi",
+        ]
+        .join("\n"),
+        ContractorVendor::Grok => [
+            "set -eo pipefail",
+            "mkdir -p \"$HOME/.local/bin\"",
+            "echo 'Downloading official Grok CLI installer from x.ai…'",
+            "curl -fsSL https://x.ai/cli/install.sh | bash",
+        ]
+        .join("\n"),
+        ContractorVendor::Antigravity => [
+            "set -eo pipefail",
+            "mkdir -p \"$HOME/.local/bin\"",
+            "echo 'Downloading official Antigravity CLI (agy) installer from antigravity.google…'",
+            "curl -fsSL https://antigravity.google/install.sh | sh",
+        ]
+        .join("\n"),
+        ContractorVendor::CustomAcp => "echo 'Unsupported custom ACP installer' >&2; exit 1".into(),
+    }
+}
+
+fn strip_ansi_and_sanitize_install_line(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            stripped.push(ch);
+        }
+    }
+    escape_untrusted_display_text(stripped.trim())
+}
+
+fn extract_percent_hint(line: &str) -> Option<u8> {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'%' && idx > 0 {
+            let mut start = idx;
+            let mut saw_digit = false;
+            while start > 0 {
+                let prev = bytes[start - 1];
+                if prev.is_ascii_digit() {
+                    saw_digit = true;
+                    start -= 1;
+                } else if prev == b'.' && !saw_digit {
+                    break;
+                } else if prev == b'.' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if saw_digit {
+                if let Ok(val) = line[start..idx].parse::<f64>() {
+                    if (0.0..=100.0).contains(&val) {
+                        return Some(val.round() as u8);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn infer_install_phase_label(vendor: ContractorVendor, line: &str) -> Option<String> {
+    let brand = vendor_brand_display_name(vendor);
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("verifying") || lower.contains("checksum") || lower.contains("sha256") {
+        Some(format!("Verifying {brand} package…"))
+    } else if lower.contains("extract")
+        || lower.contains("unpack")
+        || lower.contains("added ")
+        || lower.contains("linking")
+        || lower.contains("installing")
+    {
+        Some(format!("Installing {brand} CLI…"))
+    } else if lower.contains("download") || lower.contains("fetch") {
+        Some(format!("Downloading {brand} CLI…"))
+    } else {
+        None
+    }
 }

@@ -451,7 +451,8 @@ impl PackRuntime {
 
         if report.schema_changed {
             if let (Some(reindex), Some(target)) = (self.reindex.get(), self.schema.get()) {
-                let projector = SchemaEntityProjector::new(Arc::clone(&target.loader));
+                let projector = SchemaEntityProjector::new(Arc::clone(&target.loader))
+                    .with_workspace_root(reindex.workspace_root.clone());
                 report.reindexed_files = Some(
                     crate::data_wiring::seed_entity_index(
                         &reindex.workspace_root,

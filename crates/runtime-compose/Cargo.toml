@@ -99,6 +99,7 @@ libc = { workspace = true }
 # on (as they did inside `advance-cli`), without shipping the feature in
 # production builds.
 advance-runtime-compose = { path = ".", features = ["test-support"] }
+advance-shared-types = { path = "../shared-types", features = ["test-support"] }
 tempfile = { workspace = true }
 # The fake `LlmGatewayInternal::stream()` in the unit tests names `futures_core::Stream`.
 futures-core = { workspace = true }

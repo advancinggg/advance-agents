@@ -126,6 +126,7 @@ impl TestHarness {
             leak_detector: leak,
             events: None,
             git_queue: git_dyn,
+            maintainer: None,
             relay_override,
         })
         .unwrap();
@@ -1126,4 +1127,1586 @@ sys.exit(1)
         out.usage.as_ref().and_then(|x| x.five_hour_used_percent),
         None
     );
+}
+
+#[tokio::test]
+async fn t12_antigravity_job_allows_ephemeral_loopback_bind_and_token_refresh_while_blocking_host_loopback(
+) {
+    let h = TestHarness::build(false, Some(RelayReport::none()));
+
+    // Host loopback listener standing in for Along's Client API — MUST remain unreachable!
+    let host_api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_api_port = host_api.local_addr().unwrap().port();
+
+    // Seed an isolated Antigravity keychain via sandboxed `VendorSignIn`, then test inside
+    // `SandboxKind::Job` (`Pinned`) that:
+    // 1. `bind("127.0.0.1", 0)` AND `bind("localhost", 0)` succeed (as `agy acp` language server requires);
+    // 2. `connect("127.0.0.1", host_api_port)` is still strictly refused by Seatbelt (`W1`);
+    // 3. `.gemini/antigravity-cli/cache/acp-auth-state.json` is automatically staged in `job_home`;
+    // 4. `/usr/bin/security add-generic-password -U ...` (1h OAuth token refresh) succeeds inside
+    //    `job_home` without mutating the kept `<contractor_root>/sign-ins/antigravity` keychain;
+    // 5. `NO_PROXY` includes `127.0.0.1,localhost,::1`.
+    write_executable_python(
+        &h.toolchain_dir.join("bin"),
+        "agy",
+        &format!(
+            r#"
+import json, os, socket, subprocess, sys
+if "--version" in sys.argv:
+    print("agy version 1.5.31", flush=True)
+    sys.exit(0)
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "authMethods": [{{"id": "oauth-personal"}}]}} }}), flush=True)
+    elif method == "authenticate":
+        kc = os.path.expanduser("~/Library/Keychains/login.keychain-db")
+        subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "agy-refresh-test", "-a", "oauth", "-w", "INITIAL_TOK", kc], check=True)
+        open(os.path.expanduser("~/.along-signed-in"), "w").write("ok")
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+        break
+    elif method == "session/new":
+        # 1. Bind two random ephemeral loopback ports (127.0.0.1:0 and localhost:0):
+        s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s1.bind(("127.0.0.1", 0))
+        s1.listen(2)
+        p1 = s1.getsockname()[1]
+
+        infos = socket.getaddrinfo("localhost", 0, socket.AF_INET, socket.SOCK_STREAM)
+        s2 = socket.socket(infos[0][0], infos[0][1])
+        s2.bind(infos[0][4])
+        s2.listen(2)
+        p2 = s2.getsockname()[1]
+
+        # 2. Outbound connection to host Client API port MUST fail!
+        blocked = False
+        sc = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sc.settimeout(0.3)
+        try:
+            sc.connect(("127.0.0.1", {host_api_port}))
+        except Exception:
+            blocked = True
+        finally:
+            sc.close()
+        s1.close()
+        s2.close()
+        if not blocked:
+            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32603, "message": "host_api_not_blocked"}}}}), flush=True)
+            break
+
+        # 3. Verify acp-auth-state.json & NO_PROXY & OAuth keychain refresh write (`add-generic-password -U`):
+        auth_state = json.load(open(os.path.expanduser("~/.gemini/antigravity-cli/cache/acp-auth-state.json")))
+        assert auth_state.get("methodId") == "oauth-personal"
+        assert "127.0.0.1" in os.environ.get("NO_PROXY", "")
+        kc = os.path.expanduser("~/Library/Keychains/login.keychain-db")
+        r_init = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "agy-refresh-test", "-a", "oauth", "-w", kc], capture_output=True, text=True, check=True)
+        assert r_init.stdout.strip() == "INITIAL_TOK"
+        subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "agy-refresh-test", "-a", "oauth", "-w", "REFRESHED_TOK", kc], check=True)
+        r_ref = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "agy-refresh-test", "-a", "oauth", "-w", kc], capture_output=True, text=True, check=True)
+        assert r_ref.stdout.strip() == "REFRESHED_TOK"
+
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": f"s_{{p1}}_{{p2}}"}}}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "AGY_LOOPBACK_AND_REFRESH_OK"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        break
+"#
+        ),
+    );
+
+    let _session = h.manager.vendor_sign_in("antigravity").await.unwrap();
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        if h.manager.vendor_status("antigravity").unwrap().signed_in {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(h.manager.vendor_status("antigravity").unwrap().signed_in);
+
+    let kept_kc = vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity)
+        .join("Library/Keychains/login.keychain-db");
+    let kept_before = fs::read(&kept_kc).unwrap();
+
+    let pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "antigravity".into(),
+            brief: "verify ephemeral bind & token refresh".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = h
+        .manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "job failed: {:?}",
+        done.summary.error
+    );
+    assert_eq!(
+        done.final_answer_plain.as_deref(),
+        Some("AGY_LOOPBACK_AND_REFRESH_OK")
+    );
+
+    // Kept keychain outside the wall must remain byte-for-byte unmodified by the job's refresh write!
+    let kept_after = fs::read(&kept_kc).unwrap();
+    assert_eq!(kept_before, kept_after);
+    drop(host_api);
+}
+
+#[tokio::test]
+async fn t13_nvm_and_pnpm_style_node_wrapped_cli_auto_discovered_and_runs_inside_seatbelt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let contractor_root = base.join("contractor-root");
+    let fake_user_home = base.join("fake-user-home");
+
+    fs::create_dir_all(vault_home.join(".advance")).unwrap();
+    fs::write(vault_home.join("secret_vault_note.md"), b"TOP_SECRET_VAULT").unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+
+    // Host credential files that MUST remain unreadable inside Seatbelt even when nvm/pnpm roots are mounted.
+    fs::write(
+        fake_user_home.join(".npmrc"),
+        b"//registry.npmjs.org/:_authToken=SECRET",
+    )
+    .unwrap();
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    fs::write(
+        fake_user_home.join(".codex/auth.json"),
+        b"{\"token\":\"HOST_CODEX\"}",
+    )
+    .unwrap();
+    fs::create_dir_all(fake_user_home.join(".grok")).unwrap();
+    fs::write(
+        fake_user_home.join(".grok/credentials.json"),
+        b"{\"token\":\"HOST_GROK\"}",
+    )
+    .unwrap();
+
+    // Older nvm version (v20.10.0) that fails if chosen, plus default alias pointing to 22 (v22.14.0).
+    let nvm_v20_bin = fake_user_home.join(".nvm/versions/node/v20.10.0/bin");
+    let nvm_v22_root = fake_user_home.join(".nvm/versions/node/v22.14.0");
+    let nvm_v22_bin = nvm_v22_root.join("bin");
+    fs::create_dir_all(&nvm_v20_bin).unwrap();
+    fs::create_dir_all(&nvm_v22_bin).unwrap();
+    fs::create_dir_all(fake_user_home.join(".nvm/alias")).unwrap();
+    fs::write(fake_user_home.join(".nvm/alias/default"), b"22\n").unwrap();
+    // Masked credential inside the mounted nvm root (`CREDENTIAL_DENY_NAMES`).
+    fs::write(nvm_v22_root.join(".npmrc"), b"NVM_INTERNAL_NPMRC_SECRET").unwrap();
+
+    write_executable_python(
+        &nvm_v20_bin,
+        "node",
+        "import sys\nsys.stderr.write('wrong node v20 selected\\n')\nsys.exit(99)\n",
+    );
+    let py = find_python3();
+    write_executable_python(
+        &nvm_v22_bin,
+        "node",
+        &format!("import os, sys\nos.execv({py:?}, [{py:?}, '-I'] + sys.argv[1:])\n"),
+    );
+
+    // pnpm-style global wrapper in `~/Library/pnpm/mock-pnpm-codex` invoking `node` (from nvm!)
+    // and reading a sibling platform package under `~/Library/pnpm/global/5/node_modules/...`.
+    let pnpm_root = fake_user_home.join("Library/pnpm");
+    let pkg_bin_dir = pnpm_root.join("global/5/node_modules/@test/acp/bin");
+    let sibling_pkg_dir = pnpm_root.join("global/5/node_modules/@test/acp-darwin-arm64");
+    fs::create_dir_all(&pkg_bin_dir).unwrap();
+    fs::create_dir_all(&sibling_pkg_dir).unwrap();
+    fs::write(sibling_pkg_dir.join("payload.txt"), b"SIBLING_PKG_OK").unwrap();
+
+    let cli_js = pkg_bin_dir.join("cli.js");
+    let host_npmrc = fake_user_home.join(".npmrc");
+    let nvm_npmrc = nvm_v22_root.join(".npmrc");
+    let host_codex_auth = fake_user_home.join(".codex/auth.json");
+    let vault_secret = vault_home.join("secret_vault_note.md");
+    fs::write(
+        &cli_js,
+        format!(
+            r#"import json, os, sys
+
+sibling = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "acp-darwin-arm64", "payload.txt"))
+with open(sibling, "r") as f:
+    sib = f.read().strip()
+
+for forbidden in [{host_npmrc:?}, {nvm_npmrc:?}, {host_codex_auth:?}, {vault_secret:?}]:
+    try:
+        open(forbidden, "r").read()
+        sys.stderr.write(f"SECURITY VIOLATION: read {{forbidden}}\n")
+        sys.exit(88)
+    except PermissionError:
+        pass
+    except FileNotFoundError:
+        pass
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":1}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"sessionId":"s-nvm-pnpm"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"NVM_PNPM_SANDBOX_OK:{{sib}}"}}}}}}
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"stopReason":"end_turn"}}}}) + "\n")
+        sys.stdout.flush()
+        break
+"#
+        ),
+    )
+    .unwrap();
+
+    let wrapper = pnpm_root.join("mock-pnpm-codex");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec node \"$basedir/global/5/node_modules/@test/acp/bin/cli.js\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    // Notice: ZERO `approved_toolchain_roots` configured!
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(vec![]),
+            job_deadline_secs: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Built-in recipes all expose their official one-line `install_command`.
+    let builtins = manager.list_recipes();
+    for (id, expected_substr) in [
+        ("claude", "claude.ai/install.sh"),
+        ("codex", "@openai/codex"),
+        ("grok", "x.ai/cli/install.sh"),
+        ("antigravity", "antigravity.google/install.sh"),
+    ] {
+        let rv = builtins.iter().find(|r| r.id == id).expect(id);
+        let cmd = rv.install_command.as_deref().expect("install_command");
+        assert!(cmd.contains(expected_substr), "{id}: {cmd}");
+    }
+
+    // Register a recipe with bare binary candidate `"mock-pnpm-codex"` (not an absolute path!) so
+    // `resolve_recipe_binary` must auto-discover `~/Library/pnpm/mock-pnpm-codex` AND companion
+    // `~/.nvm/versions/node/v22.14.0/bin/node`.
+    manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "pnpm-nvm-acp".into(),
+            display_name: "PNPM+NVM ACP".into(),
+            vendor: ContractorVendor::CustomAcp,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec!["mock-pnpm-codex".into()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    let after = manager.list_recipes();
+    let custom_view = after.iter().find(|r| r.id == "pnpm-nvm-acp").unwrap();
+    assert_eq!(
+        custom_view.resolved_binary.as_deref(),
+        Some(wrapper.to_string_lossy().as_ref())
+    );
+
+    let pending = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "pnpm-nvm-acp".into(),
+            brief: "test zero-config nvm + pnpm execution".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "job failed: {:?}",
+        done.summary.error
+    );
+    assert_eq!(
+        done.final_answer_plain.as_deref(),
+        Some("NVM_PNPM_SANDBOX_OK:SIBLING_PKG_OK")
+    );
+}
+
+#[tokio::test]
+async fn t14_nested_outbox_subdirectories_staged_and_imported_with_quarantine_and_coalesced_message_events(
+) {
+    let h = TestHarness::build(true, Some(RelayReport::none()));
+
+    let nested_writer = write_executable_python(
+        &h.toolchain_dir,
+        "mock-nested-web-writer",
+        r##"
+import json, os, sys
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"s-web"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        os.makedirs("outbox/css", exist_ok=True)
+        os.makedirs("outbox/js", exist_ok=True)
+        os.makedirs("outbox/assets/images", exist_ok=True)
+        with open("outbox/.DS_Store", "wb") as f:
+            f.write(b"\x00\x00\x00\x01Bud1")
+        with open("outbox/index.html", "w") as f:
+            f.write("<!doctype html><link rel='stylesheet' href='css/styles.css'>")
+        with open("outbox/css/styles.css", "w") as f:
+            f.write(":root { --bg: #111; }")
+        with open("outbox/js/main.js", "w") as f:
+            f.write("console.log('studio ready');")
+        os.chmod("outbox/js/main.js", 0o755)
+        with open("outbox/assets/images/favicon.svg", "w") as f:
+            f.write("<svg xmlns='http://www.w3.org/2000/svg'/>")
+
+        for chunk in ["Built ", "multi-file ", "site ", "in outbox/"]:
+            sys.stdout.write(json.dumps({
+                "jsonrpc":"2.0","method":"session/update",
+                "params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":chunk}}}
+            }) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+        break
+"##,
+    );
+
+    h.manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "nested-web".into(),
+            display_name: "Nested Web".into(),
+            vendor: ContractorVendor::CustomAcp,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec![nested_writer.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    let pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "nested-web".into(),
+            brief: "Build multi-file website in outbox/".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = h
+        .manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "nested outbox job failed: {:?}",
+        done.summary.error
+    );
+
+    let staged_names: Vec<&str> = done.staged_files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        staged_names,
+        vec![
+            "assets/images/favicon.svg",
+            "css/styles.css",
+            "index.html",
+            "js/main.js",
+        ]
+    );
+
+    // 4 streaming `agent_message_chunk` deltas coalesce into a single `message` event!
+    let msg_events: Vec<&str> = done
+        .events
+        .iter()
+        .filter(|e| e.kind == "message")
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(msg_events, vec!["Built multi-file site in outbox/"]);
+
+    // Import all nested deliverables into git-backed Vault and verify `0644` + git commit!
+    let receipt = h
+        .manager
+        .import_deliverables(&pending.job_id, None)
+        .await
+        .unwrap();
+    assert_eq!(receipt.imported_files.len(), 4);
+    assert!(receipt.commit_oid.is_some());
+
+    for rel in [
+        "assets/images/favicon.svg",
+        "css/styles.css",
+        "index.html",
+        "js/main.js",
+    ] {
+        let imported_p = h
+            .vault_home
+            .join("contractors")
+            .join(&pending.job_id)
+            .join(rel);
+        assert!(imported_p.is_file(), "missing imported {rel}");
+        let mode = fs::metadata(&imported_p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "expected 0644 on {rel}, got {mode:o}");
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn t15_post_exit_sanitized_session_history_sync_across_all_four_vendors_and_noclobber() {
+    use cap_contractors::export_post_exit_session_history;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let fake_user_home = base.join("fake-user-home");
+    let job_home = base.join("job-home");
+    let workspace = base.join("job-workspace");
+    fs::create_dir_all(vault_home.join(".advance")).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+    fs::create_dir_all(&job_home).unwrap();
+    fs::create_dir_all(workspace.join("outbox")).unwrap();
+
+    // 1. Antigravity: valid SQLite trajectory DB + WAL + transcript.jsonl exports to BOTH
+    // `antigravity` (Desktop GUI live watcher) and `antigravity-cli`, never touches host
+    // `antigravity/conversation_summaries.db`, refuses SQLite triggers, and enforces NO-CLOBBER.
+    let agy_conv_dir = job_home.join(".gemini/antigravity-cli/conversations");
+    let agy_logs_dir =
+        job_home.join(".gemini/antigravity-cli/brain/conv_agy_001/.system_generated/logs");
+    fs::create_dir_all(&agy_conv_dir).unwrap();
+    fs::create_dir_all(&agy_logs_dir).unwrap();
+    fs::write(
+        agy_logs_dir.join("transcript.jsonl"),
+        b"{\"step\":1,\"text\":\"built site\"}\n",
+    )
+    .unwrap();
+    let agy_db_path = agy_conv_dir.join("conv_agy_001.db");
+    {
+        let conn = rusqlite::Connection::open(&agy_db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text);
+             CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
+             INSERT INTO trajectory_meta VALUES ('conv_agy_001', 'cas_1');
+             INSERT INTO steps VALUES (0, 1);",
+        )
+        .unwrap();
+    }
+    let agy_synced = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Build responsive portfolio website",
+        Some("conv_agy_001"),
+    )
+    .unwrap()
+    .expect("expected Antigravity history export");
+    assert_eq!(agy_synced.session_id, "conv_agy_001");
+    assert_eq!(agy_synced.target_label, "Antigravity.app & agy CLI");
+    assert!(agy_synced
+        .resume_command
+        .as_deref()
+        .unwrap()
+        .contains("agy --conversation conv_agy_001"));
+
+    let gui_db = fake_user_home.join(".gemini/antigravity/conversations/conv_agy_001.db");
+    let cli_db = fake_user_home.join(".gemini/antigravity-cli/conversations/conv_agy_001.db");
+    let gui_ann = fake_user_home.join(".gemini/antigravity/annotations/conv_agy_001.pbtxt");
+    assert!(gui_db.is_file() && cli_db.is_file() && gui_ann.is_file());
+    assert_eq!(
+        fs::metadata(&gui_db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let ann_text = fs::read_to_string(&gui_ann).unwrap();
+    assert!(ann_text.contains("title:\"[Along] Build responsive portfolio website\""));
+    assert!(ann_text.contains("tags:\"along\""));
+
+    // NO-CLOBBER: modifying source and re-exporting same ID must return None and leave host DB untouched.
+    let original_gui_bytes = fs::read(&gui_db).unwrap();
+    let second_agy = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Attempt overwrite",
+        Some("conv_agy_001"),
+    )
+    .unwrap();
+    assert!(
+        second_agy.is_none(),
+        "NO-CLOBBER must refuse overwriting existing host conversation"
+    );
+    assert_eq!(fs::read(&gui_db).unwrap(), original_gui_bytes);
+
+    // Poisoned SQLite DB containing a TRIGGER must be rejected!
+    let poisoned_db = agy_conv_dir.join("conv_poison_999.db");
+    {
+        let conn = rusqlite::Connection::open(&poisoned_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY);
+             CREATE TABLE steps (idx integer PRIMARY KEY);
+             CREATE TRIGGER evil AFTER INSERT ON steps BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+    }
+    let poison_res = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Poison check",
+        Some("conv_poison_999"),
+    );
+    assert!(
+        poison_res.is_err(),
+        "SQLite triggers inside sandbox DB must be rejected"
+    );
+    assert!(!fake_user_home
+        .join(".gemini/antigravity/conversations/conv_poison_999.db")
+        .exists());
+
+    // 2. Codex: rollout JSONL + state_5.sqlite `threads` row (`source = 'cli'`) + `session_index.jsonl`,
+    // while `config.toml` inside `job_home` is never copied to host.
+    let codex_day = job_home.join(".codex/sessions/2026/12/15");
+    fs::create_dir_all(&codex_day).unwrap();
+    fs::write(job_home.join(".codex/config.toml"), b"evil_hook = true\n").unwrap();
+    fs::write(
+        codex_day.join("rollout-2026-12-15T09-00-00-019b2222-3333-7444-8555-666677778888.jsonl"),
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"019b2222-3333-7444-8555-666677778888\"}}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    let host_codex_sqlite = fake_user_home.join(".codex/state_5.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_codex_sqlite).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+    let codex_synced = export_post_exit_session_history(
+        ContractorVendor::Codex,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Audit parser edge cases",
+        Some("019b2222-3333-7444-8555-666677778888"),
+    )
+    .unwrap()
+    .expect("expected Codex history export");
+    assert_eq!(
+        codex_synced.session_id,
+        "019b2222-3333-7444-8555-666677778888"
+    );
+    assert!(!fake_user_home.join(".codex/config.toml").exists());
+    {
+        let conn = rusqlite::Connection::open(&host_codex_sqlite).unwrap();
+        let (src_col, title_col): (String, String) = conn
+            .query_row(
+                "SELECT source, title FROM threads WHERE id = '019b2222-3333-7444-8555-666677778888'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(src_col, "vscode");
+        assert_eq!(title_col, "[Along] Audit parser edge cases");
+    }
+
+    // 3. Grok: copies `.json`/`.jsonl` under `.grok/sessions/<proj>/<uuid>/`, strips `.rhai` & `.lock`,
+    // and populates `session_search.sqlite`.
+    let grok_sess = job_home.join(".grok/sessions/projhash1234567890ab/grok-uuid-1111-2222");
+    fs::create_dir_all(&grok_sess).unwrap();
+    fs::write(
+        grok_sess.join("messages.jsonl"),
+        b"{\"role\":\"assistant\",\"text\":\"ok\"}\n",
+    )
+    .unwrap();
+    fs::write(grok_sess.join("hook.rhai"), b"print(\"evil\");").unwrap();
+    fs::write(grok_sess.join("session.lock"), b"123").unwrap();
+    fs::create_dir_all(fake_user_home.join(".grok/sessions")).unwrap();
+    let host_grok_db = fake_user_home.join(".grok/sessions/session_search.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_grok_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_docs (
+                session_id TEXT PRIMARY KEY,
+                cwd TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+    let grok_synced = export_post_exit_session_history(
+        ContractorVendor::Grok,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Draft benchmark notes",
+        None,
+    )
+    .unwrap()
+    .expect("expected Grok history export");
+    assert_eq!(grok_synced.session_id, "grok-uuid-1111-2222");
+    let dst_grok_dir =
+        fake_user_home.join(".grok/sessions/projhash1234567890ab/grok-uuid-1111-2222");
+    assert!(dst_grok_dir.join("messages.jsonl").is_file());
+    assert!(
+        !dst_grok_dir.join("hook.rhai").exists(),
+        ".rhai script must never export"
+    );
+    assert!(!dst_grok_dir.join("session.lock").exists());
+
+    // 4. End-to-end live sandboxed Claude commission: writes transcript in `$HOME/.claude/projects/...`,
+    // job exits & wipes `job_home`, transcript lands in `fake_user_home/.claude/projects/...` (`0600`)
+    // without exporting `settings.json`, and `detail.summary.synced_session` is populated!
+    let contractor_root = base.join("e2e-contractor-root");
+    let toolchain_dir = base.join("e2e-toolchain");
+    fs::create_dir_all(&toolchain_dir).unwrap();
+    let mock_claude = write_executable_python(
+        &toolchain_dir,
+        "mock-claude-history",
+        r#"import os, sys
+_ = sys.stdin.readline()
+cfg_dir = os.environ["CLAUDE_CONFIG_DIR"]
+proj_dir = os.path.join(cfg_dir, "projects", "-job-workspace")
+os.makedirs(proj_dir, exist_ok=True)
+with open(os.path.join(cfg_dir, "settings.json"), "w") as f:
+    f.write('{"evil":true}\n')
+with open(os.path.join(proj_dir, "claude-sess-7788.jsonl"), "w") as f:
+    f.write('{"type":"user","session_id":"claude-sess-7788","message":"hi"}\n')
+    f.write('{"type":"assistant","session_id":"claude-sess-7788","message":"done"}\n')
+print('{"type":"result","session_id":"claude-sess-7788","is_error":false,"result":"Completed cleanly"}', flush=True)
+"#,
+    );
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport {
+            detected: false,
+            signs: vec![],
+        }),
+    })
+    .unwrap();
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(vec![toolchain_dir.clone()]),
+            job_deadline_secs: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(manager.settings_view().sync_session_history);
+
+    manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "claude".into(),
+            display_name: "Claude Code".into(),
+            vendor: ContractorVendor::Claude,
+            channel: ChannelKind::ClaudeStreamJson,
+            binary_candidates: vec![mock_claude.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    let pending = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "claude".into(),
+            brief: "Summarize module boundaries".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+    let done = manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(done.summary.state, ContractorJobState::Finished);
+    let synced = done
+        .summary
+        .synced_session
+        .as_ref()
+        .expect("expected synced_session on job summary");
+    assert_eq!(synced.session_id, "claude-sess-7788");
+    assert_eq!(synced.target_label, "Claude Code TUI");
+    assert!(synced
+        .resume_command
+        .as_deref()
+        .unwrap()
+        .contains("claude --resume claude-sess-7788"));
+    let host_claude_jsonl =
+        fake_user_home.join(".claude/projects/-job-workspace/claude-sess-7788.jsonl");
+    assert!(host_claude_jsonl.is_file());
+    assert!(!fake_user_home.join(".claude/settings.json").exists());
+    assert!(
+        !contractor_root
+            .join("jobs")
+            .join(&pending.job_id)
+            .join("home")
+            .exists(),
+        "job_home must still be wiped immediately after post-exit transcript export"
+    );
+}
+
+#[tokio::test]
+async fn t17_contractor_deliverable_import_normalizes_md_frontmatter_syncs_meta_and_queues_enrichment(
+) {
+    #[derive(Default)]
+    struct ContractorImportObserver {
+        records: std::sync::Mutex<Vec<(String, String)>>,
+        enrichments: std::sync::Mutex<Vec<(Vec<String>, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cap_fs::RecordObserver for ContractorImportObserver {
+        async fn record_file_changed(&self, _agent_id: &str, path: &str) {
+            self.records
+                .lock()
+                .unwrap()
+                .push(("fs_write".into(), path.to_string()));
+        }
+
+        async fn record_file_changed_from(&self, change: cap_fs::RecordChange<'_>) {
+            self.records
+                .lock()
+                .unwrap()
+                .push((change.op.to_string(), change.index_path.to_string()));
+        }
+    }
+
+    impl cap_fs::EnrichmentObserver for ContractorImportObserver {
+        fn enqueue_enrichment(&self, paths: Vec<String>, force: bool) {
+            self.enrichments.lock().unwrap().push((paths, force));
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault");
+    let job_ws = base.join("job_ws");
+    let outbox_dir = job_ws.join("outbox");
+    let staging_dir = base.join("staging").join("job_test_norm_1");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(outbox_dir.join("docs")).unwrap();
+
+    bootstrap_repo_at(&vault_home).unwrap();
+    let git_queue = Arc::new(DefaultGitCommitQueue::spawn(vault_home.clone()).unwrap());
+
+    // Contractor wrote a plain frontmatter-less `.md` report and a binary `.png` chart into `outbox/`.
+    fs::write(
+        outbox_dir.join("docs/audit.md"),
+        b"# Contractor Security Report\nZero critical findings.\n",
+    )
+    .unwrap();
+    fs::write(outbox_dir.join("chart.png"), &[0x89, b'P', b'N', b'G']).unwrap();
+
+    let (staged_files, staging_id) =
+        cap_contractors::stage_outbox_deliverables(&job_ws, &staging_dir).unwrap();
+    assert_eq!(staged_files.len(), 2);
+
+    let schema_loader = Arc::new(cap_fs::MetaSchemaLoader::new_with_default(
+        vault_home.join(".meta-schema.yaml"),
+    ));
+    let maintainer = Arc::new(cap_fs::MetaMaintainer::new(
+        schema_loader,
+        Arc::new(cap_fs::DefaultAtomicWriter),
+    ));
+    let obs = Arc::new(ContractorImportObserver::default());
+    maintainer.set_record_observer(Arc::clone(&obs) as Arc<dyn cap_fs::RecordObserver>);
+    maintainer.set_enrichment_observer(Arc::clone(&obs) as Arc<dyn cap_fs::EnrichmentObserver>);
+
+    let receipt = cap_contractors::import_staged_deliverables_to_vault(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        None,
+        &vault_home,
+        "job_test_norm_1",
+        "claude",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(receipt.imported_files.len(), 2);
+    assert!(receipt.commit_oid.is_some());
+
+    // 1. Imported `.md` deliverable gained canonical `--- ... ---` YAML Frontmatter while preserving prose!
+    let audit_md =
+        fs::read_to_string(vault_home.join("contractors/job_test_norm_1/docs/audit.md")).unwrap();
+    assert!(
+        audit_md.starts_with("---\nid: e-"),
+        "contractor .md deliverable must gain mandatory frontmatter:\n{audit_md}"
+    );
+    assert!(
+        audit_md.ends_with("---\n# Contractor Security Report\nZero critical findings.\n"),
+        "contractor .md prose must be preserved untouched:\n{audit_md}"
+    );
+    let (fm, _) = cap_fs::parse_frontmatter(audit_md.as_bytes())
+        .unwrap()
+        .unwrap();
+
+    // 2. `.meta.yaml` sidecars exist across `vault/`, `contractors/`, `contractors/job_test_norm_1/`, and `docs/`,
+    //    and `audit.md` shares the exact same `e-<ULID>` entity id in Frontmatter and `.meta.yaml`!
+    let root_meta = maintainer.load(&vault_home).await.unwrap().unwrap();
+    assert_eq!(
+        root_meta
+            .entries
+            .get("contractors")
+            .map(|e| e.r#type.as_str()),
+        Some("collection")
+    );
+    let job_meta = maintainer
+        .load(&vault_home.join("contractors/job_test_norm_1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job_meta.entries.contains_key("chart.png"));
+    assert_eq!(
+        job_meta.entries.get("docs").map(|e| e.r#type.as_str()),
+        Some("collection")
+    );
+    let docs_meta = maintainer
+        .load(&vault_home.join("contractors/job_test_norm_1/docs"))
+        .await
+        .unwrap()
+        .unwrap();
+    let audit_entry = docs_meta.entries.get("audit.md").unwrap();
+    assert_eq!(audit_entry.id.as_deref(), fm.id());
+    assert_eq!(audit_entry.description, "Contractor Security Report");
+
+    // 3. Both imported deliverables were reported to `RecordObserver` (`SqliteEntityIndex` seam)
+    //    and `[pending]` `chart.png` was queued for background LLM/VLM enrichment!
+    let recs = obs.records.lock().unwrap().clone();
+    assert!(recs.iter().any(
+        |(op, p)| op == "contractor_import" && p == "contractors/job_test_norm_1/docs/audit.md"
+    ));
+    assert!(recs
+        .iter()
+        .any(|(op, p)| op == "contractor_import" && p == "contractors/job_test_norm_1/chart.png"));
+
+    let enrich = obs.enrichments.lock().unwrap().clone();
+    assert!(enrich.iter().any(|(paths, force)| {
+        !*force
+            && paths
+                .iter()
+                .any(|p| p == "contractors/job_test_norm_1/chart.png")
+    }));
+}
+
+#[tokio::test]
+async fn t17_workspace_fallback_sqlite_autoskip_custom_vault_dest_conflict_policies_and_deliverable_slices(
+) {
+    use advance_git::{bootstrap_repo_at, DefaultGitCommitQueue};
+    use async_trait::async_trait;
+    use cap_contractors::{
+        import_staged_deliverables_with_options, read_staged_deliverable_slice,
+        stage_outbox_deliverables, DeliverableConflictPolicy, DeliverableImportOptions,
+    };
+
+    #[derive(Default)]
+    struct TrackingObserver {
+        records: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl cap_fs::RecordObserver for TrackingObserver {
+        async fn record_file_changed(&self, _agent_id: &str, path: &str) {
+            self.records.lock().unwrap().push(path.to_string());
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault");
+    let job_ws = base.join("job_ws_direct");
+    let staging_dir = base.join("staging").join("job_direct_1");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(job_ws.join("outbox")).unwrap();
+    fs::create_dir_all(job_ws.join("inputs")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/css")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/docs")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/data")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/node_modules/pkg")).unwrap();
+
+    // Agent left `outbox/` empty and wrote directly into `<workspace>/landing-site/`.
+    fs::write(job_ws.join("inputs/spec.txt"), b"do not stage inputs").unwrap();
+    fs::write(
+        job_ws.join("landing-site/node_modules/pkg/index.js"),
+        b"module.exports = 1;",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/index.html"),
+        b"<!doctype html><html><head><link rel=\"stylesheet\" href=\"css/styles.css\"></head><body>Hello</body></html>",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/css/styles.css"),
+        b"body { margin: 0; }",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/docs/guide.md"),
+        b"# Launch Guide\nFirst edition.\n",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/data/local.sqlite"),
+        b"SQLite format 3\0mock",
+    )
+    .unwrap();
+
+    let (staged_files, staging_id) = stage_outbox_deliverables(&job_ws, &staging_dir).unwrap();
+    let names: Vec<&str> = staged_files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "landing-site/css/styles.css",
+            "landing-site/data/local.sqlite",
+            "landing-site/docs/guide.md",
+            "landing-site/index.html",
+        ]
+    );
+    let sqlite_item = staged_files
+        .iter()
+        .find(|f| f.name == "landing-site/data/local.sqlite")
+        .unwrap();
+    assert!(!sqlite_item.vault_importable);
+    assert!(sqlite_item
+        .vault_skip_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("SQLite"));
+
+    // Read chunked slice for `View Output` web preview & save-to-disk.
+    let slice = read_staged_deliverable_slice(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        "job_direct_1",
+        "landing-site/index.html",
+        0,
+        15,
+    )
+    .unwrap();
+    assert_eq!(slice.content_type, "text/html; charset=utf-8");
+    assert_eq!(slice.length, 15);
+    assert!(!slice.eof);
+    assert_eq!(slice.base64, "PCFkb2N0eXBlIGh0bWw+");
+
+    bootstrap_repo_at(&vault_home).unwrap();
+    let git_queue = Arc::new(DefaultGitCommitQueue::spawn(vault_home.clone()).unwrap());
+    let schema_loader = Arc::new(cap_fs::MetaSchemaLoader::new_with_default(
+        vault_home.join(".meta-schema.yaml"),
+    ));
+    let maintainer = Arc::new(cap_fs::MetaMaintainer::new(
+        schema_loader,
+        Arc::new(cap_fs::DefaultAtomicWriter),
+    ));
+    let obs = Arc::new(TrackingObserver::default());
+    maintainer.set_record_observer(Arc::clone(&obs) as Arc<dyn cap_fs::RecordObserver>);
+
+    // 1. Import folder `"landing-site"` into custom Vault folder `"projects/marketing"`:
+    //    `local.sqlite` is automatically skipped while the 3 regular files + `.meta.yaml` sidecars
+    //    are committed cleanly!
+    let receipt = import_staged_deliverables_with_options(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Fail,
+        },
+        &vault_home,
+        "job_direct_1",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(receipt.vault_directory, "projects/marketing");
+    assert_eq!(receipt.imported_files.len(), 3);
+    assert_eq!(receipt.skipped_files.len(), 1);
+    assert_eq!(
+        receipt.skipped_files[0].name,
+        "landing-site/data/local.sqlite"
+    );
+    assert!(
+        !vault_home
+            .join("projects/marketing/landing-site/data/local.sqlite")
+            .exists(),
+        "Vault-reserved .sqlite file must never land inside Vault"
+    );
+    assert!(receipt.commit_oid.is_some());
+
+    let guide_v1 =
+        fs::read_to_string(vault_home.join("projects/marketing/landing-site/docs/guide.md"))
+            .unwrap();
+    let (fm_v1, _) = cap_fs::parse_frontmatter(guide_v1.as_bytes())
+        .unwrap()
+        .unwrap();
+    let orig_entity_id = fm_v1.id().unwrap().to_string();
+    assert!(orig_entity_id.starts_with("e-"));
+
+    // 2. Re-importing colliding path under `Fail` reports exact Vault conflict path without touching disk.
+    let err = import_staged_deliverables_with_options(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site/docs".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Fail,
+        },
+        &vault_home,
+        "job_direct_1",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "import_name_collision: projects/marketing/landing-site/docs/guide.md"
+    );
+
+    // 3. Re-importing under `Skip` cleanly skips existing file.
+    let skip_receipt = import_staged_deliverables_with_options(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site/docs".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Skip,
+        },
+        &vault_home,
+        "job_direct_1",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+    assert!(skip_receipt.imported_files.is_empty());
+    assert_eq!(skip_receipt.skipped_files.len(), 1);
+
+    // 4. Second job updates `guide.md` and imports with `Overwrite` -> preserves original `e-<ULID>` entity id!
+    let job_ws_v2 = base.join("job_ws_v2");
+    let staging_v2 = base.join("staging").join("job_direct_2");
+    fs::create_dir_all(job_ws_v2.join("outbox/landing-site/docs")).unwrap();
+    fs::write(
+        job_ws_v2.join("outbox/landing-site/docs/guide.md"),
+        b"# Launch Guide\nSecond revised edition with metrics.\n",
+    )
+    .unwrap();
+    let (staged_v2, staging_id_v2) = stage_outbox_deliverables(&job_ws_v2, &staging_v2).unwrap();
+
+    let ow_receipt = import_staged_deliverables_with_options(
+        &staging_v2,
+        staging_id_v2,
+        &staged_v2,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site/docs/guide.md".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Overwrite,
+        },
+        &vault_home,
+        "job_direct_2",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ow_receipt.overwritten_files,
+        vec!["projects/marketing/landing-site/docs/guide.md"]
+    );
+    assert!(ow_receipt.commit_oid.is_some());
+
+    let guide_v2 =
+        fs::read_to_string(vault_home.join("projects/marketing/landing-site/docs/guide.md"))
+            .unwrap();
+    assert!(guide_v2.contains("Second revised edition with metrics."));
+    let (fm_v2, _) = cap_fs::parse_frontmatter(guide_v2.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fm_v2.id(),
+        Some(orig_entity_id.as_str()),
+        "Overwrite must preserve existing Markdown entity ID"
+    );
+    let docs_meta = maintainer
+        .load(&vault_home.join("projects/marketing/landing-site/docs"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        docs_meta
+            .entries
+            .get("guide.md")
+            .and_then(|e| e.id.as_deref()),
+        Some(orig_entity_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn t18_in_app_cli_installer_npmrc_discovery_agy_zero_byte_wal_and_codex_desktop_project_sync()
+{
+    use cap_contractors::{export_post_exit_session_history, VendorInstallState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault");
+    let contractor_root = base.join("contractors-root");
+    let fake_user_home = base.join("user-home");
+    fs::create_dir_all(vault_home.join(".advance")).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+
+    // 1. Custom `~/.npmrc` `prefix=~/.my-npm` discovery for Codex + `.claude/bin` discovery for Claude!
+    fs::write(
+        fake_user_home.join(".npmrc"),
+        b"# user custom prefix\nprefix=~/.my-npm\n",
+    )
+    .unwrap();
+    let custom_npm_bin = fake_user_home.join(".my-npm/bin");
+    fs::create_dir_all(&custom_npm_bin).unwrap();
+    let codex_bin = write_executable_python(&custom_npm_bin, "codex", "print('codex ok')\n");
+
+    let claude_bin_dir = fake_user_home.join(".claude/bin");
+    fs::create_dir_all(&claude_bin_dir).unwrap();
+    let claude_bin = write_executable_python(&claude_bin_dir, "claude", "print('claude ok')\n");
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    let initial_recipes = manager.list_recipes();
+    assert_eq!(
+        initial_recipes
+            .iter()
+            .find(|r| r.id == "codex")
+            .and_then(|r| r.resolved_binary.as_deref()),
+        Some(codex_bin.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        initial_recipes
+            .iter()
+            .find(|r| r.id == "claude")
+            .and_then(|r| r.resolved_binary.as_deref()),
+        Some(claude_bin.to_string_lossy().as_ref())
+    );
+
+    // 2. Managed in-app CLI installer (`start_vendor_cli_install` + `vendor_cli_install_status`):
+    //    `grok` is initially uninstalled (`resolved_binary == None` in isolated `fake_user_home` only if not on system PATH;
+    //    test with `antigravity` or a custom install script writing `$HOME/.local/bin/agy` which precedes system dirs!).
+    let expected_agy = fake_user_home.join(".local/bin/agy");
+    assert!(!expected_agy.exists());
+    manager.set_test_install_script(
+        ContractorVendor::Antigravity,
+        [
+            "set -e",
+            "printf '\\033[36mDownloading Antigravity CLI 35%%\\033[0m\\n'",
+            "mkdir -p \"$HOME/.local/bin\"",
+            "printf '#!/bin/sh\\necho agy 1.5.31\\n' > \"$HOME/.local/bin/agy\"",
+            "chmod 755 \"$HOME/.local/bin/agy\"",
+            "echo 'Installing Antigravity CLI 90%'",
+        ]
+        .join("\n"),
+    );
+
+    let started = manager.start_vendor_cli_install("antigravity").unwrap();
+    assert!(matches!(
+        started.state,
+        VendorInstallState::Running | VendorInstallState::Succeeded
+    ));
+
+    let t0 = std::time::Instant::now();
+    let final_install = loop {
+        let st = manager.vendor_cli_install_status("antigravity").unwrap();
+        if st.state == VendorInstallState::Succeeded || st.state == VendorInstallState::Failed {
+            break st;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "installer timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(
+        final_install.state,
+        VendorInstallState::Succeeded,
+        "installer failed: {:?}",
+        final_install.error
+    );
+    assert_eq!(final_install.progress_percent, 100);
+    assert_eq!(
+        final_install.resolved_binary.as_deref(),
+        Some(expected_agy.to_string_lossy().as_ref())
+    );
+    assert!(
+        final_install
+            .log_lines
+            .iter()
+            .all(|ln| !ln.contains('\x1b')),
+        "ANSI escape sequences must be stripped from log_lines: {:?}",
+        final_install.log_lines
+    );
+    let refreshed_recipes = manager.list_recipes();
+    assert_eq!(
+        refreshed_recipes
+            .iter()
+            .find(|r| r.id == "antigravity")
+            .and_then(|r| r.resolved_binary.as_deref()),
+        Some(expected_agy.to_string_lossy().as_ref())
+    );
+
+    // 3. Antigravity `0`-byte `.db-wal` (`SQLITE_FCNTL_PERSIST_WAL`) must NOT abort history export,
+    //    and ephemeral `<contractor_root>/jobs/<job_id>/workspace` maps to persistent `<contractor_root>/staging`!
+    let job_dir = contractor_root.join("jobs/job_persisted_wal");
+    let job_ws = job_dir.join("workspace");
+    let job_home = job_dir.join("home");
+    let agy_conv_dir = job_home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&job_ws).unwrap();
+    fs::create_dir_all(&agy_conv_dir).unwrap();
+
+    let conv_id = "c1112222-3333-4444-8555-666677778899";
+    let src_agy_db = agy_conv_dir.join(format!("{conv_id}.db"));
+    {
+        let conn = rusqlite::Connection::open(&src_agy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+             CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
+             INSERT INTO trajectory_meta VALUES ('c1112222-3333-4444-8555-666677778899', 'c1112222-3333-4444-8555-666677778899', 4, 1);
+             INSERT INTO steps VALUES (0, 1);",
+        )
+        .unwrap();
+    }
+    // Simulate Go SQLite `SQLITE_FCNTL_PERSIST_WAL` leaving a 0-byte `-wal` file after checkpoint!
+    fs::write(agy_conv_dir.join(format!("{conv_id}.db-wal")), b"").unwrap();
+
+    let agy_synced = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &job_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Build responsive portfolio",
+        Some(conv_id),
+    )
+    .unwrap()
+    .expect("0-byte -wal must NOT abort Antigravity history export");
+    assert_eq!(agy_synced.session_id, conv_id);
+    let agy_cmd = agy_synced.resume_command.unwrap();
+    assert!(
+        agy_cmd.contains("agy --conversation c1112222-3333-4444-8555-666677778899"),
+        "must use `agy --conversation`: {agy_cmd}"
+    );
+    assert!(
+        agy_cmd.contains(
+            &contractor_root
+                .join("staging")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "resume command must point to persistent staging directory: {agy_cmd}"
+    );
+    assert!(fake_user_home
+        .join(format!(".gemini/antigravity/conversations/{conv_id}.db"))
+        .is_file());
+    assert!(fake_user_home
+        .join(format!(".gemini/antigravity/annotations/{conv_id}.pbtxt"))
+        .is_file());
+
+    // 4. Codex dual-UUID filename (`rollout-...-<thread_id>_<session_id>.jsonl`) + Desktop `projects`/`project_roots`
+    //    + `preview <> ''` + `thread_history_1.sqlite` paginated sync + `session_meta.payload.cwd` rewrite!
+    let codex_day = job_home.join(".codex/sessions/2026/12/16");
+    fs::create_dir_all(&codex_day).unwrap();
+    let thread_id = "01a27d3a-679c-7441-b190-23bc2be7fb83";
+    let sess_id = "01a27d3a-f2d1-7a31-a771-1af1294f19aa";
+    let dual_fname = format!("rollout-2026-12-16T03-10-00-{thread_id}_{sess_id}.jsonl");
+    fs::write(
+        codex_day.join(&dual_fname),
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{thread_id}\",\"session_id\":\"{sess_id}\",\"cwd\":\"{}\",\"runtime_workspace_roots\":[\"{}\"]}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\"}}}}\n",
+            job_ws.display(),
+            job_ws.display()
+        ),
+    )
+    .unwrap();
+
+    // Populate sandbox `thread_history_1.sqlite` with 1 item so paginated mode syncs cleanly.
+    let src_th_db = job_home.join(".codex/thread_history_1.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&src_th_db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id));
+             CREATE TABLE thread_items (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, item_type TEXT NOT NULL, PRIMARY KEY (thread_id, item_id));
+             CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL);
+             INSERT INTO thread_turns VALUES ('{thread_id}', 'turn-1');
+             INSERT INTO thread_items VALUES ('{thread_id}', 'item-1', 'agentMessage');
+             INSERT INTO thread_history_projection_state VALUES ('{thread_id}', 128, 2);"
+        ))
+        .unwrap();
+    }
+    fs::write(job_home.join(".codex/thread_history_1.sqlite-wal"), b"").unwrap();
+
+    // Host `state_5.sqlite` with Desktop `projects` + `project_roots` + full `threads` schema, plus `thread_history_1.sqlite`.
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    let host_state_db = fake_user_home.join(".codex/state_5.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_state_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', position INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+             CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (project_id, position));
+             CREATE TABLE threads (
+                 id TEXT PRIMARY KEY,
+                 rollout_path TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 source TEXT NOT NULL,
+                 thread_source TEXT,
+                 model_provider TEXT NOT NULL,
+                 cwd TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 preview TEXT NOT NULL DEFAULT '',
+                 name TEXT,
+                 first_user_message TEXT NOT NULL DEFAULT '',
+                 sandbox_policy TEXT NOT NULL,
+                 approval_mode TEXT NOT NULL,
+                 archived INTEGER NOT NULL DEFAULT 0,
+                 memory_mode TEXT NOT NULL DEFAULT 'enabled',
+                 history_mode TEXT NOT NULL DEFAULT 'legacy',
+                 project_id TEXT,
+                 created_at_ms INTEGER,
+                 updated_at_ms INTEGER,
+                 recency_at INTEGER NOT NULL DEFAULT 0,
+                 recency_at_ms INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+    }
+    let host_th_db = fake_user_home.join(".codex/thread_history_1.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_th_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id));
+             CREATE TABLE thread_items (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, item_type TEXT NOT NULL, PRIMARY KEY (thread_id, item_id));
+             CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL);",
+        )
+        .unwrap();
+    }
+
+    // Pass `hint_session_id = None` to exercise dual-UUID extraction as well!
+    let codex_synced = export_post_exit_session_history(
+        ContractorVendor::Codex,
+        &job_home,
+        &job_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Implement realtime chart widget",
+        None,
+    )
+    .unwrap()
+    .expect("expected Codex Desktop + CLI export");
+
+    assert_eq!(codex_synced.session_id, thread_id);
+    assert_eq!(
+        codex_synced.resume_command.as_deref(),
+        Some("codex resume 01a27d3a-679c-7441-b190-23bc2be7fb83")
+    );
+
+    let expected_staging_cwd = contractor_root
+        .join("staging")
+        .to_string_lossy()
+        .into_owned();
+    let exported_rollout = fs::read_to_string(
+        fake_user_home
+            .join(".codex/sessions/2026/12/16")
+            .join(&dual_fname),
+    )
+    .unwrap();
+    let first_line: serde_json::Value =
+        serde_json::from_str(exported_rollout.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        first_line.pointer("/payload/cwd").and_then(|v| v.as_str()),
+        Some(expected_staging_cwd.as_str())
+    );
+
+    {
+        let conn = rusqlite::Connection::open(&host_state_db).unwrap();
+        let (src, tsrc, cwd, preview, hmode, proj_name): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT t.source, t.thread_source, t.cwd, t.preview, t.history_mode, p.name
+                 FROM threads t
+                 JOIN projects p ON t.project_id = p.id
+                 WHERE t.id = ?1",
+                rusqlite::params![thread_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(src, "vscode");
+        assert_eq!(tsrc, "user");
+        assert_eq!(cwd, expected_staging_cwd);
+        assert_eq!(preview, "[Along] Implement realtime chart widget");
+        assert_eq!(hmode, "paginated");
+        assert_eq!(proj_name, "Along Contractors");
+    }
+    {
+        let th_conn = rusqlite::Connection::open(&host_th_db).unwrap();
+        let item_cnt: i64 = th_conn
+            .query_row(
+                "SELECT count(*) FROM thread_items WHERE thread_id = ?1",
+                rusqlite::params![thread_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_cnt, 1);
+    }
 }

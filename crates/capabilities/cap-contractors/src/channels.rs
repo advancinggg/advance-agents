@@ -19,6 +19,7 @@ const MAX_ACCUMULATED_BYTES: usize = 4 * 1024 * 1024;
 pub struct ChannelTurnResult {
     pub final_answer: String,
     pub exit_code: i32,
+    pub vendor_session_id: Option<String>,
 }
 
 /// Drive one turn over a spawned sandboxed harness's stdio pipes, emitting normalized plain-text
@@ -62,7 +63,7 @@ where
 
     on_event("started", format!("channel={} started", kind_label(kind)));
 
-    let answer_res = match kind {
+    let answer_res: Result<(String, Option<String>), String> = match kind {
         ChannelKind::AcpStdio => {
             drive_acp(&mut stdin, &mut reader, workspace, brief, &mut on_event).await
         }
@@ -73,7 +74,9 @@ where
             drive_claude(&mut stdin, &mut reader, brief, &mut on_event).await
         }
         ChannelKind::HeadlessOneShot => {
-            drive_headless(&mut stdin, &mut reader, brief, &mut on_event).await
+            drive_headless(&mut stdin, &mut reader, brief, &mut on_event)
+                .await
+                .map(|ans| (ans, None))
         }
     };
 
@@ -85,7 +88,7 @@ where
         .unwrap_or(1);
 
     match answer_res {
-        Ok(final_answer) => {
+        Ok((final_answer, vendor_session_id)) => {
             on_event(
                 "finished",
                 escape_untrusted_display_text(&format!("completed (exit={exit_code})")),
@@ -93,6 +96,7 @@ where
             Ok(ChannelTurnResult {
                 final_answer,
                 exit_code,
+                vendor_session_id,
             })
         }
         Err(err) => {
@@ -190,7 +194,7 @@ async fn drive_acp<F>(
     workspace: &Path,
     brief: &str,
     on_event: &mut F,
-) -> Result<String, String>
+) -> Result<(String, Option<String>), String>
 where
     F: FnMut(&str, String),
 {
@@ -333,7 +337,12 @@ where
             break;
         }
     }
-    Ok(accumulated)
+    let sid_opt = if session_id.is_empty() || session_id == "default" {
+        None
+    } else {
+        Some(session_id)
+    };
+    Ok((accumulated, sid_opt))
 }
 
 async fn handle_acp_inbound_request<F>(
@@ -401,7 +410,7 @@ async fn drive_codex<F>(
     workspace: &Path,
     brief: &str,
     on_event: &mut F,
-) -> Result<String, String>
+) -> Result<(String, Option<String>), String>
 where
     F: FnMut(&str, String),
 {
@@ -553,7 +562,12 @@ where
             }
         }
     }
-    Ok(accumulated)
+    let tid_opt = if thread_id.is_empty() || thread_id == "thread-1" {
+        None
+    } else {
+        Some(thread_id)
+    };
+    Ok((accumulated, tid_opt))
 }
 
 /// 3. Claude Code stream-JSON over stdio (`D9 item 2`).
@@ -562,7 +576,7 @@ async fn drive_claude<F>(
     reader: &mut BufReader<tokio::fs::File>,
     brief: &str,
     on_event: &mut F,
-) -> Result<String, String>
+) -> Result<(String, Option<String>), String>
 where
     F: FnMut(&str, String),
 {
@@ -581,6 +595,7 @@ where
 
     let mut last_assistant = String::new();
     let mut final_result: Option<String> = None;
+    let mut observed_session_id: Option<String> = None;
 
     while let Some(line) = read_bounded_line(reader).await? {
         if line.trim().is_empty() {
@@ -589,6 +604,17 @@ where
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if observed_session_id.is_none() {
+            if let Some(sid) = msg
+                .get("session_id")
+                .or_else(|| msg.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                observed_session_id = Some(sid.to_owned());
+            }
+        }
         match msg.get("type").and_then(Value::as_str).unwrap_or("") {
             "assistant" => {
                 if let Some(blocks) = msg.pointer("/message/content").and_then(Value::as_array) {
@@ -626,7 +652,7 @@ where
         }
     }
 
-    Ok(final_result.unwrap_or(last_assistant))
+    Ok((final_result.unwrap_or(last_assistant), observed_session_id))
 }
 
 /// 4. One-shot headless mode (`D9 item 3`).

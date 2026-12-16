@@ -53,7 +53,10 @@ pub use advance_git::GitFileHistoryProvider;
 pub use atomic::{
     atomic_write, atomic_write_in_territory, AtomicWriter, DefaultAtomicWriter, MAX_WRITE_BYTES,
 };
-pub use entity_projection::{dir_of_index, project_bytes, project_entities, SchemaEntityProjector};
+pub use entity_projection::{
+    deterministic_meta_entity_id, dir_of_index, project_bytes, project_entities,
+    project_entry_with_meta, SchemaEntityProjector,
+};
 pub use entry::{
     child_meta_to_json, child_meta_to_val, entry_to_json, entry_to_val, scan_result_to_json,
     scan_result_to_val, scope_meta_to_json, scope_meta_to_val, version_entry_to_val, ChildMeta,
@@ -65,7 +68,9 @@ pub use events::{
     MetaSource, RebuildReportSummary, SCHEMA_RELOADED_EVENT_TYPE,
 };
 pub use frontmatter::{
-    canonicalize, normalize, normalize_doc, parse_frontmatter, FrontmatterDoc, FrontmatterError,
+    backfill_file_core_fields, canonicalize, ensure_markdown_frontmatter, is_valid_entity_id_str,
+    normalize, normalize_doc, normalize_imported_markdown_frontmatter, normalize_with_preferred_id,
+    parse_frontmatter, update_markdown_frontmatter_description, FrontmatterDoc, FrontmatterError,
     IdSource, UlidIdSource, MAX_FRONTMATTER_BLOCK_BYTES, MAX_ITEMS_PER_FILE,
 };
 pub use git_sync::{Adv003GitSync, GitSync, GitSyncError, GitSyncOp, PendingFsCommit};
@@ -81,8 +86,8 @@ pub use host_fn::{
     MAX_READ_BYTES,
 };
 pub use meta_maintainer::{
-    DirMetaWrite, EntryMetaValues, MetaFile, MetaMaintainer, RecordChange, RecordObserver,
-    MAX_META_YAML_BYTES,
+    DirMetaWrite, EnrichmentObserver, EntryMetaValues, MetaFile, MetaMaintainer, RecordChange,
+    RecordObserver, MAX_META_YAML_BYTES,
 };
 pub use meta_schema::{
     schema_changes, AspectDisplay, AspectSpec, AutoRule, Cmp, DeriveElse, DeriveRule,

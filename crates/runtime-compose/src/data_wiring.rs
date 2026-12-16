@@ -124,6 +124,19 @@ impl WorkspaceFs for ChainedWorkspaceFs {
         }
     }
 
+    async fn read_entry_meta(&self, agent: &str, path: &str) -> Option<cap_fs::EntryMetaValues> {
+        let physical = self.parts.resolver.resolve_read(agent, path).ok()?;
+        let (parent_dir, file_name) = split(&physical).ok()?;
+        let mut meta = self
+            .parts
+            .maintainer
+            .load(&parent_dir)
+            .await
+            .ok()
+            .flatten()?;
+        meta.entries.remove(&file_name)
+    }
+
     async fn write(
         &self,
         agent: &str,
@@ -391,21 +404,23 @@ pub(crate) async fn build_data_store_with(
     )
     .with_events(events)
     .with_reducer(reducer);
-    let projector = SchemaEntityProjector::new(schema);
+    let projector = SchemaEntityProjector::new(schema).with_workspace_root(workspace_root.clone());
     seed_entity_index(&workspace_root, seed_agent_id, &projector, index.as_ref()).await;
     let store = Arc::new(store);
-    // The `fs.*` handlers share this maintainer: from here on, for as long as the store
-    // lives, their Markdown writes and deletes reach the index and emit the change event,
-    // like writes through the store. The store writes through this same maintainer, so the
-    // observer refers to it weakly (a strong reference would make the two keep each other
-    // alive).
-    maintainer.set_record_observer(Arc::new(WeakStoreRecordObserver(Arc::downgrade(&store))));
+    // The `fs.*` handlers, `OperatorFiles` (Vault), and `VlmDescriptionIndexer` share this
+    // maintainer: from here on, for as long as the store lives, writes, deletes, and metadata
+    // updates across both Markdown and non-Markdown files reach the unified entity index.
+    maintainer.set_record_observer(Arc::new(WeakStoreRecordObserver {
+        store: Arc::downgrade(&store),
+        default_agent_id: seed_agent_id.to_string(),
+        workspace_root,
+    }));
     store
 }
 
-/// Project every `.md` under `workspace_root` (hidden dirs skipped) for `agent_id`.
-/// Best-effort: unreadable / unparsable files are skipped, never fatal. Returns the number
-/// of files projected.
+/// Project every workspace file (`.md` and non-`.md`, hidden/system files skipped) under
+/// `workspace_root` for `agent_id`. Best-effort: unreadable / unparsable files are skipped,
+/// never fatal. Returns the number of files projected.
 pub async fn seed_entity_index(
     workspace_root: &Path,
     agent_id: &str,
@@ -419,30 +434,43 @@ pub async fn seed_entity_index(
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| !(e.depth() > 0 && e.file_name().to_string_lossy().starts_with('.')))
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !name.starts_with('.') && !cap_fs::is_reconciler_skipped_name(&name)
+        })
     {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_file() {
             continue;
         }
-        let is_md = entry
-            .path()
-            .extension()
-            .and_then(|x| x.to_str())
-            .map(|x| x.eq_ignore_ascii_case("md"))
-            .unwrap_or(false);
-        if is_md {
-            files.push(entry.path().to_path_buf());
-            if files.len() >= MAX_SEED_FILES {
-                break;
-            }
+        let fname = entry.file_name().to_string_lossy();
+        if cap_fs::is_reconciler_skipped_name(&fname) {
+            continue;
+        }
+        files.push(entry.path().to_path_buf());
+        if files.len() >= MAX_SEED_FILES {
+            break;
         }
     }
     let now = chrono::Utc::now();
     let mut projected = 0usize;
     for path in files {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
+        let is_md = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case("md") || x.eq_ignore_ascii_case("markdown"))
+            .unwrap_or(false);
+        let bytes = if is_md {
+            let Ok(b) = std::fs::read(&path) else {
+                continue;
+            };
+            b
+        } else {
+            // Non-Markdown assets project directly from `.meta.yaml` without reading multi-MB blobs.
+            Vec::new()
         };
         let rel = path
             .strip_prefix(workspace_root)
@@ -463,7 +491,7 @@ pub async fn seed_entity_index(
     projected
 }
 
-/// Keeps the entity index in step with raw `fs.write` / `fs.delete` of Markdown files.
+/// Keeps the entity index in step with raw `fs.write` / `fs.delete` / `fs.update-entry-meta`.
 pub struct StoreRecordObserver(pub Arc<DataStore>);
 
 #[async_trait]
@@ -475,13 +503,62 @@ impl cap_fs::RecordObserver for StoreRecordObserver {
 
 /// [`StoreRecordObserver`] over a store it does not keep alive: once the store is gone a
 /// change is not recorded (nothing reads the index without the store).
-struct WeakStoreRecordObserver(Weak<DataStore>);
+struct WeakStoreRecordObserver {
+    store: Weak<DataStore>,
+    default_agent_id: String,
+    workspace_root: PathBuf,
+}
 
 #[async_trait]
 impl cap_fs::RecordObserver for WeakStoreRecordObserver {
     async fn record_file_changed(&self, agent_id: &str, path: &str) {
-        if let Some(store) = self.0.upgrade() {
-            store.sync_path(agent_id, path).await;
+        if let Some(store) = self.store.upgrade() {
+            let target = if agent_id.is_empty() {
+                self.default_agent_id.as_str()
+            } else {
+                agent_id
+            };
+            store.sync_path(target, path).await;
+        }
+    }
+
+    async fn record_file_changed_from(&self, change: cap_fs::RecordChange<'_>) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        let target = if change.index_agent.is_empty() {
+            self.default_agent_id.as_str()
+        } else {
+            change.index_agent
+        };
+        if change.op.starts_with("user_")
+            || change.op == "vlm_meta_writeback"
+            || change.op == "contractor_import"
+        {
+            let abs = self
+                .workspace_root
+                .join(change.index_path.trim_start_matches('/'));
+            let is_md = cap_fs::meta_schema::is_markdown_name(change.index_path);
+            store
+                .sync_path_with(
+                    target,
+                    change.index_path,
+                    change.event_agent,
+                    change.op,
+                    move || {
+                        if !abs.is_file() {
+                            return None;
+                        }
+                        if is_md {
+                            std::fs::read(&abs).ok()
+                        } else {
+                            Some(Vec::new())
+                        }
+                    },
+                )
+                .await;
+        } else {
+            store.sync_path(target, change.index_path).await;
         }
     }
 }

@@ -345,7 +345,7 @@ fn valid_entity_ref(s: &str) -> bool {
     })
 }
 
-// ── Exact 37-row table ────────────────────────────────────────────────────────────────────
+// ── Exact 40-row table ────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
 struct LeafSpec {
@@ -444,7 +444,7 @@ pub fn leaf_names(event_type: &str) -> Option<Vec<&'static str>> {
     table_spec(event_type).map(|s| s.leaves.iter().map(|l| l.name).collect())
 }
 
-/// Exact 37 accepted literals (for tests).
+/// Exact 40 accepted literals (for tests).
 pub fn accepted_event_literals() -> &'static [&'static str] {
     &[
         "run.created",
@@ -484,6 +484,9 @@ pub fn accepted_event_literals() -> &'static [&'static str] {
         "files.changed",
         "git.commit",
         "git.rollback",
+        "contractors.approval_requested",
+        "contractors.approval_decided",
+        "contractors.job_completed",
     ]
 }
 
@@ -1143,6 +1146,59 @@ static TABLE: &[EventSpec] = &[
                 max_u32: None,
             },
         ],
+    },
+    // ── contractors (MODULE-028) ────────────────────────────────────────
+    EventSpec {
+        literal: "contractors.approval_requested",
+        priority: ClientEventPriority::Normal,
+        leaves: &[
+            LeafSpec {
+                name: "approval_id",
+                kind: LeafKind::StringScanned,
+                min_u32: None,
+                max_u32: None,
+            },
+            LeafSpec {
+                name: "job_id",
+                kind: LeafKind::StringScanned,
+                min_u32: None,
+                max_u32: None,
+            },
+            LeafSpec {
+                name: "recipe_id",
+                kind: LeafKind::StringScanned,
+                min_u32: None,
+                max_u32: None,
+            },
+        ],
+    },
+    EventSpec {
+        literal: "contractors.approval_decided",
+        priority: ClientEventPriority::Normal,
+        leaves: &[
+            LeafSpec {
+                name: "approval_id",
+                kind: LeafKind::StringScanned,
+                min_u32: None,
+                max_u32: None,
+            },
+            LeafSpec {
+                name: "job_id",
+                kind: LeafKind::StringScanned,
+                min_u32: None,
+                max_u32: None,
+            },
+        ],
+    },
+    EventSpec {
+        literal: "contractors.job_completed",
+        priority: ClientEventPriority::Normal,
+        leaves: &[LeafSpec {
+            name: "job_id",
+            kind: LeafKind::StringScanned,
+            min_u32: None,
+            max_u32: None,
+        }],
     },
 ];
 

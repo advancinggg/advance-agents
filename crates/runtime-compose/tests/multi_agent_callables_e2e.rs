@@ -500,7 +500,10 @@ async fn conversational_root_spawns_child_and_sub_delegates_tasks_and_tears_down
             // Verify child territory file, persisted root `agents:` declaration, and `/client/agents` view.
             let child_review = std::fs::read_to_string(home_path.join("reviewer/review.md"))
                 .expect("child review.md");
-            assert_eq!(child_review, "LGTM: all checks passed");
+            let (_, body_offset) = cap_fs::parse_frontmatter(child_review.as_bytes())
+                .expect("valid markdown frontmatter")
+                .expect("mandatory markdown frontmatter synthesized");
+            assert_eq!(&child_review[body_offset..], "LGTM: all checks passed");
             let root_yaml = std::fs::read_to_string(home_path.join(".agent/config.yaml"))
                 .expect("root config.yaml");
             assert!(

@@ -928,17 +928,60 @@ post-processor:
     }
 }
 
+fn mask_entity_ulids(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("id: e-") {
+        out.push_str(&rest[..idx + 6]);
+        let after = &rest[idx + 6..];
+        if after.len() >= 26
+            && after.as_bytes()[..26]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            out.push_str("<ULID>");
+            rest = &after[26..];
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_value_ulids(val: &mut Value) {
+    match val {
+        Value::String(s) => *s = mask_entity_ulids(s),
+        Value::Array(arr) => {
+            for item in arr {
+                mask_value_ulids(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                mask_value_ulids(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Normalize each recorded chat-completions wire body to its `(role, content, tool_calls, tool_call_id)`
-/// message transcript so `Environment::Native` and `Environment::Wasm` wire transcripts can be
-/// compared directly.
+/// message transcript (masking per-run generated entity ULIDs from mandatory Markdown frontmatter)
+/// so `Environment::Native` and `Environment::Wasm` wire transcripts can be compared directly.
 fn normalized_transcripts(bodies: &[Value]) -> Vec<Vec<Value>> {
     bodies
         .iter()
         .map(|body| {
-            body.get("messages")
+            let mut msgs = body
+                .get("messages")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default()
+                .unwrap_or_default();
+            for m in &mut msgs {
+                mask_value_ulids(m);
+            }
+            msgs
         })
         .collect()
 }
@@ -977,7 +1020,9 @@ async fn contract_261_dual_layer_isomorphism_multi_tool_turn_and_c216_quiescence
         serve.abort();
         let _ = serve.await;
 
-        let plan_on_disk = std::fs::read_to_string(rig.agent_workspace.join("plan.md")).ok();
+        let plan_on_disk = std::fs::read_to_string(rig.agent_workspace.join("plan.md"))
+            .ok()
+            .map(|s| mask_entity_ulids(&s));
         (
             rig.dispatcher.replies(),
             plan_on_disk,
@@ -1010,7 +1055,9 @@ async fn contract_261_dual_layer_isomorphism_multi_tool_turn_and_c216_quiescence
     assert_eq!(native_replies, wasm_replies);
     assert_eq!(
         native_plan.as_deref(),
-        Some("# Isomorphic Plan\nAll layers aligned.\n")
+        Some(
+            "---\nid: e-<ULID>\ntype: document\nname: plan\nslug: plan\ndescription: Isomorphic Plan\nlifecycle: active\n---\n# Isomorphic Plan\nAll layers aligned.\n"
+        )
     );
     assert_eq!(native_plan, wasm_plan);
 

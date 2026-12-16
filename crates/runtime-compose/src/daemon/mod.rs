@@ -30,7 +30,6 @@ use std::time::{Duration, SystemTime};
 
 use advance_runtime::config::RuntimeConfigProvider;
 use advance_runtime::{RuntimeHost, RuntimeHostBuilder};
-use async_trait::async_trait;
 
 // Slice BS-3 (2026-06-03) — CLI-composition-root agent-loop wiring (D12).
 // WS-A (2026-06-04) — Message/MessageKind for the `POST /msg` inbound source.
@@ -1634,7 +1633,7 @@ struct GatedAssembler {
 }
 
 #[cfg(feature = "test-support")]
-#[async_trait]
+#[async_trait::async_trait]
 impl ContextAssembler for GatedAssembler {
     async fn assemble(
         &self,

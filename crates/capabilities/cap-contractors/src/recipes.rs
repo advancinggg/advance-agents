@@ -149,12 +149,25 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
                 ISOLATED_KEYCHAIN_MARKER.into(),
                 ".config/antigravity/credentials.json".into(),
                 ".gemini/antigravity/credentials.json".into(),
+                ".gemini/antigravity-cli/cache/acp-auth-state.json".into(),
+                ".gemini/antigravity-cli/cache/onboarding.json".into(),
+                ".gemini/antigravity-cli/jetski_state.pbtxt".into(),
+                ".gemini/antigravity-cli/installation_id".into(),
+                ".gemini/antigravity-cli/settings.json".into(),
+                ".gemini/config/.migrated".into(),
+                ".gemini/config/config.json".into(),
             ],
-            sign_in_hosts: vec!["accounts.google.com".into(), "antigravity.google".into()],
+            sign_in_hosts: vec![
+                "accounts.google.com".into(),
+                "antigravity.google".into(),
+                "auth.cloud.google".into(),
+            ],
             allowed_hosts: with_common_hosts(&[
                 "*.googleapis.com",
                 "*.google.com",
                 "antigravity.google",
+                "auth.cloud.google",
+                "*.cloud.google",
             ]),
             default_network: ContractorNetworkMode::Pinned,
             uses_isolated_keychain: true,
@@ -163,28 +176,222 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
     ]
 }
 
+/// Official one-line macOS CLI installation command for each built-in contractor vendor.
+pub fn recipe_install_command(vendor: ContractorVendor) -> Option<&'static str> {
+    match vendor {
+        ContractorVendor::Claude => Some("curl -fsSL https://claude.ai/install.sh | bash"),
+        ContractorVendor::Codex => Some("npm install -g @openai/codex"),
+        ContractorVendor::Grok => Some("curl -fsSL https://x.ai/cli/install.sh | bash"),
+        ContractorVendor::Antigravity => {
+            Some("curl -fsSL https://antigravity.google/install.sh | sh")
+        }
+        ContractorVendor::CustomAcp => None,
+    }
+}
+
+fn parse_semver_tuple(raw: &str) -> (u32, u32, u32) {
+    let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let mut parts = trimmed.split(|c: char| !c.is_ascii_digit());
+    let maj = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let min = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let pat = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (maj, min, pat)
+}
+
+fn collect_versioned_bin_dirs(
+    versions_root: &Path,
+    bin_subpath: &str,
+    default_hint: Option<&str>,
+) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(versions_root) else {
+        return Vec::new();
+    };
+    let clean_hint = default_hint
+        .map(|s| s.trim().trim_start_matches('v').trim_start_matches('V'))
+        .filter(|s| !s.is_empty() && s.chars().next().is_some_and(|c| c.is_ascii_digit()));
+
+    let mut items: Vec<(bool, (u32, u32, u32), String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let bin_dir = path.join(bin_subpath);
+        if !bin_dir.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let norm_name = name.trim_start_matches('v').trim_start_matches('V');
+        let matches_hint =
+            clean_hint.is_some_and(|h| norm_name == h || norm_name.starts_with(&format!("{h}.")));
+        items.push((matches_hint, parse_semver_tuple(&name), name, bin_dir));
+    }
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    items.into_iter().map(|(_, _, _, dir)| dir).collect()
+}
+
+/// Ordered candidate `bin` directories across standalone installers, Homebrew, `/usr/local`,
+/// and common macOS Node/package version managers (`nvm`, `fnm`, `volta`, `pnpm`, `bun`, `mise`,
+/// `asdf`, `yarn`, `~/.npm-global`, `n`, `cargo`), plus operator-approved `extra_roots`.
+pub fn discover_user_toolchain_bin_dirs(
+    real_user_home: Option<&Path>,
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    if let Some(uh) = real_user_home {
+        for rel in [
+            ".local/bin",
+            ".claude/bin",
+            ".claude/local",
+            ".claude/local/bin",
+            ".grok/bin",
+            ".codex/bin",
+            ".antigravity/bin",
+            ".antigravity/antigravity/bin",
+            ".gemini/antigravity-cli/bin",
+            ".bun/bin",
+            "Library/pnpm",
+            ".local/share/pnpm",
+            ".volta/bin",
+            ".npm-global/bin",
+            ".npm-packages/bin",
+            ".yarn/bin",
+            ".config/yarn/global/node_modules/.bin",
+            ".nix-profile/bin",
+        ] {
+            push_unique(uh.join(rel));
+        }
+
+        // Honor custom `prefix=...` in `~/.npmrc` (e.g. `prefix=~/.npm-global` or `prefix=/custom/npm`).
+        if let Ok(npmrc) = fs::read_to_string(uh.join(".npmrc")) {
+            for line in npmrc.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                    continue;
+                }
+                if let Some(raw_val) = trimmed.strip_prefix("prefix") {
+                    let rest = raw_val.trim_start();
+                    if let Some(eq_val) = rest.strip_prefix('=') {
+                        let clean = eq_val.trim().trim_matches('"').trim_matches('\'');
+                        if !clean.is_empty() {
+                            let expanded = if let Some(sub) = clean.strip_prefix("~/") {
+                                uh.join(sub)
+                            } else if let Some(sub) = clean.strip_prefix("$HOME/") {
+                                uh.join(sub)
+                            } else if let Some(sub) = clean.strip_prefix("${HOME}/") {
+                                uh.join(sub)
+                            } else {
+                                PathBuf::from(clean)
+                            };
+                            push_unique(expanded.join("bin"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // nvm: honor `~/.nvm/alias/default` when numeric, otherwise newest semver first.
+        let nvm_hint = fs::read_to_string(uh.join(".nvm/alias/default")).ok();
+        for d in
+            collect_versioned_bin_dirs(&uh.join(".nvm/versions/node"), "bin", nvm_hint.as_deref())
+        {
+            push_unique(d);
+        }
+
+        // fnm: check all 3 standard macOS locations + `aliases/default/bin` symlink.
+        for fnm_base in [
+            uh.join("Library/Application Support/fnm"),
+            uh.join(".local/share/fnm"),
+            uh.join(".fnm"),
+        ] {
+            let default_bin = fnm_base.join("aliases/default/bin");
+            if default_bin.is_dir() {
+                if let Ok(canon) = default_bin.canonicalize() {
+                    push_unique(canon);
+                } else {
+                    push_unique(default_bin);
+                }
+            }
+            for d in collect_versioned_bin_dirs(
+                &fnm_base.join("node-versions"),
+                "installation/bin",
+                None,
+            ) {
+                push_unique(d);
+            }
+        }
+
+        // mise & asdf: direct Node install bins first, then shims.
+        for d in
+            collect_versioned_bin_dirs(&uh.join(".local/share/mise/installs/node"), "bin", None)
+        {
+            push_unique(d);
+        }
+        push_unique(uh.join(".local/share/mise/shims"));
+        for d in collect_versioned_bin_dirs(&uh.join(".asdf/installs/node"), "bin", None) {
+            push_unique(d);
+        }
+        push_unique(uh.join(".asdf/shims"));
+
+        push_unique(uh.join("n/bin"));
+        push_unique(uh.join(".cargo/bin"));
+    }
+
+    for sys in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/opt/homebrew/share/npm/bin",
+        "/usr/local/bin",
+        "/usr/local/share/npm/bin",
+        "/opt/local/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        push_unique(PathBuf::from(sys));
+    }
+
+    for root in extra_roots {
+        push_unique(root.join("bin"));
+        push_unique(root.clone());
+    }
+
+    dirs
+}
+
+fn resolve_named_executable(
+    name: &str,
+    real_user_home: Option<&Path>,
+    extra_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let p = Path::new(name);
+    if p.is_absolute() {
+        return is_executable_file(p).then(|| p.to_path_buf());
+    }
+    for dir in discover_user_toolchain_bin_dirs(real_user_home, extra_roots) {
+        let full = dir.join(name);
+        if is_executable_file(&full) {
+            return Some(full);
+        }
+    }
+    None
+}
+
 /// Resolve a recipe's binary path on disk without spawning any subprocess.
 pub fn resolve_recipe_binary(
     recipe: &ContractorRecipe,
     real_user_home: Option<&Path>,
     extra_roots: &[PathBuf],
 ) -> Option<PathBuf> {
-    let mut search_dirs: Vec<PathBuf> = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ];
-    if let Some(uh) = real_user_home {
-        search_dirs.insert(0, uh.join(".local/bin"));
-        search_dirs.insert(1, uh.join(".grok/bin"));
-        search_dirs.insert(2, uh.join(".cargo/bin"));
-    }
-    for root in extra_roots {
-        search_dirs.push(root.join("bin"));
-        search_dirs.push(root.clone());
-    }
-
+    let search_dirs = discover_user_toolchain_bin_dirs(real_user_home, extra_roots);
     for cand in &recipe.binary_candidates {
         let p = Path::new(cand);
         if p.is_absolute() {
@@ -225,25 +432,41 @@ pub fn vendor_sign_in_dir(contractor_root: &Path, vendor: ContractorVendor) -> P
     contractor_root.join("sign-ins").join(vendor.as_str())
 }
 
-/// Optional human-readable UX guidance for a recipe card (e.g. distinguishing `Antigravity.app`
-/// desktop from the standalone `agy` v1.5+ CLI, or noting isolated sandbox keychain protection).
+/// Optional human-readable UX guidance for a recipe card (e.g. install instructions when a CLI
+/// is missing, distinguishing `Antigravity.app` desktop from standalone `agy` v1.5+, or noting
+/// isolated sandbox keychain protection).
 pub fn recipe_status_note(
     recipe: &ContractorRecipe,
     resolved_binary: Option<&Path>,
 ) -> Option<String> {
-    if recipe.vendor == ContractorVendor::Antigravity {
-        if resolved_binary.is_none() {
-            if Path::new("/Applications/Antigravity.app").exists() {
-                return Some(
-                    "Antigravity.app desktop does not bundle agy CLI — install agy v1.5+ (curl -fsSL https://antigravity.google/install.sh | sh)"
-                        .into(),
-                );
+    if resolved_binary.is_none() {
+        return match recipe.vendor {
+            ContractorVendor::Claude => Some(
+                "Install Claude Code CLI — curl -fsSL https://claude.ai/install.sh | bash".into(),
+            ),
+            ContractorVendor::Codex => {
+                Some("Install OpenAI Codex CLI — npm install -g @openai/codex".into())
             }
-            return Some(
-                "Requires Antigravity CLI (agy v1.5+) — curl -fsSL https://antigravity.google/install.sh | sh"
-                    .into(),
-            );
-        }
+            ContractorVendor::Grok => {
+                Some("Install xAI Grok CLI — curl -fsSL https://x.ai/cli/install.sh | bash".into())
+            }
+            ContractorVendor::Antigravity => {
+                if Path::new("/Applications/Antigravity.app").exists() {
+                    Some(
+                        "Antigravity.app desktop does not bundle agy CLI — install agy v1.5+ (curl -fsSL https://antigravity.google/install.sh | sh)"
+                            .into(),
+                    )
+                } else {
+                    Some(
+                        "Requires Antigravity CLI (agy v1.5+) — curl -fsSL https://antigravity.google/install.sh | sh"
+                            .into(),
+                    )
+                }
+            }
+            ContractorVendor::CustomAcp => None,
+        };
+    }
+    if recipe.vendor == ContractorVendor::Antigravity {
         return Some(
             "Isolated sandbox keychain (your macOS Keychain & Along Vault remain closed)".into(),
         );
@@ -254,26 +477,250 @@ pub fn recipe_status_note(
     None
 }
 
+fn path_has_js_or_node_modules(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(ext, "js" | "mjs" | "cjs") {
+            return true;
+        }
+    }
+    path.components().any(|c| c.as_os_str() == "node_modules")
+}
+
+/// Detect whether `binary` (or its symlink target) is a Node.js script or shell shim invoking `node`
+/// (such as `npm install -g @openai/codex` or `pnpm add -g @openai/codex`), without executing it.
+fn binary_needs_node_runtime(binary: &Path) -> bool {
+    if path_has_js_or_node_modules(binary) {
+        return true;
+    }
+    let target = binary
+        .canonicalize()
+        .unwrap_or_else(|_| binary.to_path_buf());
+    if path_has_js_or_node_modules(&target) {
+        return true;
+    }
+    let Ok(mut f) = fs::File::open(&target) else {
+        return false;
+    };
+    let mut head = [0u8; 1024];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    if n < 2 || &head[..2] != b"#!" {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&head[..n]);
+    let lower = text.to_ascii_lowercase();
+    lower.contains("node")
+}
+
+fn is_forbidden_real_home_vendor_state_dir(cand: &Path, real_user_home: Option<&Path>) -> bool {
+    let Some(uh) = real_user_home else {
+        return false;
+    };
+    let uh_canon = uh.canonicalize().unwrap_or_else(|_| uh.to_path_buf());
+    let cand_canon = cand.canonicalize().unwrap_or_else(|_| cand.to_path_buf());
+    for rel in [
+        ".claude",
+        ".codex",
+        ".grok",
+        ".config/grok",
+        ".gemini",
+        ".config/antigravity",
+    ] {
+        let forbidden = uh_canon.join(rel);
+        let forbidden_canon = forbidden.canonicalize().unwrap_or(forbidden);
+        // Refuse mounting the vendor credential directory itself (e.g. `~/.grok` which holds
+        // `credentials.json`), while allowing safe binary sub-folders like `~/.grok/downloads` or `~/.grok/bin`.
+        if cand_canon == forbidden_canon {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_single_binary_candidates(
+    bin: &Path,
+    real_user_home: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+) {
+    let mut push_cand = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    if let Some(p) = bin.parent() {
+        push_cand(p.to_path_buf());
+    }
+    let canon_opt = bin.canonicalize().ok();
+    if let Some(ref canon_bin) = canon_opt {
+        if let Some(cp) = canon_bin.parent() {
+            push_cand(cp.to_path_buf());
+        }
+    }
+
+    let uh_canon = real_user_home.map(|uh| uh.canonicalize().unwrap_or_else(|_| uh.to_path_buf()));
+
+    for probe in std::iter::once(bin).chain(canon_opt.as_deref()) {
+        let probe_canon = probe.canonicalize().unwrap_or_else(|_| probe.to_path_buf());
+
+        // 1. Any `node_modules` ancestor (e.g. `<prefix>/lib/node_modules/@openai/codex/bin/codex.js`
+        // needs `<prefix>/lib/node_modules` so `../package.json` and sibling `@openai/codex-darwin-arm64`
+        // resolve cleanly inside Seatbelt).
+        for anc in probe_canon.ancestors() {
+            if anc.file_name().is_some_and(|n| n == "node_modules") {
+                push_cand(anc.to_path_buf());
+                if let Some(parent) = anc.parent() {
+                    if parent.file_name().is_some_and(|n| n == "lib") {
+                        push_cand(parent.to_path_buf());
+                        if let Some(prefix) = parent.parent() {
+                            let is_root_like = prefix == Path::new("/")
+                                || prefix == Path::new("/usr")
+                                || prefix == Path::new("/Users")
+                                || uh_canon.as_deref() == Some(prefix);
+                            if !is_root_like {
+                                let sib_bin = prefix.join("bin");
+                                if sib_bin.is_dir() {
+                                    push_cand(sib_bin);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Known isolated package/version-manager prefixes under `real_user_home`.
+        if let Some(ref uh) = uh_canon {
+            for versions_rel in [
+                ".nvm/versions/node",
+                ".local/share/mise/installs/node",
+                ".asdf/installs/node",
+            ] {
+                let base = uh.join(versions_rel);
+                if let Ok(rest) = probe_canon.strip_prefix(&base) {
+                    if let Some(ver_comp) = rest.components().next() {
+                        push_cand(base.join(ver_comp.as_os_str()));
+                    }
+                }
+            }
+            for fnm_rel in [
+                "Library/Application Support/fnm/node-versions",
+                ".local/share/fnm/node-versions",
+                ".fnm/node-versions",
+            ] {
+                let base = uh.join(fnm_rel);
+                if let Ok(rest) = probe_canon.strip_prefix(&base) {
+                    if let Some(ver_comp) = rest.components().next() {
+                        let inst = base.join(ver_comp.as_os_str()).join("installation");
+                        if inst.is_dir() {
+                            push_cand(inst);
+                        } else {
+                            push_cand(base.join(ver_comp.as_os_str()));
+                        }
+                    }
+                }
+            }
+            for whole_rel in [
+                "Library/pnpm",
+                ".local/share/pnpm",
+                ".npm-global",
+                ".npm-packages",
+                "n",
+            ] {
+                let base = uh.join(whole_rel);
+                if probe_canon.starts_with(&base) && base.is_dir() {
+                    push_cand(base);
+                }
+            }
+            if probe_canon.starts_with(uh.join(".volta")) {
+                for sub in [".volta/bin", ".volta/tools"] {
+                    let p = uh.join(sub);
+                    if p.is_dir() {
+                        push_cand(p);
+                    }
+                }
+            }
+            if probe_canon.starts_with(uh.join(".bun")) {
+                for sub in [".bun/bin", ".bun/install"] {
+                    let p = uh.join(sub);
+                    if p.is_dir() {
+                        push_cand(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collect `PATH` directories required to execute `binary` (and any companion `node` interpreter
+/// when `binary` is a Node.js script/wrapper such as `codex`) inside Seatbelt.
+pub fn collect_binary_path_dirs(
+    binary: &Path,
+    real_user_home: Option<&Path>,
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(p) = binary.parent() {
+        dirs.push(p.to_path_buf());
+    }
+    if binary_needs_node_runtime(binary) {
+        let has_sibling_node = binary
+            .parent()
+            .is_some_and(|p| is_executable_file(&p.join("node")));
+        if !has_sibling_node {
+            if let Some(node_bin) = resolve_named_executable("node", real_user_home, extra_roots) {
+                if let Some(np) = node_bin.parent() {
+                    let np_buf = np.to_path_buf();
+                    if !dirs.contains(&np_buf) {
+                        dirs.push(np_buf);
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
 /// Collect validated read-only directories needed to execute `binary` inside Seatbelt, including
-/// both the symlink's parent directory (e.g. `~/.local/bin`) and its canonical target's parent
-/// directory (e.g. `~/.local/share/claude/versions`), while refusing any overlap with Along homes
-/// or sensitive real-home credential subdirectories (`D2`, `D4`).
+/// symlink targets, `node_modules` / version-manager prefixes (`nvm`, `fnm`, `volta`, `pnpm`,
+/// `bun`, `mise`, `asdf`, `~/.npm-global`), and companion `node` runtime directories when `binary`
+/// is a Node-wrapped CLI, while refusing any overlap with Along homes or host credential folders
+/// (`D2`, `D4`).
 pub fn collect_binary_read_roots(
     binary: &Path,
     along_homes: &[PathBuf],
     real_user_home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    collect_binary_read_roots_with_extras(binary, along_homes, real_user_home, &[])
+}
+
+pub fn collect_binary_read_roots_with_extras(
+    binary: &Path,
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(p) = binary.parent() {
-        candidates.push(p.to_path_buf());
-    }
-    if let Ok(canon_bin) = binary.canonicalize() {
-        if let Some(cp) = canon_bin.parent() {
-            candidates.push(cp.to_path_buf());
+    collect_single_binary_candidates(binary, real_user_home, &mut candidates);
+
+    if binary_needs_node_runtime(binary) {
+        let sibling_node = binary
+            .parent()
+            .map(|p| p.join("node"))
+            .filter(|p| is_executable_file(p));
+        let node_opt =
+            sibling_node.or_else(|| resolve_named_executable("node", real_user_home, extra_roots));
+        if let Some(node_bin) = node_opt {
+            collect_single_binary_candidates(&node_bin, real_user_home, &mut candidates);
         }
     }
+
+    let mut out = Vec::new();
     for cand in candidates {
+        if is_forbidden_real_home_vendor_state_dir(&cand, real_user_home) {
+            continue;
+        }
         if let Ok(valid) = validate_root_disjoint_from_homes(
             "recipe_binary_parent",
             &cand,
@@ -382,9 +829,55 @@ pub fn prepare_job_home_and_symlinks(
         .filter(|r| *r != ISOLATED_KEYCHAIN_MARKER)
         .cloned()
         .collect();
-    if recipe.uses_isolated_keychain && !rel_targets.iter().any(|r| r == ISOLATED_KEYCHAIN_REL_PATH)
-    {
-        rel_targets.push(ISOLATED_KEYCHAIN_REL_PATH.to_owned());
+    if recipe.uses_isolated_keychain {
+        for extra in [
+            ISOLATED_KEYCHAIN_REL_PATH,
+            "Library/Preferences/com.apple.security.plist",
+        ] {
+            if !rel_targets.iter().any(|r| r == extra) {
+                rel_targets.push(extra.to_owned());
+            }
+        }
+    }
+
+    // For `uses_isolated_keychain` recipes (`O13`, Antigravity `agy acp`), stage ephemeral `0600`
+    // regular-file copies into `job_home` via `O_NOFOLLOW` instead of read-only symlinks:
+    // 1. `<contractor_root>/sign-ins/<vendor>/` remains completely unmounted/unreachable from
+    //    `SandboxKind::Job` (`target_files` is empty), so the kept sign-in files cannot be mutated;
+    // 2. Inside `job_home`, `/usr/bin/security add-generic-password -U` (used by `agy` when
+    //    refreshing an expired 1-hour Google OAuth access token) and `jetski_state.pbtxt` updates
+    //    succeed without `EPERM`, and `job_home` is wiped immediately on job exit.
+    if recipe.uses_isolated_keychain {
+        let mut copied_keychain = false;
+        for rel in &rel_targets {
+            if !is_safe_rel_path(rel) {
+                continue;
+            }
+            let src = sign_in_root.join(rel);
+            let dst = job_home.join(rel);
+            if copy_signin_file_nofollow_0600(&src, &dst)? && rel == ISOLATED_KEYCHAIN_REL_PATH {
+                copied_keychain = true;
+            }
+        }
+        if recipe.vendor == ContractorVendor::Antigravity && copied_keychain {
+            let auth_state_path =
+                job_home.join(".gemini/antigravity-cli/cache/acp-auth-state.json");
+            if !auth_state_path.exists() {
+                if let Some(parent) = auth_state_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let method = recipe
+                    .acp_auth_method
+                    .as_deref()
+                    .unwrap_or("oauth-personal");
+                fs::write(
+                    &auth_state_path,
+                    serde_json::to_vec(&json!({ "methodId": method })).unwrap_or_default(),
+                )?;
+                set_file_mode_0600(&auth_state_path);
+            }
+        }
+        return Ok(Vec::new());
     }
 
     let mut target_files = Vec::new();
@@ -414,6 +907,54 @@ pub fn prepare_job_home_and_symlinks(
         target_files.push(canon_target);
     }
     Ok(target_files)
+}
+
+const MAX_ISOLATED_SIGNIN_COPY_BYTES: u64 = 16 * 1024 * 1024;
+
+fn copy_signin_file_nofollow_0600(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() > MAX_ISOLATED_SIGNIN_COPY_BYTES {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(src)
+        {
+            Ok(f) => f,
+            Err(_) => return Ok(false),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = match fs::File::open(src) {
+        Ok(f) => f,
+        Err(_) => return Ok(false),
+    };
+
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_ISOLATED_SIGNIN_COPY_BYTES)
+        .read_to_end(&mut bytes)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dst, &bytes)?;
+    set_file_mode_0600(dst);
+    Ok(true)
+}
+
+fn set_file_mode_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Build the clean allowlisted environment for a sandboxed contractor or vendor-login process
@@ -493,6 +1034,8 @@ pub fn build_contractor_env(
         env.insert("http_proxy".into(), p.clone());
         env.insert("https_proxy".into(), p.clone());
         env.insert("all_proxy".into(), p);
+        env.insert("NO_PROXY".into(), "127.0.0.1,localhost,::1".into());
+        env.insert("no_proxy".into(), "127.0.0.1,localhost,::1".into());
     }
 
     env
@@ -634,6 +1177,66 @@ fn ensure_isolated_keychain_initialized(
     Ok(())
 }
 
+/// Unlock an isolated empty-password contractor keychain (`<home_dir>/Library/Keychains/login.keychain-db`)
+/// inside `profile` so both ephemeral per-job `0600` keychain copies and post-reboot `SecurityServer`
+/// sessions never block waiting on an interactive unlock prompt.
+pub fn unlock_isolated_keychain(
+    policy: ProcessPolicy,
+    profile: &GeneratedProfile,
+    home_dir: &Path,
+    env_map: &BTreeMap<String, String>,
+    work_dir: &Path,
+) {
+    let kc_path = home_dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+    if !kc_path.is_file() {
+        return;
+    }
+    let sec_bin = PathBuf::from("/usr/bin/security");
+    if !sec_bin.exists() {
+        return;
+    }
+    let kc_str = kc_path.to_string_lossy().into_owned();
+    let unlock_args = vec![
+        "unlock-keychain".to_owned(),
+        "-p".to_owned(),
+        String::new(),
+        kc_str.clone(),
+    ];
+    if let Ok(ch) = spawn_sandboxed(
+        policy,
+        profile,
+        &sec_bin,
+        &unlock_args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Null,
+        StdioMode::Null,
+    ) {
+        let _ = ch.wait_blocking();
+    }
+    let list_args = vec![
+        "list-keychains".to_owned(),
+        "-d".to_owned(),
+        "user".to_owned(),
+        "-s".to_owned(),
+        kc_str,
+    ];
+    if let Ok(ch2) = spawn_sandboxed(
+        policy,
+        profile,
+        &sec_bin,
+        &list_args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Null,
+        StdioMode::Null,
+    ) {
+        let _ = ch2.wait_blocking();
+    }
+}
+
 fn write_open_url_capture_shim(work_dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     let shim_dir = work_dir.join(".along-bin");
     fs::create_dir_all(&shim_dir)?;
@@ -715,7 +1318,9 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         write_open_url_capture_shim(&work_dir).map_err(|e| e.to_string())?;
 
     let mut ro_roots = extra_roots.to_vec();
-    for br in collect_binary_read_roots(binary, along_homes, real_user_home) {
+    for br in
+        collect_binary_read_roots_with_extras(binary, along_homes, real_user_home, extra_roots)
+    {
         if !ro_roots.contains(&br) {
             ro_roots.push(br);
         }
@@ -741,7 +1346,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         if let Some(shim_dir) = open_shim.parent() {
             prepend.push(shim_dir.to_string_lossy().into_owned());
         }
-        if let Some(bin_dir) = binary.parent() {
+        for bin_dir in collect_binary_path_dirs(binary, real_user_home, extra_roots) {
             prepend.push(bin_dir.to_string_lossy().into_owned());
         }
         if let Some(existing_path) = env_map.get("PATH").cloned() {

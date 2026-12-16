@@ -534,8 +534,12 @@ async fn a_default_home_sends_the_tool_call_and_its_result_back_in_round_two() {
             1,
             "round two does not repeat the prompt: {two:#?}"
         );
+        let note_on_disk = std::fs::read_to_string(&note).expect("the note");
+        let (_, body_offset) = cap_fs::parse_frontmatter(note_on_disk.as_bytes())
+            .expect("valid markdown frontmatter")
+            .expect("mandatory markdown frontmatter synthesized");
         assert_eq!(
-            std::fs::read_to_string(&note).expect("the note"),
+            &note_on_disk[body_offset..],
             NOTE_TEXT,
             "the call ran through the production dispatcher"
         );

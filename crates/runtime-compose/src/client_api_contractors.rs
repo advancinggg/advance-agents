@@ -299,6 +299,22 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
         to_value(status)
     }
 
+    fn start_vendor_install(&self, vendor: &str) -> Result<Value, ClientError> {
+        let status = self
+            .manager
+            .start_vendor_cli_install(vendor)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(status)
+    }
+
+    fn get_vendor_install_status(&self, vendor: &str) -> Result<Value, ClientError> {
+        let status = self
+            .manager
+            .vendor_cli_install_status(vendor)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(status)
+    }
+
     fn list_approvals(&self) -> Result<Value, ClientError> {
         to_value(self.manager.list_pending_approvals())
     }
@@ -401,17 +417,88 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
     }
 
     fn import_deliverables(&self, job_id: &str, body: &Value) -> Result<Value, ClientError> {
-        let selected = if body.get("files").is_some_and(|v| !v.is_null()) {
+        let selected_names = if body.get("files").is_some_and(|v| !v.is_null()) {
             Some(parse_opt_strings(body, "files")?)
         } else {
             None
         };
+        let destination_dir = match body.get("destination_dir") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::InvalidRequest,
+                    "`destination_dir` must be a string",
+                ));
+            }
+        };
+        let strip_prefix = match body.get("strip_prefix") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::InvalidRequest,
+                    "`strip_prefix` must be a string",
+                ));
+            }
+        };
+        let conflict_policy = match body.get("conflict_policy") {
+            None | Some(Value::Null) => cap_contractors::DeliverableConflictPolicy::Fail,
+            Some(Value::String(s)) => match s.as_str() {
+                "fail" => cap_contractors::DeliverableConflictPolicy::Fail,
+                "overwrite" => cap_contractors::DeliverableConflictPolicy::Overwrite,
+                "skip" => cap_contractors::DeliverableConflictPolicy::Skip,
+                _ => {
+                    return Err(ClientError::new(
+                        ClientErrorCode::InvalidRequest,
+                        "`conflict_policy` must be `fail`, `overwrite`, or `skip`",
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::InvalidRequest,
+                    "`conflict_policy` must be a string",
+                ));
+            }
+        };
+        let opts = cap_contractors::DeliverableImportOptions {
+            selected_names,
+            destination_dir,
+            strip_prefix,
+            conflict_policy,
+        };
         let mgr = Arc::clone(&self.manager);
         let id = job_id.to_owned();
-        let res =
-            block_on_contractor_future(async move { mgr.import_deliverables(&id, selected).await });
+        let res = block_on_contractor_future(async move {
+            mgr.import_deliverables_with_options(&id, opts).await
+        });
         let receipt = res.map_err(|e| map_contractor_error(&e))?;
         to_value(receipt)
+    }
+
+    fn read_deliverable(&self, job_id: &str, body: &Value) -> Result<Value, ClientError> {
+        let rel_path = body
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::new(ClientErrorCode::InvalidRequest, "missing `path`"))?;
+        let offset = match body.get("offset") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                ClientError::new(ClientErrorCode::InvalidRequest, "`offset` must be u64")
+            })?,
+        };
+        let max_bytes = match body.get("max_bytes") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                ClientError::new(ClientErrorCode::InvalidRequest, "`max_bytes` must be u64")
+            })? as usize,
+        };
+        let slice = self
+            .manager
+            .read_deliverable_slice(job_id, rel_path, offset, max_bytes)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(slice)
     }
 }
 

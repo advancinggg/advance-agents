@@ -204,15 +204,25 @@ fn delete_path_tx(
     path: &str,
 ) -> rusqlite::Result<()> {
     tx.execute(
-        "DELETE FROM entity_aspect WHERE entity_rowid IN (SELECT rowid FROM entity_index WHERE agent_id = ?1 AND path = ?2)",
+        "DELETE FROM entity_aspect WHERE entity_rowid IN (
+            SELECT rowid FROM entity_index
+            WHERE agent_id = ?1
+              AND (path = ?2 OR (length(?2) > 0 AND substr(path, 1, length(?2) + 1) = ?2 || '/'))
+        )",
         params![agent_id, path],
     )?;
     tx.execute(
-        "DELETE FROM entity_occurrence WHERE entity_rowid IN (SELECT rowid FROM entity_index WHERE agent_id = ?1 AND path = ?2)",
+        "DELETE FROM entity_occurrence WHERE entity_rowid IN (
+            SELECT rowid FROM entity_index
+            WHERE agent_id = ?1
+              AND (path = ?2 OR (length(?2) > 0 AND substr(path, 1, length(?2) + 1) = ?2 || '/'))
+        )",
         params![agent_id, path],
     )?;
     tx.execute(
-        "DELETE FROM entity_index WHERE agent_id = ?1 AND path = ?2",
+        "DELETE FROM entity_index
+         WHERE agent_id = ?1
+           AND (path = ?2 OR (length(?2) > 0 AND substr(path, 1, length(?2) + 1) = ?2 || '/'))",
         params![agent_id, path],
     )?;
     Ok(())

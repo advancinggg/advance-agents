@@ -746,6 +746,9 @@ pub struct WiringHandles {
     pub files_core: Option<Arc<OperatorFiles>>,
     /// Shared `.meta.yaml` maintainer. Hoisted for fs homes and for files-served non-fs homes.
     pub meta_maintainer: Option<Arc<MetaMaintainer>>,
+    /// Vault maintenance coordinator (one-click legacy reconciliation + background LLM/VLM
+    /// description enrichment). Unregistered and cancelled automatically on drop.
+    pub vault_maintenance: Option<crate::vault_maintenance::VaultMaintenanceRegistration>,
     /// Git-family PR-1: the workspace repository's state after the compose-time
     /// bootstrap (`advance_git::ensure_workspace_repo`). `Ready` on every initialized
     /// workspace (a missing `.git` is created); `NotMain` / `Unreadable` are reported
@@ -4065,6 +4068,7 @@ pub(crate) async fn wire_capabilities_inner(
                     leak_detector: Arc::clone(&public_leak_detector),
                     events: Some(event_bus_dyn.clone()),
                     git_queue: git_dyn,
+                    maintainer: meta_maintainer.clone(),
                     relay_override: None,
                 },
             ) {
@@ -4718,8 +4722,34 @@ pub(crate) async fn wire_capabilities_inner(
             git_queue_owner,
             git_gc_task,
             git_queue: git_queue_handle,
-            files_core,
-            meta_maintainer,
+            files_core: files_core.clone(),
+            meta_maintainer: meta_maintainer.clone(),
+            vault_maintenance: meta_maintainer.as_ref().map(|maintainer| {
+                let indexer: Option<Arc<dyn cap_memory::DescriptionIndexer>> =
+                    match (llm_gateway.as_ref(), vlm_extractor.as_ref()) {
+                        (Some(gw), Some(vlm)) => {
+                            let gw_dyn: Arc<dyn cap_llm::LlmGatewayInternal> =
+                                Arc::clone(gw) as Arc<dyn cap_llm::LlmGatewayInternal>;
+                            Some(Arc::new(
+                                crate::vlm_indexer::VlmDescriptionIndexer::new(
+                                    gw_dyn,
+                                    Arc::clone(vlm),
+                                    workspace.to_path_buf(),
+                                )
+                                .with_meta(Some(Arc::clone(maintainer)))
+                                .with_log(log.clone()),
+                            ))
+                        }
+                        _ => None,
+                    };
+                crate::vault_maintenance::VaultMaintenanceHandle::register(
+                    workspace.to_path_buf(),
+                    root_uid.as_str().to_string(),
+                    files_core.clone(),
+                    Arc::clone(maintainer),
+                    indexer,
+                )
+            }),
             git_repo_status,
             run_manager,
             await_manager: await_manager_handle,

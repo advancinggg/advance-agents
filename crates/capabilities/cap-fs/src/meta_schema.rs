@@ -268,7 +268,11 @@ impl MetaSchema {
             Some(AutoRule::Filename) => Some(strip_extension(file_name)),
             Some(AutoRule::FilenameToSlug) => Some(filename_to_slug(file_name)),
             Some(AutoRule::ContentExtract) => {
-                Some(content_extract(body, self.description_max_chars))
+                if is_opaque_binary_or_pdf(file_name, body) {
+                    Some(String::new())
+                } else {
+                    Some(content_extract(body, self.description_max_chars))
+                }
             }
             // FILE default (is_dir = false) — this site only sees file_name + body,
             // and every `auto_generate` caller writes a FILE entry (fs.write is
@@ -380,16 +384,13 @@ struct FrontmatterType {
     r#type: Option<String>,
 }
 
-/// Hardened bounded head-read of a `.md` file's OKF frontmatter `type`.
-///
-/// Mirrors [`read_schema_bounded`]: unix `O_NOFOLLOW | O_NONBLOCK` open +
-/// handle-`fstat` regular-file re-check + bounded read. A FIFO/device/socket
-/// never blocks `open()` (`O_NONBLOCK`) and is rejected by the fstat; a leaf
-/// symlink fails the open with `ELOOP`; any of these → `None` (→ `document`
-/// fallback). This is the deliberate, bounded exception to the reconciler's
-/// "does NOT read each file's bytes" policy (MODULE-002 §1.4.6) and is called
-/// ONLY for type-absent `.md` entries during reconciliation.
-pub fn read_frontmatter_type_bounded(path: &Path) -> Option<String> {
+#[derive(Deserialize)]
+struct FrontmatterId {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+fn read_frontmatter_head_bounded(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     let opened = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -417,7 +418,55 @@ pub fn read_frontmatter_type_bounded(path: &Path) -> Option<String> {
     file.take(MAX_FRONTMATTER_HEAD_BYTES as u64)
         .read_to_end(&mut bytes)
         .ok()?;
+    Some(bytes)
+}
+
+/// Hardened bounded head-read of a `.md` file's OKF frontmatter `type`.
+///
+/// Mirrors [`read_schema_bounded`]: unix `O_NOFOLLOW | O_NONBLOCK` open +
+/// handle-`fstat` regular-file re-check + bounded read. A FIFO/device/socket
+/// never blocks `open()` (`O_NONBLOCK`) and is rejected by the fstat; a leaf
+/// symlink fails the open with `ELOOP`; any of these → `None` (→ `document`
+/// fallback). This is the deliberate, bounded exception to the reconciler's
+/// "does NOT read each file's bytes" policy (MODULE-002 §1.4.6) and is called
+/// ONLY for type-absent `.md` entries during reconciliation.
+pub fn read_frontmatter_type_bounded(path: &Path) -> Option<String> {
+    let bytes = read_frontmatter_head_bounded(path)?;
     parse_frontmatter_type(&bytes)
+}
+
+/// Hardened bounded head-read of a `.md` file's frontmatter `id` (`e-...`), used by
+/// startup reconciliation when backfilling a legacy `.meta.yaml` entry lacking `id`.
+pub fn read_frontmatter_id_bounded(path: &Path) -> Option<String> {
+    let bytes = read_frontmatter_head_bounded(path)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut end = None;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" || trimmed == "..." {
+            end = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let block = &rest[..end?];
+    if advance_shared_types::yaml_guard::yaml_has_alias_refs(block)
+        || !advance_shared_types::yaml_guard::yaml_nesting_within_bound(block)
+    {
+        return None;
+    }
+    let fm: FrontmatterId = serde_yml::from_str(block).ok()?;
+    let id = fm.id?;
+    let id = id.trim();
+    if crate::frontmatter::is_valid_entity_id_str(id) {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 /// Strip the last `.ext` from a filename.
@@ -445,9 +494,65 @@ fn filename_to_slug(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// First non-empty line, optionally stripping leading `# ` (markdown heading prefix),
-/// capped at `max_chars`. Returns `[pending] {file_name}` for binary / empty bodies
-/// — but only if the body is not valid UTF-8 OR has no extractable line.
+/// First non-empty line after any leading YAML frontmatter (`--- ... ---`), optionally
+/// stripping leading `# ` (markdown heading prefix), capped at `max_chars`.
+///
+/// If the body begins with a valid YAML frontmatter block:
+/// 1. An explicit non-empty string `description` in frontmatter wins immediately.
+/// 2. Otherwise extraction scans the Markdown body *after* the closing `---` line.
+/// 3. If the body after frontmatter is empty (e.g. a pure frontmatter container such as
+///    `agenda.md`), falls back to frontmatter `title` or `name` — never returning `"---"`.
+fn is_opaque_binary_or_pdf(file_name: &str, body: &[u8]) -> bool {
+    if body.starts_with(b"%PDF-") {
+        return true;
+    }
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "heic"
+            | "ico"
+            | "bmp"
+            | "tiff"
+            | "tif"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "flac"
+            | "ogg"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "dmg"
+            | "pkg"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "sqlite"
+            | "db"
+            | "wasm"
+            | "dylib"
+            | "so"
+    )
+}
+
 fn content_extract(body: &[u8], max_chars: usize) -> String {
     // Heuristic: if the bytes are not UTF-8 OR contain control characters that aren't
     // \t / \n / \r, treat as binary.
@@ -460,7 +565,24 @@ fn content_extract(body: &[u8], max_chars: usize) -> String {
     {
         return String::new();
     }
-    for line in s.lines() {
+    let mut scan_str = s;
+    let mut fm_fallback_title: Option<String> = None;
+    if let Ok(Some((doc, body_offset))) = crate::frontmatter::parse_frontmatter(body) {
+        let str_field = |k: &str| -> Option<String> {
+            doc.fields
+                .get(serde_yml::Value::String(k.to_string()))
+                .and_then(serde_yml::Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.contains('\n') && !v.contains('\r'))
+                .map(str::to_string)
+        };
+        if let Some(desc) = str_field("description") {
+            return desc.chars().take(max_chars).collect();
+        }
+        fm_fallback_title = str_field("title").or_else(|| str_field("name"));
+        scan_str = &s[body_offset.min(s.len())..];
+    }
+    for line in scan_str.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -475,8 +597,12 @@ fn content_extract(body: &[u8], max_chars: usize) -> String {
         } else {
             trimmed
         };
-        let truncated: String = extracted.chars().take(max_chars).collect();
-        return truncated;
+        if !extracted.is_empty() {
+            return extracted.chars().take(max_chars).collect();
+        }
+    }
+    if let Some(fallback) = fm_fallback_title {
+        return fallback.chars().take(max_chars).collect();
     }
     String::new()
 }

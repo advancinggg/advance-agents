@@ -18,6 +18,7 @@ chrono = { workspace = true, features = ["clock"] }
 hex = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -28,6 +29,7 @@ uuid = { workspace = true }
 advance-shared-types = { path = "../../shared-types" }
 advance-runtime = { path = "../../runtime" }
 advance-git = { path = "../../git" }
+cap-fs = { path = "../cap-fs" }
 cap-sandbox = { path = "../cap-sandbox" }
 
 [dev-dependencies]

@@ -200,6 +200,7 @@ pub(crate) mod progress_lifecycle_activation;
 pub(crate) mod progress_lifecycle_bootstrap;
 pub mod reply;
 pub mod sensitive_params;
+pub mod vault_maintenance;
 pub mod vlm_indexer;
 // /dev Wave-18 Lane 2 (2026-06-26) — the M015→M017 SkillRollback production bridge
 // (MODULE-017-AC-06/07 + MODULE-003-AC-21): the composition-root adapters that wire

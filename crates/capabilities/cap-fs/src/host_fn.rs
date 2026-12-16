@@ -448,35 +448,39 @@ async fn sqlite_sync_after_write(
         );
     }
 
-    // Entity-data lane E1: the entity projection of a Markdown file (its frontmatter record
-    // + inline items) replaces the path's rows in the entity index. Entity paths carry no
-    // leading slash.
-    if crate::meta_schema::is_markdown_name(file_name) {
-        let entity_path = ws_path.trim_start_matches('/').to_string();
-        let projected = crate::entity_projection::project_bytes(
-            data,
-            schema,
-            &m004_agent,
-            &entity_path,
-            chrono::Utc::now(),
+    // Unified single-track entity projection: every file (`.md` with frontmatter + inline items,
+    // and non-`.md` `asset` entries backed by `.meta.yaml`) replaces the path's rows in the
+    // entity index. Entity paths carry no leading slash.
+    let entity_path = ws_path.trim_start_matches('/').to_string();
+    let md_bytes = if crate::meta_schema::is_markdown_name(file_name) {
+        Some(data)
+    } else {
+        None
+    };
+    let projected = crate::entity_projection::project_entry_with_meta(
+        md_bytes,
+        entry,
+        schema,
+        &m004_agent,
+        &entity_path,
+        chrono::Utc::now(),
+    );
+    let outcome = match projected {
+        Ok(rows) => sync.upsert_entities(&m004_agent, &entity_path, rows).await,
+        Err(e) => Err(FsSyncError(e)),
+    };
+    if let Err(FsSyncError(msg)) = outcome {
+        emit_runtime_degraded(
+            emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            "sqlite_sync_failed",
+            serde_json::json!({
+                "vpath": path,
+                "op": "upsert_entities",
+                "error": msg,
+            }),
         );
-        let outcome = match projected {
-            Ok(rows) => sync.upsert_entities(&m004_agent, &entity_path, rows).await,
-            Err(e) => Err(FsSyncError(e)),
-        };
-        if let Err(FsSyncError(msg)) = outcome {
-            emit_runtime_degraded(
-                emitter,
-                &ctx.agent_id,
-                &ctx.trace_id,
-                "sqlite_sync_failed",
-                serde_json::json!({
-                    "vpath": path,
-                    "op": "upsert_entities",
-                    "error": msg,
-                }),
-            );
-        }
     }
 }
 
@@ -569,22 +573,20 @@ async fn sqlite_sync_after_delete(
         );
     }
 
-    // Entity-data lane E1: drop the deleted file's entity rows (idempotent).
-    if crate::meta_schema::is_markdown_name(file_name) {
-        let entity_path = ws_path.trim_start_matches('/');
-        if let Err(FsSyncError(msg)) = sync.delete_entities(&m004_agent, entity_path).await {
-            emit_runtime_degraded(
-                emitter,
-                &ctx.agent_id,
-                &ctx.trace_id,
-                "sqlite_sync_failed",
-                serde_json::json!({
-                    "vpath": path,
-                    "op": "delete_entities",
-                    "error": msg,
-                }),
-            );
-        }
+    // Unified single-track entity index: drop the deleted file's entity rows (idempotent).
+    let entity_path = ws_path.trim_start_matches('/');
+    if let Err(FsSyncError(msg)) = sync.delete_entities(&m004_agent, entity_path).await {
+        emit_runtime_degraded(
+            emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            "sqlite_sync_failed",
+            serde_json::json!({
+                "vpath": path,
+                "op": "delete_entities",
+                "error": msg,
+            }),
+        );
     }
 }
 
@@ -915,6 +917,15 @@ async fn write_virtual_bytes_commit(
         .map(str::to_string)
         .ok_or_else(|| FsError::IoError("invalid file name".into()))?;
 
+    let is_new_file = tokio::fs::metadata(&physical).await.is_err();
+    let _meta_guard = maintainer.acquire().await;
+    let meta_pre = maintainer.load(&parent_dir).await?;
+
+    // Entity-data lane E1 + unified single-track metadata: EVERY Markdown write goes
+    // through `ensure_markdown_frontmatter` BEFORE anything is committed, synthesizing
+    // or completing a canonical `--- ... ---` block (`id`, `type`, `name`, `slug`,
+    // `description`, `lifecycle`) and inheriting any pre-existing `.meta.yaml`
+    // `entry.id` so file frontmatter, `.meta.yaml`, and SQLite share one entity id.
     let schema = maintainer.schema();
     if crate::meta_schema::is_markdown_name(&file_name) {
         let root_owned = territory_root.clone();
@@ -935,10 +946,13 @@ async fn write_virtual_bytes_commit(
                 .flatten()
                 .map(|(doc, _)| doc)
         });
+        let existing_entry = meta_pre.as_ref().and_then(|m| m.entries.get(&file_name));
         let mut ids = crate::frontmatter::UlidIdSource;
-        data = crate::frontmatter::normalize(
+        data = crate::frontmatter::ensure_markdown_frontmatter(
+            &file_name,
             &data,
             previous.as_ref(),
+            existing_entry,
             &schema,
             &mut ids,
             chrono::Utc::now(),
@@ -946,9 +960,6 @@ async fn write_virtual_bytes_commit(
         .map_err(|e| FsError::IoError(format!("frontmatter: {e}")))?;
     }
 
-    let is_new_file = tokio::fs::metadata(&physical).await.is_err();
-    let _meta_guard = maintainer.acquire().await;
-    let meta_pre = maintainer.load(&parent_dir).await?;
     let (meta_new, changed_fields) =
         maintainer.add_entry_for_write(meta_pre.clone(), &file_name, &data)?;
     let meta_post_yaml = maintainer.write(&parent_dir, &meta_new).await?;
@@ -3334,13 +3345,57 @@ impl HostFunctionHandler for FsUpdateEntryMetaHandler {
                 Ok(None) => MetaFile::default(),
                 Err(e) => return Ok(ok_err_variant(&e)),
             };
-            let (meta_new, changed_fields) =
-                match maintainer.update_entry_meta(meta_pre, &entry_name, description, tags) {
-                    Ok(v) => v,
-                    Err(e) => return Ok(ok_err_variant(&e)),
-                };
+            let (meta_new, changed_fields) = match maintainer.update_entry_meta(
+                meta_pre,
+                &entry_name,
+                description.clone(),
+                tags.clone(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return Ok(ok_err_variant(&e)),
+            };
             if let Err(e) = maintainer.write(&physical, &meta_new).await {
                 return Ok(ok_err_variant(&e));
+            }
+            // If the entry is a Markdown file that already carries a `---` frontmatter block
+            // with `description` or `tags`, keep those frontmatter keys synchronized so a
+            // subsequent frontmatter write never reverts `.meta.yaml` back to stale values.
+            if crate::meta_schema::is_markdown_name(&entry_name) {
+                let entry_abs = physical.join(&entry_name);
+                if let Ok(md_bytes) = tokio::fs::read(&entry_abs).await {
+                    if let Ok(Some((mut doc, body_offset))) =
+                        crate::frontmatter::parse_frontmatter(&md_bytes)
+                    {
+                        let mut fm_touched = false;
+                        let desc_key = serde_yml::Value::String("description".into());
+                        if doc.fields.contains_key(&desc_key) {
+                            doc.fields
+                                .insert(desc_key, serde_yml::Value::String(description));
+                            fm_touched = true;
+                        }
+                        let tags_key = serde_yml::Value::String("tags".into());
+                        if doc.fields.contains_key(&tags_key) {
+                            doc.fields.insert(
+                                tags_key,
+                                serde_yml::Value::Sequence(
+                                    tags.into_iter().map(serde_yml::Value::String).collect(),
+                                ),
+                            );
+                            fm_touched = true;
+                        }
+                        if fm_touched {
+                            let schema = maintainer.schema();
+                            let mut out = Vec::with_capacity(md_bytes.len() + 64);
+                            out.extend_from_slice(b"---\n");
+                            out.extend_from_slice(
+                                crate::frontmatter::canonicalize(&doc, &schema).as_bytes(),
+                            );
+                            out.extend_from_slice(b"---\n");
+                            out.extend_from_slice(&md_bytes[body_offset..]);
+                            let _ = tokio::fs::write(&entry_abs, out).await;
+                        }
+                    }
+                }
             }
             emit_fs_event(
                 &*emitter,
@@ -3354,6 +3409,17 @@ impl HostFunctionHandler for FsUpdateEntryMetaHandler {
                 },
             );
             drop(_meta_guard);
+            let entry_vpath = {
+                let trimmed = path.trim_matches('/');
+                if trimmed.is_empty() || trimmed == "." {
+                    entry_name.clone()
+                } else {
+                    format!("{trimmed}/{entry_name}")
+                }
+            };
+            maintainer
+                .notify_record_file_changed(&ctx.agent_id, &entry_vpath)
+                .await;
             Ok(vec![Val::Result(Ok(None))])
         })
     }

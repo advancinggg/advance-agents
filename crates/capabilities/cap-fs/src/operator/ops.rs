@@ -224,9 +224,36 @@ pub struct WriteResult {
     pub op_id: String,
     pub path: String,
     pub oid: Option<String>,
+    pub size: Option<u64>,
     pub disk_changed: bool,
     pub commit: CommitState,
     pub sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultReconcileOptions {
+    pub normalize_markdown_frontmatter: bool,
+    pub enrich_descriptions: bool,
+}
+
+impl Default for VaultReconcileOptions {
+    fn default() -> Self {
+        Self {
+            normalize_markdown_frontmatter: true,
+            enrich_descriptions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultReconcileResult {
+    pub scanned_files: u32,
+    pub scanned_dirs: u32,
+    pub ghost_meta_pruned: u32,
+    pub meta_entries_repaired: u32,
+    pub frontmatter_normalized: u32,
+    pub pending_enrichment_queued: u32,
+    pub commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +286,8 @@ struct ApplyOut {
     disk_changed: bool,
     await_disk: bool,
     undo: Vec<Undo>,
+    extra_touch: Vec<String>,
+    enrichment_paths: Vec<String>,
 }
 
 enum Undo {
@@ -422,8 +451,49 @@ impl OperatorFiles {
                 return Err(FilesError::ContentMismatch);
             }
         }
-        let oid = hash_opened_file(&file).map_err(|e| FilesError::Io(e.to_string()))?;
+        let mut oid = hash_opened_file(&file).map_err(|e| FilesError::Io(e.to_string()))?;
+        let mut size = size;
         let rel = normalize_rel(&target.path, false)?;
+        let upload_leaf = leaf_of(&rel);
+        if target.intent == WriteIntent::Upload
+            && size <= 4 * 1024 * 1024
+            && crate::meta_schema::is_markdown_name(&upload_leaf)
+            && current_oid_at(self, &rel).ok().flatten().as_deref() != Some(oid.as_str())
+        {
+            if let Some(m) = self.maintainer.as_ref() {
+                let raw_bytes = std::fs::read(&staging).map_err(io)?;
+                if std::str::from_utf8(&raw_bytes).is_ok() {
+                    let existing_abs = abs_rel(self, &rel);
+                    let existing_prev = std::fs::metadata(&existing_abs)
+                        .ok()
+                        .filter(|md| md.is_file() && md.len() <= 4 * 1024 * 1024)
+                        .and_then(|_| std::fs::read(&existing_abs).ok())
+                        .and_then(|b| crate::frontmatter::parse_frontmatter(&b).ok().flatten())
+                        .map(|(doc, _)| doc);
+                    let existing_meta = load_meta_file(&abs_rel(self, &parent_of(&rel)))
+                        .and_then(|mf| mf.entries.get(&upload_leaf).cloned());
+                    let schema = m.schema();
+                    let mut ids = crate::frontmatter::UlidIdSource;
+                    if let Ok(normalized) =
+                        crate::frontmatter::normalize_imported_markdown_frontmatter(
+                            &upload_leaf,
+                            &raw_bytes,
+                            existing_prev.as_ref(),
+                            existing_meta.as_ref(),
+                            &schema,
+                            &mut ids,
+                            chrono::Utc::now(),
+                        )
+                    {
+                        if normalized != raw_bytes {
+                            std::fs::write(&staging, &normalized).map_err(io)?;
+                            size = normalized.len() as u64;
+                            oid = advance_git::blob_oid_of_bytes(&normalized);
+                        }
+                    }
+                }
+            }
+        }
         let batch_id = target.batch.clone().or_else(|| slot.target.batch.clone());
         if let Some(batch) = batch_id {
             {
@@ -443,6 +513,7 @@ impl OperatorFiles {
                 op_id: Ulid::new().to_string(),
                 path: rel,
                 oid: Some(oid),
+                size: Some(size),
                 disk_changed: false,
                 commit: CommitState::Staged,
                 sha: None,
@@ -536,11 +607,25 @@ impl OperatorFiles {
                         Err(e) => return Err(e),
                     }
                 }
-                let body_for_meta = if create {
-                    Some(
-                        std::fs::read(lock.core.files_state.join(STAGING_DIR).join(&staging_name))
-                            .map_err(io)?,
-                    )
+                let sync_meta = create || crate::meta_schema::is_markdown_name(&leaf);
+                let body_for_meta = if sync_meta {
+                    let stage_path = lock.core.files_state.join(STAGING_DIR).join(&staging_name);
+                    if create {
+                        Some(std::fs::read(&stage_path).map_err(io)?)
+                    } else {
+                        // Bounded head read on edit so multi-MB Markdown files only read up to
+                        // MAX_FRONTMATTER_BLOCK_BYTES + 1 KiB to synchronize frontmatter fields.
+                        use std::io::Read as _;
+                        let mut f = std::fs::File::open(&stage_path).map_err(io)?;
+                        let mut buf = Vec::with_capacity(
+                            crate::frontmatter::MAX_FRONTMATTER_BLOCK_BYTES + 1024,
+                        );
+                        let _ = (&mut f)
+                            .take((crate::frontmatter::MAX_FRONTMATTER_BLOCK_BYTES + 1024) as u64)
+                            .read_to_end(&mut buf)
+                            .map_err(io)?;
+                        Some(buf)
+                    }
                 } else {
                     None
                 };
@@ -559,25 +644,38 @@ impl OperatorFiles {
                 };
                 let mut changes = vec![put];
                 let mut metas = Vec::new();
-                if create {
+                let mut enrichment_paths = Vec::new();
+                if sync_meta {
                     if let Some(m) = lock.core.maintainer.as_ref() {
                         let parent_abs = abs_rel(lock.core, &parent_rel);
                         let body = body_for_meta.unwrap_or_default();
                         let pre = load_meta_file(&parent_abs);
-                        if let Ok((meta_new, _)) = m.add_entry_for_write(pre, &leaf, &body) {
-                            store_meta_file(&parent_abs, &meta_new)?;
-                            let yaml =
-                                std::fs::read(parent_abs.join(META_SIDECAR_NAME)).map_err(io)?;
-                            if !yaml.is_empty() {
-                                changes.push(sidecar_put_role(
-                                    &parent_rel,
-                                    yaml,
-                                    ChangeRole::Sidecar,
-                                )?);
-                                metas.push(JournalMeta {
-                                    dir_rel: parent_rel.clone(),
-                                    post_oid: String::new(),
-                                });
+                        if let Ok((meta_new, changed_fields)) =
+                            m.add_entry_for_write(pre, &leaf, &body)
+                        {
+                            if target.intent == WriteIntent::Upload
+                                && meta_new
+                                    .entries
+                                    .get(&leaf)
+                                    .is_some_and(|e| e.description.starts_with("[pending] "))
+                            {
+                                enrichment_paths.push(rel_clone.clone());
+                            }
+                            if create || !changed_fields.is_empty() {
+                                store_meta_file(&parent_abs, &meta_new)?;
+                                let yaml = std::fs::read(parent_abs.join(META_SIDECAR_NAME))
+                                    .map_err(io)?;
+                                if !yaml.is_empty() {
+                                    changes.push(sidecar_put_role(
+                                        &parent_rel,
+                                        yaml,
+                                        ChangeRole::Sidecar,
+                                    )?);
+                                    metas.push(JournalMeta {
+                                        dir_rel: parent_rel.clone(),
+                                        post_oid: String::new(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -600,6 +698,8 @@ impl OperatorFiles {
                     disk_changed: true,
                     await_disk,
                     undo,
+                    extra_touch: Vec::new(),
+                    enrichment_paths,
                 })
             })
             .await;
@@ -611,6 +711,7 @@ impl OperatorFiles {
             op_id: result.op_id,
             path: rel,
             oid: Some(oid),
+            size: Some(size),
             disk_changed: result.disk_changed,
             commit: result.commit,
             sha: result.sha,
@@ -714,15 +815,18 @@ impl OperatorFiles {
                             &mut undo,
                         )?;
                     }
+                    let mut enrichment_paths = Vec::new();
                     for item in &items_clone {
-                        publish_staged_item(
+                        if publish_staged_item(
                             lock,
                             item,
                             &mut changes,
                             &mut jitems,
                             &mut metas,
                             &mut undo,
-                        )?;
+                        )? {
+                            enrichment_paths.push(item.path.clone());
+                        }
                     }
                     Ok(ApplyOut {
                         changes: unique_put_changes(changes),
@@ -731,6 +835,8 @@ impl OperatorFiles {
                         disk_changed: true,
                         await_disk: false,
                         undo,
+                        extra_touch: Vec::new(),
+                        enrichment_paths,
                     })
                 },
             )
@@ -847,6 +953,8 @@ impl OperatorFiles {
                     disk_changed: true,
                     await_disk: false,
                     undo,
+                    extra_touch: Vec::new(),
+                    enrichment_paths: Vec::new(),
                 })
             },
         )
@@ -888,15 +996,18 @@ impl OperatorFiles {
             return Err(FilesError::MixedDestinations);
         }
         let mut targets = Vec::new();
-        let mut touch: Vec<String> = Vec::new();
+        let mut touch_from: Vec<String> = Vec::new();
+        let mut touch_to: Vec<String> = Vec::new();
         for (from, to, _) in &normalized {
             targets.push(file_or_tree(self, from, AdoptPolicy::Always)?);
             targets.push(file_target(to, AdoptPolicy::IfDiskAbsent)?);
             push_sidecar(&mut targets, &parent_of(from))?;
             push_sidecar(&mut targets, &parent_of(to))?;
-            touch.push(from.clone());
-            touch.push(to.clone());
+            touch_from.push(from.clone());
+            touch_to.push(to.clone());
         }
+        let mut touch = touch_from;
+        touch.extend(touch_to);
         let rename = normalized.len() == 1
             && normalized
                 .first()
@@ -915,6 +1026,7 @@ impl OperatorFiles {
             let mut changes = Vec::new();
             let mut jitems = Vec::new();
             let mut undo = Vec::new();
+            let mut extra_touch = Vec::new();
             for (i, (from, to, _base)) in normalized.iter().enumerate() {
                 let (from_chain, from_leaf) = DirChain::walk_parent(&lock.core.root, from)?;
                 refuse_write(FilesOp::MoveSource, leaf_facts(&from_chain, &from_leaf)?)?;
@@ -922,13 +1034,22 @@ impl OperatorFiles {
                 refuse_write(FilesOp::CreateIn, to_chain.facts())?;
                 let st = statat_nofollow(from_chain.current_fd(), &from_leaf)?;
                 let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
-                rekey_move_sidecars(lock.core, from, to, &from_leaf, &to_leaf)?;
+                let sidecars =
+                    rekey_move_sidecars(lock.core, from, to, &from_leaf, &to_leaf, is_dir)?;
                 publish_noreplace(
                     from_chain.current_fd(),
                     &from_leaf,
                     to_chain.current_fd(),
                     &to_leaf,
                 )?;
+                if is_dir {
+                    extra_touch.extend(collect_descendant_file_rels(lock.core, to));
+                }
+                for (dir_rel, yaml) in sidecars {
+                    if !yaml.is_empty() {
+                        changes.push(sidecar_put_role(&dir_rel, yaml, ChangeRole::Sidecar)?);
+                    }
+                }
                 undo.push(Undo::RenameBack {
                     from_parent: abs_rel(lock.core, &parent_of(to)),
                     from_name: to_leaf.clone(),
@@ -973,6 +1094,8 @@ impl OperatorFiles {
                 disk_changed: true,
                 await_disk: false,
                 undo,
+                extra_touch,
+                enrichment_paths: Vec::new(),
             })
         })
         .await
@@ -1062,6 +1185,20 @@ impl OperatorFiles {
                             role: ChangeRole::Primary,
                         }
                     });
+                    let parent_rel = parent_of(p);
+                    let parent_abs = abs_rel(lock.core, &parent_rel);
+                    if let Some(mut parent_meta) = load_meta_file(&parent_abs) {
+                        if take_entry(&mut parent_meta, &leaf).is_some() {
+                            let yaml = store_meta_file(&parent_abs, &parent_meta)?;
+                            if !yaml.is_empty() {
+                                changes.push(sidecar_put_role(
+                                    &parent_rel,
+                                    yaml,
+                                    ChangeRole::Sidecar,
+                                )?);
+                            }
+                        }
+                    }
                     jitems.push(JournalItem {
                         kind: JournalItemKind::Trash,
                         from_rel: Some(p.clone()),
@@ -1085,6 +1222,8 @@ impl OperatorFiles {
                     disk_changed: true,
                     await_disk: false,
                     undo,
+                    extra_touch: Vec::new(),
+                    enrichment_paths: Vec::new(),
                 })
             },
         )
@@ -1204,6 +1343,8 @@ impl OperatorFiles {
                     disk_changed: true,
                     await_disk: false,
                     undo,
+                    extra_touch: Vec::new(),
+                    enrichment_paths: Vec::new(),
                 })
             },
         )
@@ -1293,6 +1434,21 @@ impl OperatorFiles {
                                 path: repo_path(&rel)?,
                                 role: ChangeRole::Primary,
                             });
+                            let parent_rel = parent_of(&rel);
+                            let parent_abs = abs_rel(lock.core, &parent_rel);
+                            let leaf = leaf_of(&rel);
+                            if let Some(mut parent_meta) = load_meta_file(&parent_abs) {
+                                if take_entry(&mut parent_meta, &leaf).is_some() {
+                                    let yaml = store_meta_file(&parent_abs, &parent_meta)?;
+                                    if !yaml.is_empty() {
+                                        changes.push(sidecar_put_role(
+                                            &parent_rel,
+                                            yaml,
+                                            ChangeRole::Sidecar,
+                                        )?);
+                                    }
+                                }
+                            }
                         }
                         (None, Some(_)) => {
                             return Err(FilesError::StaleBase {
@@ -1334,6 +1490,44 @@ impl OperatorFiles {
                                 executable: None,
                                 stat: None,
                             });
+                            if let Some(m) = lock.core.maintainer.as_ref() {
+                                let parent_rel = parent_of(&rel);
+                                let parent_abs = abs_rel(lock.core, &parent_rel);
+                                let leaf = leaf_of(&rel);
+                                let body = {
+                                    use std::io::Read as _;
+                                    let mut buf = Vec::new();
+                                    if let Ok(mut f) = std::fs::File::open(abs_rel(lock.core, &rel))
+                                    {
+                                        let _ = (&mut f)
+                                            .take(
+                                                (crate::frontmatter::MAX_FRONTMATTER_BLOCK_BYTES
+                                                    + 4096)
+                                                    as u64,
+                                            )
+                                            .read_to_end(&mut buf);
+                                    }
+                                    buf
+                                };
+                                let pre = load_meta_file(&parent_abs);
+                                let had_entry = pre
+                                    .as_ref()
+                                    .is_some_and(|mf| mf.entries.contains_key(&leaf));
+                                if let Ok((meta_new, changed_fields)) =
+                                    m.add_entry_for_write(pre, &leaf, &body)
+                                {
+                                    if !had_entry || !changed_fields.is_empty() {
+                                        let yaml = store_meta_file(&parent_abs, &meta_new)?;
+                                        if !yaml.is_empty() {
+                                            changes.push(sidecar_put_role(
+                                                &parent_rel,
+                                                yaml,
+                                                ChangeRole::Sidecar,
+                                            )?);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     jitems.push(JournalItem {
@@ -1356,6 +1550,8 @@ impl OperatorFiles {
                     disk_changed: false,
                     await_disk: true,
                     undo: Vec::new(),
+                    extra_touch: Vec::new(),
+                    enrichment_paths: Vec::new(),
                 })
             },
         )
@@ -1389,7 +1585,6 @@ impl OperatorFiles {
             targets.push(file_or_tree(self, from, AdoptPolicy::Always)?);
             targets.push(file_target(to, AdoptPolicy::IfDiskAbsent)?);
             push_sidecar(&mut targets, &parent_of(to))?;
-            touch.push(from.clone());
             touch.push(to.clone());
         }
         self.run_mutation(
@@ -1437,9 +1632,16 @@ impl OperatorFiles {
                     }
                     undo.push(Undo::Unlink {
                         parent: abs_rel(lock.core, &parent_of(to)),
-                        name: to_leaf,
+                        name: to_leaf.clone(),
                         dir: is_dir,
                     });
+                    if let Some((dir_rel, yaml)) =
+                        copy_entry_sidecar(lock.core, from, to, &from_leaf, &to_leaf, is_dir)?
+                    {
+                        if !yaml.is_empty() {
+                            changes.push(sidecar_put_role(&dir_rel, yaml, ChangeRole::Sidecar)?);
+                        }
+                    }
                     jitems.push(JournalItem {
                         kind: JournalItemKind::Write,
                         from_rel: Some(from.clone()),
@@ -1460,10 +1662,458 @@ impl OperatorFiles {
                     disk_changed: true,
                     await_disk: false,
                     undo,
+                    extra_touch: Vec::new(),
+                    enrichment_paths: Vec::new(),
                 })
             },
         )
         .await
+    }
+
+    /// Reconcile and normalize a legacy or externally modified Vault in place without data loss:
+    /// 1. Prunes ghost entries from `.meta.yaml` whose files/folders were deleted externally.
+    /// 2. Backfills missing `.meta.yaml` entries and missing/duplicate `e-<ULID>` entity IDs.
+    /// 3. Optionally injects canonical `--- ... ---` YAML frontmatter onto legacy Markdown files
+    ///    while preserving existing `.meta.yaml` metadata and 100% of Markdown prose.
+    /// 4. Commits rewritten Markdown files + `.meta.yaml` sidecars onto `UserCommitLane` as atomic
+    ///    `UserOpKind::Upload` commits.
+    /// 5. Re-projects all Vault files into `EntityIndex` and queues `[pending]` descriptions for
+    ///    asynchronous LLM/VLM enrichment when `opts.enrich_descriptions` is enabled.
+    pub async fn reconcile_vault(
+        &self,
+        actor: &FilesActor,
+        opts: &VaultReconcileOptions,
+    ) -> Result<VaultReconcileResult, FilesError> {
+        let Some(maintainer) = self.maintainer.clone() else {
+            return Ok(VaultReconcileResult::default());
+        };
+        let schema = maintainer.schema();
+        let permit = self.acquire_mutation_permit().await?;
+        let l1 = self.acquire_l1().await?;
+        if let Some(lane) = self.lane.as_ref() {
+            let _ = replay_records(self, lane, None)?;
+        }
+
+        let mut res = VaultReconcileResult::default();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        // (rel_path, abs_path, normalized_bytes)
+        let mut normalized_primary_puts: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+        // (dir_rel, dir_abs, serialized_yaml)
+        let mut modified_sidecars: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+        let mut deleted_index_paths: Vec<String> = Vec::new();
+        let mut all_file_rels: Vec<String> = Vec::new();
+        let mut pending_enrichment_paths: Vec<String> = Vec::new();
+
+        let mut dir_queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        dir_queue.push_back(String::new());
+
+        while let Some(dir_rel) = dir_queue.pop_front() {
+            let dir_abs = abs_rel(self, &dir_rel);
+            let Ok(rd) = std::fs::read_dir(&dir_abs) else {
+                continue;
+            };
+            res.scanned_dirs = res.scanned_dirs.saturating_add(1);
+            let sidecar_existed = dir_abs.join(META_SIDECAR_NAME).exists();
+            let mut meta_opt = load_meta_file(&dir_abs);
+            let mut dir_meta_dirty = false;
+
+            if let Some(meta) = meta_opt.as_mut() {
+                let ghosts: Vec<String> = meta
+                    .entries
+                    .keys()
+                    .filter(|name| std::fs::symlink_metadata(dir_abs.join(name.as_str())).is_err())
+                    .cloned()
+                    .collect();
+                for ghost in ghosts {
+                    let _ = take_entry(meta, &ghost);
+                    res.ghost_meta_pruned = res.ghost_meta_pruned.saturating_add(1);
+                    dir_meta_dirty = true;
+                    deleted_index_paths.push(join_rel(&dir_rel, &ghost));
+                }
+            }
+
+            let mut children: Vec<(String, std::fs::Metadata)> = Vec::new();
+            for ent in rd.flatten() {
+                let Some(raw_name) = ent.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if raw_name == "."
+                    || raw_name == ".."
+                    || raw_name == META_SIDECAR_NAME
+                    || raw_name.starts_with('.')
+                    || crate::reconcile::is_reconciler_skipped_name(&raw_name)
+                {
+                    continue;
+                }
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let Ok(md) = ent.metadata() else {
+                    continue;
+                };
+                if md.is_dir() || md.is_file() {
+                    children.push((raw_name, md));
+                }
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let dir_display = if dir_rel.is_empty() {
+                "workspace".to_string()
+            } else {
+                leaf_of(&dir_rel)
+            };
+            let mut meta = meta_opt.unwrap_or_else(|| maintainer.build_default_meta(&dir_display));
+            if !sidecar_existed && !children.is_empty() {
+                dir_meta_dirty = true;
+            }
+
+            for (child_name, md) in children {
+                let child_rel = join_rel(&dir_rel, &child_name);
+                if md.is_dir() {
+                    let child_abs = dir_abs.join(&child_name);
+                    let is_foreign_repo = child_abs.join(".git").exists();
+                    if !is_foreign_repo {
+                        dir_queue.push_back(child_rel.clone());
+                    }
+                    let existing_dir = meta.entries.get(&child_name).cloned();
+                    let valid_unique_id = existing_dir
+                        .as_ref()
+                        .and_then(|e| e.id.as_deref())
+                        .filter(|id| crate::frontmatter::is_valid_entity_id_str(id))
+                        .filter(|id| !seen_ids.contains(*id))
+                        .map(str::to_string);
+                    let needs_dir_repair = existing_dir.is_none()
+                        || valid_unique_id.is_none()
+                        || existing_dir
+                            .as_ref()
+                            .is_some_and(|e| e.r#type.trim().is_empty());
+                    if needs_dir_repair {
+                        if let Ok((mut next_meta, _)) =
+                            maintainer.add_entry_for_write(Some(meta.clone()), &child_name, &[])
+                        {
+                            if let Some(entry) = next_meta.entries.get_mut(&child_name) {
+                                use crate::frontmatter::IdSource as _;
+                                let assigned_id = valid_unique_id
+                                    .unwrap_or_else(|| crate::frontmatter::UlidIdSource.next_id());
+                                seen_ids.insert(assigned_id.clone());
+                                entry.id = Some(assigned_id);
+                                entry.r#type = "collection".to_string();
+                                entry
+                                    .extra
+                                    .insert("is_dir".to_string(), serde_yml::Value::Bool(true));
+                                if let Some(prev) = existing_dir {
+                                    if !prev.description.trim().is_empty()
+                                        && !prev.description.starts_with("[pending] ")
+                                    {
+                                        entry.description = prev.description;
+                                    }
+                                    if !prev.tags.is_empty() {
+                                        entry.tags = prev.tags;
+                                    }
+                                    if prev.lifecycle.is_some() {
+                                        entry.lifecycle = prev.lifecycle;
+                                    }
+                                }
+                            }
+                            meta = next_meta;
+                            dir_meta_dirty = true;
+                            res.meta_entries_repaired = res.meta_entries_repaired.saturating_add(1);
+                        }
+                    } else if let Some(id) = valid_unique_id {
+                        seen_ids.insert(id);
+                    }
+                    continue;
+                }
+
+                // Regular file
+                res.scanned_files = res.scanned_files.saturating_add(1);
+                let file_abs = dir_abs.join(&child_name);
+                let existing_entry = meta.entries.get(&child_name).cloned();
+                let is_md = crate::meta_schema::is_markdown_name(&child_name);
+
+                if is_md && md.len() <= 4 * 1024 * 1024 {
+                    let Ok(raw_bytes) = std::fs::read(&file_abs) else {
+                        continue;
+                    };
+                    let mut effective_bytes = raw_bytes.clone();
+                    if opts.normalize_markdown_frontmatter
+                        && std::str::from_utf8(&raw_bytes).is_ok()
+                    {
+                        let (needs_norm, duplicate_doc_id) =
+                            markdown_needs_reconcile(&raw_bytes, &schema, &seen_ids);
+                        if needs_norm {
+                            let mut entry_for_norm = existing_entry.clone();
+                            if let Some(ent) = entry_for_norm.as_mut() {
+                                if ent.id.as_deref().is_some_and(|id| seen_ids.contains(id)) {
+                                    ent.id = None;
+                                }
+                            }
+                            let mut input_bytes = raw_bytes.clone();
+                            if duplicate_doc_id {
+                                if let Ok(Some((mut doc, body_offset))) =
+                                    crate::frontmatter::parse_frontmatter(&raw_bytes)
+                                {
+                                    doc.fields
+                                        .remove(serde_yml::Value::String("id".to_string()));
+                                    let mut stripped = Vec::with_capacity(raw_bytes.len());
+                                    stripped.extend_from_slice(b"---\n");
+                                    stripped.extend_from_slice(
+                                        crate::frontmatter::canonicalize(&doc, &schema).as_bytes(),
+                                    );
+                                    stripped.extend_from_slice(b"---\n");
+                                    stripped.extend_from_slice(&raw_bytes[body_offset..]);
+                                    input_bytes = stripped;
+                                }
+                            }
+                            let mut ids = crate::frontmatter::UlidIdSource;
+                            if let Ok(normalized) =
+                                crate::frontmatter::normalize_imported_markdown_frontmatter(
+                                    &child_name,
+                                    &input_bytes,
+                                    None,
+                                    entry_for_norm.as_ref(),
+                                    &schema,
+                                    &mut ids,
+                                    chrono::Utc::now(),
+                                )
+                            {
+                                if normalized != raw_bytes {
+                                    effective_bytes = normalized.clone();
+                                    normalized_primary_puts.push((
+                                        child_rel.clone(),
+                                        file_abs.clone(),
+                                        normalized,
+                                    ));
+                                    res.frontmatter_normalized =
+                                        res.frontmatter_normalized.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+
+                    let had_entry = existing_entry.is_some();
+                    if let Ok((mut next_meta, changed_fields)) = maintainer.add_entry_for_write(
+                        Some(meta.clone()),
+                        &child_name,
+                        &effective_bytes,
+                    ) {
+                        if let Some(entry) = next_meta.entries.get_mut(&child_name) {
+                            let bad_or_dup = entry
+                                .id
+                                .as_deref()
+                                .map(|id| {
+                                    !crate::frontmatter::is_valid_entity_id_str(id)
+                                        || seen_ids.contains(id)
+                                })
+                                .unwrap_or(true);
+                            if bad_or_dup {
+                                use crate::frontmatter::IdSource as _;
+                                entry.id = Some(crate::frontmatter::UlidIdSource.next_id());
+                            }
+                            if let Some(id) = entry.id.as_ref() {
+                                seen_ids.insert(id.clone());
+                            }
+                        }
+                        if !had_entry
+                            || !changed_fields.is_empty()
+                            || meta.entries.get(&child_name) != next_meta.entries.get(&child_name)
+                        {
+                            meta = next_meta;
+                            dir_meta_dirty = true;
+                            res.meta_entries_repaired = res.meta_entries_repaired.saturating_add(1);
+                        }
+                    }
+                } else {
+                    // Non-Markdown asset or oversized Markdown
+                    let valid_unique_id = existing_entry
+                        .as_ref()
+                        .and_then(|e| e.id.as_deref())
+                        .filter(|id| crate::frontmatter::is_valid_entity_id_str(id))
+                        .filter(|id| !seen_ids.contains(*id))
+                        .map(str::to_string);
+                    let complete_existing = existing_entry.as_ref().is_some_and(|e| {
+                        valid_unique_id.is_some()
+                            && !e.name.trim().is_empty()
+                            && !e.slug.trim().is_empty()
+                            && !e.description.trim().is_empty()
+                            && !e.r#type.trim().is_empty()
+                            && e.lifecycle.is_some()
+                    });
+                    if complete_existing {
+                        if let Some(id) = valid_unique_id {
+                            seen_ids.insert(id);
+                        }
+                    } else {
+                        let head_bytes = {
+                            use std::io::Read as _;
+                            let mut buf = Vec::new();
+                            if let Ok(mut f) = std::fs::File::open(&file_abs) {
+                                let _ = (&mut f).take(8192).read_to_end(&mut buf);
+                            }
+                            buf
+                        };
+                        if let Ok((mut next_meta, _)) = maintainer.add_entry_for_write(
+                            Some(meta.clone()),
+                            &child_name,
+                            &head_bytes,
+                        ) {
+                            if let Some(entry) = next_meta.entries.get_mut(&child_name) {
+                                use crate::frontmatter::IdSource as _;
+                                let assigned_id = valid_unique_id
+                                    .unwrap_or_else(|| crate::frontmatter::UlidIdSource.next_id());
+                                seen_ids.insert(assigned_id.clone());
+                                entry.id = Some(assigned_id);
+                                if let Some(prev) = existing_entry {
+                                    if !prev.description.trim().is_empty()
+                                        && !prev.description.starts_with("[pending] ")
+                                    {
+                                        entry.description = prev.description;
+                                    }
+                                    if !prev.tags.is_empty() {
+                                        entry.tags = prev.tags;
+                                    }
+                                    if !prev.r#type.trim().is_empty() {
+                                        entry.r#type = prev.r#type;
+                                    }
+                                    if prev.lifecycle.is_some() {
+                                        entry.lifecycle = prev.lifecycle;
+                                    }
+                                }
+                            }
+                            meta = next_meta;
+                            dir_meta_dirty = true;
+                            res.meta_entries_repaired = res.meta_entries_repaired.saturating_add(1);
+                        }
+                    }
+                }
+
+                if meta.entries.get(&child_name).is_some_and(|e| {
+                    e.description.trim().is_empty() || e.description.starts_with("[pending] ")
+                }) {
+                    pending_enrichment_paths.push(child_rel.clone());
+                }
+                all_file_rels.push(child_rel);
+            }
+
+            if dir_meta_dirty {
+                let yaml = crate::meta_maintainer::MetaMaintainer::serialize_meta_bytes(&meta)
+                    .map_err(io)?;
+                modified_sidecars.push((dir_rel, dir_abs, yaml));
+            }
+        }
+
+        // Prepare CAS before modifying disk so any unversioned pre-existing files are adopted
+        // cleanly before committing our normalized frontmatter + sidecars.
+        let op_id = Ulid::new().to_string();
+        if let Some(lane) = self.lane.as_ref() {
+            if !normalized_primary_puts.is_empty() {
+                let mut targets =
+                    Vec::with_capacity(normalized_primary_puts.len() + modified_sidecars.len());
+                for (rel, _, _) in &normalized_primary_puts {
+                    targets.push(file_target(rel, AdoptPolicy::Always)?);
+                }
+                for (dir_rel, _, _) in &modified_sidecars {
+                    push_sidecar(&mut targets, dir_rel)?;
+                }
+                let targets = unique_prepare_targets(targets);
+                for chunk in targets.chunks(2_000) {
+                    let _ = prepare_cas(self, lane, chunk.to_vec(), &op_id).await?;
+                }
+            }
+        }
+
+        for (_, file_abs, bytes) in &normalized_primary_puts {
+            crate::atomic::atomic_write(file_abs, bytes)
+                .await
+                .map_err(io)?;
+        }
+        for (_, dir_abs, yaml) in &modified_sidecars {
+            std::fs::create_dir_all(dir_abs).map_err(io)?;
+            crate::atomic::atomic_write(&dir_abs.join(META_SIDECAR_NAME), yaml)
+                .await
+                .map_err(io)?;
+        }
+
+        let mut last_sha: Option<String> = None;
+        if let Some(lane) = self.lane.clone() {
+            if !normalized_primary_puts.is_empty() {
+                let user_actor = UserActor::from_principal_id(&actor.principal_id);
+                let prov = provenance_of(actor);
+                let total_chunks = normalized_primary_puts.chunks(2_000).len();
+                for (idx, chunk) in normalized_primary_puts.chunks(2_000).enumerate() {
+                    let mut changes = Vec::with_capacity(chunk.len() + modified_sidecars.len());
+                    for (rel, _, bytes) in chunk {
+                        changes.push(PathChange::Put {
+                            path: repo_path(rel)?,
+                            content: BlobSource::Disk {
+                                oid: advance_git::blob_oid_of_bytes(bytes),
+                            },
+                            role: ChangeRole::Primary,
+                            executable: None,
+                            stat: None,
+                        });
+                    }
+                    if idx + 1 == total_chunks {
+                        for (dir_rel, _, yaml) in &modified_sidecars {
+                            if !yaml.is_empty() {
+                                changes.push(sidecar_put_role(
+                                    dir_rel,
+                                    yaml.clone(),
+                                    ChangeRole::Sidecar,
+                                )?);
+                            }
+                        }
+                    }
+                    let mut rx = lane.commit_user(UserCommitRequest {
+                        actor: user_actor.clone(),
+                        op: UserOpKind::Upload,
+                        changes: unique_put_changes(changes),
+                        correlation_id: Some(format!("{op_id}-{idx}")),
+                        provenance: prov.clone(),
+                    });
+                    if let Some(Ok(out)) = take_commit(&mut rx, DISK_SOURCE_WAIT).await {
+                        if let (_, Some(sha)) = classify_commit(out) {
+                            last_sha = Some(sha);
+                        }
+                    }
+                }
+            }
+        }
+        res.commit_sha = last_sha;
+
+        drop(l1);
+        drop(permit);
+
+        let user_agent = format!("user:{}", actor.principal_id);
+        for deleted_rel in &deleted_index_paths {
+            maintainer
+                .notify_record_change(crate::meta_maintainer::RecordChange {
+                    index_agent: "",
+                    index_path: deleted_rel,
+                    event_agent: &user_agent,
+                    op: "user_delete",
+                })
+                .await;
+        }
+        for file_rel in &all_file_rels {
+            maintainer
+                .notify_record_change(crate::meta_maintainer::RecordChange {
+                    index_agent: "",
+                    index_path: file_rel,
+                    event_agent: &user_agent,
+                    op: "user_write",
+                })
+                .await;
+        }
+        if opts.enrich_descriptions && !pending_enrichment_paths.is_empty() {
+            res.pending_enrichment_queued = pending_enrichment_paths.len() as u32;
+            maintainer.notify_enrichment_needed(pending_enrichment_paths, true);
+        }
+
+        Ok(res)
     }
 }
 
@@ -1556,6 +2206,8 @@ impl OperatorFiles {
             inner: lock,
             last_prepare: Some(prep),
         };
+        let is_delete_op = matches!(typed, TypedOp::Delete);
+        let is_external_op = matches!(typed, TypedOp::EditExternal);
         let mut record = JournalRecord::new(ext.op_id.clone(), ext.actor.initiator(), typed);
         record.items = placeholder_items(&touch);
         record.disk_changed = true;
@@ -1572,7 +2224,7 @@ impl OperatorFiles {
         let req = UserCommitRequest {
             actor: ext.actor.clone(),
             op: user_op,
-            changes: applied.changes,
+            changes: unique_put_changes(applied.changes),
             correlation_id: Some(ext.op_id.clone()),
             provenance: ext.provenance.clone(),
         };
@@ -1607,6 +2259,34 @@ impl OperatorFiles {
             }
             CommitState::Pending | CommitState::Failed => {
                 self.notify_retry();
+            }
+        }
+        if applied.disk_changed || is_external_op {
+            if let Some(m) = self.maintainer.as_ref() {
+                let user_agent = format!("user:{}", actor.principal_id);
+                for p in touch.iter().chain(applied.extra_touch.iter()) {
+                    let op_label = if is_delete_op {
+                        "user_delete"
+                    } else if is_external_op {
+                        if abs_rel(self, p).exists() {
+                            "user_write"
+                        } else {
+                            "user_delete"
+                        }
+                    } else {
+                        "user_write"
+                    };
+                    m.notify_record_change(crate::meta_maintainer::RecordChange {
+                        index_agent: "",
+                        index_path: p,
+                        event_agent: &user_agent,
+                        op: op_label,
+                    })
+                    .await;
+                }
+                if !applied.enrichment_paths.is_empty() {
+                    m.notify_enrichment_needed(applied.enrichment_paths.clone(), false);
+                }
             }
         }
         Ok(MutationResult {
@@ -1861,26 +2541,11 @@ fn load_meta_file(dir_abs: &Path) -> Option<MetaFile> {
     crate::meta_maintainer::MetaMaintainer::parse_meta_bytes(&bytes).ok()
 }
 
-fn store_meta_file(dir_abs: &Path, meta: &MetaFile) -> Result<(), FilesError> {
+fn store_meta_file(dir_abs: &Path, meta: &MetaFile) -> Result<Vec<u8>, FilesError> {
     std::fs::create_dir_all(dir_abs).map_err(io)?;
-    let desc = meta.scope.description.replace(['\n', '"'], " ");
-    let mut yaml = format!("_scope:\n  description: \"{desc}\"\n");
-    for (name, entry) in &meta.entries {
-        let safe = name.replace('"', "");
-        let ename = entry.name.replace('"', "");
-        let edesc = entry.description.replace(['\n', '"'], " ");
-        yaml.push_str(&format!(
-            "{safe}:\n  name: \"{ename}\"\n  description: \"{edesc}\"\n"
-        ));
-        if !entry.tags.is_empty() {
-            yaml.push_str("  tags:\n");
-            for tag in &entry.tags {
-                let t = tag.replace(['\n', '"'], " ");
-                yaml.push_str(&format!("    - \"{t}\"\n"));
-            }
-        }
-    }
-    std::fs::write(dir_abs.join(META_SIDECAR_NAME), yaml).map_err(io)
+    let bytes = crate::meta_maintainer::MetaMaintainer::serialize_meta_bytes(meta).map_err(io)?;
+    std::fs::write(dir_abs.join(META_SIDECAR_NAME), &bytes).map_err(io)?;
+    Ok(bytes)
 }
 
 fn purge_trash_for_op(files_state: &Path, op_id: &str) {
@@ -1908,27 +2573,110 @@ fn rekey_move_sidecars(
     to: &str,
     from_leaf: &str,
     to_leaf: &str,
-) -> Result<(), FilesError> {
-    let src_parent = abs_rel(core, &parent_of(from));
-    let dst_parent = abs_rel(core, &parent_of(to));
+    is_dir: bool,
+) -> Result<Vec<(String, Vec<u8>)>, FilesError> {
+    let src_parent_rel = parent_of(from);
+    let dst_parent_rel = parent_of(to);
+    let src_parent = abs_rel(core, &src_parent_rel);
+    let dst_parent = abs_rel(core, &dst_parent_rel);
+    let src_had_sidecar = src_parent.join(META_SIDECAR_NAME).exists();
     let mut src_meta = load_meta_file(&src_parent).unwrap_or_default();
-    let taken = take_entry(&mut src_meta, from_leaf);
+    let mut taken = take_entry(&mut src_meta, from_leaf);
+    if taken.is_none() {
+        if let Some(m) = core.maintainer.as_ref() {
+            let body = if is_dir {
+                Vec::new()
+            } else {
+                std::fs::read(abs_rel(core, from)).unwrap_or_default()
+            };
+            if let Ok((synthesized, _)) = m.add_entry_for_write(None, to_leaf, &body) {
+                if let Some(mut entry) = synthesized.entries.get(to_leaf).cloned() {
+                    if is_dir {
+                        entry.r#type = "collection".to_string();
+                        entry
+                            .extra
+                            .insert("is_dir".to_string(), serde_yml::Value::Bool(true));
+                    }
+                    taken = Some(entry);
+                }
+            }
+        }
+    }
     if src_parent == dst_parent {
         if let Some(entry) = taken {
             let _ = put_entry(&mut src_meta, to_leaf, entry);
         } else {
             let _ = rekey_entry(&mut src_meta, from_leaf, to_leaf);
         }
-        store_meta_file(&src_parent, &src_meta)?;
-        return Ok(());
+        let yaml = store_meta_file(&src_parent, &src_meta)?;
+        return Ok(vec![(src_parent_rel, yaml)]);
     }
-    store_meta_file(&src_parent, &src_meta)?;
+    let mut out = Vec::new();
+    if src_had_sidecar || !src_meta.entries.is_empty() {
+        let src_yaml = store_meta_file(&src_parent, &src_meta)?;
+        out.push((src_parent_rel, src_yaml));
+    }
     let mut dst_meta = load_meta_file(&dst_parent).unwrap_or_default();
     if let Some(entry) = taken {
         let _ = put_entry(&mut dst_meta, to_leaf, entry);
     }
-    store_meta_file(&dst_parent, &dst_meta)?;
-    Ok(())
+    let dst_yaml = store_meta_file(&dst_parent, &dst_meta)?;
+    out.push((dst_parent_rel, dst_yaml));
+    Ok(out)
+}
+
+fn copy_entry_sidecar(
+    core: &OperatorFiles,
+    from: &str,
+    to: &str,
+    from_leaf: &str,
+    to_leaf: &str,
+    is_dir: bool,
+) -> Result<Option<(String, Vec<u8>)>, FilesError> {
+    let Some(m) = core.maintainer.as_ref() else {
+        return Ok(None);
+    };
+    let src_parent = abs_rel(core, &parent_of(from));
+    let dst_parent_rel = parent_of(to);
+    let dst_parent = abs_rel(core, &dst_parent_rel);
+    let src_entry = load_meta_file(&src_parent).and_then(|mut sm| take_entry(&mut sm, from_leaf));
+    let mut dst_meta = load_meta_file(&dst_parent).unwrap_or_default();
+    let body = if is_dir {
+        Vec::new()
+    } else {
+        std::fs::read(abs_rel(core, to)).unwrap_or_default()
+    };
+    let (mut next_meta, _) = m
+        .add_entry_for_write(Some(dst_meta.clone()), to_leaf, &body)
+        .map_err(io)?;
+    if let Some(entry) = next_meta.entries.get_mut(to_leaf) {
+        use crate::frontmatter::IdSource;
+        // Every copy receives a fresh entity id in `.meta.yaml` so copying an asset or
+        // plain Markdown file never collides with the source entry's entity id.
+        entry.id = Some(crate::frontmatter::UlidIdSource.next_id());
+        if is_dir {
+            entry.r#type = "collection".to_string();
+            entry
+                .extra
+                .insert("is_dir".to_string(), serde_yml::Value::Bool(true));
+        } else if let Some(src) = src_entry {
+            if !src.description.is_empty() && !src.description.starts_with("[pending] ") {
+                entry.description = src.description;
+            }
+            if !src.tags.is_empty() {
+                entry.tags = src.tags;
+            }
+            if !src.r#type.is_empty() {
+                entry.r#type = src.r#type;
+            }
+            if src.lifecycle.is_some() {
+                entry.lifecycle = src.lifecycle;
+            }
+        }
+    }
+    dst_meta = next_meta;
+    let yaml = store_meta_file(&dst_parent, &dst_meta)?;
+    Ok(Some((dst_parent_rel, yaml)))
 }
 
 fn write_dir_sidecar(
@@ -2022,6 +2770,21 @@ fn leaf_facts(
     if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
         facts.subtree = SubtreeClass::Symlink;
         return Ok(facts);
+    }
+    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+        if stat_dev(&st) != chain.current_dev() {
+            return Ok(super::policy::PhysicalFacts::mount_point());
+        }
+        if let Ok(child) = open_dir_nofollow(chain.current_fd(), leaf, true) {
+            if rustix::fs::statat(&child, ".git", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                return Ok(super::policy::PhysicalFacts::foreign_repo());
+            }
+            if rustix::fs::statat(&child, ".agent", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                return Ok(super::policy::PhysicalFacts::territory_root());
+            }
+        }
+        let child_chain = DirChain::walk_dir(chain.root(), &join_rel(&chain.rel_disk(), leaf))?;
+        return Ok(child_chain.facts());
     }
     // Parent directory protection (workspace / territory root) does not
     // make the child itself undeletable.
@@ -2343,7 +3106,7 @@ fn publish_staged_item(
     items: &mut Vec<JournalItem>,
     metas: &mut Vec<JournalMeta>,
     undo: &mut Vec<Undo>,
-) -> Result<(), FilesError> {
+) -> Result<bool, FilesError> {
     let rel = &item.path;
     let (parent, leaf) = DirChain::walk_parent(&lock.core.root, rel)?;
     let exists = statat_nofollow(parent.current_fd(), &leaf).is_ok();
@@ -2410,25 +3173,45 @@ fn publish_staged_item(
     let bytes = std::fs::read(&published).map_err(io)?;
     changes.push(PathChange::Put {
         path: repo_path(rel)?,
-        content: BlobSource::Bytes(bytes),
+        content: BlobSource::Bytes(bytes.clone()),
         role: ChangeRole::Primary,
         executable: None,
         stat: None,
     });
-    if create {
+    let has_frontmatter_edit = !create
+        && crate::meta_schema::is_markdown_name(&leaf)
+        && crate::frontmatter::parse_frontmatter(&bytes)
+            .ok()
+            .flatten()
+            .is_some();
+    let mut needs_enrichment = false;
+    if create || has_frontmatter_edit {
         if let Some(m) = lock.core.maintainer.as_ref() {
             let parent_abs = abs_rel(lock.core, &parent_rel);
-            let body = body_for_meta.unwrap_or_default();
+            let body = if create {
+                body_for_meta.unwrap_or_else(|| bytes.clone())
+            } else {
+                bytes
+            };
             let pre = load_meta_file(&parent_abs);
-            if let Ok((meta_new, _)) = m.add_entry_for_write(pre, &leaf, &body) {
-                store_meta_file(&parent_abs, &meta_new)?;
-                let yaml = std::fs::read(parent_abs.join(META_SIDECAR_NAME)).map_err(io)?;
-                if !yaml.is_empty() {
-                    changes.push(sidecar_put_role(&parent_rel, yaml, ChangeRole::Sidecar)?);
-                    metas.push(JournalMeta {
-                        dir_rel: parent_rel.clone(),
-                        post_oid: String::new(),
-                    });
+            if let Ok((meta_new, changed_fields)) = m.add_entry_for_write(pre, &leaf, &body) {
+                if item.intent == WriteIntent::Upload
+                    && meta_new
+                        .entries
+                        .get(&leaf)
+                        .is_some_and(|e| e.description.starts_with("[pending] "))
+                {
+                    needs_enrichment = true;
+                }
+                if create || !changed_fields.is_empty() {
+                    let yaml = store_meta_file(&parent_abs, &meta_new)?;
+                    if !yaml.is_empty() {
+                        changes.push(sidecar_put_role(&parent_rel, yaml, ChangeRole::Sidecar)?);
+                        metas.push(JournalMeta {
+                            dir_rel: parent_rel.clone(),
+                            post_oid: String::new(),
+                        });
+                    }
                 }
             }
         }
@@ -2445,7 +3228,88 @@ fn publish_staged_item(
         entry_pre: None,
         temp_location: Some(format!("{STAGING_DIR}/{}", item.staging_name)),
     });
-    Ok(())
+    Ok(needs_enrichment)
+}
+
+fn collect_descendant_file_rels(core: &OperatorFiles, root_rel: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root_rel.to_string());
+    while let Some(dir_rel) = queue.pop_front() {
+        let dir_abs = abs_rel(core, &dir_rel);
+        let Ok(rd) = std::fs::read_dir(&dir_abs) else {
+            continue;
+        };
+        let mut entries: Vec<(String, std::fs::FileType)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let ft = e.file_type().ok()?;
+                Some((name, ft))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, ft) in entries {
+            if name == "."
+                || name == ".."
+                || name == META_SIDECAR_NAME
+                || name.starts_with('.')
+                || crate::reconcile::is_reconciler_skipped_name(&name)
+                || ft.is_symlink()
+            {
+                continue;
+            }
+            let child_rel = join_rel(&dir_rel, &name);
+            if ft.is_dir() {
+                if !dir_abs.join(&name).join(".git").exists() {
+                    queue.push_back(child_rel);
+                }
+            } else if ft.is_file() {
+                out.push(child_rel);
+            }
+        }
+    }
+    out
+}
+
+fn markdown_needs_reconcile(
+    raw_bytes: &[u8],
+    schema: &crate::meta_schema::MetaSchema,
+    seen_ids: &HashSet<String>,
+) -> (bool, bool) {
+    let Ok(Some((doc, _))) = crate::frontmatter::parse_frontmatter(raw_bytes) else {
+        return (true, false);
+    };
+    let Some(id) = doc.id() else {
+        return (true, false);
+    };
+    if !crate::frontmatter::is_valid_entity_id_str(id) {
+        return (true, false);
+    }
+    if seen_ids.contains(id) {
+        return (true, true);
+    }
+    for req in ["type", "name", "slug", "description", "lifecycle"] {
+        let non_empty = doc
+            .fields
+            .get(serde_yml::Value::String(req.to_string()))
+            .and_then(serde_yml::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !non_empty {
+            return (true, false);
+        }
+    }
+    for (k, v) in &doc.fields {
+        let Some(name) = k.as_str() else {
+            return (true, false);
+        };
+        if let Some(spec) = schema.record_field(name) {
+            if !crate::frontmatter::value_matches(&spec.field_type, v) {
+                return (true, false);
+            }
+        }
+    }
+    (false, false)
 }
 
 fn provenance_of(actor: &FilesActor) -> Option<Provenance> {

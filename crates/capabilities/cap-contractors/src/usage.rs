@@ -27,7 +27,7 @@ use crate::model::{
     VendorPlanOverride,
 };
 use crate::recipes::{
-    build_contractor_env, collect_binary_read_roots, resolve_recipe_binary, vendor_sign_in_dir,
+    build_contractor_env, resolve_recipe_binary, unlock_isolated_keychain, vendor_sign_in_dir,
 };
 
 const MAX_CREDENTIAL_FILE_BYTES: usize = 256 * 1024;
@@ -217,7 +217,12 @@ fn probe_antigravity_usage(
     let _ = fs::create_dir_all(&work_dir);
 
     let mut ro_roots = extra_toolchain_roots.to_vec();
-    for br in collect_binary_read_roots(&binary, along_homes, real_user_home) {
+    for br in crate::recipes::collect_binary_read_roots_with_extras(
+        &binary,
+        along_homes,
+        real_user_home,
+        extra_toolchain_roots,
+    ) {
         if !ro_roots.contains(&br) {
             ro_roots.push(br);
         }
@@ -239,13 +244,25 @@ fn probe_antigravity_usage(
     .ok()?;
 
     let mut env_map = build_contractor_env(recipe, &sign_in_dir, extra_toolchain_roots, None);
-    if let Some(bin_dir) = binary.parent() {
-        if let Some(existing_path) = env_map.get("PATH").cloned() {
-            env_map.insert(
-                "PATH".into(),
-                format!("{}:{existing_path}", bin_dir.to_string_lossy()),
-            );
+    {
+        let mut prepend: Vec<String> = crate::recipes::collect_binary_path_dirs(
+            &binary,
+            real_user_home,
+            extra_toolchain_roots,
+        )
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+        if !prepend.is_empty() {
+            if let Some(existing_path) = env_map.get("PATH").cloned() {
+                prepend.push(existing_path);
+                env_map.insert("PATH".into(), prepend.join(":"));
+            }
         }
+    }
+
+    if recipe.uses_isolated_keychain {
+        unlock_isolated_keychain(policy, &profile, &sign_in_dir, &env_map, &work_dir);
     }
 
     let log_path = work_dir.join("agy-usage.log");
