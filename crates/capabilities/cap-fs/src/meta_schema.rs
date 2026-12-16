@@ -268,7 +268,11 @@ impl MetaSchema {
             Some(AutoRule::Filename) => Some(strip_extension(file_name)),
             Some(AutoRule::FilenameToSlug) => Some(filename_to_slug(file_name)),
             Some(AutoRule::ContentExtract) => {
-                Some(content_extract(body, self.description_max_chars))
+                if is_opaque_binary_or_pdf(file_name, body) {
+                    Some(String::new())
+                } else {
+                    Some(content_extract(body, self.description_max_chars))
+                }
             }
             // FILE default (is_dir = false) — this site only sees file_name + body,
             // and every `auto_generate` caller writes a FILE entry (fs.write is
@@ -498,6 +502,57 @@ fn filename_to_slug(name: &str) -> String {
 /// 2. Otherwise extraction scans the Markdown body *after* the closing `---` line.
 /// 3. If the body after frontmatter is empty (e.g. a pure frontmatter container such as
 ///    `agenda.md`), falls back to frontmatter `title` or `name` — never returning `"---"`.
+fn is_opaque_binary_or_pdf(file_name: &str, body: &[u8]) -> bool {
+    if body.starts_with(b"%PDF-") {
+        return true;
+    }
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "heic"
+            | "ico"
+            | "bmp"
+            | "tiff"
+            | "tif"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "flac"
+            | "ogg"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "dmg"
+            | "pkg"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "sqlite"
+            | "db"
+            | "wasm"
+            | "dylib"
+            | "so"
+    )
+}
+
 fn content_extract(body: &[u8], max_chars: usize) -> String {
     // Heuristic: if the bytes are not UTF-8 OR contain control characters that aren't
     // \t / \n / \r, treat as binary.

@@ -345,6 +345,7 @@ impl OperatorFiles {
             )?);
         }
         let next_offset = if end < total { Some(end) } else { None };
+        self.lazy_prune_missing_meta_entries(&rel);
         Ok(DirListing {
             path: rel,
             entries: out,
@@ -355,6 +356,87 @@ impl OperatorFiles {
             truncated: snap.truncated,
             vcs_available,
         })
+    }
+
+    /// Best-effort, lock-free-fallback cleanup of `.meta.yaml` ghost entries left behind
+    /// when files or folders were deleted externally in Finder/Terminal while the daemon
+    /// stayed alive. Never blocks `list()` if L1 is contended.
+    fn lazy_prune_missing_meta_entries(&self, dir_rel: &str) {
+        let Some(maintainer) = self.maintainer.as_ref() else {
+            return;
+        };
+        let dir_abs = if dir_rel.is_empty() {
+            self.root.canonical().to_path_buf()
+        } else {
+            self.root.canonical().join(dir_rel)
+        };
+        let meta_path = dir_abs.join(".meta.yaml");
+        let Ok(raw_bytes) = std::fs::read(&meta_path) else {
+            return;
+        };
+        let Ok(pre_check) = crate::meta_maintainer::MetaMaintainer::parse_meta_bytes(&raw_bytes)
+        else {
+            return;
+        };
+        let has_ghost = pre_check
+            .entries
+            .keys()
+            .any(|name| dir_abs.join(name).symlink_metadata().is_err());
+        if !has_ghost {
+            return;
+        }
+        let Some(_guard) = maintainer.try_acquire() else {
+            return;
+        };
+        let Ok(reloaded_bytes) = std::fs::read(&meta_path) else {
+            return;
+        };
+        let Ok(mut meta) =
+            crate::meta_maintainer::MetaMaintainer::parse_meta_bytes(&reloaded_bytes)
+        else {
+            return;
+        };
+        let ghosts: Vec<String> = meta
+            .entries
+            .keys()
+            .filter(|name| dir_abs.join(name.as_str()).symlink_metadata().is_err())
+            .cloned()
+            .collect();
+        if ghosts.is_empty() {
+            return;
+        }
+        for g in &ghosts {
+            meta.entries.remove(g);
+        }
+        if let Ok(serialized) = crate::meta_maintainer::MetaMaintainer::serialize_meta_bytes(&meta)
+        {
+            let _ = std::fs::write(&meta_path, serialized);
+        }
+        drop(_guard);
+        let ghost_rels: Vec<String> = ghosts
+            .into_iter()
+            .map(|name| {
+                if dir_rel.is_empty() {
+                    name
+                } else {
+                    format!("{dir_rel}/{name}")
+                }
+            })
+            .collect();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let m = Arc::clone(maintainer);
+            rt.spawn(async move {
+                for rel in ghost_rels {
+                    m.notify_record_change(crate::meta_maintainer::RecordChange {
+                        index_agent: "",
+                        index_path: &rel,
+                        event_agent: "runtime:lazy_prune",
+                        op: "user_delete",
+                    })
+                    .await;
+                }
+            });
+        }
     }
 
     pub fn stat(&self, query: &StatQuery) -> Result<StatResult, FilesError> {

@@ -148,6 +148,16 @@ pub struct MetaMaintainer {
     /// Told about every Markdown file the `fs` handlers wrote or deleted (see
     /// [`RecordObserver`]); bound once by the composition root, absent otherwise.
     record_observer: std::sync::OnceLock<Arc<dyn RecordObserver>>,
+    /// Asynchronous LLM/VLM metadata enricher observer for `[pending]` descriptions on
+    /// imported files, contractor deliverables, and Vault reconcile passes.
+    enrichment_observer: std::sync::OnceLock<Arc<dyn EnrichmentObserver>>,
+}
+
+/// Receives workspace-relative paths whose `.meta.yaml` `description` needs background
+/// LLM/VLM enrichment (`[pending] <filename>`). `force = true` bypasses the automatic-on-import
+/// toggle (used when the operator explicitly invokes one-click Vault reconcile).
+pub trait EnrichmentObserver: Send + Sync {
+    fn enqueue_enrichment(&self, paths: Vec<String>, force: bool);
 }
 
 /// Follows raw `fs.write` / `fs.delete` of Markdown files, so whatever is derived from their
@@ -180,6 +190,21 @@ impl MetaMaintainer {
     /// Bind the observer of raw Markdown writes and deletes (first call wins).
     pub fn set_record_observer(&self, observer: Arc<dyn RecordObserver>) {
         let _ = self.record_observer.set(observer);
+    }
+
+    /// Bind the background LLM/VLM description enrichment observer (first call wins).
+    pub fn set_enrichment_observer(&self, observer: Arc<dyn EnrichmentObserver>) {
+        let _ = self.enrichment_observer.set(observer);
+    }
+
+    /// Enqueue workspace-relative paths for background LLM/VLM `description` generation.
+    pub fn notify_enrichment_needed(&self, paths: Vec<String>, force: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(observer) = self.enrichment_observer.get() {
+            observer.enqueue_enrichment(paths, force);
+        }
     }
 
     /// Report a committed raw write or delete of `path` to the bound observer, if any.
@@ -219,6 +244,7 @@ impl MetaMaintainer {
             writer,
             meta_lock: Mutex::new(()),
             record_observer: std::sync::OnceLock::new(),
+            enrichment_observer: std::sync::OnceLock::new(),
         }
     }
 

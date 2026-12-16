@@ -134,6 +134,22 @@ impl VlmDescriptionIndexer {
             return;
         };
         let _guard = self.meta.acquire().await;
+        let mut updated_md_buf: Option<Vec<u8>> = None;
+        if cap_fs::meta_schema::is_markdown_name(file_name) {
+            if let Some(live_bytes) = read_capped_bytes(abs, 4 * 1024 * 1024) {
+                let schema = self.meta.schema();
+                if let Some(rewritten) = cap_fs::update_markdown_frontmatter_description(
+                    &live_bytes,
+                    description,
+                    &schema,
+                ) {
+                    if cap_fs::atomic_write(abs, &rewritten).await.is_ok() {
+                        updated_md_buf = Some(rewritten);
+                    }
+                }
+            }
+        }
+        let effective_bytes = updated_md_buf.as_deref().unwrap_or(bytes);
         let meta_pre = match self.meta.load(parent).await {
             Ok(file) => file,
             Err(e) => {
@@ -144,7 +160,10 @@ impl VlmDescriptionIndexer {
                 return;
             }
         };
-        let meta_file = match self.meta.add_entry_for_write(meta_pre, file_name, bytes) {
+        let meta_file = match self
+            .meta
+            .add_entry_for_write(meta_pre, file_name, effective_bytes)
+        {
             Ok((mf, _)) => mf,
             Err(e) => {
                 self.log.err(
@@ -923,5 +942,49 @@ mod tests {
             "logged once across two skipped images: {lines:?}"
         );
         assert_eq!(lines[0].key, log_keys::VLM_DESCRIPTION_SKIPPED);
+    }
+
+    #[tokio::test]
+    async fn writeback_updates_markdown_frontmatter_and_meta_yaml_in_lockstep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let initial_md = b"---\nid: e-01JTESTFRONTMATTERLOCK0001\ntype: document\nname: untitled\nslug: untitled\ndescription: '[pending] untitled.md'\nlifecycle: active\n---\nBody without heading.\n";
+        write_file(root, "untitled.md", initial_md);
+
+        let gw = MockGateway::new("AI-generated concise summary of untitled document");
+        let vlm = MockVlm::new("unused");
+        let idx = adapter(root, gw, vlm);
+
+        let out = idx
+            .index_description("agent-local", "untitled.md")
+            .await
+            .expect("indexed");
+        assert_eq!(
+            out.description,
+            "AI-generated concise summary of untitled document"
+        );
+
+        // Both `.md` YAML Frontmatter AND `.meta.yaml` now carry the enriched description while
+        // preserving `id: e-01JTESTFRONTMATTERLOCK0001` and the Markdown body!
+        let disk_md = std::fs::read_to_string(root.join("untitled.md")).unwrap();
+        assert!(disk_md.ends_with("---\nBody without heading.\n"));
+        let (fm, _) = cap_fs::parse_frontmatter(disk_md.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(fm.id(), Some("e-01JTESTFRONTMATTERLOCK0001"));
+        assert_eq!(
+            fm.fields
+                .get(serde_yml::Value::String("description".into()))
+                .and_then(|v| v.as_str()),
+            Some("AI-generated concise summary of untitled document")
+        );
+
+        let meta = idx.meta().load(root).await.unwrap().unwrap();
+        let entry = meta.entries.get("untitled.md").unwrap();
+        assert_eq!(entry.id.as_deref(), Some("e-01JTESTFRONTMATTERLOCK0001"));
+        assert_eq!(
+            entry.description,
+            "AI-generated concise summary of untitled document"
+        );
     }
 }

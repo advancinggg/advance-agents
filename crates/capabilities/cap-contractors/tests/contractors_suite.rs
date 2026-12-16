@@ -126,6 +126,7 @@ impl TestHarness {
             leak_detector: leak,
             events: None,
             git_queue: git_dyn,
+            maintainer: None,
             relay_override,
         })
         .unwrap();
@@ -1387,6 +1388,7 @@ for raw in sys.stdin:
         leak_detector: Arc::new(DefaultLeakDetector::new()),
         events: None,
         git_queue: None,
+        maintainer: None,
         relay_override: Some(RelayReport::none()),
     })
     .unwrap();
@@ -1852,6 +1854,7 @@ print('{"type":"result","session_id":"claude-sess-7788","is_error":false,"result
         leak_detector: Arc::new(DefaultLeakDetector::new()),
         events: None,
         git_queue: None,
+        maintainer: None,
         relay_override: Some(RelayReport {
             detected: false,
             signs: vec![],
@@ -1929,4 +1932,145 @@ print('{"type":"result","session_id":"claude-sess-7788","is_error":false,"result
             .exists(),
         "job_home must still be wiped immediately after post-exit transcript export"
     );
+}
+
+#[tokio::test]
+async fn t17_contractor_deliverable_import_normalizes_md_frontmatter_syncs_meta_and_queues_enrichment(
+) {
+    #[derive(Default)]
+    struct ContractorImportObserver {
+        records: std::sync::Mutex<Vec<(String, String)>>,
+        enrichments: std::sync::Mutex<Vec<(Vec<String>, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl cap_fs::RecordObserver for ContractorImportObserver {
+        async fn record_file_changed(&self, _agent_id: &str, path: &str) {
+            self.records
+                .lock()
+                .unwrap()
+                .push(("fs_write".into(), path.to_string()));
+        }
+
+        async fn record_file_changed_from(&self, change: cap_fs::RecordChange<'_>) {
+            self.records
+                .lock()
+                .unwrap()
+                .push((change.op.to_string(), change.index_path.to_string()));
+        }
+    }
+
+    impl cap_fs::EnrichmentObserver for ContractorImportObserver {
+        fn enqueue_enrichment(&self, paths: Vec<String>, force: bool) {
+            self.enrichments.lock().unwrap().push((paths, force));
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault");
+    let job_ws = base.join("job_ws");
+    let outbox_dir = job_ws.join("outbox");
+    let staging_dir = base.join("staging").join("job_test_norm_1");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(outbox_dir.join("docs")).unwrap();
+
+    bootstrap_repo_at(&vault_home).unwrap();
+    let git_queue = Arc::new(DefaultGitCommitQueue::spawn(vault_home.clone()).unwrap());
+
+    // Contractor wrote a plain frontmatter-less `.md` report and a binary `.png` chart into `outbox/`.
+    fs::write(
+        outbox_dir.join("docs/audit.md"),
+        b"# Contractor Security Report\nZero critical findings.\n",
+    )
+    .unwrap();
+    fs::write(outbox_dir.join("chart.png"), &[0x89, b'P', b'N', b'G']).unwrap();
+
+    let (staged_files, staging_id) =
+        cap_contractors::stage_outbox_deliverables(&job_ws, &staging_dir).unwrap();
+    assert_eq!(staged_files.len(), 2);
+
+    let schema_loader = Arc::new(cap_fs::MetaSchemaLoader::new_with_default(
+        vault_home.join(".meta-schema.yaml"),
+    ));
+    let maintainer = Arc::new(cap_fs::MetaMaintainer::new(
+        schema_loader,
+        Arc::new(cap_fs::DefaultAtomicWriter),
+    ));
+    let obs = Arc::new(ContractorImportObserver::default());
+    maintainer.set_record_observer(Arc::clone(&obs) as Arc<dyn cap_fs::RecordObserver>);
+    maintainer.set_enrichment_observer(Arc::clone(&obs) as Arc<dyn cap_fs::EnrichmentObserver>);
+
+    let receipt = cap_contractors::import_staged_deliverables_to_vault(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        None,
+        &vault_home,
+        "job_test_norm_1",
+        "claude",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(receipt.imported_files.len(), 2);
+    assert!(receipt.commit_oid.is_some());
+
+    // 1. Imported `.md` deliverable gained canonical `--- ... ---` YAML Frontmatter while preserving prose!
+    let audit_md =
+        fs::read_to_string(vault_home.join("contractors/job_test_norm_1/docs/audit.md")).unwrap();
+    assert!(
+        audit_md.starts_with("---\nid: e-"),
+        "contractor .md deliverable must gain mandatory frontmatter:\n{audit_md}"
+    );
+    assert!(
+        audit_md.ends_with("---\n# Contractor Security Report\nZero critical findings.\n"),
+        "contractor .md prose must be preserved untouched:\n{audit_md}"
+    );
+    let (fm, _) = cap_fs::parse_frontmatter(audit_md.as_bytes())
+        .unwrap()
+        .unwrap();
+
+    // 2. `.meta.yaml` sidecars exist across `vault/`, `contractors/`, `contractors/job_test_norm_1/`, and `docs/`,
+    //    and `audit.md` shares the exact same `e-<ULID>` entity id in Frontmatter and `.meta.yaml`!
+    let root_meta = maintainer.load(&vault_home).await.unwrap().unwrap();
+    assert_eq!(
+        root_meta.entries.get("contractors").map(|e| e.r#type.as_str()),
+        Some("collection")
+    );
+    let job_meta = maintainer
+        .load(&vault_home.join("contractors/job_test_norm_1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job_meta.entries.contains_key("chart.png"));
+    assert_eq!(
+        job_meta.entries.get("docs").map(|e| e.r#type.as_str()),
+        Some("collection")
+    );
+    let docs_meta = maintainer
+        .load(&vault_home.join("contractors/job_test_norm_1/docs"))
+        .await
+        .unwrap()
+        .unwrap();
+    let audit_entry = docs_meta.entries.get("audit.md").unwrap();
+    assert_eq!(audit_entry.id.as_deref(), fm.id());
+    assert_eq!(audit_entry.description, "Contractor Security Report");
+
+    // 3. Both imported deliverables were reported to `RecordObserver` (`SqliteEntityIndex` seam)
+    //    and `[pending]` `chart.png` was queued for background LLM/VLM enrichment!
+    let recs = obs.records.lock().unwrap().clone();
+    assert!(recs
+        .iter()
+        .any(|(op, p)| op == "contractor_import" && p == "contractors/job_test_norm_1/docs/audit.md"));
+    assert!(recs
+        .iter()
+        .any(|(op, p)| op == "contractor_import" && p == "contractors/job_test_norm_1/chart.png"));
+
+    let enrich = obs.enrichments.lock().unwrap().clone();
+    assert!(enrich.iter().any(|(paths, force)| {
+        !*force && paths.iter().any(|p| p == "contractors/job_test_norm_1/chart.png")
+    }));
 }

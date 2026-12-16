@@ -664,7 +664,7 @@ fn map_write_result(
     ClientFileWriteResult {
         path: result.path,
         oid,
-        size: t.size,
+        size: result.size.unwrap_or(t.size),
         versioned: matches!(result.commit, op::CommitState::Committed),
         versioned_reason: None,
         commit_state: commit_state_token(result.commit),

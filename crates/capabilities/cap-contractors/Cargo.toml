@@ -29,6 +29,7 @@ uuid = { workspace = true }
 advance-shared-types = { path = "../../shared-types" }
 advance-runtime = { path = "../../runtime" }
 advance-git = { path = "../../git" }
+cap-fs = { path = "../cap-fs" }
 cap-sandbox = { path = "../cap-sandbox" }
 
 [dev-dependencies]

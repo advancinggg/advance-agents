@@ -455,3 +455,362 @@ async fn operator_vault_create_edit_move_copy_delete_preserves_full_single_track
     assert!(!meta5.entries.contains_key("diagram-copy.png"));
     assert_eq!(meta5.entries.get("diagram.png").and_then(|e| e.id.as_deref()), Some(png_id.as_str()));
 }
+
+#[derive(Default)]
+struct DetailedCaptureObserver {
+    events: Mutex<Vec<(String, String)>>,
+    enrichments: Mutex<Vec<(Vec<String>, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl RecordObserver for DetailedCaptureObserver {
+    async fn record_file_changed(&self, _agent_id: &str, path: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(("fs_write".into(), path.to_string()));
+    }
+
+    async fn record_file_changed_from(&self, change: cap_fs::RecordChange<'_>) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((change.op.to_string(), change.index_path.to_string()));
+    }
+}
+
+impl cap_fs::EnrichmentObserver for DetailedCaptureObserver {
+    fn enqueue_enrichment(&self, paths: Vec<String>, force: bool) {
+        self.enrichments.lock().unwrap().push((paths, force));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boundary_1_external_delete_lazy_ghost_prune_and_commit_external_syncs_meta_and_observer() {
+    use cap_fs::operator::{
+        FilesDelete, FilesDeleteItem, FilesExternalItem, FilesMkdir, ListQuery, WriteIntent,
+    };
+    use common::{operator_actor, OperatorHarness};
+
+    let h = OperatorHarness::open().await;
+    let obs = Arc::new(DetailedCaptureObserver::default());
+    h.maintainer
+        .set_record_observer(Arc::clone(&obs) as Arc<dyn RecordObserver>);
+
+    h.upload(
+        "keep.md",
+        WriteIntent::Create,
+        None,
+        b"---\nname: keep\nslug: keep\ndescription: Keep file\ntype: document\nlifecycle: active\n---\n# Keep\n",
+    )
+    .await
+    .unwrap();
+    h.upload(
+        "ghost_finder.md",
+        WriteIntent::Create,
+        None,
+        b"---\nname: ghost\nslug: ghost\ndescription: Ghost file\ntype: document\nlifecycle: active\n---\n# Ghost\n",
+    )
+    .await
+    .unwrap();
+    h.upload(
+        "ghost_ext.png",
+        WriteIntent::Create,
+        None,
+        &[0x89, b'P', b'N', b'G'],
+    )
+    .await
+    .unwrap();
+
+    // Create a subfolder with a nested file and delete the folder recursively.
+    h.core
+        .mkdir(
+            &operator_actor(),
+            &FilesMkdir {
+                path: "folder_del".into(),
+                parents: true,
+            },
+        )
+        .await
+        .unwrap();
+    h.upload(
+        "folder_del/child.md",
+        WriteIntent::Create,
+        None,
+        b"---\nname: child\nslug: child\ndescription: Child\ntype: document\nlifecycle: active\n---\n# Child\n",
+    )
+    .await
+    .unwrap();
+    obs.events.lock().unwrap().clear();
+
+    // (a) Silent Finder / Terminal deletion while daemon stays running -> `list` prunes ghost entry
+    // from `.meta.yaml` immediately and emits `user_delete` to `RecordObserver`.
+    std::fs::remove_file(h.home.join("ghost_finder.md")).unwrap();
+    let listing = h.core.list(&ListQuery::default()).unwrap();
+    assert!(listing.entries.iter().all(|e| e.name != "ghost_finder.md"));
+    // Allow the spawned record observer notification from sync `list()` to settle.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let meta_after_list =
+        MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join(".meta.yaml")).unwrap())
+            .unwrap();
+    assert!(
+        !meta_after_list.entries.contains_key("ghost_finder.md"),
+        "list() lazy ghost prune must remove deleted file from .meta.yaml"
+    );
+    assert!(
+        obs.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(op, p)| op == "user_delete" && p == "ghost_finder.md"),
+        "list() lazy ghost prune must notify RecordObserver"
+    );
+
+    // (b) `commit_external` on an externally deleted non-md file removes `.meta.yaml` entry and notifies observer.
+    std::fs::remove_file(h.home.join("ghost_ext.png")).unwrap();
+    h.core
+        .commit_external(
+            &operator_actor(),
+            &[FilesExternalItem {
+                path: "ghost_ext.png".into(),
+                oid: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let meta_after_ext =
+        MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join(".meta.yaml")).unwrap())
+            .unwrap();
+    assert!(
+        !meta_after_ext.entries.contains_key("ghost_ext.png"),
+        "commit_external deletion must remove entry from .meta.yaml"
+    );
+    assert!(
+        obs.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(op, p)| op == "user_delete" && p == "ghost_ext.png"),
+        "commit_external deletion must notify RecordObserver"
+    );
+
+    // (c) Recursive folder deletion notifies `user_delete` on `"folder_del"` (which cascades to
+    // `"folder_del/*"` in `SqliteEntityIndex::delete_path`) and removes `"folder_del"` from root `.meta.yaml`.
+    h.core
+        .delete(
+            &operator_actor(),
+            &FilesDelete {
+                items: vec![FilesDeleteItem {
+                    path: "folder_del".into(),
+                    base_oid: None,
+                }],
+                recursive: true,
+                include_uncommitted: true,
+                confirm_unversioned: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        obs.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(op, p)| op == "user_delete" && p == "folder_del"),
+        "folder deletion must emit user_delete for folder prefix"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boundary_2_reconcile_vault_normalizes_legacy_md_repairs_meta_prunes_ghosts_and_is_idempotent(
+) {
+    use cap_fs::operator::VaultReconcileOptions;
+    use common::{operator_actor, OperatorHarness};
+
+    let h = OperatorHarness::open().await;
+    let obs = Arc::new(DetailedCaptureObserver::default());
+    h.maintainer
+        .set_record_observer(Arc::clone(&obs) as Arc<dyn RecordObserver>);
+    h.maintainer
+        .set_enrichment_observer(Arc::clone(&obs) as Arc<dyn cap_fs::EnrichmentObserver>);
+
+    // Simulate a legacy pre-upgrade Vault directly on disk:
+    // 1. Plain `.md` without frontmatter, with pre-existing `.meta.yaml` id + tags.
+    std::fs::write(
+        h.home.join("legacy_plain.md"),
+        b"# Legacy Architecture\nDetailed legacy prose.\n",
+    )
+    .unwrap();
+    // 2. Foreign Obsidian `.md` with non-`e-` id, undeclared `type`, and comma-separated string `tags`.
+    std::fs::create_dir_all(h.home.join("obsidian")).unwrap();
+    std::fs::write(
+        h.home.join("obsidian/daily.md"),
+        b"---\nid: 999\ntype: obsidian-daily\ntitle: Daily Journal\ntags: work, research\n---\n# Morning\nNotes here.\n",
+    )
+    .unwrap();
+    // 3. Legacy `.md` starting with a Markdown `---` horizontal rule (non-YAML prose).
+    std::fs::write(
+        h.home.join("thematic.md"),
+        b"---\nNot YAML at all, just prose between rules!\n---\n# Real Body\n",
+    )
+    .unwrap();
+    // 4. Legacy binary `.png` asset with NO `.meta.yaml` at all.
+    std::fs::create_dir_all(h.home.join("assets")).unwrap();
+    std::fs::write(h.home.join("assets/photo.png"), &[0x89, b'P', b'N', b'G']).unwrap();
+    // 5. Root `.meta.yaml` containing a ghost entry `vanished.pdf` plus pre-existing metadata for `legacy_plain.md`.
+    std::fs::write(
+        h.home.join(".meta.yaml"),
+        b"_scope:\n  description: \"workspace\"\nvanished.pdf:\n  id: e-01JGHOST000000000000000000\n  name: vanished\n  slug: vanished\n  description: gone\n  type: asset\nlegacy_plain.md:\n  id: e-01JLEGACYID000000000000001\n  name: legacy_plain\n  slug: legacy-plain\n  description: \"[pending] legacy_plain.md\"\n  type: document\n  tags:\n    - legacy-tag\n",
+    )
+    .unwrap();
+
+    let first = h
+        .core
+        .reconcile_vault(&operator_actor(), &VaultReconcileOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.ghost_meta_pruned, 1);
+    assert_eq!(first.frontmatter_normalized, 3);
+    assert!(first.meta_entries_repaired >= 4);
+    assert!(first.commit_sha.is_some());
+
+    // `legacy_plain.md` inherited `e-01JLEGACYID000000000000001` & `legacy-tag`, extracted `Legacy Architecture`, and kept prose 100%!
+    let legacy_after = std::fs::read_to_string(h.home.join("legacy_plain.md")).unwrap();
+    assert!(
+        legacy_after.ends_with("---\n# Legacy Architecture\nDetailed legacy prose.\n"),
+        "legacy prose must remain untouched:\n{legacy_after}"
+    );
+    let (legacy_fm, _) = parse_frontmatter(legacy_after.as_bytes()).unwrap().unwrap();
+    assert_eq!(legacy_fm.id(), Some("e-01JLEGACYID000000000000001"));
+    assert_eq!(
+        legacy_fm
+            .fields
+            .get(serde_yml::Value::String("description".into()))
+            .and_then(|v| v.as_str()),
+        Some("Legacy Architecture")
+    );
+
+    // `obsidian/daily.md` preserved `external_id: 999`, coerced `tags` to list, and preserved prose!
+    let obs_after = std::fs::read_to_string(h.home.join("obsidian/daily.md")).unwrap();
+    assert!(obs_after.ends_with("---\n# Morning\nNotes here.\n"));
+    let (obs_fm, _) = parse_frontmatter(obs_after.as_bytes()).unwrap().unwrap();
+    assert!(obs_fm.id().unwrap().starts_with("e-"));
+    assert!(obs_fm
+        .fields
+        .contains_key(serde_yml::Value::String("external_id".into())));
+
+    // `assets/.meta.yaml` was backfilled and `assets/photo.png` was queued for enrichment (`force == true`).
+    let assets_meta =
+        MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join("assets/.meta.yaml")).unwrap())
+            .unwrap();
+    let photo_entry = assets_meta.entries.get("photo.png").unwrap();
+    assert!(photo_entry.id.as_deref().unwrap().starts_with("e-"));
+    assert_eq!(photo_entry.description, "[pending] photo.png");
+    let enrich_calls = obs.enrichments.lock().unwrap().clone();
+    assert!(
+        enrich_calls
+            .iter()
+            .any(|(paths, force)| *force && paths.iter().any(|p| p == "assets/photo.png")),
+        "expected assets/photo.png in forced enrichment queue: {enrich_calls:?}"
+    );
+
+    // Running `reconcile_vault` a SECOND time must be strictly idempotent (0 rewrites, 0 commits)!
+    let second = h
+        .core
+        .reconcile_vault(&operator_actor(), &VaultReconcileOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(second.ghost_meta_pruned, 0);
+    assert_eq!(second.frontmatter_normalized, 0);
+    assert_eq!(second.meta_entries_repaired, 0);
+    assert_eq!(second.commit_sha, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boundary_4_external_upload_and_batch_folder_import_normalizes_md_and_queues_enrichment() {
+    use cap_fs::operator::{FileUploadHandle, FileWriteTarget, FilesCommitBatch, WriteIntent};
+    use common::{operator_actor, OperatorHarness};
+
+    let h = OperatorHarness::open().await;
+    let obs = Arc::new(DetailedCaptureObserver::default());
+    h.maintainer
+        .set_record_observer(Arc::clone(&obs) as Arc<dyn RecordObserver>);
+    h.maintainer
+        .set_enrichment_observer(Arc::clone(&obs) as Arc<dyn cap_fs::EnrichmentObserver>);
+
+    // 1. Single external `.md` file import (`WriteIntent::Upload`) without frontmatter:
+    let raw_md = b"# Imported Spec\nExternal document body.\n";
+    let res = h
+        .upload("imported_spec.md", WriteIntent::Upload, None, raw_md)
+        .await
+        .unwrap();
+    let disk_md = std::fs::read(h.home.join("imported_spec.md")).unwrap();
+    assert!(
+        disk_md.starts_with(b"---\nid: e-"),
+        "external Upload .md must gain canonical frontmatter"
+    );
+    assert!(
+        String::from_utf8_lossy(&disk_md).ends_with("---\n# Imported Spec\nExternal document body.\n")
+    );
+    assert_eq!(res.size, Some(disk_md.len() as u64));
+    assert_eq!(res.oid, Some(advance_git::blob_oid_of_bytes(&disk_md)));
+
+    // 2. Folder batch import (`commit_batch`) with frontmatter-less untitled `.md` + `.pdf` binary:
+    let actor = operator_actor();
+    let batch_id = "import-folder-batch-1".to_string();
+    for (path, payload) in [
+        ("bundle/notes_no_heading.md", b"plain imported text without h1" as &[u8]),
+        ("bundle/invoice.pdf", b"%PDF-1.4 fake invoice"),
+    ] {
+        let target = FileWriteTarget {
+            path: path.into(),
+            intent: WriteIntent::Upload,
+            base_oid: None,
+            expected_bytes: Some(payload.len() as u64),
+            batch: Some(batch_id.clone()),
+        };
+        let sink = h.core.begin_upload(&actor, &target).unwrap();
+        std::fs::write(&sink.staging_path, payload).unwrap();
+        let staged = h
+            .core
+            .finish_upload(
+                &actor,
+                &target,
+                FileUploadHandle {
+                    token: sink.handle.token,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(staged.size.unwrap() >= payload.len() as u64);
+    }
+    h.core
+        .commit_batch(
+            &actor,
+            &FilesCommitBatch {
+                batch: batch_id,
+                mkdirs: vec!["bundle".into()],
+                parents: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let bundle_md = std::fs::read_to_string(h.home.join("bundle/notes_no_heading.md")).unwrap();
+    assert!(bundle_md.starts_with("---\nid: e-"));
+    assert!(bundle_md.ends_with("---\nplain imported text without h1"));
+
+    let bundle_meta =
+        MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join("bundle/.meta.yaml")).unwrap())
+            .unwrap();
+    assert!(bundle_meta.entries.contains_key("notes_no_heading.md"));
+    assert!(bundle_meta.entries.contains_key("invoice.pdf"));
+
+    let enrich = obs.enrichments.lock().unwrap().clone();
+    assert!(
+        enrich
+            .iter()
+            .any(|(paths, force)| !*force && paths.iter().any(|p| p == "bundle/invoice.pdf")),
+        "external folder import must auto-enqueue [pending] files for background LLM/VLM enrichment: {enrich:?}"
+    );
+}

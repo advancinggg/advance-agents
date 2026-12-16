@@ -551,6 +551,204 @@ pub fn ensure_markdown_frontmatter(
     Ok(out)
 }
 
+/// Normalize an externally imported, contractor-delivered, or legacy Vault Markdown file into
+/// canonical single-track `--- ... ---` YAML frontmatter without ever rejecting or dropping
+/// foreign Obsidian/Hugo/Jekyll frontmatter fields or files that happen to start with a Markdown
+/// `---` horizontal rule.
+pub fn normalize_imported_markdown_frontmatter(
+    file_name: &str,
+    body: &[u8],
+    previous: Option<&FrontmatterDoc>,
+    existing_meta: Option<&crate::meta_maintainer::EntryMetaValues>,
+    schema: &MetaSchema,
+    ids: &mut dyn IdSource,
+    now: DateTime<Utc>,
+) -> Result<Vec<u8>, FrontmatterError> {
+    if let Ok(ok) =
+        ensure_markdown_frontmatter(file_name, body, previous, existing_meta, schema, ids, now)
+    {
+        return Ok(ok);
+    }
+    let key = |s: &str| Value::String(s.to_string());
+    match parse_frontmatter(body) {
+        Ok(Some((mut doc, body_offset))) => {
+            let id_key = key(ID_KEY);
+            let bad_id = doc
+                .fields
+                .get(&id_key)
+                .map(|v| !v.as_str().is_some_and(is_valid_entity_id_str))
+                .unwrap_or(false);
+            if bad_id {
+                if let Some(old_id) = doc.fields.remove(&id_key) {
+                    let ext_key = key("external_id");
+                    if !doc.fields.contains_key(&ext_key) {
+                        doc.fields.insert(ext_key, old_id);
+                    }
+                }
+            }
+            if !doc.fields.contains_key(&id_key) {
+                let inherited = previous
+                    .and_then(|p| p.id())
+                    .or_else(|| existing_meta.and_then(|e| e.id.as_deref()))
+                    .filter(|s| is_valid_entity_id_str(s));
+                if let Some(pid) = inherited {
+                    doc.fields.insert(id_key.clone(), Value::String(pid.to_string()));
+                }
+            }
+            let tags_key = key("tags");
+            if let Some(Value::String(raw_tags)) = doc.fields.get(&tags_key).cloned() {
+                let split: Vec<Value> = if raw_tags.contains(',') {
+                    raw_tags
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                        .collect()
+                } else {
+                    raw_tags
+                        .split_whitespace()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                        .collect()
+                };
+                doc.fields.insert(tags_key, Value::Sequence(split));
+            }
+            let present_keys: Vec<String> = doc
+                .fields
+                .keys()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect();
+            for name in present_keys {
+                if name == ID_KEY || name == ITEMS_KEY {
+                    continue;
+                }
+                if let Some(spec) = schema.record_field(&name) {
+                    let mismatch = doc
+                        .fields
+                        .get(key(&name))
+                        .is_some_and(|v| !value_matches(&spec.field_type, v));
+                    if mismatch {
+                        if let Some(old_val) = doc.fields.remove(key(&name)) {
+                            let backup_key = key(&format!("imported_{name}"));
+                            if !doc.fields.contains_key(&backup_key) {
+                                doc.fields.insert(backup_key, old_val);
+                            }
+                        }
+                    }
+                }
+            }
+            backfill_file_core_fields(
+                &mut doc.fields,
+                file_name,
+                &body[body_offset..],
+                existing_meta,
+                schema,
+            );
+            if normalize_doc(&mut doc, None, schema, ids, now).is_err() {
+                if !doc.items.is_empty() {
+                    let old_items: Vec<Value> =
+                        doc.items.drain(..).map(Value::Mapping).collect();
+                    let backup_items = key("imported_items");
+                    if !doc.fields.contains_key(&backup_items) {
+                        doc.fields.insert(backup_items, Value::Sequence(old_items));
+                    }
+                }
+                if normalize_doc(&mut doc, None, schema, ids, now).is_err() {
+                    let mut clean = FrontmatterDoc::default();
+                    for (k, v) in &doc.fields {
+                        if let Some(name) = k.as_str() {
+                            if schema.record_field(name).is_none() {
+                                clean.fields.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    if let Some(pid) = previous
+                        .and_then(|p| p.id())
+                        .or_else(|| existing_meta.and_then(|e| e.id.as_deref()))
+                        .filter(|s| is_valid_entity_id_str(s))
+                    {
+                        clean
+                            .fields
+                            .insert(id_key, Value::String(pid.to_string()));
+                    }
+                    backfill_file_core_fields(
+                        &mut clean.fields,
+                        file_name,
+                        &body[body_offset..],
+                        existing_meta,
+                        schema,
+                    );
+                    normalize_doc(&mut clean, None, schema, ids, now)?;
+                    doc = clean;
+                }
+            }
+            let mut out = Vec::with_capacity(body.len() + 160);
+            out.extend_from_slice(b"---\n");
+            out.extend_from_slice(canonicalize(&doc, schema).as_bytes());
+            out.extend_from_slice(b"---\n");
+            out.extend_from_slice(&body[body_offset..]);
+            Ok(out)
+        }
+        Ok(None) | Err(_) => {
+            // Either no leading `---`, or the file starts with a Markdown `---` thematic break
+            // followed by non-YAML prose. Prepend a clean frontmatter block before the untouched
+            // original prose.
+            let mut doc = FrontmatterDoc::default();
+            if let Some(pid) = previous
+                .and_then(|p| p.id())
+                .or_else(|| existing_meta.and_then(|e| e.id.as_deref()))
+                .filter(|s| is_valid_entity_id_str(s))
+            {
+                doc.fields
+                    .insert(key(ID_KEY), Value::String(pid.to_string()));
+            }
+            backfill_file_core_fields(&mut doc.fields, file_name, body, existing_meta, schema);
+            normalize_doc(&mut doc, None, schema, ids, now)?;
+            let mut out = Vec::with_capacity(body.len() + 160);
+            out.extend_from_slice(b"---\n");
+            out.extend_from_slice(canonicalize(&doc, schema).as_bytes());
+            out.extend_from_slice(b"---\n");
+            if body.starts_with(b"---") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(body);
+            Ok(out)
+        }
+    }
+}
+
+/// Update `description` inside an existing Markdown file's `--- ... ---` frontmatter if and only
+/// if the current `description` is missing, blank, or `[pending] ...`. Preserves all other fields,
+/// inline `items`, and the Markdown body byte-for-byte.
+pub fn update_markdown_frontmatter_description(
+    body: &[u8],
+    new_description: &str,
+    schema: &MetaSchema,
+) -> Option<Vec<u8>> {
+    let clean_desc = new_description.trim();
+    if clean_desc.is_empty() {
+        return None;
+    }
+    let (mut doc, body_offset) = parse_frontmatter(body).ok().flatten()?;
+    let desc_key = Value::String("description".to_string());
+    let should_replace = match doc.fields.get(&desc_key).and_then(Value::as_str) {
+        None => true,
+        Some(cur) => cur.trim().is_empty() || cur.starts_with("[pending] "),
+    };
+    if !should_replace {
+        return None;
+    }
+    doc.fields
+        .insert(desc_key, Value::String(clean_desc.to_string()));
+    let mut out = Vec::with_capacity(body.len() + clean_desc.len() + 32);
+    out.extend_from_slice(b"---\n");
+    out.extend_from_slice(canonicalize(&doc, schema).as_bytes());
+    out.extend_from_slice(b"---\n");
+    out.extend_from_slice(&body[body_offset..]);
+    Some(out)
+}
+
 /// True when `id` conforms to the `e-` prefixed entity id format.
 pub fn is_valid_entity_id_str(id: &str) -> bool {
     id.starts_with(ENTITY_ID_PREFIX)

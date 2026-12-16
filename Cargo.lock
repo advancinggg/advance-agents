@@ -1152,6 +1152,7 @@ dependencies = [
  "advance-runtime",
  "advance-shared-types",
  "async-trait",
+ "cap-fs",
  "cap-http",
  "cap-sandbox",
  "chrono",

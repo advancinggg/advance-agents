@@ -525,7 +525,10 @@ impl cap_fs::RecordObserver for WeakStoreRecordObserver {
         } else {
             change.index_agent
         };
-        if change.op.starts_with("user_") {
+        if change.op.starts_with("user_")
+            || change.op == "vlm_meta_writeback"
+            || change.op == "contractor_import"
+        {
             let abs = self
                 .workspace_root
                 .join(change.index_path.trim_start_matches('/'));

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult};
 use cap_sandbox::validate_root_disjoint_from_homes;
@@ -359,6 +360,7 @@ pub async fn import_staged_deliverables_to_vault(
     job_id: &str,
     recipe_id: &str,
     git_queue: Option<&dyn advance_git::GitCommitQueue>,
+    maintainer: Option<&Arc<cap_fs::MetaMaintainer>>,
 ) -> Result<DeliverableImportReceipt, String> {
     validate_job_id_token(job_id)?;
 
@@ -404,6 +406,8 @@ pub async fn import_staged_deliverables_to_vault(
     }
 
     let mut imported_rel_paths = Vec::new();
+    let mut imported_meta_records: Vec<(PathBuf, String, String, Vec<u8>)> = Vec::new();
+    let mut nested_dir_records: Vec<(PathBuf, String)> = Vec::new();
     for item in to_import {
         validate_deliverable_filename(&item.name)?;
 
@@ -428,8 +432,10 @@ pub async fn import_staged_deliverables_to_vault(
             cur_staging_dir.push(dir_seg);
             verify_existing_real_dir_nofollow(&cur_staging_dir)?;
 
+            let parent_before = cur_target_dir.clone();
             cur_target_dir.push(dir_seg);
             ensure_real_dir_nofollow(&cur_target_dir)?;
+            nested_dir_records.push((parent_before, (*dir_seg).to_string()));
         }
 
         let folded = fold_filename(&item.name);
@@ -478,6 +484,27 @@ pub async fn import_staged_deliverables_to_vault(
             ));
         }
 
+        if let Some(m) = maintainer {
+            if cap_fs::meta_schema::is_markdown_name(leaf_name)
+                && bytes.len() <= 4 * 1024 * 1024
+                && std::str::from_utf8(&bytes).is_ok()
+            {
+                let schema = m.schema();
+                let mut ids = cap_fs::UlidIdSource;
+                if let Ok(normalized) = cap_fs::normalize_imported_markdown_frontmatter(
+                    leaf_name,
+                    &bytes,
+                    None,
+                    None,
+                    &schema,
+                    &mut ids,
+                    chrono::Utc::now(),
+                ) {
+                    bytes = normalized;
+                }
+            }
+        }
+
         let dst_path = cur_target_dir.join(leaf_name);
         let mut dst = create_regular_nofollow_0644(&dst_path, 0o644)?;
         dst.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -492,17 +519,64 @@ pub async fn import_staged_deliverables_to_vault(
         }
         apply_macos_quarantine(&dst_path);
 
-        imported_rel_paths.push(format!("contractors/{job_id}/{}", item.name));
+        let rel_path = format!("contractors/{job_id}/{}", item.name);
+        let head_for_meta = if bytes.len() <= cap_fs::MAX_FRONTMATTER_BLOCK_BYTES + 4096 {
+            bytes
+        } else {
+            bytes[..cap_fs::MAX_FRONTMATTER_BLOCK_BYTES + 4096].to_vec()
+        };
+        imported_meta_records.push((
+            cur_target_dir.clone(),
+            rel_path.clone(),
+            leaf_name.to_string(),
+            head_for_meta,
+        ));
+        imported_rel_paths.push(rel_path);
+    }
+
+    let mut git_commit_paths = imported_rel_paths.clone();
+    let mut pending_enrichment_paths = Vec::new();
+    if let Some(m) = maintainer {
+        let sidecars = sync_contractor_import_meta(
+            m,
+            vault_home,
+            &contractors_dir,
+            job_id,
+            &nested_dir_records,
+            &imported_meta_records,
+            &mut pending_enrichment_paths,
+        )
+        .await;
+        for sc in sidecars {
+            if !git_commit_paths.contains(&sc) {
+                git_commit_paths.push(sc);
+            }
+        }
     }
 
     let commit_oid = commit_imported_files_if_git_repo(
         vault_home,
         job_id,
         recipe_id,
-        &imported_rel_paths,
+        &git_commit_paths,
         git_queue,
     )
     .await?;
+
+    if let Some(m) = maintainer {
+        for rel in &imported_rel_paths {
+            m.notify_record_change(cap_fs::RecordChange {
+                index_agent: "",
+                index_path: rel,
+                event_agent: "contractor",
+                op: "contractor_import",
+            })
+            .await;
+        }
+        if !pending_enrichment_paths.is_empty() {
+            m.notify_enrichment_needed(pending_enrichment_paths, false);
+        }
+    }
 
     Ok(DeliverableImportReceipt {
         job_id: job_id.to_owned(),
@@ -510,6 +584,97 @@ pub async fn import_staged_deliverables_to_vault(
         imported_files: imported_rel_paths,
         commit_oid,
     })
+}
+
+async fn sync_contractor_import_meta(
+    m: &Arc<cap_fs::MetaMaintainer>,
+    vault_home: &Path,
+    contractors_dir: &Path,
+    job_id: &str,
+    nested_dirs: &[(PathBuf, String)],
+    imported_files: &[(PathBuf, String, String, Vec<u8>)],
+    pending_enrichment_paths: &mut Vec<String>,
+) -> Vec<String> {
+    let _guard = m.acquire().await;
+    let mut touched_dirs: Vec<PathBuf> = Vec::new();
+    let mut ensure_collection_entry = |parent_dir: &Path, child_name: &str, meta: Option<cap_fs::MetaFile>| -> Option<cap_fs::MetaFile> {
+        let already_ok = meta
+            .as_ref()
+            .and_then(|mf| mf.entries.get(child_name))
+            .is_some_and(|e| {
+                e.id.as_deref().is_some_and(cap_fs::is_valid_entity_id_str)
+                    && !e.r#type.trim().is_empty()
+            });
+        if already_ok {
+            return None;
+        }
+        let (mut next, _) = m.add_entry_for_write(meta, child_name, &[]).ok()?;
+        if let Some(entry) = next.entries.get_mut(child_name) {
+            use cap_fs::IdSource as _;
+            if !entry
+                .id
+                .as_deref()
+                .is_some_and(cap_fs::is_valid_entity_id_str)
+            {
+                entry.id = Some(cap_fs::UlidIdSource.next_id());
+            }
+            entry.r#type = "collection".to_string();
+        }
+        if !touched_dirs.iter().any(|d| d == parent_dir) {
+            touched_dirs.push(parent_dir.to_path_buf());
+        }
+        Some(next)
+    };
+
+    if let Ok(pre) = m.load(vault_home).await {
+        if let Some(next) = ensure_collection_entry(vault_home, "contractors", pre) {
+            let _ = m.write(vault_home, &next).await;
+        }
+    }
+    if let Ok(pre) = m.load(contractors_dir).await {
+        if let Some(next) = ensure_collection_entry(contractors_dir, job_id, pre) {
+            let _ = m.write(contractors_dir, &next).await;
+        }
+    }
+    for (parent_dir, child_dir_name) in nested_dirs {
+        if let Ok(pre) = m.load(parent_dir).await {
+            if let Some(next) = ensure_collection_entry(parent_dir, child_dir_name, pre) {
+                let _ = m.write(parent_dir, &next).await;
+            }
+        }
+    }
+    for (parent_dir, rel_path, leaf_name, body) in imported_files {
+        if let Ok(pre) = m.load(parent_dir).await {
+            if let Ok((next, _)) = m.add_entry_for_write(pre, leaf_name, body) {
+                if next
+                    .entries
+                    .get(leaf_name)
+                    .is_some_and(|e| e.description.starts_with("[pending] "))
+                {
+                    pending_enrichment_paths.push(rel_path.clone());
+                }
+                if m.write(parent_dir, &next).await.is_ok()
+                    && !touched_dirs.iter().any(|d| d == parent_dir)
+                {
+                    touched_dirs.push(parent_dir.clone());
+                }
+            }
+        }
+    }
+
+    let mut sidecar_rels = Vec::new();
+    for dir in touched_dirs {
+        let sc_abs = dir.join(".meta.yaml");
+        if sc_abs.exists() {
+            if let Ok(rel) = sc_abs.strip_prefix(vault_home) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() {
+                    sidecar_rels.push(rel_str);
+                }
+            }
+        }
+    }
+    sidecar_rels
 }
 
 async fn commit_imported_files_if_git_repo(

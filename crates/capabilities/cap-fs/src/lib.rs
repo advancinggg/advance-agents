@@ -65,8 +65,9 @@ pub use events::{
 };
 pub use frontmatter::{
     backfill_file_core_fields, canonicalize, ensure_markdown_frontmatter, is_valid_entity_id_str,
-    normalize, normalize_doc, normalize_with_preferred_id, parse_frontmatter, FrontmatterDoc,
-    FrontmatterError, IdSource, UlidIdSource, MAX_FRONTMATTER_BLOCK_BYTES, MAX_ITEMS_PER_FILE,
+    normalize, normalize_doc, normalize_imported_markdown_frontmatter, normalize_with_preferred_id,
+    parse_frontmatter, update_markdown_frontmatter_description, FrontmatterDoc, FrontmatterError,
+    IdSource, UlidIdSource, MAX_FRONTMATTER_BLOCK_BYTES, MAX_ITEMS_PER_FILE,
 };
 pub use git_sync::{Adv003GitSync, GitSync, GitSyncError, GitSyncOp, PendingFsCommit};
 pub use history_provider::{FileHistoryProvider, StubFileHistoryProvider};
@@ -80,8 +81,8 @@ pub use host_fn::{
     DEFAULT_MAX_LIST_ENTRIES, MAX_PATH_BYTES, MAX_READ_BYTES,
 };
 pub use meta_maintainer::{
-    DirMetaWrite, EntryMetaValues, MetaFile, MetaMaintainer, RecordChange, RecordObserver,
-    MAX_META_YAML_BYTES,
+    DirMetaWrite, EnrichmentObserver, EntryMetaValues, MetaFile, MetaMaintainer, RecordChange,
+    RecordObserver, MAX_META_YAML_BYTES,
 };
 pub use meta_schema::{
     schema_changes, AspectDisplay, AspectSpec, AutoRule, Cmp, DeriveElse, DeriveRule,

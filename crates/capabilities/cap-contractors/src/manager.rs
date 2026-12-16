@@ -66,6 +66,7 @@ pub struct ContractorsManagerConfig {
     pub leak_detector: Arc<dyn LeakDetector>,
     pub events: Option<Arc<dyn EventBusEmit>>,
     pub git_queue: Option<Arc<dyn advance_git::GitCommitQueue>>,
+    pub maintainer: Option<Arc<cap_fs::MetaMaintainer>>,
     /// Deterministic test override for the 4-sign relay detector.
     pub relay_override: Option<RelayReport>,
 }
@@ -1032,6 +1033,7 @@ impl ContractorsManager {
             job_id,
             &recipe_id,
             self.cfg.git_queue.as_deref(),
+            self.cfg.maintainer.as_ref(),
         )
         .await?;
 
