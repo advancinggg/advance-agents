@@ -16,8 +16,8 @@ use advance_shared_types::capability::{CapParams, GrantDecision};
 use advance_shared_types::process_policy::ProcessPolicy;
 use advance_shared_types::traits::GrantCheck;
 use cap_contractors::{
-    check_volume_free_space, context_holds_contractor_output, host_matches_allowlist,
-    stage_outbox_deliverables, start_forward_proxy, vendor_sign_in_dir,
+    build_vetted_vendor_install_script, check_volume_free_space, context_holds_contractor_output,
+    host_matches_allowlist, stage_outbox_deliverables, start_forward_proxy, vendor_sign_in_dir,
     wrap_contractor_deliverable, ApprovalKind, ChannelKind, CommissionRequest, ContractorJobState,
     ContractorNetworkMode, ContractorRecipe, ContractorSettingsPatch, ContractorVendor,
     ContractorsCallableDeps, ContractorsFamily, ContractorsManager, ContractorsManagerConfig,
@@ -2709,4 +2709,374 @@ async fn t18_in_app_cli_installer_npmrc_discovery_agy_zero_byte_wal_and_codex_de
             .unwrap();
         assert_eq!(item_cnt, 1);
     }
+}
+
+#[tokio::test]
+async fn t19_codex_zero_node_standalone_installer_verifies_checksum_and_runs_in_seatbelt() {
+    use cap_contractors::VendorInstallState;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let fake_user_home = base.join("fake-user-home");
+    let contractor_root = fake_user_home.join("Library/Application Support/Along/Contractors");
+    let pkg_build_dir = base.join("pkg-build");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+    fs::write(vault_home.join("vault-secret.md"), "TOP_SECRET_VAULT").unwrap();
+
+    // Populate sensitive host `~/.codex/auth.json` to prove Seatbelt blocks it even when
+    // `~/.local/share/codex` is mounted read-only for the standalone native Codex bundle!
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    fs::write(
+        fake_user_home.join(".codex/auth.json"),
+        r#"{"OPENAI_API_KEY":"sk-host-secret-must-stay-blocked"}"#,
+    )
+    .unwrap();
+
+    let triple = if cfg!(target_arch = "aarch64") {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-apple-darwin"
+    };
+    let plat_suffix = if cfg!(target_arch = "aarch64") {
+        "darwin-arm64"
+    } else {
+        "darwin-x64"
+    };
+
+    // Build a real `.tgz` matching OpenAI's `@openai/codex@<ver>-darwin-{arm64,x64}` archive layout:
+    //   `package/vendor/<triple>/bin/codex`
+    //   `package/vendor/<triple>/bin/codex-code-mode-host`
+    //   `package/vendor/<triple>/codex-path/rg`
+    let vendor_triple_dir = pkg_build_dir
+        .join("package")
+        .join("vendor")
+        .join(triple);
+    let bin_dir = vendor_triple_dir.join("bin");
+    let rg_dir = vendor_triple_dir.join("codex-path");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&rg_dir).unwrap();
+
+    let rg_path = rg_dir.join("rg");
+    fs::write(&rg_path, "#!/bin/sh\necho RG_BUNDLE_OK\n").unwrap();
+    fs::set_permissions(&rg_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host_helper_path = bin_dir.join("codex-code-mode-host");
+    fs::write(&host_helper_path, "CODE_MODE_HOST_PRESENT").unwrap();
+    fs::set_permissions(&host_helper_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let py = find_python3();
+    let py_parent = Path::new(&py)
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let codex_body = format!(
+        r##"#!{py} -I
+import json, os, subprocess, sys
+
+if "--version" in sys.argv:
+    print("codex-cli 0.178.0-standalone")
+    sys.exit(0)
+
+exe_real = os.path.realpath(__file__)
+bin_dir = os.path.dirname(exe_real)
+triple_dir = os.path.dirname(bin_dir)
+rg_bin = os.path.join(triple_dir, "codex-path", "rg")
+host_bin = os.path.join(bin_dir, "codex-code-mode-host")
+
+rg_out = subprocess.check_output([rg_bin], text=True).strip()
+assert rg_out == "RG_BUNDLE_OK", f"unexpected rg_out={{rg_out}}"
+with open(host_bin, "r") as f:
+    assert "CODE_MODE_HOST_PRESENT" in f.read()
+
+# Verify host `~/.codex/auth.json` and `vault_home` remain 100% blocked inside Seatbelt!
+for forbidden in [{host_auth:?}, {vault_secret:?}]:
+    blocked = False
+    try:
+        with open(forbidden, "rb") as _f:
+            pass
+    except Exception:
+        blocked = True
+    assert blocked, f"Seatbelt failed to block {{forbidden}}"
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"id": msg["id"], "result": {{"userAgent": "standalone-codex"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "thread/start":
+        sys.stdout.write(json.dumps({{"id": msg["id"], "result": {{"thread": {{"id": "thr-standalone"}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "turn/start":
+        os.makedirs("outbox", exist_ok=True)
+        with open("outbox/standalone-proof.md", "w") as out:
+            out.write(f"Standalone Codex OK\nrg={{rg_out}}\n")
+        sys.stdout.write(json.dumps({{"method": "item/agentMessage/delta", "params": {{"delta": f"STANDALONE_OK:{{rg_out}}"}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"method": "turn/completed", "params": {{}}}}) + "\n")
+        sys.stdout.flush()
+        break
+"##,
+        py = py,
+        host_auth = fake_user_home.join(".codex/auth.json").to_string_lossy(),
+        vault_secret = vault_home.join("vault-secret.md").to_string_lossy(),
+    );
+    let pkg_codex_bin = bin_dir.join("codex");
+    fs::write(&pkg_codex_bin, codex_body).unwrap();
+    fs::set_permissions(&pkg_codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let tgz_path = base.join("codex-standalone.tgz");
+    let tar_status = Command::new("/usr/bin/tar")
+        .args([
+            "-czf",
+            tgz_path.to_str().unwrap(),
+            "-C",
+            pkg_build_dir.to_str().unwrap(),
+            "package",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_status.success(), "tar -czf failed");
+
+    let tgz_bytes = fs::read(&tgz_path).unwrap();
+    let sha1_out = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha1", "-r", tgz_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(sha1_out.status.success());
+    let real_shasum = String::from_utf8_lossy(&sha1_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    let sha512_out = Command::new("/bin/zsh")
+        .args([
+            "-c",
+            &format!(
+                "/usr/bin/openssl dgst -sha512 -binary {:?} | /usr/bin/base64 | /usr/bin/tr -d '\\r\\n'",
+                tgz_path.to_str().unwrap()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(sha512_out.status.success());
+    let sha512_b64 = String::from_utf8_lossy(&sha512_out.stdout).trim().to_owned();
+    let real_integrity = format!("sha512-{sha512_b64}");
+
+    // Local mock npm registry serving `/@openai/codex/latest`, `/@openai/codex/0.178.0-<plat>`, and `.tgz`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tamper_checksum = Arc::new(AtomicBool::new(true));
+    let tamper_flag = Arc::clone(&tamper_checksum);
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_srv);
+    let plat_for_srv = plat_suffix.to_owned();
+    let shasum_for_srv = real_shasum.clone();
+    let integrity_for_srv = real_integrity.clone();
+    let tgz_for_srv = tgz_bytes.clone();
+
+    listener.set_nonblocking(true).unwrap();
+    let srv_handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&req_buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, ctype, body): (&str, &str, Vec<u8>) =
+                        if path == "/@openai/codex/latest" {
+                            let j = json!({
+                                "name": "@openai/codex",
+                                "version": "0.178.0",
+                                "optionalDependencies": {
+                                    format!("@openai/codex-{plat_for_srv}"): format!("npm:@openai/codex@0.178.0-{plat_for_srv}")
+                                }
+                            });
+                            ("200 OK", "application/json", serde_json::to_vec(&j).unwrap())
+                        } else if path == format!("/@openai/codex/0.178.0-{plat_for_srv}") {
+                            let shasum = if tamper_flag.load(Ordering::Relaxed) {
+                                "0000000000000000000000000000000000000000"
+                            } else {
+                                shasum_for_srv.as_str()
+                            };
+                            let j = json!({
+                                "name": "@openai/codex",
+                                "version": format!("0.178.0-{plat_for_srv}"),
+                                "dist": {
+                                    "tarball": format!("http://127.0.0.1:{port}/@openai/codex/-/codex-0.178.0-{plat_for_srv}.tgz"),
+                                    "shasum": shasum,
+                                    "integrity": integrity_for_srv,
+                                }
+                            });
+                            ("200 OK", "application/json", serde_json::to_vec(&j).unwrap())
+                        } else if path.ends_with(".tgz") {
+                            ("200 OK", "application/octet-stream", tgz_for_srv.clone())
+                        } else {
+                            ("404 Not Found", "text/plain", b"not found".to_vec())
+                        };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let leak = Arc::new(DefaultLeakDetector::new());
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: leak,
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    // Allow `py_parent` as toolchain root ONLY if our mock python interpreter sits outside `/usr/bin`
+    // (e.g. `/opt/homebrew/bin` or CommandLineTools) so Seatbelt can execute the mock `#!.../python3`
+    // shebang when we run the sandboxed job below.
+    let mut approved_toolchains = Vec::new();
+    if py_parent != Path::new("/usr/bin") && py_parent != Path::new("/bin") {
+        approved_toolchains.push(py_parent);
+    }
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(approved_toolchains),
+            job_deadline_secs: Some(25),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Execute the EXACT production `build_vetted_vendor_install_script(ContractorVendor::Codex)`
+    // with `PATH="/usr/bin:/bin:/usr/sbin:/sbin"` — ZERO `node`, ZERO `npm`, ZERO `bun`, ZERO `brew`!
+    let prod_codex_script = build_vetted_vendor_install_script(ContractorVendor::Codex);
+    let zero_node_script = format!(
+        "export PATH=\"/usr/bin:/bin:/usr/sbin:/sbin\"\nexport CODEX_NPM_REGISTRY_URL=\"http://127.0.0.1:{port}\"\nexport CODEX_DISABLE_GITHUB_FALLBACK=\"1\"\n{prod_codex_script}"
+    );
+    manager.set_test_install_script(ContractorVendor::Codex, zero_node_script);
+
+    // Phase A: Tampered shasum MUST fail closed without installing `~/.local/bin/codex`!
+    let expected_codex_link = fake_user_home.join(".local/bin/codex");
+    let _ = manager.start_vendor_cli_install("codex").unwrap();
+    let t0 = std::time::Instant::now();
+    let failed_st = loop {
+        let st = manager.vendor_cli_install_status("codex").unwrap();
+        if st.state == VendorInstallState::Failed || st.state == VendorInstallState::Succeeded {
+            break st;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "tampered install timed out");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(failed_st.state, VendorInstallState::Failed);
+    assert!(!expected_codex_link.exists(), "tampered tarball must never install binary");
+
+    // Phase B: Valid shasum + SHA-512 integrity succeeds with ZERO Node.js/npm/bun!
+    tamper_checksum.store(false, Ordering::Relaxed);
+    let _ = manager.start_vendor_cli_install("codex").unwrap();
+    let t1 = std::time::Instant::now();
+    let ok_st = loop {
+        let st = manager.vendor_cli_install_status("codex").unwrap();
+        if st.state == VendorInstallState::Succeeded || st.state == VendorInstallState::Failed {
+            break st;
+        }
+        assert!(t1.elapsed() < Duration::from_secs(15), "valid install timed out");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    assert_eq!(
+        ok_st.state,
+        VendorInstallState::Succeeded,
+        "standalone Codex install failed: {:?} logs={:?}",
+        ok_st.error,
+        ok_st.log_lines
+    );
+    assert_eq!(
+        ok_st.resolved_binary.as_deref(),
+        Some(expected_codex_link.to_string_lossy().as_ref())
+    );
+    let canon_installed = expected_codex_link.canonicalize().unwrap();
+    assert!(
+        canon_installed.starts_with(
+            fake_user_home
+                .join(".local/share/codex/versions/0.178.0")
+                .canonicalize()
+                .unwrap()
+        ),
+        "unexpected canonical target: {}",
+        canon_installed.display()
+    );
+
+    // Phase C: Sign in `codex` inside `<contractor_root>/sign-ins/codex/auth.json` and run a real
+    // Seatbelt `SandboxKind::Job` commission using the built-in `"codex"` recipe!
+    let codex_signin = vendor_sign_in_dir(&contractor_root, ContractorVendor::Codex);
+    fs::create_dir_all(&codex_signin).unwrap();
+    fs::write(codex_signin.join("auth.json"), r#"{"token":"sandbox-ok"}"#).unwrap();
+
+    let pending = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "codex".into(),
+            brief: "Verify zero-Node standalone Codex bundle inside Seatbelt".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+
+    manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let detail = manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail.summary.state,
+        ContractorJobState::Finished,
+        "sandboxed standalone Codex job failed: {:?} events={:?}",
+        detail.summary.error,
+        detail.events
+    );
+    assert_eq!(
+        detail.final_answer_plain.as_deref(),
+        Some("STANDALONE_OK:RG_BUNDLE_OK")
+    );
+    assert!(
+        detail
+            .staged_files
+            .iter()
+            .any(|f| f.name == "standalone-proof.md"),
+        "expected staged standalone-proof.md: {:?}",
+        detail.staged_files
+    );
 }

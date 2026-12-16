@@ -761,6 +761,9 @@ impl ContractorsManager {
             .env("NPM_CONFIG_FUND", "false")
             .env("NPM_CONFIG_AUDIT", "false")
             .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
+            .env_remove("CODEX_NPM_REGISTRY_URL")
+            .env_remove("CODEX_GITHUB_RELEASE_BASE_URL")
+            .env_remove("CODEX_DISABLE_GITHUB_FALLBACK")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2401,7 +2404,14 @@ fn vendor_brand_display_name(vendor: ContractorVendor) -> &'static str {
     }
 }
 
-fn build_vetted_vendor_install_script(vendor: ContractorVendor) -> String {
+/// Official vetted macOS CLI installer script for `vendor`.
+///
+/// For `ContractorVendor::Codex`, installs via `npm` or `bun` when present and writable, and
+/// automatically falls back (or installs directly when Node.js/Bun are absent on the Mac) to
+/// OpenAI's official standalone native macOS `@openai/codex` tarball verified against `dist.shasum`
+/// and `dist.integrity` using only Apple base-system Mach-O tools (`curl`, `plutil`, `openssl`,
+/// `tar`, `uname`, `xattr`) — zero Node.js, Homebrew, or Xcode Command Line Tools required.
+pub fn build_vetted_vendor_install_script(vendor: ContractorVendor) -> String {
     match vendor {
         ContractorVendor::Claude => [
             "set -eo pipefail",
@@ -2412,21 +2422,156 @@ fn build_vetted_vendor_install_script(vendor: ContractorVendor) -> String {
         .join("\n"),
         ContractorVendor::Codex => [
             "set -eo pipefail",
+            "CODEX_INSTALL_TMP=\"\"",
+            "trap '[ -n \"$CODEX_INSTALL_TMP\" ] && /bin/rm -rf \"$CODEX_INSTALL_TMP\"' EXIT",
+            "",
+            "install_codex_standalone() {",
+            "  local arch plat_suffix triple registry gh_base latest_json ver opt_key opt_spec",
+            "  local npm_rest aliased_pkg aliased_ver pkg_meta_url pkg_json tarball_url",
+            "  local expected_shasum actual_shasum expected_integrity actual_b64",
+            "  local install_base stage_dir dest_dir bin_target",
+            "",
+            "  arch=\"$(/usr/bin/uname -m)\"",
+            "  if [ \"$arch\" = \"x86_64\" ] && [ \"$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)\" = \"1\" ]; then",
+            "    arch=\"arm64\"",
+            "  fi",
+            "  case \"$arch\" in",
+            "    arm64|aarch64)",
+            "      plat_suffix=\"darwin-arm64\"",
+            "      triple=\"aarch64-apple-darwin\"",
+            "      ;;",
+            "    x86_64)",
+            "      plat_suffix=\"darwin-x64\"",
+            "      triple=\"x86_64-apple-darwin\"",
+            "      ;;",
+            "    *)",
+            "      echo \"Unsupported macOS CPU architecture: $arch\" >&2",
+            "      return 1",
+            "      ;;",
+            "  esac",
+            "",
+            "  registry=\"${CODEX_NPM_REGISTRY_URL:-https://registry.npmjs.org}\"",
+            "  gh_base=\"${CODEX_GITHUB_RELEASE_BASE_URL:-https://github.com/openai/codex/releases/latest/download}\"",
+            "  install_base=\"$HOME/.local/share/codex\"",
+            "  /bin/mkdir -p \"$install_base/versions\" \"$HOME/.local/bin\"",
+            "  CODEX_INSTALL_TMP=\"$(/usr/bin/mktemp -d \"${TMPDIR:-/tmp}/along-codex-install.XXXXXX\")\"",
+            "",
+            "  echo \"Fetching standalone native OpenAI Codex CLI ($triple, no Node.js required)…\"",
+            "  if latest_json=\"$(/usr/bin/curl -fsSL \"${registry}/@openai/codex/latest\" 2>/dev/null)\" && [ -n \"$latest_json\" ]; then",
+            "    ver=\"$(printf '%s' \"$latest_json\" | /usr/bin/plutil -extract version raw -o - - 2>/dev/null || true)\"",
+            "    opt_key=\"optionalDependencies.@openai/codex-${plat_suffix}\"",
+            "    opt_spec=\"$(printf '%s' \"$latest_json\" | /usr/bin/plutil -extract \"$opt_key\" raw -o - - 2>/dev/null || true)\"",
+            "    if [[ \"$opt_spec\" == npm:*@* ]]; then",
+            "      npm_rest=\"${opt_spec#npm:}\"",
+            "      aliased_pkg=\"${npm_rest%@*}\"",
+            "      aliased_ver=\"${npm_rest##*@}\"",
+            "      pkg_meta_url=\"${registry}/${aliased_pkg}/${aliased_ver}\"",
+            "    elif [ -n \"$ver\" ]; then",
+            "      pkg_meta_url=\"${registry}/@openai/codex/${ver}-${plat_suffix}\"",
+            "    else",
+            "      pkg_meta_url=\"\"",
+            "    fi",
+            "",
+            "    if [ -n \"$pkg_meta_url\" ] && pkg_json=\"$(/usr/bin/curl -fsSL \"$pkg_meta_url\" 2>/dev/null)\" && [ -n \"$pkg_json\" ]; then",
+            "      tarball_url=\"$(printf '%s' \"$pkg_json\" | /usr/bin/plutil -extract dist.tarball raw -o - - 2>/dev/null || true)\"",
+            "      expected_shasum=\"$(printf '%s' \"$pkg_json\" | /usr/bin/plutil -extract dist.shasum raw -o - - 2>/dev/null || true)\"",
+            "      expected_integrity=\"$(printf '%s' \"$pkg_json\" | /usr/bin/plutil -extract dist.integrity raw -o - - 2>/dev/null || true)\"",
+            "      if [ -n \"$tarball_url\" ] && [ -n \"$expected_shasum\" ]; then",
+            "        echo \"Downloading Codex ${ver:-latest} ($plat_suffix)…\"",
+            "        if /usr/bin/curl -fL --progress-bar -o \"$CODEX_INSTALL_TMP/codex.tgz\" \"$tarball_url\"; then",
+            "          echo \"Verifying checksum integrity…\"",
+            "          actual_shasum=\"$(/usr/bin/openssl dgst -sha1 -r \"$CODEX_INSTALL_TMP/codex.tgz\" | /usr/bin/awk '{print $1}')\"",
+            "          if [ \"$actual_shasum\" != \"$expected_shasum\" ]; then",
+            "            echo \"Checksum verification failed for Codex package (expected $expected_shasum, got $actual_shasum)\" >&2",
+            "            return 1",
+            "          fi",
+            "          if [[ \"$expected_integrity\" == sha512-* ]]; then",
+            "            actual_b64=\"$(/usr/bin/openssl dgst -sha512 -binary \"$CODEX_INSTALL_TMP/codex.tgz\" | /usr/bin/base64 | /usr/bin/tr -d '\\r\\n')\"",
+            "            if [ \"sha512-${actual_b64}\" != \"$expected_integrity\" ]; then",
+            "              echo \"SHA-512 integrity verification failed for Codex package\" >&2",
+            "              return 1",
+            "            fi",
+            "          fi",
+            "          echo \"Extracting Codex native bundle…\"",
+            "          stage_dir=\"$install_base/.stage-$$\"",
+            "          dest_dir=\"$install_base/versions/${ver:-latest}\"",
+            "          /bin/rm -rf \"$stage_dir\"",
+            "          /bin/mkdir -p \"$stage_dir\"",
+            "          /usr/bin/tar -xzf \"$CODEX_INSTALL_TMP/codex.tgz\" -C \"$stage_dir\"",
+            "          bin_target=\"$stage_dir/package/vendor/$triple/bin/codex\"",
+            "          if [ ! -f \"$bin_target\" ]; then",
+            "            /bin/rm -rf \"$stage_dir\"",
+            "            echo \"Unexpected Codex archive layout (missing vendor/$triple/bin/codex)\" >&2",
+            "            return 1",
+            "          fi",
+            "          /usr/bin/xattr -dr com.apple.quarantine \"$stage_dir\" 2>/dev/null || true",
+            "          /usr/bin/find \"$stage_dir/package/vendor/$triple/bin\" -maxdepth 1 -type f -exec /bin/chmod 755 {} +",
+            "          if [ -d \"$stage_dir/package/vendor/$triple/codex-path\" ]; then",
+            "            /usr/bin/find \"$stage_dir/package/vendor/$triple/codex-path\" -maxdepth 1 -type f -exec /bin/chmod 755 {} +",
+            "          fi",
+            "          /bin/rm -rf \"$dest_dir\"",
+            "          /bin/mv \"$stage_dir\" \"$dest_dir\"",
+            "          bin_target=\"$dest_dir/package/vendor/$triple/bin/codex\"",
+            "          /bin/ln -sf \"$bin_target\" \"$HOME/.local/bin/.codex.tmp.$$\"",
+            "          /bin/mv -f \"$HOME/.local/bin/.codex.tmp.$$\" \"$HOME/.local/bin/codex\"",
+            "          echo \"Installed Codex CLI to $HOME/.local/bin/codex\"",
+            "          return 0",
+            "        fi",
+            "      fi",
+            "    fi",
+            "  fi",
+            "",
+            "  if [ \"${CODEX_DISABLE_GITHUB_FALLBACK:-0}\" = \"1\" ]; then",
+            "    echo \"Failed to download Codex standalone package from registry\" >&2",
+            "    return 1",
+            "  fi",
+            "",
+            "  echo \"Downloading standalone Codex binary from GitHub Releases ($triple)…\"",
+            "  /usr/bin/curl -fL --progress-bar -o \"$CODEX_INSTALL_TMP/codex-gh.tar.gz\" \"${gh_base}/codex-${triple}.tar.gz\"",
+            "  echo \"Extracting Codex binary…\"",
+            "  stage_dir=\"$install_base/.stage-gh-$$\"",
+            "  dest_dir=\"$install_base/versions/github-latest\"",
+            "  /bin/rm -rf \"$stage_dir\"",
+            "  /bin/mkdir -p \"$stage_dir/bin\"",
+            "  /usr/bin/tar -xzf \"$CODEX_INSTALL_TMP/codex-gh.tar.gz\" -C \"$CODEX_INSTALL_TMP\"",
+            "  if [ -f \"$CODEX_INSTALL_TMP/codex-${triple}\" ]; then",
+            "    /bin/mv \"$CODEX_INSTALL_TMP/codex-${triple}\" \"$stage_dir/bin/codex\"",
+            "  elif [ -f \"$CODEX_INSTALL_TMP/codex\" ]; then",
+            "    /bin/mv \"$CODEX_INSTALL_TMP/codex\" \"$stage_dir/bin/codex\"",
+            "  else",
+            "    /bin/rm -rf \"$stage_dir\"",
+            "    echo \"Unexpected GitHub Codex archive layout\" >&2",
+            "    return 1",
+            "  fi",
+            "  /usr/bin/xattr -dr com.apple.quarantine \"$stage_dir\" 2>/dev/null || true",
+            "  /bin/chmod 755 \"$stage_dir/bin/codex\"",
+            "  /bin/rm -rf \"$dest_dir\"",
+            "  /bin/mv \"$stage_dir\" \"$dest_dir\"",
+            "  /bin/ln -sf \"$dest_dir/bin/codex\" \"$HOME/.local/bin/.codex.tmp.$$\"",
+            "  /bin/mv -f \"$HOME/.local/bin/.codex.tmp.$$\" \"$HOME/.local/bin/codex\"",
+            "  echo \"Installed Codex CLI to $HOME/.local/bin/codex\"",
+            "}",
+            "",
             "if command -v npm >/dev/null 2>&1; then",
             "  npm_prefix=\"$(npm prefix -g 2>/dev/null || true)\"",
             "  if [ -n \"$npm_prefix\" ] && [ ! -w \"$npm_prefix\" ] && [ ! -w \"$npm_prefix/lib\" ]; then",
-            "    mkdir -p \"$HOME/.npm-global\"",
+            "    /bin/mkdir -p \"$HOME/.npm-global\"",
             "    export NPM_CONFIG_PREFIX=\"$HOME/.npm-global\"",
             "    echo \"Using user-writable npm prefix: $NPM_CONFIG_PREFIX\"",
             "  fi",
             "  echo 'Installing @openai/codex via npm…'",
-            "  npm install -g @openai/codex",
+            "  if ! npm install -g @openai/codex; then",
+            "    echo 'npm install failed; falling back to standalone native Codex bundle…'",
+            "    install_codex_standalone",
+            "  fi",
             "elif command -v bun >/dev/null 2>&1; then",
-            "  echo 'npm not found; installing @openai/codex via bun…'",
-            "  bun install -g @openai/codex",
+            "  echo 'Installing @openai/codex via bun…'",
+            "  if ! bun install -g @openai/codex; then",
+            "    echo 'bun install failed; falling back to standalone native Codex bundle…'",
+            "    install_codex_standalone",
+            "  fi",
             "else",
-            "  echo 'Node.js (npm) or Bun was not found on this Mac. Install Node.js (brew install node or https://nodejs.org) first, then click Install again.' >&2",
-            "  exit 127",
+            "  install_codex_standalone",
             "fi",
         ]
         .join("\n"),
@@ -2517,7 +2662,12 @@ fn extract_percent_hint(line: &str) -> Option<u8> {
 fn infer_install_phase_label(vendor: ContractorVendor, line: &str) -> Option<String> {
     let brand = vendor_brand_display_name(vendor);
     let lower = line.to_ascii_lowercase();
-    if lower.contains("verifying") || lower.contains("checksum") || lower.contains("sha256") {
+    if lower.contains("verifying")
+        || lower.contains("checksum")
+        || lower.contains("sha256")
+        || lower.contains("shasum")
+        || lower.contains("integrity")
+    {
         Some(format!("Verifying {brand} package…"))
     } else if lower.contains("extract")
         || lower.contains("unpack")

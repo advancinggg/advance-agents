@@ -444,9 +444,10 @@ pub fn recipe_status_note(
             ContractorVendor::Claude => Some(
                 "Install Claude Code CLI — curl -fsSL https://claude.ai/install.sh | bash".into(),
             ),
-            ContractorVendor::Codex => {
-                Some("Install OpenAI Codex CLI — npm install -g @openai/codex".into())
-            }
+            ContractorVendor::Codex => Some(
+                "Install OpenAI Codex CLI — click Install (no Node.js required) or run: npm install -g @openai/codex"
+                    .into(),
+            ),
             ContractorVendor::Grok => {
                 Some("Install xAI Grok CLI — curl -fsSL https://x.ai/cli/install.sh | bash".into())
             }
@@ -590,6 +591,23 @@ fn collect_single_binary_candidates(
             }
         }
 
+        // 1b. Standalone native vendor bundle (`<bundle>/vendor/<triple>/bin/<exe>`, e.g. OpenAI
+        // Codex standalone native tarball where sibling `./codex-code-mode-host`, `../codex-path/rg`,
+        // and `../codex-resources/` live under `<bundle>/vendor/<triple>/`).
+        if let Some(bin_dir) = probe_canon.parent() {
+            if bin_dir.file_name().is_some_and(|n| n == "bin") {
+                if let Some(triple_dir) = bin_dir.parent() {
+                    if triple_dir
+                        .parent()
+                        .and_then(|v| v.file_name())
+                        .is_some_and(|n| n == "vendor")
+                    {
+                        push_cand(triple_dir.to_path_buf());
+                    }
+                }
+            }
+        }
+
         // 2. Known isolated package/version-manager prefixes under `real_user_home`.
         if let Some(ref uh) = uh_canon {
             for versions_rel in [
@@ -624,6 +642,10 @@ fn collect_single_binary_candidates(
             for whole_rel in [
                 "Library/pnpm",
                 ".local/share/pnpm",
+                ".local/share/codex",
+                ".local/share/claude",
+                ".local/share/antigravity",
+                ".grok/downloads",
                 ".npm-global",
                 ".npm-packages",
                 "n",

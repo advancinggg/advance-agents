@@ -24,7 +24,8 @@ pub use intake::{
     validate_and_scan_inputs, validate_deliverable_filename,
 };
 pub use manager::{
-    check_volume_free_space, CommissionRequest, ContractorsManager, ContractorsManagerConfig,
+    build_vetted_vendor_install_script, check_volume_free_space, CommissionRequest,
+    ContractorsManager, ContractorsManagerConfig,
 };
 pub use model::{
     context_holds_contractor_output, escape_untrusted_display_text, wrap_contractor_deliverable,
