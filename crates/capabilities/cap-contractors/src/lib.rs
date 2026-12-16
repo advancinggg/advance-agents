@@ -3,6 +3,7 @@
 
 pub mod callables;
 pub mod channels;
+pub mod history_sync;
 pub mod intake;
 pub mod manager;
 pub mod model;
@@ -15,6 +16,7 @@ pub use callables::{
     DELIVERABLE_BLOCKED_TEXT, VERBS,
 };
 pub use channels::{drive_channel_turn, ChannelTurnResult};
+pub use history_sync::{along_history_title, export_post_exit_session_history};
 pub use intake::{
     copy_inputs_into_workspace, import_staged_deliverables_to_vault, stage_outbox_deliverables,
     validate_and_scan_inputs, validate_deliverable_filename,
@@ -28,9 +30,9 @@ pub use model::{
     ContractorJobSummary, ContractorNetworkMode, ContractorRecipe, ContractorRecipeView,
     ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView,
     ContractorVendor, DeliverableImportReceipt, InputFilePreview, JobEventView,
-    PendingCommissionView, PersistedContractorRecord, StagedDeliverableFile, VendorPlanOverride,
-    VendorSignInSessionView, VendorSignInStatusView, CONTRACTORS_CAPABILITY, CONTRACTORS_NS,
-    CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
+    PendingCommissionView, PersistedContractorRecord, StagedDeliverableFile,
+    SyncedSessionHistoryView, VendorPlanOverride, VendorSignInSessionView, VendorSignInStatusView,
+    CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
 };
 pub use proxy::{
     collect_local_interface_ips, host_matches_allowlist, is_forbidden_local_or_special_ip,

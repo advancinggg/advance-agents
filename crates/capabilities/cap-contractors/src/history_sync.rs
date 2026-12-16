@@ -1,0 +1,1199 @@
+//! Clean-room post-exit one-way session history archive (`MODULE-028`).
+//!
+//! Preserves 100% of the runtime Seatbelt wall (`SandboxKind::Job` keeps zero read/write access to
+//! host `~/.gemini`, `~/.claude`, `~/.codex`, `~/.grok`, and Along Vaults during execution) while
+//! allowing operators to review completed session transcripts in standard host GUIs and TUIs
+//! (`Antigravity.app`, `agy --resume`, `claude --resume`, `codex resume`, `grok dashboard`).
+//!
+//! Security invariants:
+//! 1. Invoked strictly **after** `kill_marked_tree` and `count_marked_processes(&mark) == 0`.
+//! 2. Reads inside `<job_home>` enforce `O_NOFOLLOW`, regular-file `S_IFREG`, `st_nlink == 1`,
+//!    bounded byte caps (`<= 32 MiB` per file), and format validation (UTF-8 JSONL or trigger-free
+//!    SQLite trajectory tables copied into an isolated temp directory before opening).
+//! 3. Exports **only** pure conversation transcript artifacts — never `settings.json`,
+//!    `config.toml`, `mcp_config.json`, hooks, plugins, skills, `.rhai` scripts, or symlinks.
+//! 4. Enforces **append-only NO-CLOBBER** on the host (`persist_noclobber` with `0600` permissions
+//!    and SQLite `INSERT OR IGNORE`, never `INSERT OR REPLACE`), so a compromised sandbox job can
+//!    never overwrite or mutate any pre-existing conversation on the host Mac.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use chrono::Utc;
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tempfile::{NamedTempFile, TempDir};
+
+use crate::model::{
+    escape_untrusted_display_text, ContractorVendor, SyncedSessionHistoryView,
+};
+
+const MAX_HISTORY_FILE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BRAIN_MD_FILES: usize = 16;
+
+/// Export sanitized post-exit conversation history from `job_home` into `real_user_home`'s
+/// standard vendor history store so native GUIs and TUIs can display the historical transcript.
+pub fn export_post_exit_session_history(
+    vendor: ContractorVendor,
+    job_home: &Path,
+    workspace: &Path,
+    real_user_home: &Path,
+    along_homes: &[PathBuf],
+    display_brief: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    if matches!(vendor, ContractorVendor::CustomAcp) {
+        return Ok(None);
+    }
+    if !job_home.exists() {
+        return Ok(None);
+    }
+    verify_not_symlink(real_user_home)?;
+    verify_disjoint_from_along_homes(real_user_home, along_homes)?;
+
+    let title = along_history_title(display_brief);
+    let clean_hint = hint_session_id
+        .map(str::trim)
+        .filter(|s| is_safe_id_token(s));
+
+    match vendor {
+        ContractorVendor::Antigravity => {
+            sync_antigravity_history(job_home, workspace, real_user_home, &title, clean_hint)
+        }
+        ContractorVendor::Claude => {
+            sync_claude_history(job_home, workspace, real_user_home, clean_hint)
+        }
+        ContractorVendor::Codex => {
+            sync_codex_history(job_home, workspace, real_user_home, &title, clean_hint)
+        }
+        ContractorVendor::Grok => {
+            sync_grok_history(job_home, workspace, real_user_home, &title, clean_hint)
+        }
+        ContractorVendor::CustomAcp => Ok(None),
+    }
+}
+
+// MARK: - 1. Antigravity (`Antigravity.app` Desktop GUI + `agy` CLI)
+
+fn sync_antigravity_history(
+    job_home: &Path,
+    workspace: &Path,
+    real_user_home: &Path,
+    title: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let gemini_src = job_home.join(".gemini");
+    if fs::symlink_metadata(&gemini_src)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Ok(None);
+    }
+
+    let mut chosen: Option<(PathBuf, String, PathBuf, SystemTime)> = None;
+    for app_sub in ["antigravity-cli", "antigravity"] {
+        let src_root = gemini_src.join(app_sub);
+        let conv_dir = src_root.join("conversations");
+        if !is_real_dir(&src_root) || !is_real_dir(&conv_dir) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&conv_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = fname.strip_suffix(".db") else {
+                continue;
+            };
+            if !is_safe_id_token(stem) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            if hint_session_id == Some(stem) {
+                chosen = Some((src_root.clone(), stem.to_owned(), path, mtime));
+                break;
+            }
+            if chosen.as_ref().is_none_or(|(_, _, _, prev_t)| mtime >= *prev_t) {
+                chosen = Some((src_root.clone(), stem.to_owned(), path, mtime));
+            }
+        }
+        if chosen
+            .as_ref()
+            .is_some_and(|(_, s, _, _)| Some(s.as_str()) == hint_session_id)
+        {
+            break;
+        }
+    }
+
+    let Some((src_agy_root, conv_id, src_db_path, _)) = chosen else {
+        return Ok(None);
+    };
+
+    let clean_db_bytes = sanitize_and_checkpoint_antigravity_db(&src_db_path)?;
+    let pbtxt_bytes = format!(
+        "title:\"{}\" tags:\"along\"\n",
+        escape_pbtxt_string(title)
+    )
+    .into_bytes();
+
+    // Optional sanitized transcript.jsonl + top-level markdown artifacts from `brain/<conv_id>/`.
+    let mut transcript_bytes: Option<Vec<u8>> = None;
+    let mut brain_mds: Vec<(String, Vec<u8>)> = Vec::new();
+    let src_brain = src_agy_root.join("brain").join(&conv_id);
+    if is_real_dir(&src_brain) {
+        let sys_gen = src_brain.join(".system_generated");
+        let logs_dir = sys_gen.join("logs");
+        let tr_path = logs_dir.join("transcript.jsonl");
+        if is_real_dir(&sys_gen) && is_real_dir(&logs_dir) && tr_path.exists() {
+            if let Ok(bytes) = read_regular_nofollow_bounded(&tr_path, MAX_HISTORY_FILE_BYTES) {
+                if validate_jsonl_bytes(&bytes).is_ok() {
+                    transcript_bytes = Some(bytes);
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&src_brain) {
+            for entry in entries.flatten() {
+                if brain_mds.len() >= MAX_BRAIN_MD_FILES {
+                    break;
+                }
+                let p = entry.path();
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".md") || !is_safe_dir_slug(name) {
+                    continue;
+                }
+                if let Ok(bytes) = read_regular_nofollow_bounded(&p, 2 * 1024 * 1024) {
+                    if std::str::from_utf8(&bytes).is_ok() {
+                        brain_mds.push((name.to_owned(), bytes));
+                    }
+                }
+            }
+        }
+    }
+
+    // Export to BOTH `~/.gemini/antigravity` (Desktop GUI live FSEvents watcher) and
+    // `~/.gemini/antigravity-cli` (`agy conversations list` / `agy --resume`).
+    // Never touch `~/.gemini/antigravity/conversation_summaries.db` so `Antigravity.app`'s
+    // running `language_server` indexes `conversations/<conv_id>.db` natively without lock contention.
+    let mut wrote_any = false;
+    for dst_sub in ["antigravity", "antigravity-cli"] {
+        let dst_conv_dir = ensure_dir_chain_not_symlink(
+            real_user_home,
+            Path::new(".gemini").join(dst_sub).join("conversations").as_path(),
+        )?;
+        let dst_ann_dir = ensure_dir_chain_not_symlink(
+            real_user_home,
+            Path::new(".gemini").join(dst_sub).join("annotations").as_path(),
+        )?;
+
+        // Write annotation first so when Desktop GUI's watcher notices `<conv_id>.db`, the
+        // `[Along]` title & `along` tag annotation file is already present on disk.
+        let _ = write_atomic_noclobber_0600(
+            &dst_ann_dir,
+            &format!("{conv_id}.pbtxt"),
+            &pbtxt_bytes,
+        )?;
+
+        if let Some(ref tr) = transcript_bytes {
+            let dst_logs = ensure_dir_chain_not_symlink(
+                real_user_home,
+                Path::new(".gemini")
+                    .join(dst_sub)
+                    .join("brain")
+                    .join(&conv_id)
+                    .join(".system_generated/logs")
+                    .as_path(),
+            )?;
+            let _ = write_atomic_noclobber_0600(&dst_logs, "transcript.jsonl", tr)?;
+        }
+        if !brain_mds.is_empty() {
+            let dst_brain = ensure_dir_chain_not_symlink(
+                real_user_home,
+                Path::new(".gemini")
+                    .join(dst_sub)
+                    .join("brain")
+                    .join(&conv_id)
+                    .as_path(),
+            )?;
+            for (md_name, md_bytes) in &brain_mds {
+                let _ = write_atomic_noclobber_0600(&dst_brain, md_name, md_bytes)?;
+            }
+        }
+
+        if write_atomic_noclobber_0600(
+            &dst_conv_dir,
+            &format!("{conv_id}.db"),
+            &clean_db_bytes,
+        )?
+        .is_some()
+        {
+            wrote_any = true;
+        }
+    }
+
+    // For CLI-only `antigravity-cli/conversation_summaries.db` (no persistent GUI daemon),
+    // best-effort copy the summary row via `INSERT OR IGNORE` so `agy conversations list` works immediately.
+    let src_sum_db = src_agy_root.join("conversation_summaries.db");
+    let dst_cli_sum_db = real_user_home
+        .join(".gemini/antigravity-cli/conversation_summaries.db");
+    if src_sum_db.exists() && is_real_regular_file(&dst_cli_sum_db) {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("title".to_owned(), SqlValue::Text(title.to_owned()));
+        overrides.insert(
+            "app_data_dir".to_owned(),
+            SqlValue::Text("antigravity-cli".to_owned()),
+        );
+        let _ = copy_sqlite_row_noclobber(
+            &src_sum_db,
+            &dst_cli_sum_db,
+            "conversation_summaries",
+            "conversation_id",
+            &conv_id,
+            &overrides,
+        );
+    }
+
+    if !wrote_any {
+        return Ok(None);
+    }
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&conv_id),
+        target_label: "Antigravity.app & agy CLI".into(),
+        resume_command: Some(format!(
+            "cd {} && agy --resume {}",
+            shell_single_quote(workspace),
+            conv_id
+        )),
+    }))
+}
+
+fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<Vec<u8>, String> {
+    let raw_db = read_regular_nofollow_bounded(src_db_path, MAX_HISTORY_FILE_BYTES)?;
+    if raw_db.len() < 16 || &raw_db[..16] != b"SQLite format 3\0" {
+        return Err("antigravity_history_invalid_sqlite_header".into());
+    }
+
+    let tmp_dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+    let staged_src = tmp_dir.path().join("src.db");
+    fs::write(&staged_src, &raw_db).map_err(|e| e.to_string())?;
+
+    let wal_path = PathBuf::from(format!("{}-wal", src_db_path.to_string_lossy()));
+    if fs::symlink_metadata(&wal_path).is_ok() {
+        let raw_wal = read_regular_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES)?;
+        fs::write(tmp_dir.path().join("src.db-wal"), &raw_wal).map_err(|e| e.to_string())?;
+    }
+
+    let clean_dst = tmp_dir.path().join("clean.db");
+    {
+        let src_conn = Connection::open(&staged_src)
+            .map_err(|e| format!("open staged antigravity sqlite: {e}"))?;
+        let trigger_count: i64 = src_conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("inspect sqlite_master triggers: {e}"))?;
+        if trigger_count != 0 {
+            return Err("antigravity_history_refused_sqlite_triggers".into());
+        }
+        let table_count: i64 = src_conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('trajectory_meta', 'steps')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("inspect trajectory tables: {e}"))?;
+        if table_count < 2 {
+            return Err("antigravity_history_missing_trajectory_tables".into());
+        }
+
+        src_conn
+            .execute(
+                "VACUUM INTO ?1",
+                params![clean_dst.to_string_lossy().as_ref()],
+            )
+            .map_err(|e| format!("sqlite vacuum into clean db: {e}"))?;
+    }
+
+    fs::read(&clean_dst).map_err(|e| format!("read checkpointed antigravity db: {e}"))
+}
+
+// MARK: - 2. Claude Code (`~/.claude/projects/<project-slug>/<session-id>.jsonl`)
+
+fn sync_claude_history(
+    job_home: &Path,
+    workspace: &Path,
+    real_user_home: &Path,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let claude_dir = job_home.join(".claude");
+    let projects_dir = claude_dir.join("projects");
+    if !is_real_dir(&claude_dir) || !is_real_dir(&projects_dir) {
+        return Ok(None);
+    }
+
+    let mut chosen: Option<(String, String, PathBuf, SystemTime)> = None;
+    let entries = fs::read_dir(&projects_dir).map_err(|e| e.to_string())?;
+    for proj_entry in entries.flatten() {
+        let proj_path = proj_entry.path();
+        let Some(proj_slug) = proj_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_dir_slug(proj_slug) || !is_real_dir(&proj_path) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&proj_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let fpath = file_entry.path();
+            let Some(fname) = fpath.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(sid) = fname.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if !is_safe_id_token(sid) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&fpath) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            if hint_session_id == Some(sid) {
+                chosen = Some((proj_slug.to_owned(), sid.to_owned(), fpath, mtime));
+                break;
+            }
+            if chosen.as_ref().is_none_or(|(_, _, _, prev_t)| mtime >= *prev_t) {
+                chosen = Some((proj_slug.to_owned(), sid.to_owned(), fpath, mtime));
+            }
+        }
+    }
+
+    let Some((proj_slug, session_id, src_jsonl, _)) = chosen else {
+        return Ok(None);
+    };
+
+    let bytes = read_regular_nofollow_bounded(&src_jsonl, MAX_HISTORY_FILE_BYTES)?;
+    validate_jsonl_bytes(&bytes)?;
+
+    let dst_proj_dir = ensure_dir_chain_not_symlink(
+        real_user_home,
+        Path::new(".claude/projects").join(&proj_slug).as_path(),
+    )?;
+    if write_atomic_noclobber_0600(&dst_proj_dir, &format!("{session_id}.jsonl"), &bytes)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&session_id),
+        target_label: "Claude Code TUI".into(),
+        resume_command: Some(format!(
+            "cd {} && claude --resume {}",
+            shell_single_quote(workspace),
+            session_id
+        )),
+    }))
+}
+
+// MARK: - 3. Codex (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` + `state_5.sqlite` + `session_index.jsonl`)
+
+fn sync_codex_history(
+    job_home: &Path,
+    workspace: &Path,
+    real_user_home: &Path,
+    title: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let codex_dir = job_home.join(".codex");
+    let sessions_dir = codex_dir.join("sessions");
+    if !is_real_dir(&codex_dir) || !is_real_dir(&sessions_dir) {
+        return Ok(None);
+    }
+
+    let mut chosen: Option<(PathBuf, String, PathBuf, SystemTime)> = None;
+    for y_ent in fs::read_dir(&sessions_dir).map_err(|e| e.to_string())?.flatten() {
+        let y_path = y_ent.path();
+        let Some(yyyy) = y_path.file_name().and_then(|n| n.to_str()) else { continue };
+        if yyyy.len() != 4 || !yyyy.chars().all(|c| c.is_ascii_digit()) || !is_real_dir(&y_path) {
+            continue;
+        }
+        let Ok(m_dir) = fs::read_dir(&y_path) else { continue };
+        for m_ent in m_dir.flatten() {
+            let m_path = m_ent.path();
+            let Some(mm) = m_path.file_name().and_then(|n| n.to_str()) else { continue };
+            if mm.len() != 2 || !mm.chars().all(|c| c.is_ascii_digit()) || !is_real_dir(&m_path) {
+                continue;
+            }
+            let Ok(d_dir) = fs::read_dir(&m_path) else { continue };
+            for d_ent in d_dir.flatten() {
+                let d_path = d_ent.path();
+                let Some(dd) = d_path.file_name().and_then(|n| n.to_str()) else { continue };
+                if dd.len() != 2 || !dd.chars().all(|c| c.is_ascii_digit()) || !is_real_dir(&d_path) {
+                    continue;
+                }
+                let Ok(f_dir) = fs::read_dir(&d_path) else { continue };
+                for f_ent in f_dir.flatten() {
+                    let fpath = f_ent.path();
+                    let Some(fname) = fpath.file_name().and_then(|n| n.to_str()) else { continue };
+                    if !fname.ends_with(".jsonl") || !is_safe_dir_slug(fname) {
+                        continue;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(&fpath) else { continue };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                    let rel_dir = PathBuf::from(yyyy).join(mm).join(dd);
+                    if let Some(hint) = hint_session_id {
+                        if fname.contains(hint) {
+                            chosen = Some((rel_dir, fname.to_owned(), fpath, mtime));
+                            break;
+                        }
+                    }
+                    if chosen.as_ref().is_none_or(|(_, _, _, prev_t)| mtime >= *prev_t) {
+                        chosen = Some((rel_dir, fname.to_owned(), fpath, mtime));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((rel_date_dir, fname, src_rollout, _)) = chosen else {
+        return Ok(None);
+    };
+
+    let bytes = read_regular_nofollow_bounded(&src_rollout, MAX_HISTORY_FILE_BYTES)?;
+    validate_jsonl_bytes(&bytes)?;
+
+    let thread_id = hint_session_id
+        .map(str::to_owned)
+        .or_else(|| extract_codex_thread_id_from_jsonl(&bytes))
+        .or_else(|| extract_codex_thread_id_from_filename(&fname))
+        .ok_or_else(|| "codex_history_missing_thread_id".to_owned())?;
+
+    let dst_day_dir = ensure_dir_chain_not_symlink(
+        real_user_home,
+        Path::new(".codex/sessions").join(&rel_date_dir).as_path(),
+    )?;
+    let Some(dst_rollout_path) = write_atomic_noclobber_0600(&dst_day_dir, &fname, &bytes)? else {
+        return Ok(None);
+    };
+
+    // Best-effort index sync into `~/.codex/state_5.sqlite` (`threads` table) and `session_index.jsonl`.
+    let dst_state_db = real_user_home.join(".codex/state_5.sqlite");
+    if is_real_regular_file(&dst_state_db) {
+        let src_state_db = codex_dir.join("state_5.sqlite");
+        let dst_rollout_str = dst_rollout_path.to_string_lossy().into_owned();
+        let mut copied_from_src = false;
+        if src_state_db.exists() {
+            let mut overrides = BTreeMap::new();
+            overrides.insert("rollout_path".into(), SqlValue::Text(dst_rollout_str.clone()));
+            overrides.insert("source".into(), SqlValue::Text("cli".into()));
+            overrides.insert("title".into(), SqlValue::Text(title.to_owned()));
+            if copy_sqlite_row_noclobber(
+                &src_state_db,
+                &dst_state_db,
+                "threads",
+                "id",
+                &thread_id,
+                &overrides,
+            )
+            .unwrap_or(false)
+            {
+                copied_from_src = true;
+            }
+        }
+        if !copied_from_src {
+            let _ = insert_fallback_codex_thread_row(
+                &dst_state_db,
+                &thread_id,
+                &dst_rollout_str,
+                workspace,
+                title,
+            );
+        }
+    }
+
+    let _ = append_codex_session_index_noclobber(real_user_home, &thread_id, title);
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&thread_id),
+        target_label: "Codex App & CLI".into(),
+        resume_command: Some(format!(
+            "cd {} && codex resume {}",
+            shell_single_quote(workspace),
+            thread_id
+        )),
+    }))
+}
+
+fn extract_codex_thread_id_from_jsonl(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines().take(12) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        for ptr in ["/payload/id", "/id", "/thread_id", "/session_id"] {
+            if let Some(s) = v.pointer(ptr).and_then(Value::as_str) {
+                if is_safe_id_token(s) {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_codex_thread_id_from_filename(fname: &str) -> Option<String> {
+    let stem = fname.strip_suffix(".jsonl")?;
+    if stem.len() >= 36 {
+        let tail = &stem[stem.len() - 36..];
+        if tail.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && tail.matches('-').count() == 4
+        {
+            return Some(tail.to_owned());
+        }
+    }
+    let clean = stem.strip_prefix("rollout-").unwrap_or(stem);
+    is_safe_id_token(clean).then(|| clean.to_owned())
+}
+
+fn insert_fallback_codex_thread_row(
+    dst_state_db: &Path,
+    thread_id: &str,
+    rollout_path: &str,
+    workspace: &Path,
+    title: &str,
+) -> Result<(), String> {
+    let conn = Connection::open(dst_state_db).map_err(|e| e.to_string())?;
+    conn.busy_timeout(Duration::from_millis(3000))
+        .map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(threads)")
+        .map_err(|e| e.to_string())?;
+    let cols_res = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, Option<String>>(4)?.is_some(),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let now_secs = Utc::now().timestamp();
+    let now_ms = Utc::now().timestamp_millis();
+    let cwd_str = workspace.to_string_lossy().into_owned();
+
+    let mut col_names: Vec<String> = Vec::new();
+    let mut values: Vec<SqlValue> = Vec::new();
+
+    for col in cols_res.flatten() {
+        let (name, col_type, not_null, has_default) = col;
+        let known: Option<SqlValue> = match name.as_str() {
+            "id" => Some(SqlValue::Text(thread_id.to_owned())),
+            "rollout_path" => Some(SqlValue::Text(rollout_path.to_owned())),
+            "created_at" | "updated_at" | "recency_at" => Some(SqlValue::Integer(now_secs)),
+            "created_at_ms" | "updated_at_ms" | "recency_at_ms" => Some(SqlValue::Integer(now_ms)),
+            "source" => Some(SqlValue::Text("cli".into())),
+            "model_provider" => Some(SqlValue::Text("openai".into())),
+            "cwd" => Some(SqlValue::Text(cwd_str.clone())),
+            "title" | "preview" | "first_user_message" => Some(SqlValue::Text(title.to_owned())),
+            "sandbox_policy" => Some(SqlValue::Text("workspace-write".into())),
+            "approval_mode" => Some(SqlValue::Text("on-request".into())),
+            "has_user_event" => Some(SqlValue::Integer(1)),
+            "archived" => Some(SqlValue::Integer(0)),
+            _ => None,
+        };
+        if let Some(val) = known {
+            col_names.push(name);
+            values.push(val);
+        } else if not_null && !has_default {
+            let upper = col_type.to_ascii_uppercase();
+            let fallback = if upper.contains("INT") || upper.contains("BOOL") {
+                SqlValue::Integer(0)
+            } else if upper.contains("BLOB") {
+                SqlValue::Blob(Vec::new())
+            } else {
+                SqlValue::Text(String::new())
+            };
+            col_names.push(name);
+            values.push(fallback);
+        }
+    }
+
+    if col_names.is_empty() {
+        return Ok(());
+    }
+    let quoted_cols = col_names
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let placeholders = (1..=col_names.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("INSERT OR IGNORE INTO threads ({quoted_cols}) VALUES ({placeholders})");
+    let _ = conn.execute(&sql, params_from_iter(values));
+    Ok(())
+}
+
+fn append_codex_session_index_noclobber(
+    real_user_home: &Path,
+    thread_id: &str,
+    title: &str,
+) -> Result<(), String> {
+    let codex_host = ensure_dir_chain_not_symlink(real_user_home, Path::new(".codex"))?;
+    let idx_path = codex_host.join("session_index.jsonl");
+    if let Ok(meta) = fs::symlink_metadata(&idx_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Ok(());
+        }
+        if let Ok(existing) = fs::read_to_string(&idx_path) {
+            if existing.contains(thread_id) {
+                return Ok(());
+            }
+        }
+    }
+    let mut line = serde_json::to_vec(&json!({
+        "id": thread_id,
+        "thread_name": title,
+        "updated_at": Utc::now().to_rfc3339(),
+    }))
+    .map_err(|e| e.to_string())?;
+    line.push(b'\n');
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&idx_path)
+            .map_err(|e| e.to_string())?
+    };
+    #[cfg(not(unix))]
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&idx_path)
+        .map_err(|e| e.to_string())?;
+
+    file.write_all(&line).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// MARK: - 4. Grok (`~/.grok/sessions/<project-slug>/<session-id>/` + `session_search.sqlite`)
+
+fn sync_grok_history(
+    job_home: &Path,
+    workspace: &Path,
+    real_user_home: &Path,
+    title: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let grok_dir = job_home.join(".grok");
+    let sessions_dir = grok_dir.join("sessions");
+    if !is_real_dir(&grok_dir) || !is_real_dir(&sessions_dir) {
+        return Ok(None);
+    }
+
+    // Grok uses either `.grok/sessions/<project_hash>/<session_uuid>/*` (2-level) or
+    // `.grok/sessions/<session_uuid>/*` (1-level).
+    let mut candidates: Vec<(Option<String>, String, PathBuf, SystemTime)> = Vec::new();
+    for l1_ent in fs::read_dir(&sessions_dir).map_err(|e| e.to_string())?.flatten() {
+        let l1_path = l1_ent.path();
+        let Some(l1_name) = l1_path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !is_safe_dir_slug(l1_name) || !is_real_dir(&l1_path) {
+            continue;
+        }
+        let mut saw_nested_session_dir = false;
+        if let Ok(l2_iter) = fs::read_dir(&l1_path) {
+            for l2_ent in l2_iter.flatten() {
+                let l2_path = l2_ent.path();
+                let Some(l2_name) = l2_path.file_name().and_then(|n| n.to_str()) else { continue };
+                if is_safe_id_token(l2_name) && is_real_dir(&l2_path) {
+                    saw_nested_session_dir = true;
+                    let mtime = fs::symlink_metadata(&l2_path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    candidates.push((
+                        Some(l1_name.to_owned()),
+                        l2_name.to_owned(),
+                        l2_path,
+                        mtime,
+                    ));
+                }
+            }
+        }
+        if !saw_nested_session_dir && is_safe_id_token(l1_name) {
+            let mtime = fs::symlink_metadata(&l1_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            candidates.push((None, l1_name.to_owned(), l1_path, mtime));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        let a_hint = Some(a.1.as_str()) == hint_session_id;
+        let b_hint = Some(b.1.as_str()) == hint_session_id;
+        b_hint.cmp(&a_hint).then_with(|| b.3.cmp(&a.3))
+    });
+
+    let Some((opt_proj_slug, session_id, src_sess_dir, _)) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let rel_dst = match &opt_proj_slug {
+        Some(proj) => Path::new(".grok/sessions").join(proj).join(&session_id),
+        None => Path::new(".grok/sessions").join(&session_id),
+    };
+    let dst_sess_dir = ensure_dir_chain_not_symlink(real_user_home, &rel_dst)?;
+
+    let mut wrote_files = 0usize;
+    let mut search_excerpt = String::new();
+    for f_ent in fs::read_dir(&src_sess_dir).map_err(|e| e.to_string())?.flatten() {
+        let fpath = f_ent.path();
+        let Some(fname) = fpath.file_name().and_then(|n| n.to_str()) else { continue };
+        if !is_safe_dir_slug(fname) || !is_allowed_grok_data_file(fname) {
+            continue;
+        }
+        let Ok(bytes) = read_regular_nofollow_bounded(&fpath, MAX_HISTORY_FILE_BYTES) else {
+            continue;
+        };
+        let Ok(text_utf8) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if fname.ends_with(".jsonl") && validate_jsonl_bytes(&bytes).is_err() {
+            continue;
+        }
+        if fname.ends_with(".json") && serde_json::from_slice::<Value>(&bytes).is_err() {
+            continue;
+        }
+        if search_excerpt.len() < 4096 {
+            let take: String = text_utf8.chars().take(1024).collect();
+            search_excerpt.push_str(&take);
+            search_excerpt.push('\n');
+        }
+        if write_atomic_noclobber_0600(&dst_sess_dir, fname, &bytes)?.is_some() {
+            wrote_files += 1;
+        }
+    }
+
+    // Also copy sibling `<project_slug>/*.jsonl` index files if present.
+    if let Some(ref proj) = opt_proj_slug {
+        let src_proj_dir = sessions_dir.join(proj);
+        let dst_proj_dir = ensure_dir_chain_not_symlink(
+            real_user_home,
+            Path::new(".grok/sessions").join(proj).as_path(),
+        )?;
+        if let Ok(p_iter) = fs::read_dir(&src_proj_dir) {
+            for p_ent in p_iter.flatten() {
+                let p_path = p_ent.path();
+                let Some(pname) = p_path.file_name().and_then(|n| n.to_str()) else { continue };
+                if pname.ends_with(".jsonl") && is_safe_dir_slug(pname) {
+                    if let Ok(bytes) = read_regular_nofollow_bounded(&p_path, 4 * 1024 * 1024) {
+                        if validate_jsonl_bytes(&bytes).is_ok() {
+                            let _ = write_atomic_noclobber_0600(&dst_proj_dir, pname, &bytes)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if wrote_files == 0 {
+        return Ok(None);
+    }
+
+    // Best-effort FTS search index entry in `~/.grok/sessions/session_search.sqlite`.
+    let dst_search_db = real_user_home.join(".grok/sessions/session_search.sqlite");
+    if is_real_regular_file(&dst_search_db) {
+        let _ = insert_grok_search_doc_noclobber(
+            &dst_search_db,
+            &session_id,
+            workspace,
+            title,
+            &search_excerpt,
+        );
+    }
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&session_id),
+        target_label: "Grok Dashboard & TUI".into(),
+        resume_command: Some(format!(
+            "cd {} && grok --resume {}",
+            shell_single_quote(workspace),
+            session_id
+        )),
+    }))
+}
+
+fn is_allowed_grok_data_file(fname: &str) -> bool {
+    (fname.ends_with(".json")
+        || fname.ends_with(".jsonl")
+        || fname.ends_with(".md")
+        || fname.ends_with(".txt"))
+        && !fname.ends_with(".lock")
+        && !fname.ends_with(".tmp")
+}
+
+fn insert_grok_search_doc_noclobber(
+    dst_search_db: &Path,
+    session_id: &str,
+    workspace: &Path,
+    title: &str,
+    content_excerpt: &str,
+) -> Result<(), String> {
+    let conn = Connection::open(dst_search_db).map_err(|e| e.to_string())?;
+    conn.busy_timeout(Duration::from_millis(3000))
+        .map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    hasher.update(content_excerpt.as_bytes());
+    let hash_hex = hex::encode(hasher.finalize());
+    let now_secs = Utc::now().timestamp();
+    let cwd_str = workspace.to_string_lossy().into_owned();
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO session_docs (session_id, cwd, updated_at, title, content, content_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![session_id, cwd_str, now_secs, title, content_excerpt, hash_hex],
+    );
+    Ok(())
+}
+
+// MARK: - Shared SQLite & Filesystem Clean-Room Primitives
+
+fn copy_sqlite_row_noclobber(
+    src_db_path: &Path,
+    dst_db_path: &Path,
+    table: &str,
+    pk_col: &str,
+    pk_val: &str,
+    overrides: &BTreeMap<String, SqlValue>,
+) -> Result<bool, String> {
+    let raw_src = read_regular_nofollow_bounded(src_db_path, MAX_HISTORY_FILE_BYTES)?;
+    if raw_src.len() < 16 || &raw_src[..16] != b"SQLite format 3\0" {
+        return Ok(false);
+    }
+    let tmp_dir = TempDir::new().map_err(|e| e.to_string())?;
+    let staged_src = tmp_dir.path().join("src.sqlite");
+    fs::write(&staged_src, &raw_src).map_err(|e| e.to_string())?;
+    let wal_path = PathBuf::from(format!("{}-wal", src_db_path.to_string_lossy()));
+    if fs::symlink_metadata(&wal_path).is_ok() {
+        if let Ok(raw_wal) = read_regular_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES) {
+            let _ = fs::write(tmp_dir.path().join("src.sqlite-wal"), &raw_wal);
+        }
+    }
+
+    let src_conn = Connection::open_with_flags(
+        &staged_src,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    let dst_conn = Connection::open(dst_db_path).map_err(|e| e.to_string())?;
+    dst_conn
+        .busy_timeout(Duration::from_millis(3000))
+        .map_err(|e| e.to_string())?;
+
+    let src_cols = table_column_names(&src_conn, table)?;
+    let dst_cols: BTreeSet<String> = table_column_names(&dst_conn, table)?.into_iter().collect();
+    let shared_cols: Vec<String> = src_cols
+        .into_iter()
+        .filter(|c| dst_cols.contains(c))
+        .collect();
+    if shared_cols.is_empty() || !shared_cols.iter().any(|c| c == pk_col) {
+        return Ok(false);
+    }
+
+    let quoted_cols = shared_cols
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
+    let quoted_pk = format!("\"{}\"", pk_col.replace('"', "\"\""));
+
+    let select_sql = format!("SELECT {quoted_cols} FROM {quoted_table} WHERE {quoted_pk} = ?1 LIMIT 1");
+    let mut sel_stmt = src_conn.prepare(&select_sql).map_err(|e| e.to_string())?;
+    let mut rows = sel_stmt.query(params![pk_val]).map_err(|e| e.to_string())?;
+    let Some(row) = rows.next().map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+
+    let mut values: Vec<SqlValue> = Vec::with_capacity(shared_cols.len());
+    for (idx, col_name) in shared_cols.iter().enumerate() {
+        if let Some(ov) = overrides.get(col_name) {
+            values.push(ov.clone());
+        } else {
+            let v: SqlValue = row.get(idx).map_err(|e| e.to_string())?;
+            values.push(v);
+        }
+    }
+
+    let placeholders = (1..=shared_cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert_sql =
+        format!("INSERT OR IGNORE INTO {quoted_table} ({quoted_cols}) VALUES ({placeholders})");
+    let changed = dst_conn
+        .execute(&insert_sql, params_from_iter(values))
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+fn table_column_names(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let sql = format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\""));
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let iter = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    Ok(iter.flatten().collect())
+}
+
+fn verify_not_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("history_sync_symlink_refused: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn verify_disjoint_from_along_homes(
+    real_user_home: &Path,
+    along_homes: &[PathBuf],
+) -> Result<(), String> {
+    let Ok(canon_user) = real_user_home.canonicalize() else {
+        return Err("history_sync_user_home_missing".into());
+    };
+    for home in along_homes {
+        if let Ok(canon_home) = home.canonicalize() {
+            if canon_user == canon_home || canon_user.starts_with(&canon_home) {
+                return Err("history_sync_user_home_overlaps_vault".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+fn is_real_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+fn ensure_dir_chain_not_symlink(base: &Path, rel: &Path) -> Result<PathBuf, String> {
+    verify_not_symlink(base)?;
+    if !base.exists() {
+        return Err(format!("base user home missing: {}", base.display()));
+    }
+    let mut cursor = base.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(format!("invalid relative history dir: {}", rel.display()));
+        };
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "history_sync_non_dir_or_symlink: {}",
+                        cursor.display()
+                    ));
+                }
+            }
+            Err(_) => {
+                fs::create_dir(&cursor).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&cursor, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+    Ok(cursor)
+}
+
+fn read_regular_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("open_nofollow {}: {e}", path.display()))?;
+        let meta = f.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("not regular file: {}", path.display()));
+        }
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "refused multi-hardlink history file (nlink={}): {}",
+                meta.nlink(),
+                path.display()
+            ));
+        }
+        let len = usize::try_from(meta.len()).map_err(|_| "history file too large")?;
+        if len == 0 || len > max_bytes {
+            return Err(format!("history file size {len} out of bounds"));
+        }
+        let mut buf = Vec::with_capacity(len);
+        (&mut f)
+            .take((max_bytes as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > max_bytes {
+            return Err("history file grew past cap".into());
+        }
+        Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("not regular file".into());
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.is_empty() || bytes.len() > max_bytes {
+            return Err("history file size out of bounds".into());
+        }
+        Ok(bytes)
+    }
+}
+
+fn write_atomic_noclobber_0600(
+    dest_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<Option<PathBuf>, String> {
+    if !is_safe_dir_slug(filename) {
+        return Err(format!("unsafe destination filename: {filename:?}"));
+    }
+    let dest_path = dest_dir.join(filename);
+    if fs::symlink_metadata(&dest_path).is_ok() {
+        return Ok(None);
+    }
+    let mut tmp = NamedTempFile::new_in(dest_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    match tmp.persist_noclobber(&dest_path) {
+        Ok(_) => Ok(Some(dest_path)),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(format!("persist_noclobber {}: {}", dest_path.display(), err.error)),
+    }
+}
+
+fn validate_jsonl_bytes(bytes: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in JSONL transcript")?;
+    let mut non_empty = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| format!("invalid JSONL transcript line: {e}"))?;
+        non_empty += 1;
+    }
+    if non_empty == 0 {
+        return Err("empty JSONL transcript".into());
+    }
+    Ok(())
+}
+
+fn is_safe_id_token(s: &str) -> bool {
+    (4..=96).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_safe_dir_slug(s: &str) -> bool {
+    (1..=200).contains(&s.len())
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub fn along_history_title(display_brief: &str) -> String {
+    let escaped = escape_untrusted_display_text(display_brief);
+    let collapsed = escaped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body: String = if collapsed.chars().count() > 72 {
+        let mut s: String = collapsed.chars().take(72).collect();
+        s.push('…');
+        s
+    } else if collapsed.is_empty() {
+        "Sandboxed contractor task".into()
+    } else {
+        collapsed
+    };
+    format!("[Along] {body}")
+}
+
+fn escape_pbtxt_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn shell_single_quote(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}

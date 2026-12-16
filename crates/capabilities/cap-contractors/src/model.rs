@@ -202,6 +202,21 @@ pub struct ContractorRecipeView {
     pub usage: Option<ContractorUsageView>,
 }
 
+fn default_sync_session_history() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedSessionHistoryView {
+    /// Escaped plain-text vendor session / conversation / thread identifier.
+    pub session_id: String,
+    /// Human-readable destination label (e.g. `Antigravity.app & agy CLI`, `Claude Code TUI`).
+    pub target_label: String,
+    /// Ready-to-copy terminal command to review the archived session in its native TUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContractorSettings {
     pub enabled: bool,
@@ -215,6 +230,8 @@ pub struct ContractorSettings {
     pub custom_recipes: Vec<ContractorRecipe>,
     #[serde(default)]
     pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
+    #[serde(default = "default_sync_session_history")]
+    pub sync_session_history: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -229,6 +246,8 @@ pub struct ContractorSettingsPatch {
     pub job_deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_plans: Option<BTreeMap<String, VendorPlanOverride>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_session_history: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,6 +265,8 @@ pub struct ContractorSettingsView {
     pub job_deadline_secs: u64,
     #[serde(default)]
     pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
+    #[serde(default = "default_sync_session_history")]
+    pub sync_session_history: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -343,6 +364,8 @@ pub struct ContractorJobSummary {
     pub finished_at_ms: Option<u64>,
     pub staged_file_count: usize,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_session: Option<SyncedSessionHistoryView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

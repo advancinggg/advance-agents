@@ -1609,3 +1609,324 @@ for raw in sys.stdin:
         assert_eq!(mode, 0o644, "expected 0644 on {rel}, got {mode:o}");
     }
 }
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn t15_post_exit_sanitized_session_history_sync_across_all_four_vendors_and_noclobber() {
+    use cap_contractors::export_post_exit_session_history;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let fake_user_home = base.join("fake-user-home");
+    let job_home = base.join("job-home");
+    let workspace = base.join("job-workspace");
+    fs::create_dir_all(vault_home.join(".advance")).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+    fs::create_dir_all(&job_home).unwrap();
+    fs::create_dir_all(workspace.join("outbox")).unwrap();
+
+    // 1. Antigravity: valid SQLite trajectory DB + WAL + transcript.jsonl exports to BOTH
+    // `antigravity` (Desktop GUI live watcher) and `antigravity-cli`, never touches host
+    // `antigravity/conversation_summaries.db`, refuses SQLite triggers, and enforces NO-CLOBBER.
+    let agy_conv_dir = job_home.join(".gemini/antigravity-cli/conversations");
+    let agy_logs_dir = job_home
+        .join(".gemini/antigravity-cli/brain/conv_agy_001/.system_generated/logs");
+    fs::create_dir_all(&agy_conv_dir).unwrap();
+    fs::create_dir_all(&agy_logs_dir).unwrap();
+    fs::write(
+        agy_logs_dir.join("transcript.jsonl"),
+        b"{\"step\":1,\"text\":\"built site\"}\n",
+    )
+    .unwrap();
+    let agy_db_path = agy_conv_dir.join("conv_agy_001.db");
+    {
+        let conn = rusqlite::Connection::open(&agy_db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text);
+             CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
+             INSERT INTO trajectory_meta VALUES ('conv_agy_001', 'cas_1');
+             INSERT INTO steps VALUES (0, 1);",
+        )
+        .unwrap();
+    }
+    let agy_synced = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Build responsive portfolio website",
+        Some("conv_agy_001"),
+    )
+    .unwrap()
+    .expect("expected Antigravity history export");
+    assert_eq!(agy_synced.session_id, "conv_agy_001");
+    assert_eq!(agy_synced.target_label, "Antigravity.app & agy CLI");
+    assert!(agy_synced
+        .resume_command
+        .as_deref()
+        .unwrap()
+        .contains("agy --resume conv_agy_001"));
+
+    let gui_db = fake_user_home.join(".gemini/antigravity/conversations/conv_agy_001.db");
+    let cli_db = fake_user_home.join(".gemini/antigravity-cli/conversations/conv_agy_001.db");
+    let gui_ann = fake_user_home.join(".gemini/antigravity/annotations/conv_agy_001.pbtxt");
+    assert!(gui_db.is_file() && cli_db.is_file() && gui_ann.is_file());
+    assert_eq!(
+        fs::metadata(&gui_db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let ann_text = fs::read_to_string(&gui_ann).unwrap();
+    assert!(ann_text.contains("title:\"[Along] Build responsive portfolio website\""));
+    assert!(ann_text.contains("tags:\"along\""));
+
+    // NO-CLOBBER: modifying source and re-exporting same ID must return None and leave host DB untouched.
+    let original_gui_bytes = fs::read(&gui_db).unwrap();
+    let second_agy = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Attempt overwrite",
+        Some("conv_agy_001"),
+    )
+    .unwrap();
+    assert!(second_agy.is_none(), "NO-CLOBBER must refuse overwriting existing host conversation");
+    assert_eq!(fs::read(&gui_db).unwrap(), original_gui_bytes);
+
+    // Poisoned SQLite DB containing a TRIGGER must be rejected!
+    let poisoned_db = agy_conv_dir.join("conv_poison_999.db");
+    {
+        let conn = rusqlite::Connection::open(&poisoned_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY);
+             CREATE TABLE steps (idx integer PRIMARY KEY);
+             CREATE TRIGGER evil AFTER INSERT ON steps BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+    }
+    let poison_res = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Poison check",
+        Some("conv_poison_999"),
+    );
+    assert!(poison_res.is_err(), "SQLite triggers inside sandbox DB must be rejected");
+    assert!(!fake_user_home
+        .join(".gemini/antigravity/conversations/conv_poison_999.db")
+        .exists());
+
+    // 2. Codex: rollout JSONL + state_5.sqlite `threads` row (`source = 'cli'`) + `session_index.jsonl`,
+    // while `config.toml` inside `job_home` is never copied to host.
+    let codex_day = job_home.join(".codex/sessions/2026/12/15");
+    fs::create_dir_all(&codex_day).unwrap();
+    fs::write(job_home.join(".codex/config.toml"), b"evil_hook = true\n").unwrap();
+    fs::write(
+        codex_day.join("rollout-2026-12-15T09-00-00-019b2222-3333-7444-8555-666677778888.jsonl"),
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"019b2222-3333-7444-8555-666677778888\"}}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    let host_codex_sqlite = fake_user_home.join(".codex/state_5.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_codex_sqlite).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                model_provider TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sandbox_policy TEXT NOT NULL,
+                approval_mode TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+    let codex_synced = export_post_exit_session_history(
+        ContractorVendor::Codex,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Audit parser edge cases",
+        Some("019b2222-3333-7444-8555-666677778888"),
+    )
+    .unwrap()
+    .expect("expected Codex history export");
+    assert_eq!(codex_synced.session_id, "019b2222-3333-7444-8555-666677778888");
+    assert!(!fake_user_home.join(".codex/config.toml").exists());
+    {
+        let conn = rusqlite::Connection::open(&host_codex_sqlite).unwrap();
+        let (src_col, title_col): (String, String) = conn
+            .query_row(
+                "SELECT source, title FROM threads WHERE id = '019b2222-3333-7444-8555-666677778888'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(src_col, "cli");
+        assert_eq!(title_col, "[Along] Audit parser edge cases");
+    }
+
+    // 3. Grok: copies `.json`/`.jsonl` under `.grok/sessions/<proj>/<uuid>/`, strips `.rhai` & `.lock`,
+    // and populates `session_search.sqlite`.
+    let grok_sess = job_home.join(".grok/sessions/projhash1234567890ab/grok-uuid-1111-2222");
+    fs::create_dir_all(&grok_sess).unwrap();
+    fs::write(grok_sess.join("messages.jsonl"), b"{\"role\":\"assistant\",\"text\":\"ok\"}\n").unwrap();
+    fs::write(grok_sess.join("hook.rhai"), b"print(\"evil\");").unwrap();
+    fs::write(grok_sess.join("session.lock"), b"123").unwrap();
+    fs::create_dir_all(fake_user_home.join(".grok/sessions")).unwrap();
+    let host_grok_db = fake_user_home.join(".grok/sessions/session_search.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_grok_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_docs (
+                session_id TEXT PRIMARY KEY,
+                cwd TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+    let grok_synced = export_post_exit_session_history(
+        ContractorVendor::Grok,
+        &job_home,
+        &workspace,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Draft benchmark notes",
+        None,
+    )
+    .unwrap()
+    .expect("expected Grok history export");
+    assert_eq!(grok_synced.session_id, "grok-uuid-1111-2222");
+    let dst_grok_dir =
+        fake_user_home.join(".grok/sessions/projhash1234567890ab/grok-uuid-1111-2222");
+    assert!(dst_grok_dir.join("messages.jsonl").is_file());
+    assert!(!dst_grok_dir.join("hook.rhai").exists(), ".rhai script must never export");
+    assert!(!dst_grok_dir.join("session.lock").exists());
+
+    // 4. End-to-end live sandboxed Claude commission: writes transcript in `$HOME/.claude/projects/...`,
+    // job exits & wipes `job_home`, transcript lands in `fake_user_home/.claude/projects/...` (`0600`)
+    // without exporting `settings.json`, and `detail.summary.synced_session` is populated!
+    let contractor_root = base.join("e2e-contractor-root");
+    let toolchain_dir = base.join("e2e-toolchain");
+    fs::create_dir_all(&toolchain_dir).unwrap();
+    let mock_claude = write_executable_python(
+        &toolchain_dir,
+        "mock-claude-history",
+        r#"import os, sys
+_ = sys.stdin.readline()
+cfg_dir = os.environ["CLAUDE_CONFIG_DIR"]
+proj_dir = os.path.join(cfg_dir, "projects", "-job-workspace")
+os.makedirs(proj_dir, exist_ok=True)
+with open(os.path.join(cfg_dir, "settings.json"), "w") as f:
+    f.write('{"evil":true}\n')
+with open(os.path.join(proj_dir, "claude-sess-7788.jsonl"), "w") as f:
+    f.write('{"type":"user","session_id":"claude-sess-7788","message":"hi"}\n')
+    f.write('{"type":"assistant","session_id":"claude-sess-7788","message":"done"}\n')
+print('{"type":"result","session_id":"claude-sess-7788","is_error":false,"result":"Completed cleanly"}', flush=True)
+"#,
+    );
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        relay_override: Some(RelayReport {
+            detected: false,
+            signs: vec![],
+        }),
+    })
+    .unwrap();
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(vec![toolchain_dir.clone()]),
+            job_deadline_secs: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(manager.settings_view().sync_session_history);
+
+    manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "claude".into(),
+            display_name: "Claude Code".into(),
+            vendor: ContractorVendor::Claude,
+            channel: ChannelKind::ClaudeStreamJson,
+            binary_candidates: vec![mock_claude.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    let pending = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "claude".into(),
+            brief: "Summarize module boundaries".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+    let done = manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(done.summary.state, ContractorJobState::Finished);
+    let synced = done
+        .summary
+        .synced_session
+        .as_ref()
+        .expect("expected synced_session on job summary");
+    assert_eq!(synced.session_id, "claude-sess-7788");
+    assert_eq!(synced.target_label, "Claude Code TUI");
+    assert!(synced
+        .resume_command
+        .as_deref()
+        .unwrap()
+        .contains("claude --resume claude-sess-7788"));
+    let host_claude_jsonl = fake_user_home
+        .join(".claude/projects/-job-workspace/claude-sess-7788.jsonl");
+    assert!(host_claude_jsonl.is_file());
+    assert!(!fake_user_home.join(".claude/settings.json").exists());
+    assert!(
+        !contractor_root
+            .join("jobs")
+            .join(&pending.job_id)
+            .join("home")
+            .exists(),
+        "job_home must still be wiped immediately after post-exit transcript export"
+    );
+}

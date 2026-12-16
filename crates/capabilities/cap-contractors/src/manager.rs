@@ -28,6 +28,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::channels::drive_channel_turn;
+use crate::history_sync::export_post_exit_session_history;
 use crate::intake::{
     copy_inputs_into_workspace, import_staged_deliverables_to_vault, stage_outbox_deliverables,
     validate_and_scan_inputs,
@@ -299,6 +300,9 @@ impl ContractorsManager {
                     next.vendor_plans.insert(norm_key, clean);
                 }
             }
+        }
+        if let Some(sync_hist) = patch.sync_session_history {
+            next.sync_session_history = sync_hist;
         }
 
         save_settings(&next.contractor_root, &next)?;
@@ -678,6 +682,7 @@ impl ContractorsManager {
             finished_at_ms: None,
             staged_file_count: 0,
             error: None,
+            synced_session: None,
         };
         let record = StoredJobRecord {
             detail: ContractorJobDetail {
@@ -1061,21 +1066,62 @@ impl ContractorsManager {
         // Unconditionally sweep the 4-part mark before reading `outbox/` (`D8 step 4`, `D10`).
         let _ = kill_marked_tree(&mark, Duration::from_millis(120));
 
-        let contractor_root = {
+        let (contractor_root, sync_history_enabled, recipe_vendor) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.settings.contractor_root.clone()
+            let vendor = find_recipe(&guard.settings, &entry.view.recipe_id)
+                .map(|r| r.vendor)
+                .unwrap_or(ContractorVendor::CustomAcp);
+            (
+                guard.settings.contractor_root.clone(),
+                guard.settings.sync_session_history,
+                vendor,
+            )
         };
         let job_dir = contractor_root.join("jobs").join(&job_id);
         let workspace = job_dir.join("workspace");
         let job_home = job_dir.join("home");
         let staging_dir = contractor_root.join("staging").join(&job_id);
+        let zero_lingering = count_marked_processes(&mark) == 0;
 
-        // Clean `job_home` immediately after process exit so credential symlinks & scratch never linger.
+        let hint_sid = match &outcome {
+            Ok((_, sid)) => sid.clone(),
+            Err(_) => None,
+        };
+        let synced_history = if zero_lingering && sync_history_enabled {
+            if let Some(real_home) = self.cfg.real_user_home.clone() {
+                let jh = job_home.clone();
+                let ws = workspace.clone();
+                let homes = self.cfg.along_homes.clone();
+                let brief_disp = entry.view.display_brief.clone();
+                tokio::task::spawn_blocking(move || {
+                    export_post_exit_session_history(
+                        recipe_vendor,
+                        &jh,
+                        &ws,
+                        &real_home,
+                        &homes,
+                        &brief_disp,
+                        hint_sid.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Clean `job_home` immediately after process exit & clean-room transcript export so
+        // credential symlinks & scratch never linger.
         let _ = fs::remove_dir_all(&job_home);
 
         match outcome {
-            Ok(final_answer) => {
-                let staged_res = if count_marked_processes(&mark) == 0 {
+            Ok((final_answer, _)) => {
+                let staged_res = if zero_lingering {
                     stage_outbox_deliverables(&workspace, &staging_dir)
                 } else {
                     Err("lingering_marked_process: refused post-exit outbox intake".into())
@@ -1084,6 +1130,14 @@ impl ContractorsManager {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let root = guard.settings.contractor_root.clone();
                 if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                    if let Some(synced) = synced_history {
+                        push_job_event(
+                            &mut rec.detail,
+                            "history_synced",
+                            &format!("session {} archived to {}", synced.session_id, synced.target_label),
+                        );
+                        rec.detail.summary.synced_session = Some(synced);
+                    }
                     if rec.detail.summary.state == ContractorJobState::Cancelled {
                         // Keep cancelled state set by `cancel_job`.
                     } else {
@@ -1114,6 +1168,14 @@ impl ContractorsManager {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let root = guard.settings.contractor_root.clone();
                 if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                    if let Some(synced) = synced_history {
+                        push_job_event(
+                            &mut rec.detail,
+                            "history_synced",
+                            &format!("session {} archived to {}", synced.session_id, synced.target_label),
+                        );
+                        rec.detail.summary.synced_session = Some(synced);
+                    }
                     if rec.detail.summary.state != ContractorJobState::Cancelled {
                         rec.detail.summary.state = ContractorJobState::Failed;
                         rec.detail.summary.finished_at_ms = Some(now_ms());
@@ -1145,7 +1207,7 @@ impl ContractorsManager {
         &self,
         entry: &PendingApprovalEntry,
         mark: &SandboxMark,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>), String> {
         let job_id = &entry.view.job_id;
         let relay = self.current_relay_report(true);
         if relay.detected && entry.view.network_mode != ContractorNetworkMode::Pinned {
@@ -1376,7 +1438,7 @@ impl ContractorsManager {
         keeper.stop();
 
         match turn_res {
-            Ok(Ok(turn)) => Ok(turn.final_answer),
+            Ok(Ok(turn)) => Ok((turn.final_answer, turn.vendor_session_id)),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(format!(
                 "job_timeout: exceeded {deadline_secs}s wall-clock deadline"
@@ -1446,6 +1508,7 @@ fn build_settings_view(
         daily_limit_per_vendor: settings.daily_limit_per_vendor,
         job_deadline_secs: settings.job_deadline_secs,
         vendor_plans: settings.vendor_plans.clone(),
+        sync_session_history: settings.sync_session_history,
     }
 }
 
@@ -1558,6 +1621,7 @@ fn load_or_init_settings(root: &Path) -> Result<ContractorSettings, String> {
         job_deadline_secs: DEFAULT_JOB_DEADLINE_SECS,
         custom_recipes: Vec::new(),
         vendor_plans: BTreeMap::new(),
+        sync_session_history: true,
     };
     save_settings(root, &defaults)?;
     Ok(defaults)
