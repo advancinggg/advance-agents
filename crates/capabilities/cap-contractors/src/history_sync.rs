@@ -59,22 +59,64 @@ pub fn export_post_exit_session_history(
     let clean_hint = hint_session_id
         .map(str::trim)
         .filter(|s| is_safe_id_token(s));
+    let export_cwd = resolve_persistent_export_cwd(workspace, along_homes);
 
     match vendor {
         ContractorVendor::Antigravity => {
-            sync_antigravity_history(job_home, workspace, real_user_home, &title, clean_hint)
+            sync_antigravity_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
         }
         ContractorVendor::Claude => {
-            sync_claude_history(job_home, workspace, real_user_home, clean_hint)
+            sync_claude_history(job_home, &export_cwd, real_user_home, clean_hint)
         }
         ContractorVendor::Codex => {
-            sync_codex_history(job_home, workspace, real_user_home, &title, clean_hint)
+            sync_codex_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
         }
         ContractorVendor::Grok => {
-            sync_grok_history(job_home, workspace, real_user_home, &title, clean_hint)
+            sync_grok_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
         }
         ContractorVendor::CustomAcp => Ok(None),
     }
+}
+
+/// Resolve a stable, persistent directory outside Along Vaults for exported session `cwd` metadata.
+///
+/// During execution, `workspace` is `<contractor_root>/jobs/<job_id>/workspace`, which is ephemeral.
+/// Pointing exported GUI/TUI session metadata at `<contractor_root>/staging` guarantees the `cwd`
+/// directory always exists on disk after job cleanup and groups all `[Along]` tasks cleanly under a
+/// single project root in desktop apps like Codex Desktop.
+fn resolve_persistent_export_cwd(workspace: &Path, along_homes: &[PathBuf]) -> PathBuf {
+    let is_ephemeral_job_ws = workspace.file_name().and_then(|n| n.to_str()) == Some("workspace")
+        && workspace
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("jobs");
+    if is_ephemeral_job_ws {
+        if let Some(contractor_root) = workspace
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            if verify_not_symlink(contractor_root).is_ok() {
+                let staging = contractor_root.join("staging");
+                if !staging.exists() {
+                    let _ = fs::create_dir(&staging);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
+                    }
+                }
+                if is_real_dir(&staging)
+                    && verify_disjoint_from_along_homes(&staging, along_homes).is_ok()
+                {
+                    return staging;
+                }
+            }
+        }
+    }
+    workspace.to_path_buf()
 }
 
 // MARK: - 1. Antigravity (`Antigravity.app` Desktop GUI + `agy` CLI)
@@ -275,7 +317,7 @@ fn sync_antigravity_history(
         session_id: escape_untrusted_display_text(&conv_id),
         target_label: "Antigravity.app & agy CLI".into(),
         resume_command: Some(format!(
-            "cd {} && agy --resume {}",
+            "cd {} && agy --conversation {}",
             shell_single_quote(workspace),
             conv_id
         )),
@@ -292,9 +334,10 @@ fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<Vec<u8>,
     let staged_src = tmp_dir.path().join("src.db");
     fs::write(&staged_src, &raw_db).map_err(|e| e.to_string())?;
 
+    // Antigravity's Go SQLite driver enables `SQLITE_FCNTL_PERSIST_WAL`, leaving a 0-byte `-wal`
+    // file on disk after clean checkpoint/shutdown. Only stage `-wal` when non-empty.
     let wal_path = PathBuf::from(format!("{}-wal", src_db_path.to_string_lossy()));
-    if fs::symlink_metadata(&wal_path).is_ok() {
-        let raw_wal = read_regular_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES)?;
+    if let Some(raw_wal) = read_optional_wal_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES)? {
         fs::write(tmp_dir.path().join("src.db-wal"), &raw_wal).map_err(|e| e.to_string())?;
     }
 
@@ -338,7 +381,7 @@ fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<Vec<u8>,
 
 fn sync_claude_history(
     job_home: &Path,
-    workspace: &Path,
+    export_cwd: &Path,
     real_user_home: &Path,
     hint_session_id: Option<&str>,
 ) -> Result<Option<SyncedSessionHistoryView>, String> {
@@ -396,13 +439,33 @@ fn sync_claude_history(
     let bytes = read_regular_nofollow_bounded(&src_jsonl, MAX_HISTORY_FILE_BYTES)?;
     validate_jsonl_bytes(&bytes)?;
 
-    let dst_proj_dir = ensure_dir_chain_not_symlink(
-        real_user_home,
-        Path::new(".claude/projects").join(&proj_slug).as_path(),
-    )?;
-    if write_atomic_noclobber_0600(&dst_proj_dir, &format!("{session_id}.jsonl"), &bytes)?
-        .is_none()
-    {
+    let mut target_slugs = vec![proj_slug.clone()];
+    if let Some(exp_slug) = claude_project_slug(export_cwd) {
+        if !target_slugs.contains(&exp_slug) {
+            target_slugs.push(exp_slug);
+        }
+    }
+    if let Some(home_slug) = claude_project_slug(real_user_home) {
+        if !target_slugs.contains(&home_slug) {
+            target_slugs.push(home_slug);
+        }
+    }
+
+    let mut wrote = false;
+    for slug in &target_slugs {
+        if let Ok(dst_dir) = ensure_dir_chain_not_symlink(
+            real_user_home,
+            Path::new(".claude/projects").join(slug).as_path(),
+        ) {
+            if let Ok(Some(_)) =
+                write_atomic_noclobber_0600(&dst_dir, &format!("{session_id}.jsonl"), &bytes)
+            {
+                wrote = true;
+            }
+        }
+    }
+
+    if !wrote {
         return Ok(None);
     }
 
@@ -411,10 +474,22 @@ fn sync_claude_history(
         target_label: "Claude Code TUI".into(),
         resume_command: Some(format!(
             "cd {} && claude --resume {}",
-            shell_single_quote(workspace),
+            shell_single_quote(export_cwd),
             session_id
         )),
     }))
+}
+
+fn claude_project_slug(path: &Path) -> Option<String> {
+    let raw = path.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let slug: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    is_safe_dir_slug(&slug).then_some(slug)
 }
 
 // MARK: - 3. Codex (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` + `state_5.sqlite` + `session_index.jsonl`)
@@ -484,14 +559,17 @@ fn sync_codex_history(
         return Ok(None);
     };
 
-    let bytes = read_regular_nofollow_bounded(&src_rollout, MAX_HISTORY_FILE_BYTES)?;
-    validate_jsonl_bytes(&bytes)?;
+    let raw_bytes = read_regular_nofollow_bounded(&src_rollout, MAX_HISTORY_FILE_BYTES)?;
+    validate_jsonl_bytes(&raw_bytes)?;
 
     let thread_id = hint_session_id
         .map(str::to_owned)
-        .or_else(|| extract_codex_thread_id_from_jsonl(&bytes))
+        .or_else(|| extract_codex_thread_id_from_jsonl(&raw_bytes))
         .or_else(|| extract_codex_thread_id_from_filename(&fname))
         .ok_or_else(|| "codex_history_missing_thread_id".to_owned())?;
+
+    let export_cwd_str = workspace.to_string_lossy().into_owned();
+    let bytes = rewrite_codex_rollout_cwd(&raw_bytes, &export_cwd_str);
 
     let dst_day_dir = ensure_dir_chain_not_symlink(
         real_user_home,
@@ -501,17 +579,48 @@ fn sync_codex_history(
         return Ok(None);
     };
 
-    // Best-effort index sync into `~/.codex/state_5.sqlite` (`threads` table) and `session_index.jsonl`.
+    // Sync paginated `thread_history_1.sqlite` rows when present; otherwise mark `history_mode = 'legacy'`
+    // so Codex Desktop App reads and renders messages directly from `rollout_path`.
+    let has_paginated_items =
+        sync_codex_thread_history_noclobber(&codex_dir, real_user_home, &thread_id);
+    let effective_history_mode = if has_paginated_items {
+        "paginated"
+    } else {
+        "legacy"
+    };
+
+    // Index sync into `~/.codex/state_5.sqlite` (`projects`, `project_roots`, and `threads`) and `session_index.jsonl`.
     let dst_state_db = real_user_home.join(".codex/state_5.sqlite");
     if is_real_regular_file(&dst_state_db) {
+        let along_project_id = ensure_codex_along_project(&dst_state_db, &export_cwd_str);
         let src_state_db = codex_dir.join("state_5.sqlite");
         let dst_rollout_str = dst_rollout_path.to_string_lossy().into_owned();
+        let now_secs = Utc::now().timestamp();
+        let now_ms = Utc::now().timestamp_millis();
         let mut copied_from_src = false;
         if src_state_db.exists() {
             let mut overrides = BTreeMap::new();
             overrides.insert("rollout_path".into(), SqlValue::Text(dst_rollout_str.clone()));
-            overrides.insert("source".into(), SqlValue::Text("cli".into()));
+            overrides.insert("cwd".into(), SqlValue::Text(export_cwd_str.clone()));
+            overrides.insert("source".into(), SqlValue::Text("vscode".into()));
+            overrides.insert("thread_source".into(), SqlValue::Text("user".into()));
             overrides.insert("title".into(), SqlValue::Text(title.to_owned()));
+            overrides.insert("preview".into(), SqlValue::Text(title.to_owned()));
+            overrides.insert("name".into(), SqlValue::Text(title.to_owned()));
+            overrides.insert("first_user_message".into(), SqlValue::Text(title.to_owned()));
+            overrides.insert("archived".into(), SqlValue::Integer(0));
+            overrides.insert("memory_mode".into(), SqlValue::Text("enabled".into()));
+            overrides.insert(
+                "history_mode".into(),
+                SqlValue::Text(effective_history_mode.into()),
+            );
+            overrides.insert("updated_at".into(), SqlValue::Integer(now_secs));
+            overrides.insert("updated_at_ms".into(), SqlValue::Integer(now_ms));
+            overrides.insert("recency_at".into(), SqlValue::Integer(now_secs));
+            overrides.insert("recency_at_ms".into(), SqlValue::Integer(now_ms));
+            if let Some(ref pid) = along_project_id {
+                overrides.insert("project_id".into(), SqlValue::Text(pid.clone()));
+            }
             if copy_sqlite_row_noclobber(
                 &src_state_db,
                 &dst_state_db,
@@ -532,6 +641,8 @@ fn sync_codex_history(
                 &dst_rollout_str,
                 workspace,
                 title,
+                effective_history_mode,
+                along_project_id.as_deref(),
             );
         }
     }
@@ -541,11 +652,7 @@ fn sync_codex_history(
     Ok(Some(SyncedSessionHistoryView {
         session_id: escape_untrusted_display_text(&thread_id),
         target_label: "Codex App & CLI".into(),
-        resume_command: Some(format!(
-            "cd {} && codex resume {}",
-            shell_single_quote(workspace),
-            thread_id
-        )),
+        resume_command: Some(format!("codex resume {thread_id}")),
     }))
 }
 
@@ -570,17 +677,187 @@ fn extract_codex_thread_id_from_jsonl(bytes: &[u8]) -> Option<String> {
     None
 }
 
+fn is_uuid_36(s: &str) -> bool {
+    s.len() == 36
+        && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && s.matches('-').count() == 4
+}
+
 fn extract_codex_thread_id_from_filename(fname: &str) -> Option<String> {
     let stem = fname.strip_suffix(".jsonl")?;
+    // Modern Codex names rollouts `rollout-YYYY-MM-DDTHH-MM-SS-<thread_id>_<session_id>.jsonl`.
+    if stem.len() >= 73 {
+        let dual = &stem[stem.len() - 73..];
+        if dual.as_bytes().get(36) == Some(&b'_')
+            && is_uuid_36(&dual[..36])
+            && is_uuid_36(&dual[37..])
+        {
+            return Some(dual[..36].to_owned());
+        }
+    }
     if stem.len() >= 36 {
         let tail = &stem[stem.len() - 36..];
-        if tail.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && tail.matches('-').count() == 4
-        {
+        if is_uuid_36(tail) {
             return Some(tail.to_owned());
         }
     }
     let clean = stem.strip_prefix("rollout-").unwrap_or(stem);
     is_safe_id_token(clean).then(|| clean.to_owned())
+}
+
+/// Rewrite `session_meta.payload.cwd` (and `runtime_workspace_roots`) on the opening line of a
+/// Codex rollout JSONL file so opening/resuming in Codex Desktop or `codex resume` points to the
+/// persistent `export_cwd` rather than an ephemeral sandbox job workspace.
+fn rewrite_codex_rollout_cwd(bytes: &[u8], export_cwd: &str) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes.to_vec();
+    };
+    let mut out = Vec::with_capacity(bytes.len() + 128);
+    for (idx, line) in text.lines().enumerate() {
+        if idx == 0 {
+            if let Ok(mut v) = serde_json::from_str::<Value>(line) {
+                if v.get("type").and_then(Value::as_str) == Some("session_meta") {
+                    if let Some(payload) = v.get_mut("payload").and_then(Value::as_object_mut) {
+                        payload.insert("cwd".to_owned(), Value::String(export_cwd.to_owned()));
+                        if payload.contains_key("runtime_workspace_roots") {
+                            payload.insert(
+                                "runtime_workspace_roots".to_owned(),
+                                json!([export_cwd]),
+                            );
+                        }
+                        if let Ok(rewritten) = serde_json::to_vec(&v) {
+                            out.extend_from_slice(&rewritten);
+                            out.push(b'\n');
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+const CODEX_ALONG_PROJECT_ID: &str = "019a10ec-c0de-7000-8000-a10e6c0de001";
+
+/// Register (or look up) an `"Along Contractors"` project root in `~/.codex/state_5.sqlite` so
+/// Codex Desktop App's project-scoped sidebar (`threads.cwd IN (...)` over `project_roots`)
+/// renders all `[Along]` contractor runs cleanly under one project group.
+fn ensure_codex_along_project(dst_state_db: &Path, export_cwd: &str) -> Option<String> {
+    let conn = Connection::open(dst_state_db).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(3000));
+    let tables_present: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('projects', 'project_roots')",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if tables_present < 2 {
+        return None;
+    }
+
+    if let Ok(existing_id) = conn.query_row(
+        "SELECT project_id FROM project_roots WHERE path = ?1 LIMIT 1",
+        params![export_cwd],
+        |r| r.get::<_, String>(0),
+    ) {
+        return Some(existing_id);
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    let next_pos: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM projects",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO projects (id, name, metadata, position, created_at_ms, updated_at_ms) VALUES (?1, ?2, '{}', ?3, ?4, ?4)",
+        params![CODEX_ALONG_PROJECT_ID, "Along Contractors", next_pos, now_ms],
+    );
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO project_roots (project_id, position, path) VALUES (?1, 0, ?2)",
+        params![CODEX_ALONG_PROJECT_ID, export_cwd],
+    );
+
+    conn.query_row(
+        "SELECT project_id FROM project_roots WHERE path = ?1 LIMIT 1",
+        params![export_cwd],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+/// Best-effort copy of paginated turn/item rows for `thread_id` from `<job_home>/.codex/thread_history_1.sqlite`
+/// into host `~/.codex/thread_history_1.sqlite`. Returns `true` when at least one `thread_items` row
+/// exists in the destination database for `thread_id`.
+fn sync_codex_thread_history_noclobber(
+    src_codex_dir: &Path,
+    real_user_home: &Path,
+    thread_id: &str,
+) -> bool {
+    let src_th_db = src_codex_dir.join("thread_history_1.sqlite");
+    let dst_th_db = real_user_home.join(".codex/thread_history_1.sqlite");
+    if !src_th_db.exists() || !is_real_regular_file(&dst_th_db) {
+        return false;
+    }
+    let Ok(raw_src) = read_regular_nofollow_bounded(&src_th_db, MAX_HISTORY_FILE_BYTES) else {
+        return false;
+    };
+    if raw_src.len() < 16 || &raw_src[..16] != b"SQLite format 3\0" {
+        return false;
+    }
+    let Ok(tmp_dir) = TempDir::new() else {
+        return false;
+    };
+    let staged_src = tmp_dir.path().join("src_th.sqlite");
+    if fs::write(&staged_src, &raw_src).is_err() {
+        return false;
+    }
+    let wal_path = PathBuf::from(format!("{}-wal", src_th_db.to_string_lossy()));
+    if let Ok(Some(raw_wal)) = read_optional_wal_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES)
+    {
+        let _ = fs::write(tmp_dir.path().join("src_th.sqlite-wal"), &raw_wal);
+    }
+
+    let Ok(src_conn) = Connection::open_with_flags(
+        &staged_src,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let Ok(dst_conn) = Connection::open(&dst_th_db) else {
+        return false;
+    };
+    let _ = dst_conn.busy_timeout(Duration::from_millis(3000));
+
+    for table in [
+        "thread_turns",
+        "thread_items",
+        "thread_history_projection_state",
+    ] {
+        let _ = copy_all_sqlite_rows_by_col_noclobber(
+            &src_conn,
+            &dst_conn,
+            table,
+            "thread_id",
+            thread_id,
+        );
+    }
+
+    dst_conn
+        .query_row(
+            "SELECT count(*) FROM thread_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0
 }
 
 fn insert_fallback_codex_thread_row(
@@ -589,6 +866,8 @@ fn insert_fallback_codex_thread_row(
     rollout_path: &str,
     workspace: &Path,
     title: &str,
+    history_mode: &str,
+    project_id: Option<&str>,
 ) -> Result<(), String> {
     let conn = Connection::open(dst_state_db).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_millis(3000))
@@ -622,12 +901,18 @@ fn insert_fallback_codex_thread_row(
             "rollout_path" => Some(SqlValue::Text(rollout_path.to_owned())),
             "created_at" | "updated_at" | "recency_at" => Some(SqlValue::Integer(now_secs)),
             "created_at_ms" | "updated_at_ms" | "recency_at_ms" => Some(SqlValue::Integer(now_ms)),
-            "source" => Some(SqlValue::Text("cli".into())),
+            "source" => Some(SqlValue::Text("vscode".into())),
+            "thread_source" => Some(SqlValue::Text("user".into())),
             "model_provider" => Some(SqlValue::Text("openai".into())),
             "cwd" => Some(SqlValue::Text(cwd_str.clone())),
-            "title" | "preview" | "first_user_message" => Some(SqlValue::Text(title.to_owned())),
+            "title" | "preview" | "first_user_message" | "name" => {
+                Some(SqlValue::Text(title.to_owned()))
+            }
             "sandbox_policy" => Some(SqlValue::Text("workspace-write".into())),
             "approval_mode" => Some(SqlValue::Text("on-request".into())),
+            "memory_mode" => Some(SqlValue::Text("enabled".into())),
+            "history_mode" => Some(SqlValue::Text(history_mode.to_owned())),
+            "project_id" => project_id.map(|p| SqlValue::Text(p.to_owned())),
             "has_user_event" => Some(SqlValue::Integer(1)),
             "archived" => Some(SqlValue::Integer(0)),
             _ => None,
@@ -908,10 +1193,9 @@ fn copy_sqlite_row_noclobber(
     let staged_src = tmp_dir.path().join("src.sqlite");
     fs::write(&staged_src, &raw_src).map_err(|e| e.to_string())?;
     let wal_path = PathBuf::from(format!("{}-wal", src_db_path.to_string_lossy()));
-    if fs::symlink_metadata(&wal_path).is_ok() {
-        if let Ok(raw_wal) = read_regular_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES) {
-            let _ = fs::write(tmp_dir.path().join("src.sqlite-wal"), &raw_wal);
-        }
+    if let Ok(Some(raw_wal)) = read_optional_wal_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES)
+    {
+        let _ = fs::write(tmp_dir.path().join("src.sqlite-wal"), &raw_wal);
     }
 
     let src_conn = Connection::open_with_flags(
@@ -969,6 +1253,56 @@ fn copy_sqlite_row_noclobber(
         .execute(&insert_sql, params_from_iter(values))
         .map_err(|e| e.to_string())?;
     Ok(changed > 0)
+}
+
+fn copy_all_sqlite_rows_by_col_noclobber(
+    src_conn: &Connection,
+    dst_conn: &Connection,
+    table: &str,
+    filter_col: &str,
+    filter_val: &str,
+) -> Result<usize, String> {
+    let src_cols = table_column_names(src_conn, table)?;
+    let dst_cols: BTreeSet<String> = table_column_names(dst_conn, table)?.into_iter().collect();
+    let shared_cols: Vec<String> = src_cols
+        .into_iter()
+        .filter(|c| dst_cols.contains(c))
+        .collect();
+    if shared_cols.is_empty() || !shared_cols.iter().any(|c| c == filter_col) {
+        return Ok(0);
+    }
+    let quoted_cols = shared_cols
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
+    let quoted_filter = format!("\"{}\"", filter_col.replace('"', "\"\""));
+    let placeholders = (1..=shared_cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let select_sql =
+        format!("SELECT {quoted_cols} FROM {quoted_table} WHERE {quoted_filter} = ?1 LIMIT 4096");
+    let insert_sql =
+        format!("INSERT OR IGNORE INTO {quoted_table} ({quoted_cols}) VALUES ({placeholders})");
+
+    let mut sel_stmt = src_conn.prepare(&select_sql).map_err(|e| e.to_string())?;
+    let mut rows = sel_stmt
+        .query(params![filter_val])
+        .map_err(|e| e.to_string())?;
+    let mut inserted = 0usize;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let mut values: Vec<SqlValue> = Vec::with_capacity(shared_cols.len());
+        for idx in 0..shared_cols.len() {
+            let v: SqlValue = row.get(idx).map_err(|e| e.to_string())?;
+            values.push(v);
+        }
+        if let Ok(n) = dst_conn.execute(&insert_sql, params_from_iter(values)) {
+            inserted += n;
+        }
+    }
+    Ok(inserted)
 }
 
 fn table_column_names(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
@@ -1097,6 +1431,81 @@ fn read_regular_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8
             return Err("history file size out of bounds".into());
         }
         Ok(bytes)
+    }
+}
+
+/// Read an optional SQLite `-wal` companion file with `O_NOFOLLOW` and `st_nlink == 1`.
+/// Returns `Ok(None)` when the file does not exist OR when it has been truncated to `0` bytes
+/// after checkpointing (`SQLITE_FCNTL_PERSIST_WAL`).
+fn read_optional_wal_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut f = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("open_nofollow {}: {e}", path.display())),
+        };
+        let meta = f.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("not regular file: {}", path.display()));
+        }
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "refused multi-hardlink wal file (nlink={}): {}",
+                meta.nlink(),
+                path.display()
+            ));
+        }
+        let len = usize::try_from(meta.len()).map_err(|_| "wal file too large")?;
+        if len == 0 {
+            return Ok(None);
+        }
+        if len > max_bytes {
+            return Err(format!("wal file size {len} exceeds cap"));
+        }
+        let mut buf = Vec::with_capacity(len);
+        (&mut f)
+            .take((max_bytes as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > max_bytes {
+            return Err("wal file grew past cap".into());
+        }
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(buf))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("not regular file".into());
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if bytes.len() > max_bytes {
+            return Err("wal file size exceeds cap".into());
+        }
+        Ok(Some(bytes))
     }
 }
 

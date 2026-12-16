@@ -7,6 +7,8 @@
 //! - `POST /client/contractors/vendors/{vendor}:sign-in`
 //! - `GET  /client/contractors/vendors/{vendor}/status`
 //! - `POST /client/contractors/vendors/{vendor}:sign-out`
+//! - `POST /client/contractors/vendors/{vendor}:install`
+//! - `GET  /client/contractors/vendors/{vendor}/install`
 //! - `GET  /client/contractors/approvals`
 //! - `POST /client/contractors/approvals/{approval_id}:decide`
 //! - `GET  /client/contractors/jobs`
@@ -33,6 +35,9 @@ pub const PATH_CONTRACTORS_SETTINGS_UPDATE: &str = "/client/contractors/settings
 pub const TPL_CONTRACTORS_VENDOR_SIGN_IN: &str = "/client/contractors/vendors/{vendor}:sign-in";
 pub const TPL_CONTRACTORS_VENDOR_STATUS: &str = "/client/contractors/vendors/{vendor}/status";
 pub const TPL_CONTRACTORS_VENDOR_SIGN_OUT: &str = "/client/contractors/vendors/{vendor}:sign-out";
+pub const TPL_CONTRACTORS_VENDOR_INSTALL: &str = "/client/contractors/vendors/{vendor}:install";
+pub const TPL_CONTRACTORS_VENDOR_INSTALL_STATUS: &str =
+    "/client/contractors/vendors/{vendor}/install";
 pub const PATH_CONTRACTORS_APPROVALS: &str = "/client/contractors/approvals";
 pub const TPL_CONTRACTORS_APPROVAL_DECIDE: &str =
     "/client/contractors/approvals/{approval_id}:decide";
@@ -66,6 +71,20 @@ pub trait ContractorsProvider: Send + Sync + 'static {
         Err(ClientError::new(
             ClientErrorCode::ModuleUnavailable,
             "deliverable byte reader unavailable",
+        ))
+    }
+    fn start_vendor_install(&self, vendor: &str) -> Result<Value, ClientError> {
+        let _ = vendor;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "vendor CLI installer unavailable",
+        ))
+    }
+    fn get_vendor_install_status(&self, vendor: &str) -> Result<Value, ClientError> {
+        let _ = vendor;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "vendor CLI installer unavailable",
         ))
     }
 }
@@ -106,7 +125,8 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         "unsupported_platform"
         | "process_forbidden"
         | "binary_not_found"
-        | "agy_upgrade_required" => ClientErrorCode::ModuleUnavailable,
+        | "agy_upgrade_required"
+        | "unsupported_vendor_install" => ClientErrorCode::ModuleUnavailable,
         _ => ClientErrorCode::InvalidRequest,
     };
 
@@ -216,6 +236,32 @@ pub fn register_contractors_family(
                 p.sign_out_vendor(&vendor)
             })
             .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_VENDOR_INSTALL,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.start_vendor_install(&vendor)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Get,
+            TPL_CONTRACTORS_VENDOR_INSTALL_STATUS,
+            HandlerSpec::read(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.get_vendor_install_status(&vendor)
+            })
+            .with_scopes(read_scopes()),
         )?;
     }
 

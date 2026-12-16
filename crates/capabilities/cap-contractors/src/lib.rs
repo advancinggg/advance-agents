@@ -34,9 +34,9 @@ pub use model::{
     ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
     DeliverableImportReceipt, InputFilePreview, JobEventView, PendingCommissionView,
     PersistedContractorRecord, SkippedDeliverableFile, StagedDeliverableFile,
-    StagedDeliverableSliceView, SyncedSessionHistoryView, VendorPlanOverride,
-    VendorSignInSessionView, VendorSignInStatusView, CONTRACTORS_CAPABILITY, CONTRACTORS_NS,
-    CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
+    StagedDeliverableSliceView, SyncedSessionHistoryView, VendorInstallState,
+    VendorInstallStatusView, VendorPlanOverride, VendorSignInSessionView, VendorSignInStatusView,
+    CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
 };
 pub use proxy::{
     collect_local_interface_ips, host_matches_allowlist, is_forbidden_local_or_special_ip,

@@ -300,6 +300,22 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
         to_value(status)
     }
 
+    fn start_vendor_install(&self, vendor: &str) -> Result<Value, ClientError> {
+        let status = self
+            .manager
+            .start_vendor_cli_install(vendor)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(status)
+    }
+
+    fn get_vendor_install_status(&self, vendor: &str) -> Result<Value, ClientError> {
+        let status = self
+            .manager
+            .vendor_cli_install_status(vendor)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(status)
+    }
+
     fn list_approvals(&self) -> Result<Value, ClientError> {
         to_value(self.manager.list_pending_approvals())
     }

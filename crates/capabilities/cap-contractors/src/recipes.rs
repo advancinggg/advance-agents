@@ -243,8 +243,14 @@ pub fn discover_user_toolchain_bin_dirs(
     if let Some(uh) = real_user_home {
         for rel in [
             ".local/bin",
+            ".claude/bin",
+            ".claude/local",
+            ".claude/local/bin",
             ".grok/bin",
+            ".codex/bin",
             ".antigravity/bin",
+            ".antigravity/antigravity/bin",
+            ".gemini/antigravity-cli/bin",
             ".bun/bin",
             "Library/pnpm",
             ".local/share/pnpm",
@@ -253,8 +259,37 @@ pub fn discover_user_toolchain_bin_dirs(
             ".npm-packages/bin",
             ".yarn/bin",
             ".config/yarn/global/node_modules/.bin",
+            ".nix-profile/bin",
         ] {
             push_unique(uh.join(rel));
+        }
+
+        // Honor custom `prefix=...` in `~/.npmrc` (e.g. `prefix=~/.npm-global` or `prefix=/custom/npm`).
+        if let Ok(npmrc) = fs::read_to_string(uh.join(".npmrc")) {
+            for line in npmrc.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                    continue;
+                }
+                if let Some(raw_val) = trimmed.strip_prefix("prefix") {
+                    let rest = raw_val.trim_start();
+                    if let Some(eq_val) = rest.strip_prefix('=') {
+                        let clean = eq_val.trim().trim_matches('"').trim_matches('\'');
+                        if !clean.is_empty() {
+                            let expanded = if let Some(sub) = clean.strip_prefix("~/") {
+                                uh.join(sub)
+                            } else if let Some(sub) = clean.strip_prefix("$HOME/") {
+                                uh.join(sub)
+                            } else if let Some(sub) = clean.strip_prefix("${HOME}/") {
+                                uh.join(sub)
+                            } else {
+                                PathBuf::from(clean)
+                            };
+                            push_unique(expanded.join("bin"));
+                        }
+                    }
+                }
+            }
         }
 
         // nvm: honor `~/.nvm/alias/default` when numeric, otherwise newest semver first.
@@ -300,7 +335,18 @@ pub fn discover_user_toolchain_bin_dirs(
         push_unique(uh.join(".cargo/bin"));
     }
 
-    for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+    for sys in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/opt/homebrew/share/npm/bin",
+        "/usr/local/bin",
+        "/usr/local/share/npm/bin",
+        "/opt/local/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
         push_unique(PathBuf::from(sys));
     }
 

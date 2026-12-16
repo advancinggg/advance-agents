@@ -1671,7 +1671,7 @@ async fn t15_post_exit_sanitized_session_history_sync_across_all_four_vendors_an
         .resume_command
         .as_deref()
         .unwrap()
-        .contains("agy --resume conv_agy_001"));
+        .contains("agy --conversation conv_agy_001"));
 
     let gui_db = fake_user_home.join(".gemini/antigravity/conversations/conv_agy_001.db");
     let cli_db = fake_user_home.join(".gemini/antigravity-cli/conversations/conv_agy_001.db");
@@ -1777,7 +1777,7 @@ async fn t15_post_exit_sanitized_session_history_sync_across_all_four_vendors_an
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(src_col, "cli");
+        assert_eq!(src_col, "vscode");
         assert_eq!(title_col, "[Along] Audit parser edge cases");
     }
 
@@ -2340,4 +2340,336 @@ async fn t17_workspace_fallback_sqlite_autoskip_custom_vault_dest_conflict_polic
             .and_then(|e| e.id.as_deref()),
         Some(orig_entity_id.as_str())
     );
+}
+
+#[tokio::test]
+async fn t18_in_app_cli_installer_npmrc_discovery_agy_zero_byte_wal_and_codex_desktop_project_sync() {
+    use cap_contractors::{export_post_exit_session_history, VendorInstallState};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault");
+    let contractor_root = base.join("contractors-root");
+    let fake_user_home = base.join("user-home");
+    fs::create_dir_all(vault_home.join(".advance")).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+
+    // 1. Custom `~/.npmrc` `prefix=~/.my-npm` discovery for Codex + `.claude/bin` discovery for Claude!
+    fs::write(
+        fake_user_home.join(".npmrc"),
+        b"# user custom prefix\nprefix=~/.my-npm\n",
+    )
+    .unwrap();
+    let custom_npm_bin = fake_user_home.join(".my-npm/bin");
+    fs::create_dir_all(&custom_npm_bin).unwrap();
+    let codex_bin = write_executable_python(&custom_npm_bin, "codex", "print('codex ok')\n");
+
+    let claude_bin_dir = fake_user_home.join(".claude/bin");
+    fs::create_dir_all(&claude_bin_dir).unwrap();
+    let claude_bin = write_executable_python(&claude_bin_dir, "claude", "print('claude ok')\n");
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    let initial_recipes = manager.list_recipes();
+    assert_eq!(
+        initial_recipes
+            .iter()
+            .find(|r| r.id == "codex")
+            .and_then(|r| r.resolved_binary.as_deref()),
+        Some(codex_bin.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        initial_recipes
+            .iter()
+            .find(|r| r.id == "claude")
+            .and_then(|r| r.resolved_binary.as_deref()),
+        Some(claude_bin.to_string_lossy().as_ref())
+    );
+
+    // 2. Managed in-app CLI installer (`start_vendor_cli_install` + `vendor_cli_install_status`):
+    //    `grok` is initially uninstalled (`resolved_binary == None` in isolated `fake_user_home` only if not on system PATH;
+    //    test with `antigravity` or a custom install script writing `$HOME/.local/bin/agy` which precedes system dirs!).
+    let expected_agy = fake_user_home.join(".local/bin/agy");
+    assert!(!expected_agy.exists());
+    manager.set_test_install_script(
+        ContractorVendor::Antigravity,
+        [
+            "set -e",
+            "printf '\\033[36mDownloading Antigravity CLI 35%%\\033[0m\\n'",
+            "mkdir -p \"$HOME/.local/bin\"",
+            "printf '#!/bin/sh\\necho agy 1.5.31\\n' > \"$HOME/.local/bin/agy\"",
+            "chmod 755 \"$HOME/.local/bin/agy\"",
+            "echo 'Installing Antigravity CLI 90%'",
+        ]
+        .join("\n"),
+    );
+
+    let started = manager.start_vendor_cli_install("antigravity").unwrap();
+    assert!(matches!(
+        started.state,
+        VendorInstallState::Running | VendorInstallState::Succeeded
+    ));
+
+    let t0 = std::time::Instant::now();
+    let final_install = loop {
+        let st = manager.vendor_cli_install_status("antigravity").unwrap();
+        if st.state == VendorInstallState::Succeeded || st.state == VendorInstallState::Failed {
+            break st;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "installer timed out");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(
+        final_install.state,
+        VendorInstallState::Succeeded,
+        "installer failed: {:?}",
+        final_install.error
+    );
+    assert_eq!(final_install.progress_percent, 100);
+    assert_eq!(
+        final_install.resolved_binary.as_deref(),
+        Some(expected_agy.to_string_lossy().as_ref())
+    );
+    assert!(
+        final_install
+            .log_lines
+            .iter()
+            .all(|ln| !ln.contains('\x1b')),
+        "ANSI escape sequences must be stripped from log_lines: {:?}",
+        final_install.log_lines
+    );
+    let refreshed_recipes = manager.list_recipes();
+    assert_eq!(
+        refreshed_recipes
+            .iter()
+            .find(|r| r.id == "antigravity")
+            .and_then(|r| r.resolved_binary.as_deref()),
+        Some(expected_agy.to_string_lossy().as_ref())
+    );
+
+    // 3. Antigravity `0`-byte `.db-wal` (`SQLITE_FCNTL_PERSIST_WAL`) must NOT abort history export,
+    //    and ephemeral `<contractor_root>/jobs/<job_id>/workspace` maps to persistent `<contractor_root>/staging`!
+    let job_dir = contractor_root.join("jobs/job_persisted_wal");
+    let job_ws = job_dir.join("workspace");
+    let job_home = job_dir.join("home");
+    let agy_conv_dir = job_home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&job_ws).unwrap();
+    fs::create_dir_all(&agy_conv_dir).unwrap();
+
+    let conv_id = "c1112222-3333-4444-8555-666677778899";
+    let src_agy_db = agy_conv_dir.join(format!("{conv_id}.db"));
+    {
+        let conn = rusqlite::Connection::open(&src_agy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+             CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
+             INSERT INTO trajectory_meta VALUES ('c1112222-3333-4444-8555-666677778899', 'c1112222-3333-4444-8555-666677778899', 4, 1);
+             INSERT INTO steps VALUES (0, 1);",
+        )
+        .unwrap();
+    }
+    // Simulate Go SQLite `SQLITE_FCNTL_PERSIST_WAL` leaving a 0-byte `-wal` file after checkpoint!
+    fs::write(agy_conv_dir.join(format!("{conv_id}.db-wal")), b"").unwrap();
+
+    let agy_synced = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &job_home,
+        &job_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Build responsive portfolio",
+        Some(conv_id),
+    )
+    .unwrap()
+    .expect("0-byte -wal must NOT abort Antigravity history export");
+    assert_eq!(agy_synced.session_id, conv_id);
+    let agy_cmd = agy_synced.resume_command.unwrap();
+    assert!(
+        agy_cmd.contains("agy --conversation c1112222-3333-4444-8555-666677778899"),
+        "must use `agy --conversation`: {agy_cmd}"
+    );
+    assert!(
+        agy_cmd.contains(&contractor_root.join("staging").to_string_lossy().into_owned()),
+        "resume command must point to persistent staging directory: {agy_cmd}"
+    );
+    assert!(fake_user_home
+        .join(format!(".gemini/antigravity/conversations/{conv_id}.db"))
+        .is_file());
+    assert!(fake_user_home
+        .join(format!(".gemini/antigravity/annotations/{conv_id}.pbtxt"))
+        .is_file());
+
+    // 4. Codex dual-UUID filename (`rollout-...-<thread_id>_<session_id>.jsonl`) + Desktop `projects`/`project_roots`
+    //    + `preview <> ''` + `thread_history_1.sqlite` paginated sync + `session_meta.payload.cwd` rewrite!
+    let codex_day = job_home.join(".codex/sessions/2026/12/16");
+    fs::create_dir_all(&codex_day).unwrap();
+    let thread_id = "01a27d3a-679c-7441-b190-23bc2be7fb83";
+    let sess_id = "01a27d3a-f2d1-7a31-a771-1af1294f19aa";
+    let dual_fname = format!("rollout-2026-12-16T03-10-00-{thread_id}_{sess_id}.jsonl");
+    fs::write(
+        codex_day.join(&dual_fname),
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{thread_id}\",\"session_id\":\"{sess_id}\",\"cwd\":\"{}\",\"runtime_workspace_roots\":[\"{}\"]}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\"}}}}\n",
+            job_ws.display(),
+            job_ws.display()
+        ),
+    )
+    .unwrap();
+
+    // Populate sandbox `thread_history_1.sqlite` with 1 item so paginated mode syncs cleanly.
+    let src_th_db = job_home.join(".codex/thread_history_1.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&src_th_db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id));
+             CREATE TABLE thread_items (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, item_type TEXT NOT NULL, PRIMARY KEY (thread_id, item_id));
+             CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL);
+             INSERT INTO thread_turns VALUES ('{thread_id}', 'turn-1');
+             INSERT INTO thread_items VALUES ('{thread_id}', 'item-1', 'agentMessage');
+             INSERT INTO thread_history_projection_state VALUES ('{thread_id}', 128, 2);"
+        ))
+        .unwrap();
+    }
+    fs::write(job_home.join(".codex/thread_history_1.sqlite-wal"), b"").unwrap();
+
+    // Host `state_5.sqlite` with Desktop `projects` + `project_roots` + full `threads` schema, plus `thread_history_1.sqlite`.
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    let host_state_db = fake_user_home.join(".codex/state_5.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_state_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', position INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+             CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (project_id, position));
+             CREATE TABLE threads (
+                 id TEXT PRIMARY KEY,
+                 rollout_path TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 source TEXT NOT NULL,
+                 thread_source TEXT,
+                 model_provider TEXT NOT NULL,
+                 cwd TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 preview TEXT NOT NULL DEFAULT '',
+                 name TEXT,
+                 first_user_message TEXT NOT NULL DEFAULT '',
+                 sandbox_policy TEXT NOT NULL,
+                 approval_mode TEXT NOT NULL,
+                 archived INTEGER NOT NULL DEFAULT 0,
+                 memory_mode TEXT NOT NULL DEFAULT 'enabled',
+                 history_mode TEXT NOT NULL DEFAULT 'legacy',
+                 project_id TEXT,
+                 created_at_ms INTEGER,
+                 updated_at_ms INTEGER,
+                 recency_at INTEGER NOT NULL DEFAULT 0,
+                 recency_at_ms INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+    }
+    let host_th_db = fake_user_home.join(".codex/thread_history_1.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_th_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id));
+             CREATE TABLE thread_items (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, item_type TEXT NOT NULL, PRIMARY KEY (thread_id, item_id));
+             CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL);",
+        )
+        .unwrap();
+    }
+
+    // Pass `hint_session_id = None` to exercise dual-UUID extraction as well!
+    let codex_synced = export_post_exit_session_history(
+        ContractorVendor::Codex,
+        &job_home,
+        &job_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Implement realtime chart widget",
+        None,
+    )
+    .unwrap()
+    .expect("expected Codex Desktop + CLI export");
+
+    assert_eq!(codex_synced.session_id, thread_id);
+    assert_eq!(
+        codex_synced.resume_command.as_deref(),
+        Some("codex resume 01a27d3a-679c-7441-b190-23bc2be7fb83")
+    );
+
+    let expected_staging_cwd = contractor_root
+        .join("staging")
+        .to_string_lossy()
+        .into_owned();
+    let exported_rollout = fs::read_to_string(
+        fake_user_home
+            .join(".codex/sessions/2026/12/16")
+            .join(&dual_fname),
+    )
+    .unwrap();
+    let first_line: serde_json::Value =
+        serde_json::from_str(exported_rollout.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        first_line.pointer("/payload/cwd").and_then(|v| v.as_str()),
+        Some(expected_staging_cwd.as_str())
+    );
+
+    {
+        let conn = rusqlite::Connection::open(&host_state_db).unwrap();
+        let (src, tsrc, cwd, preview, hmode, proj_name): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT t.source, t.thread_source, t.cwd, t.preview, t.history_mode, p.name
+                 FROM threads t
+                 JOIN projects p ON t.project_id = p.id
+                 WHERE t.id = ?1",
+                rusqlite::params![thread_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(src, "vscode");
+        assert_eq!(tsrc, "user");
+        assert_eq!(cwd, expected_staging_cwd);
+        assert_eq!(preview, "[Along] Implement realtime chart widget");
+        assert_eq!(hmode, "paginated");
+        assert_eq!(proj_name, "Along Contractors");
+    }
+    {
+        let th_conn = rusqlite::Connection::open(&host_th_db).unwrap();
+        let item_cnt: i64 = th_conn
+            .query_row(
+                "SELECT count(*) FROM thread_items WHERE thread_id = ?1",
+                rusqlite::params![thread_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(item_cnt, 1);
+    }
 }
