@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use advance_shared_types::event::Event;
-use advance_shared_types::process_policy::ProcessPolicy;
+use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
 use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult};
 use advance_shared_types::traits::EventBusEmit;
 use cap_sandbox::{
@@ -749,6 +749,18 @@ impl ContractorsManager {
             None,
         );
 
+        if self
+            .cfg
+            .process_policy
+            .admit(SpawnSite::Contractor)
+            .is_err()
+        {
+            self.finish_install_failed(
+                vendor,
+                "process_forbidden: process execution is disabled".to_owned(),
+            );
+            return;
+        }
         let mut cmd = Command::new("/bin/zsh");
         cmd.args(["-c", &script])
             .current_dir(&real_home)

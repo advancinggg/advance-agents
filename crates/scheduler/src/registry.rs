@@ -37,6 +37,14 @@ struct CanonicalSchemaObject {
     sql: Option<String>,
 }
 
+const OBSERVATION_SCHEMA_V1_FINGERPRINT_DOMAIN: &[u8] =
+    b"advance.contract218.sqlite-master-schema.v1\0";
+// Ratified CONTRACT-218 v1 33-object schema KAT (`Along <= 0.1.86` / `OSS <= v0.1.91`).
+const OBSERVATION_SCHEMA_V1_FINGERPRINT: [u8; 32] = [
+    0x73, 0x14, 0x5f, 0xc0, 0xd5, 0x0d, 0xbd, 0x1b, 0x2b, 0x73, 0x75, 0x62, 0x95, 0xce, 0x85, 0x78,
+    0xe5, 0xa5, 0x28, 0x40, 0x33, 0x59, 0xe6, 0x1a, 0x5b, 0x5d, 0xca, 0xf9, 0x19, 0x0a, 0x73, 0xd0,
+];
+
 const OBSERVATION_SCHEMA_FINGERPRINT_DOMAIN: &[u8] =
     b"advance.contract218.sqlite-master-schema.v2\0";
 // Independent KAT over the canonical v2 encoding documented in MODULE-014 / CONTRACT-261.
@@ -133,9 +141,12 @@ impl ComponentRegistry {
                  PRAGMA synchronous=FULL;
                  PRAGMA foreign_keys=ON;",
             )?;
-            // Preserve an exact nonempty nine-column legacy preimage until
-            // the authenticated stopped migration has hashed it.
-            if !has_nonempty_exact_legacy_component_schema(&c)? {
+            // Preserve an exact nonempty nine-column legacy preimage or an exact
+            // CONTRACT-218 v1 33-object preimage until the authenticated provider
+            // open has verified its roots/state-root and migrated it to v2.
+            if !has_nonempty_exact_legacy_component_schema(&c)?
+                && !is_exact_v1_observation_schema(&c)?
+            {
                 create_observation_foundation_schema(&c)?;
                 let anchored: i64 = c.query_row(
                     "SELECT COUNT(*) FROM observation_identity_ledger WHERE singleton=1",
@@ -278,7 +289,9 @@ impl ComponentRegistry {
         tokio::task::spawn_blocking(
             move || -> Result<HashMap<String, Vec<String>>, RegistryError> {
                 let conn = conn.blocking_lock();
-                if !sqlite_user_table_exists(&conn, "observation_identities")? {
+                if !sqlite_user_table_exists(&conn, "observation_identities")?
+                    || is_exact_v1_observation_schema(&conn)?
+                {
                     return Ok(HashMap::new());
                 }
                 let mut stmt = conn.prepare(
@@ -454,9 +467,53 @@ pub(crate) fn verify_observation_schema_fingerprint(
     Ok(())
 }
 
+/// Return `true` iff `conn` matches the exact unmodified CONTRACT-218 v1
+/// SQLite schema fingerprint (`Along <= 0.1.86` / `OSS <= v0.1.91`, 34 raw
+/// `sqlite_master` objects including `sqlite_sequence`, which `v2`'s filtered
+/// `read_canonical_schema_objects` reported as `observed 33, expected 29`).
+pub(crate) fn is_exact_v1_observation_schema(conn: &Connection) -> Result<bool, RegistryError> {
+    let observed = read_raw_schema_objects(conn)?;
+    if observed.len() != 34 {
+        return Ok(false);
+    }
+    let fingerprint = canonical_schema_fingerprint_with_domain(
+        &observed,
+        OBSERVATION_SCHEMA_V1_FINGERPRINT_DOMAIN,
+    )
+    .map_err(RegistryError::ObservationRecoveryRequired)?;
+    Ok(fingerprint == OBSERVATION_SCHEMA_V1_FINGERPRINT)
+}
+
+fn read_raw_schema_objects(conn: &Connection) -> Result<Vec<CanonicalSchemaObject>, RegistryError> {
+    let mut statement = conn.prepare(
+        "SELECT type,name,tbl_name,sql
+         FROM sqlite_master
+         ORDER BY type COLLATE BINARY,name COLLATE BINARY,tbl_name COLLATE BINARY",
+    )?;
+    let objects = statement
+        .query_map([], |row| {
+            Ok(CanonicalSchemaObject {
+                object_type: row.get(0)?,
+                name: row.get(1)?,
+                table_name: row.get(2)?,
+                sql: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RegistryError::from)?;
+    Ok(objects)
+}
+
 fn canonical_schema_fingerprint(objects: &[CanonicalSchemaObject]) -> Result<[u8; 32], String> {
+    canonical_schema_fingerprint_with_domain(objects, OBSERVATION_SCHEMA_FINGERPRINT_DOMAIN)
+}
+
+fn canonical_schema_fingerprint_with_domain(
+    objects: &[CanonicalSchemaObject],
+    domain: &[u8],
+) -> Result<[u8; 32], String> {
     let mut hasher = Sha256::new();
-    hasher.update(OBSERVATION_SCHEMA_FINGERPRINT_DOMAIN);
+    hasher.update(domain);
     let count = u32::try_from(objects.len())
         .map_err(|_| "sqlite_master object count exceeds u32".to_owned())?;
     hasher.update(count.to_be_bytes());
@@ -857,4 +914,397 @@ mod tests {
             Err(RegistryError::ObservationRecoveryRequired(_))
         ));
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exact_v1_schema_matches_pinned_fingerprint_and_opens_before_provider_upgrade() {
+        let temporary = tempfile::tempdir().unwrap();
+        let db_path = temporary.path().join("components.db");
+        {
+            let connection = Connection::open(&db_path).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     PRAGMA synchronous=FULL;
+                     PRAGMA foreign_keys=ON;",
+                )
+                .unwrap();
+            install_exact_v1_observation_schema_for_test(&connection).unwrap();
+            assert!(is_exact_v1_observation_schema(&connection).unwrap());
+            assert_eq!(
+                read_canonical_schema_objects(&connection).unwrap().len(),
+                33
+            );
+            connection
+                .execute(
+                    "INSERT INTO observation_identity_ledger
+                       (singleton,registry_instance_id,committed_sequence,
+                        committed_head_digest,committed_state_root,committed_keyring_root,
+                        committed_role_allocation_root,migration_digest)
+                     VALUES (1,?1,0,?2,?2,?2,?2,?2)",
+                    params![[1_u8; 16].as_slice(), [2_u8; 32].as_slice()],
+                )
+                .unwrap();
+        }
+
+        let registry = ComponentRegistry::open_in(temporary.path(), "components.db")
+            .await
+            .expect("exact v1 registry must open cleanly so provider upgrade can run");
+        assert!(registry
+            .sensitive_params_snapshot()
+            .await
+            .unwrap()
+            .is_empty());
+        drop(registry);
+
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER offline_v1_rogue_identity
+                 AFTER INSERT ON observation_identity_operations
+                 BEGIN
+                   INSERT OR IGNORE INTO observation_identity_authority
+                     (id,class,last_incarnation,last_declaration_digest)
+                   VALUES ('offline-rogue','agent',1,zeroblob(32));
+                 END;",
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(matches!(
+            ComponentRegistry::open_in(temporary.path(), "components.db").await,
+            Err(RegistryError::ObservationRecoveryRequired(_))
+        ));
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+const OBSERVATION_V1_COMPONENT_SCHEMA_SQL_FOR_TEST: &str =
+    "DROP INDEX IF EXISTS idx_components_next_fire;
+     DROP INDEX IF EXISTS idx_components_id;
+     DROP TABLE components;
+     CREATE TABLE components (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT CHECK (seq > 0),
+        id TEXT NOT NULL UNIQUE CHECK (
+            length(CAST(id AS BLOB)) BETWEEN 1 AND 256
+        ),
+        component_type TEXT NOT NULL CHECK (
+            component_type IN ('cron','watcher','daemon','task')
+        ),
+        submit_config_json TEXT NOT NULL CHECK (json_valid(submit_config_json)),
+        submitter TEXT NOT NULL,
+        submitted_at_ms INTEGER NOT NULL CHECK (submitted_at_ms >= 0),
+        interval_ms INTEGER CHECK (interval_ms IS NULL OR interval_ms > 0),
+        expected_next_fire_at_ms INTEGER CHECK (
+            expected_next_fire_at_ms IS NULL OR expected_next_fire_at_ms >= 0
+        ),
+        last_fire_at_ms INTEGER CHECK (
+            last_fire_at_ms IS NULL OR last_fire_at_ms >= 0
+        ),
+        sensitive_params BLOB NOT NULL CHECK (
+            typeof(sensitive_params)='blob' AND
+            length(sensitive_params) BETWEEN 4 AND 8452
+        ),
+        identity_incarnation INTEGER NOT NULL CHECK (identity_incarnation > 0),
+        declaration_digest BLOB NOT NULL CHECK (
+            typeof(declaration_digest)='blob' AND length(declaration_digest)=32
+        ),
+        lifecycle_state TEXT NOT NULL CHECK (
+            lifecycle_state IN ('live','terminating','tombstoned')
+        ),
+        catalog_visible INTEGER NOT NULL CHECK (catalog_visible IN (0,1)),
+        operation_id TEXT CHECK (
+            operation_id IS NULL OR
+            length(CAST(operation_id AS BLOB)) BETWEEN 1 AND 256
+        ),
+        tombstoned_at_ms INTEGER CHECK (
+            tombstoned_at_ms IS NULL OR tombstoned_at_ms >= 0
+        ),
+        retain_until_ms INTEGER CHECK (
+            retain_until_ms IS NULL OR retain_until_ms >= 0
+        ),
+        CHECK (lifecycle_state='live' OR catalog_visible=0),
+        CHECK (
+            (lifecycle_state='live' AND tombstoned_at_ms IS NULL AND
+             retain_until_ms IS NULL)
+            OR
+            (lifecycle_state='terminating' AND operation_id IS NOT NULL AND
+             tombstoned_at_ms IS NULL AND retain_until_ms IS NOT NULL)
+            OR
+            (lifecycle_state='tombstoned' AND operation_id IS NOT NULL AND
+             tombstoned_at_ms IS NOT NULL AND retain_until_ms >= tombstoned_at_ms)
+        ),
+        FOREIGN KEY(operation_id)
+            REFERENCES observation_identity_operations(operation_id)
+            ON DELETE RESTRICT
+     ) STRICT;
+     CREATE INDEX idx_components_next_fire ON components(expected_next_fire_at_ms);
+     CREATE INDEX idx_components_id ON components(id);";
+
+/// Install the exact `1dfe3bb8` CONTRACT-218 v1 34-raw-object (`33` non-sequence)
+/// SQLite schema for upgrade regression tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_exact_v1_observation_schema_for_test(
+    conn: &Connection,
+) -> Result<(), RegistryError> {
+    conn.execute_batch("CREATE TABLE components (seq INTEGER);")?;
+    conn.execute_batch(include_str!("observation_schema_v1_test_fixture.sql"))?;
+    conn.execute_batch(OBSERVATION_V1_COMPONENT_SCHEMA_SQL_FOR_TEST)?;
+    if !is_exact_v1_observation_schema(conn)? {
+        return Err(RegistryError::ObservationRecoveryRequired(
+            "installed v1 test fixture did not match OBSERVATION_SCHEMA_V1_FINGERPRINT".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Convert a stopped `v2` SQLite registry database at `db_path` into an exact
+/// CONTRACT-218 `v1` database (optionally inserting a legacy `cron` component
+/// row across `components` and `observation_*`) and return `(v1_ledger_tuple, v1_state_root)`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn downgrade_v2_database_to_exact_v1_for_test(
+    db_path: &Path,
+    insert_legacy_cron_component: bool,
+) -> Result<(RegistryAnchorTuple, [u8; 32]), String> {
+    use rusqlite::{params_from_iter, types::Value};
+
+    fn dump_rows(conn: &Connection, sql: &str, cols: usize) -> Result<Vec<Vec<Value>>, String> {
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let mut vals = Vec::with_capacity(cols);
+            for i in 0..cols {
+                vals.push(row.get::<_, Value>(i).map_err(|e| e.to_string())?);
+            }
+            out.push(vals);
+        }
+        Ok(out)
+    }
+
+    fn restore_rows(conn: &Connection, sql: &str, rows: &[Vec<Value>]) -> Result<(), String> {
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        for row in rows {
+            stmt.execute(params_from_iter(row.iter()))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let ledger = conn
+        .query_row(
+            "SELECT registry_instance_id,committed_sequence,committed_head_digest,
+                    committed_state_root,committed_keyring_root,
+                    committed_role_allocation_root,migration_digest
+             FROM observation_identity_ledger WHERE singleton=1",
+            [],
+            |row| {
+                Ok(RegistryAnchorTuple {
+                    registry_instance: row
+                        .get::<_, Vec<u8>>(0)?
+                        .try_into()
+                        .expect("16-byte instance"),
+                    sequence: row.get::<_, i64>(1)? as u64,
+                    head: row.get::<_, Vec<u8>>(2)?.try_into().expect("32-byte head"),
+                    state_root: row
+                        .get::<_, Vec<u8>>(3)?
+                        .try_into()
+                        .expect("32-byte state_root"),
+                    keyring_root: row
+                        .get::<_, Vec<u8>>(4)?
+                        .try_into()
+                        .expect("32-byte keyring_root"),
+                    role_allocation_root: row
+                        .get::<_, Vec<u8>>(5)?
+                        .try_into()
+                        .expect("32-byte role_root"),
+                    migration_digest: row
+                        .get::<_, Vec<u8>>(6)?
+                        .try_into()
+                        .expect("32-byte migration_digest"),
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    let ops = dump_rows(
+        &conn,
+        "SELECT operation_id,kind,phase,is_active,retain_until_ms,termination_emission_receipt_set_digest FROM observation_identity_operations",
+        6,
+    )?;
+    let auth = dump_rows(
+        &conn,
+        "SELECT id,class,last_incarnation,last_declaration_digest FROM observation_identity_authority",
+        4,
+    )?;
+    let ids = dump_rows(
+        &conn,
+        "SELECT id,class,incarnation,declaration_digest,lifecycle_state,catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms FROM observation_identities",
+        9,
+    )?;
+    let members = dump_rows(
+        &conn,
+        "SELECT operation_id,identity_id,identity_class,identity_incarnation,declaration_digest,termination_subject_receipt_digest,termination_emission_receipt_digest,gc_subject_receipt_digest,gc_reference_scan_digest,gc_challenge_nonce,gc_tombstone_state_root,gc_operation_boot,gc_phase,gc_generation,gc_registry_sequence,gc_challenge_consumed,is_active FROM observation_identity_operation_members",
+        17,
+    )?;
+    let acts = dump_rows(
+        &conn,
+        "SELECT activation_nonce,boot_id,registry_instance_id,role,operation_id,operation_kind,identity_id,identity_class,identity_incarnation,declaration_digest,registry_sequence,phase,subject_receipt_digest,table_receipt_digest,lifecycle_receipt_digest,subject_absence_digest,table_absence_digest,lifecycle_absence_digest,ready_proof_nonce,abort_proof_nonce,rejection_nonce,recovery_nonce,updated_sequence,terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes FROM observation_previsible_activations",
+        27,
+    )?;
+    let pre_cap = dump_rows(
+        &conn,
+        "SELECT singleton,row_count,actual_encoded_bytes,future_reserved_bytes FROM observation_previsible_capacity",
+        4,
+    )?;
+    let fins = dump_rows(
+        &conn,
+        "SELECT operation_id,operation_kind,registry_instance_id,operation_boot_id,prepare_ack_digest,prepare_ack_nonce,prepare_sequence,member_set_digest,phase,cleanup_receipt_digest,cleanup_high_water_digest,cleanup_receipt_set_digest,cleanup_nonce,finalize_recovery_nonce,finalize_sequence,finalize_ack_digest,terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes FROM observation_termination_finalizations",
+        20,
+    )?;
+    let fin_cap = dump_rows(
+        &conn,
+        "SELECT singleton,row_count,actual_encoded_bytes,future_reserved_bytes FROM observation_termination_finalize_capacity",
+        4,
+    )?;
+    let keys = dump_rows(
+        &conn,
+        "SELECT key_id,status,master_key_epoch,last_issued_at_ms,sqlite_scan_sequence,jsonl_inventory_digest,jsonl_segment_count,jsonl_byte_count,retention_high_water_ms FROM observation_persisted_keyring_entries",
+        9,
+    )?;
+    let head_ctx = dump_rows(
+        &conn,
+        "SELECT singleton,current_marker_root,current_manifest_key_epoch FROM observation_registry_head_context",
+        3,
+    )?;
+
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS observation_retained_carrier_metadata;
+         DROP TABLE IF EXISTS observation_carrier_migration_rows;
+         DROP TABLE IF EXISTS observation_carrier_migrations;
+         DROP TABLE IF EXISTS observation_termination_finalizations;
+         DROP TABLE IF EXISTS observation_termination_finalize_capacity;
+         DROP TABLE IF EXISTS observation_previsible_activations;
+         DROP TABLE IF EXISTS observation_previsible_capacity;
+         DROP INDEX IF EXISTS idx_observation_identity_one_active_operation;
+         DROP TABLE IF EXISTS observation_identity_operation_members;
+         DROP TABLE IF EXISTS observation_identities;
+         DROP TABLE IF EXISTS observation_identity_authority;
+         DROP TABLE IF EXISTS observation_identity_operations;
+         DROP INDEX IF EXISTS idx_observation_one_signing_key;
+         DROP TABLE IF EXISTS observation_persisted_keyring_entries;
+         DROP TABLE IF EXISTS observation_identity_ledger;
+         DROP TABLE IF EXISTS observation_registry_head_context;",
+    )
+    .map_err(|e| e.to_string())?;
+
+    install_exact_v1_observation_schema_for_test(&conn).map_err(|e| e.to_string())?;
+
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_identity_operations VALUES (?1,?2,?3,?4,?5,?6)",
+        &ops,
+    )?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_identity_authority VALUES (?1,?2,?3,?4)",
+        &auth,
+    )?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_identities VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        &ids,
+    )?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_identity_operation_members VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        &members,
+    )?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_previsible_activations VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+        &acts,
+    )?;
+    conn.execute("DELETE FROM observation_previsible_capacity", [])
+        .map_err(|e| e.to_string())?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_previsible_capacity VALUES (?1,?2,?3,?4)",
+        &pre_cap,
+    )?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_termination_finalizations VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        &fins,
+    )?;
+    conn.execute("DELETE FROM observation_termination_finalize_capacity", [])
+        .map_err(|e| e.to_string())?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_termination_finalize_capacity VALUES (?1,?2,?3,?4)",
+        &fin_cap,
+    )?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_persisted_keyring_entries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        &keys,
+    )?;
+    restore_rows(
+        &conn,
+        "INSERT INTO observation_registry_head_context VALUES (?1,?2,?3)",
+        &head_ctx,
+    )?;
+
+    if insert_legacy_cron_component {
+        let comp_digest = [0x42_u8; 32];
+        conn.execute(
+            "INSERT INTO observation_identity_operations
+                (operation_id,kind,phase,is_active,retain_until_ms,termination_emission_receipt_set_digest)
+             VALUES ('op-legacy-cron','register-component','committed',0,NULL,NULL)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO observation_identity_authority
+                (id,class,last_incarnation,last_declaration_digest)
+             VALUES ('legacy-cron-1','component',1,?1)",
+            params![comp_digest.as_slice()],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO observation_identities
+                (id,class,incarnation,declaration_digest,lifecycle_state,catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms)
+             VALUES ('legacy-cron-1','component',1,?1,'live',1,'op-legacy-cron',NULL,NULL)",
+            params![comp_digest.as_slice()],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO observation_identity_operation_members
+                (operation_id,identity_id,identity_class,identity_incarnation,declaration_digest,gc_phase,gc_generation,gc_challenge_consumed,is_active)
+             VALUES ('op-legacy-cron','legacy-cron-1','component',1,?1,'idle',0,0,0)",
+            params![comp_digest.as_slice()],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO components
+                (id,component_type,submit_config_json,submitter,submitted_at_ms,interval_ms,expected_next_fire_at_ms,last_fire_at_ms,sensitive_params,identity_incarnation,declaration_digest,lifecycle_state,catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms)
+             VALUES ('legacy-cron-1','cron','{}','root',1000,60000,61000,NULL,X'00000000',1,?1,'live',1,'op-legacy-cron',NULL,NULL)",
+            params![comp_digest.as_slice()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let v1_state_root = crate::registry_codec::compute_v1_state_root(&conn)?;
+    if !is_exact_v1_observation_schema(&conn).map_err(|e| e.to_string())? {
+        return Err("downgraded v1 DB lost exact v1 schema fingerprint".to_owned());
+    }
+    checkpoint_and_sync_registry(&conn, db_path).map_err(|e| e.to_string())?;
+    Ok((ledger, v1_state_root))
 }

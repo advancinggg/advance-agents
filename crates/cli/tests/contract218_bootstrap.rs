@@ -403,3 +403,402 @@ async fn agent_registered_before_a_restart_is_live_and_projects_after_it() {
 
     bus.shutdown().await;
 }
+
+fn convert_stopped_home_to_anchored_v1(
+    workspace: &std::path::Path,
+    insert_legacy_cron_component: bool,
+) {
+    use advance_cli::contract218_anchor::{
+        FilePlatformMonotonicAnchorStore, FilePlatformMonotonicRecord, HmacPlatformAnchorSeal,
+        HmacRegistryManifestSeal,
+    };
+    use advance_scheduler::observation_anchor::{
+        RegistryAnchorMutation, RegistryAnchorTransaction, RegistryAnchorTuple,
+        RegistryDatabaseCommitProof, RegistryHeadContext,
+    };
+    use advance_scheduler::registry::downgrade_v2_database_to_exact_v1_for_test;
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    let canonical_workspace = std::fs::canonicalize(workspace).expect("canonical workspace");
+    let trigger_root = canonical_workspace.join(".triggers");
+    let canonical_triggers = std::fs::canonicalize(&trigger_root).expect("canonical .triggers");
+    let db_path = canonical_triggers.join("components.db");
+
+    let (previous_tuple, v1_state_root) =
+        downgrade_v2_database_to_exact_v1_for_test(&db_path, insert_legacy_cron_component)
+            .expect("downgrade stopped v2 DB to exact v1 schema");
+
+    let conn = rusqlite::Connection::open(&db_path).expect("open downgraded v1 DB");
+    let (marker_root_vec, manifest_key_epoch): (Vec<u8>, i64) = conn
+        .query_row(
+            "SELECT current_marker_root,current_manifest_key_epoch
+             FROM observation_registry_head_context WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read v1 head context");
+    let marker_root: [u8; 32] = marker_root_vec.try_into().expect("32-byte marker root");
+    let head_context = RegistryHeadContext::unchanged(marker_root, manifest_key_epoch as u32)
+        .expect("valid v1 head context");
+
+    let workspace_key = hex::encode(Sha256::digest(
+        canonical_workspace.to_string_lossy().as_bytes(),
+    ));
+    let platform = std::env::temp_dir()
+        .join("advance-agents-contract218-platform")
+        .join(workspace_key);
+    let master_vec =
+        std::fs::read(platform.join("contract218.host-master")).expect("read host-master");
+    let master = Zeroizing::new(
+        <[u8; 32]>::try_from(master_vec.as_slice()).expect("32-byte host-master key"),
+    );
+    let record = Arc::new(
+        FilePlatformMonotonicRecord::open(platform.join("contract218.platform-record"))
+            .expect("open platform record"),
+    );
+    let selector = Arc::new(
+        HmacPlatformAnchorSeal::consume_platform_key(1, master.clone()).expect("selector seal"),
+    );
+    let manifest = Arc::new(
+        HmacRegistryManifestSeal::consume_host_master_keys(vec![(1, master)])
+            .expect("manifest seal"),
+    );
+    let anchor = FilePlatformMonotonicAnchorStore::acquire(
+        &platform,
+        &canonical_triggers,
+        record,
+        selector,
+        manifest,
+    )
+    .expect("acquire external anchor");
+
+    let next_postimage = RegistryAnchorTuple {
+        registry_instance: previous_tuple.registry_instance,
+        sequence: previous_tuple.sequence + 1,
+        head: [0; 32],
+        state_root: v1_state_root,
+        keyring_root: previous_tuple.keyring_root,
+        role_allocation_root: previous_tuple.role_allocation_root,
+        migration_digest: previous_tuple.migration_digest,
+    };
+    let mutation = RegistryAnchorMutation::fixture_for_test(
+        &anchor,
+        previous_tuple,
+        next_postimage,
+        head_context,
+        8,
+        [0x71; 32],
+    )
+    .expect("construct v1 anchor fixture mutation");
+    let proof =
+        RegistryDatabaseCommitProof::fixture_for_test(&anchor, &mutation).expect("commit proof");
+    let v1_tuple = mutation.next().clone();
+    let prepared = anchor.prepare_current(mutation).expect("prepare_current");
+    conn.execute(
+        "INSERT INTO observation_identity_ledger
+            (singleton,registry_instance_id,committed_sequence,committed_head_digest,
+             committed_state_root,committed_keyring_root,
+             committed_role_allocation_root,migration_digest)
+         VALUES (1,?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(singleton) DO UPDATE SET
+            registry_instance_id=excluded.registry_instance_id,
+            committed_sequence=excluded.committed_sequence,
+            committed_head_digest=excluded.committed_head_digest,
+            committed_state_root=excluded.committed_state_root,
+            committed_keyring_root=excluded.committed_keyring_root,
+            committed_role_allocation_root=excluded.committed_role_allocation_root,
+            migration_digest=excluded.migration_digest",
+        rusqlite::params![
+            v1_tuple.registry_instance.as_slice(),
+            v1_tuple.sequence as i64,
+            v1_tuple.head.as_slice(),
+            v1_tuple.state_root.as_slice(),
+            v1_tuple.keyring_root.as_slice(),
+            v1_tuple.role_allocation_root.as_slice(),
+            v1_tuple.migration_digest.as_slice(),
+        ],
+    )
+    .expect("write anchored v1 ledger");
+    let _: (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .expect("checkpoint v1 DB");
+    drop(conn);
+    prepared
+        .database_committed(proof)
+        .expect("database_committed")
+        .select_next()
+        .expect("select_next")
+        .compact()
+        .expect("compact");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrading_anchored_v1_home_to_v2_preserves_agents_hosts_historical_carriers_and_restarts()
+{
+    use advance_shared_types::sensitive_observation::ObservationNode;
+
+    for insert_legacy_cron in [false, true] {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let trigger_root = workspace.path().join(".triggers");
+        std::fs::create_dir_all(&trigger_root).unwrap();
+
+        let initial_registry = Arc::new(
+            ComponentRegistry::open_in(&trigger_root, "components.db")
+                .await
+                .expect("initial registry"),
+        );
+        let initial_runtime =
+            bootstrap_contract218(workspace.path(), Arc::clone(&initial_registry))
+                .await
+                .expect("initial bootstrap");
+        let initial_carriers = Arc::new(
+            ObservationCarrierStore::open(workspace.path()).expect("initial carrier store"),
+        );
+        let initial_projector = Contract219EventProjector::build(
+            Arc::clone(&initial_runtime.provider),
+            Arc::clone(&initial_runtime.ready_issuer),
+            initial_runtime.boot_id,
+            Arc::clone(&initial_carriers),
+        )
+        .await
+        .expect("initial projector");
+        initial_projector
+            .register_agent("root")
+            .await
+            .expect("register root");
+        initial_projector
+            .register_agent("researcher")
+            .await
+            .expect("register researcher");
+
+        let mut pre_upgrade_event = Event::observability(
+            "run.completed",
+            "researcher",
+            serde_json::json!({"summary": "pre-upgrade historical turn"}),
+            None,
+        );
+        pre_upgrade_event.id = "pre-upgrade-event-1".to_owned();
+        assert!(matches!(
+            initial_projector.project(&pre_upgrade_event),
+            ObservationProjection::Unchanged
+        ));
+        let pre_upgrade_carrier = initial_carriers
+            .get("pre-upgrade-event-1")
+            .expect("read carrier")
+            .expect("pre-upgrade event carrier persisted");
+
+        drop(initial_projector);
+        drop(initial_carriers);
+        drop(initial_runtime);
+        drop(initial_registry);
+
+        convert_stopped_home_to_anchored_v1(workspace.path(), insert_legacy_cron);
+        {
+            let v1_conn = rusqlite::Connection::open(trigger_root.join("components.db")).unwrap();
+            let raw_count: i64 = v1_conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                raw_count, 34,
+                "anchored v1 home must have 34 raw sqlite_master objects"
+            );
+        }
+
+        // Simulate upgrading Along <= 0.1.86 (v1) -> Along 0.1.89+ (v2).
+        let upgraded_registry = Arc::new(
+            ComponentRegistry::open_in(&trigger_root, "components.db")
+                .await
+                .expect("open_in must accept exact anchored v1 registry"),
+        );
+        let upgraded_runtime =
+            bootstrap_contract218(workspace.path(), Arc::clone(&upgraded_registry))
+                .await
+                .expect("bootstrap_contract218 must upgrade v1 -> v2 seamlessly");
+
+        {
+            let v2_conn = rusqlite::Connection::open(trigger_root.join("components.db")).unwrap();
+            let v2_non_seq_count: i64 = v2_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name != 'sqlite_sequence'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                v2_non_seq_count, 29,
+                "upgraded DB must have exact 29-object v2 schema"
+            );
+            let components_exists: i64 = v2_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='components'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                components_exists, 0,
+                "legacy components table must be dropped"
+            );
+        }
+
+        let upgraded_carriers = Arc::new(
+            ObservationCarrierStore::open(workspace.path()).expect("upgraded carrier store"),
+        );
+        let upgraded_projector = Contract219EventProjector::build(
+            Arc::clone(&upgraded_runtime.provider),
+            Arc::clone(&upgraded_runtime.ready_issuer),
+            upgraded_runtime.boot_id,
+            Arc::clone(&upgraded_carriers),
+        )
+        .await
+        .expect("upgraded projector");
+
+        upgraded_projector
+            .require_live_source("root")
+            .expect("root agent preserved across v1 -> v2 upgrade");
+        upgraded_projector
+            .require_live_source("researcher")
+            .expect("child agent preserved across v1 -> v2 upgrade");
+        for host in [
+            HostEmitterId::Runtime,
+            HostEmitterId::RetentionSweeper,
+            HostEmitterId::PackManager,
+        ] {
+            upgraded_projector
+                .require_live_source(host.canonical_id())
+                .expect("host emitter preserved across v1 -> v2 upgrade");
+        }
+
+        // Pre-upgrade historical event carrier sealed on v1 must STILL verify on v2!
+        upgraded_projector
+            .bind_persisted_history(
+                &pre_upgrade_carrier,
+                ObservationNode::Object(Vec::new()),
+                ObservationNode::Object(vec![
+                    (
+                        "event_id".to_owned(),
+                        ObservationNode::String("pre-upgrade-event-1".to_owned()),
+                    ),
+                    (
+                        "occurred_at".to_owned(),
+                        ObservationNode::String("2026-12-16T00:00:00Z".to_owned()),
+                    ),
+                    (
+                        "kind".to_owned(),
+                        ObservationNode::String("run.completed".to_owned()),
+                    ),
+                    (
+                        "summary".to_owned(),
+                        ObservationNode::String("pre-upgrade historical turn".to_owned()),
+                    ),
+                    (
+                        "params".to_owned(),
+                        ObservationNode::CanonicalCapParams(Vec::new()),
+                    ),
+                ]),
+            )
+            .expect("historical pre-upgrade v1 carrier must verify cleanly after v2 upgrade");
+
+        let mut post_upgrade_event = Event::observability(
+            "run.completed",
+            "researcher",
+            serde_json::json!({"summary": "post-upgrade turn"}),
+            None,
+        );
+        post_upgrade_event.id = "post-upgrade-event-1".to_owned();
+        assert!(matches!(
+            upgraded_projector.project(&post_upgrade_event),
+            ObservationProjection::Unchanged
+        ));
+        assert!(upgraded_carriers
+            .get("post-upgrade-event-1")
+            .unwrap()
+            .is_some());
+
+        drop(upgraded_projector);
+        drop(upgraded_carriers);
+        drop(upgraded_runtime);
+        drop(upgraded_registry);
+
+        // Subsequent restart on the already-upgraded v2 home must also boot cleanly.
+        let second_registry = Arc::new(
+            ComponentRegistry::open_in(&trigger_root, "components.db")
+                .await
+                .expect("second open_in on v2 home"),
+        );
+        let second_runtime = bootstrap_contract218(workspace.path(), second_registry)
+            .await
+            .expect("second restart on upgraded v2 home");
+        let second_projector = Contract219EventProjector::build(
+            Arc::clone(&second_runtime.provider),
+            Arc::clone(&second_runtime.ready_issuer),
+            second_runtime.boot_id,
+            Arc::new(ObservationCarrierStore::open(workspace.path()).unwrap()),
+        )
+        .await
+        .expect("second projector");
+        second_projector
+            .require_live_source("root")
+            .expect("root live after second restart");
+        second_projector
+            .require_live_source("researcher")
+            .expect("researcher live after second restart");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_row_tamper_on_anchored_v1_home_fails_closed_before_v2_upgrade() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let trigger_root = workspace.path().join(".triggers");
+    std::fs::create_dir_all(&trigger_root).unwrap();
+
+    let registry = Arc::new(
+        ComponentRegistry::open_in(&trigger_root, "components.db")
+            .await
+            .expect("initial registry"),
+    );
+    let runtime = bootstrap_contract218(workspace.path(), Arc::clone(&registry))
+        .await
+        .expect("initial bootstrap");
+    let projector = Contract219EventProjector::build(
+        Arc::clone(&runtime.provider),
+        Arc::clone(&runtime.ready_issuer),
+        runtime.boot_id,
+        Arc::new(ObservationCarrierStore::open(workspace.path()).unwrap()),
+    )
+    .await
+    .expect("initial projector");
+    projector.register_agent("root").await.expect("root");
+    drop(projector);
+    drop(runtime);
+    drop(registry);
+
+    convert_stopped_home_to_anchored_v1(workspace.path(), false);
+
+    // Offline tamper a row in v1 SQLite without updating the anchored v1 state_root.
+    {
+        let conn = rusqlite::Connection::open(trigger_root.join("components.db")).unwrap();
+        conn.execute(
+            "UPDATE observation_identity_authority SET last_incarnation = 99 WHERE id = 'root'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let reopened = Arc::new(
+        ComponentRegistry::open_in(&trigger_root, "components.db")
+            .await
+            .expect("schema is still v1"),
+    );
+    let err = match bootstrap_contract218(workspace.path(), reopened).await {
+        Ok(_) => panic!("tampered v1 row must fail closed before v2 upgrade"),
+        Err(error) => error,
+    };
+    assert!(
+        err.contains("v1 state-root scan disagrees with the anchored ledger"),
+        "unexpected error: {err}"
+    );
+}

@@ -10,6 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row};
 use sha2::{Digest, Sha256};
 
+const STATE_ROOT_V1_DOMAIN: &[u8] = b"advance.contract218.registry-state-root.v1\0";
 const STATE_ROOT_DOMAIN: &[u8] = b"advance.contract218.registry-state-root.v2\0";
 const WRITE_SET_DOMAIN: &[u8] = b"advance.contract218.registry-write-set.v1\0";
 const MAX_CANONICAL_TEXT_PRIMARY_KEY_BYTES: usize = 256;
@@ -33,6 +34,7 @@ enum Kind {
     Text,
     Blob,
     OperationKind,
+    OperationKindV1,
     OptInt,
     OptText,
     OptBlob,
@@ -313,6 +315,287 @@ pub(crate) fn state_root(snapshot: &RegistrySnapshot) -> Result<[u8; 32], String
     hasher.update(STATE_ROOT_DOMAIN);
     hasher.update([10]);
     for table in &snapshot.tables {
+        hasher.update([table.tag]);
+        hasher.update((table.rows.len() as u64).to_be_bytes());
+        for (key, row) in &table.rows {
+            put_len(&mut hasher, key.len())?;
+            hasher.update(key);
+            put_len(&mut hasher, row.len())?;
+            hasher.update(row);
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Compute the legacy CONTRACT-218 v1 11-table recursive state root (`tags 1..=11`,
+/// `advance.contract218.registry-state-root.v1\0`) so an existing `v1` database can be
+/// cryptographically verified against its anchored `v1` ledger tuple before upgrading to `v2`.
+pub(crate) fn compute_v1_state_root(conn: &Connection) -> Result<[u8; 32], String> {
+    let tables = vec![
+        table(
+            conn,
+            1,
+            "SELECT id,sensitive_params,identity_incarnation,declaration_digest,\
+                    lifecycle_state,catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms \
+             FROM components",
+            Key::Text(0),
+            &[
+                Kind::Text,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Text,
+                Kind::Int,
+                Kind::OptText,
+                Kind::OptInt,
+                Kind::OptInt,
+            ],
+        )?,
+        table(
+            conn,
+            2,
+            "SELECT operation_id,kind,phase,is_active,retain_until_ms,\
+                    termination_emission_receipt_set_digest \
+             FROM observation_identity_operations",
+            Key::Text(0),
+            &[
+                Kind::Text,
+                Kind::OperationKindV1,
+                Kind::Text,
+                Kind::Int,
+                Kind::OptInt,
+                Kind::OptBlob,
+            ],
+        )?,
+        table(
+            conn,
+            3,
+            "SELECT id,class,incarnation,declaration_digest,lifecycle_state,\
+                    catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms \
+             FROM observation_identities",
+            Key::Text(0),
+            &[
+                Kind::Text,
+                Kind::Text,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Text,
+                Kind::Int,
+                Kind::OptText,
+                Kind::OptInt,
+                Kind::OptInt,
+            ],
+        )?,
+        table(
+            conn,
+            4,
+            "SELECT id,class,last_incarnation,last_declaration_digest \
+             FROM observation_identity_authority",
+            Key::Text(0),
+            &[Kind::Text, Kind::Text, Kind::Int, Kind::Blob],
+        )?,
+        table(
+            conn,
+            5,
+            "SELECT operation_id,identity_id,identity_class,identity_incarnation,\
+                    declaration_digest,termination_subject_receipt_digest,\
+                    termination_emission_receipt_digest,gc_subject_receipt_digest,\
+                    gc_reference_scan_digest,gc_challenge_nonce,gc_tombstone_state_root,\
+                    gc_operation_boot,gc_phase,gc_generation,gc_registry_sequence,\
+                    gc_challenge_consumed,is_active \
+             FROM observation_identity_operation_members",
+            Key::TwoText(0, 1),
+            &[
+                Kind::Text,
+                Kind::Text,
+                Kind::Text,
+                Kind::Int,
+                Kind::Blob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::Text,
+                Kind::Int,
+                Kind::OptInt,
+                Kind::Int,
+                Kind::Int,
+            ],
+        )?,
+        table(
+            conn,
+            6,
+            "SELECT activation_nonce,boot_id,registry_instance_id,role,operation_id,\
+                    operation_kind,identity_id,identity_class,identity_incarnation,\
+                    declaration_digest,registry_sequence,phase,subject_receipt_digest,\
+                    table_receipt_digest,lifecycle_receipt_digest,subject_absence_digest,\
+                    table_absence_digest,lifecycle_absence_digest,ready_proof_nonce,\
+                    abort_proof_nonce,rejection_nonce,recovery_nonce,updated_sequence,\
+                    terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes \
+             FROM observation_previsible_activations",
+            Key::Blob32(0),
+            &[
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Text,
+                Kind::OperationKindV1,
+                Kind::Text,
+                Kind::Text,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Text,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::Int,
+                Kind::OptInt,
+                Kind::OptInt,
+                Kind::Int,
+                Kind::Int,
+            ],
+        )?,
+        table(
+            conn,
+            7,
+            "SELECT singleton,row_count,actual_encoded_bytes,future_reserved_bytes \
+             FROM observation_previsible_capacity",
+            Key::Singleton(0),
+            &[Kind::Int, Kind::Int, Kind::Int, Kind::Int],
+        )?,
+        table(
+            conn,
+            8,
+            "SELECT operation_id,operation_kind,registry_instance_id,operation_boot_id,\
+                    prepare_ack_digest,prepare_ack_nonce,prepare_sequence,member_set_digest,phase,\
+                    cleanup_receipt_digest,cleanup_high_water_digest,cleanup_receipt_set_digest,\
+                    cleanup_nonce,finalize_recovery_nonce,finalize_sequence,finalize_ack_digest,\
+                    terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes \
+             FROM observation_termination_finalizations",
+            Key::Text(0),
+            &[
+                Kind::Text,
+                Kind::OperationKindV1,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Text,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptBlob,
+                Kind::OptInt,
+                Kind::OptBlob,
+                Kind::OptInt,
+                Kind::OptInt,
+                Kind::Int,
+                Kind::Int,
+            ],
+        )?,
+        table(
+            conn,
+            9,
+            "SELECT singleton,row_count,actual_encoded_bytes,future_reserved_bytes \
+             FROM observation_termination_finalize_capacity",
+            Key::Singleton(0),
+            &[Kind::Int, Kind::Int, Kind::Int, Kind::Int],
+        )?,
+        table(
+            conn,
+            10,
+            "SELECT migration_id,registry_instance_id,m019_ledger_instance_id,\
+                    cross_owner_key_epoch,source_m019_sequence,source_m019_head,\
+                    source_m019_state_root,target_m019_sequence,target_m019_head,\
+                    target_m019_state_root,sqlite_store_instance_digest,\
+                    sqlite_retained_high_water,sqlite_source_root,sqlite_target_root,\
+                    jsonl_store_instance_digest,jsonl_retained_high_water,\
+                    jsonl_source_inventory_root,jsonl_target_inventory_root,\
+                    frozen_row_set_digest,owner_plan_digest,freeze_receipt_digest,\
+                    planned_row_count,issued_row_count,finalized_row_count,\
+                    actual_encoded_bytes,future_reserved_bytes,phase,updated_registry_sequence \
+             FROM observation_carrier_migrations",
+            Key::Blob16(0),
+            &[
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Int,
+                Kind::Int,
+                Kind::Int,
+                Kind::Int,
+                Kind::Int,
+                Kind::Text,
+                Kind::Int,
+            ],
+        )?,
+        table(
+            conn,
+            11,
+            "SELECT migration_id,store_kind,event_key_digest,event_cursor_digest,\
+                    receipt_nonce,legacy_receipt,owner_intent_digest,owner_preimage_digest,\
+                    owner_postimage_digest,phase,owner_commit_receipt_digest,\
+                    finalized_registry_sequence,encoded_bytes \
+             FROM observation_carrier_migration_rows",
+            Key::MigrationRow {
+                migration: 0,
+                store_kind: 1,
+                event_digest: 2,
+            },
+            &[
+                Kind::Blob,
+                Kind::Int,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Blob,
+                Kind::Text,
+                Kind::OptBlob,
+                Kind::OptInt,
+                Kind::Int,
+            ],
+        )?,
+    ];
+    let mut hasher = Sha256::new();
+    hasher.update(STATE_ROOT_V1_DOMAIN);
+    hasher.update([11]);
+    for table in &tables {
         hasher.update([table.tag]);
         hasher.update((table.rows.len() as u64).to_be_bytes());
         for (key, row) in &table.rows {
@@ -2274,6 +2557,13 @@ fn decode_cell(row: &[u8], offset: &mut usize, kind: Kind) -> Result<CanonicalCe
             }
             Ok(CanonicalCell::OperationKind(value))
         }
+        Kind::OperationKindV1 => {
+            let value = take(row, offset, 1)?[0];
+            if !matches!(value, 1..=4) {
+                return Err("canonical v1 operation kind byte is unknown".to_owned());
+            }
+            Ok(CanonicalCell::OperationKind(value))
+        }
     }
 }
 
@@ -2444,6 +2734,27 @@ fn encode_value(out: &mut Vec<u8>, value: ValueRef<'_>, kind: Kind) -> Result<()
                 Ok(())
             }
             _ => Err("canonical operation kind is unknown or has the wrong SQLite type".to_owned()),
+        },
+        Kind::OperationKindV1 => match value {
+            ValueRef::Text(b"register-agent") => {
+                out.push(1);
+                Ok(())
+            }
+            ValueRef::Text(b"register-component") => {
+                out.push(2);
+                Ok(())
+            }
+            ValueRef::Text(b"terminate-agents") => {
+                out.push(3);
+                Ok(())
+            }
+            ValueRef::Text(b"terminate-component") => {
+                out.push(4);
+                Ok(())
+            }
+            _ => Err(
+                "canonical v1 operation kind is unknown or has the wrong SQLite type".to_owned(),
+            ),
         },
     }
 }

@@ -2753,10 +2753,7 @@ async fn t19_codex_zero_node_standalone_installer_verifies_checksum_and_runs_in_
     //   `package/vendor/<triple>/bin/codex`
     //   `package/vendor/<triple>/bin/codex-code-mode-host`
     //   `package/vendor/<triple>/codex-path/rg`
-    let vendor_triple_dir = pkg_build_dir
-        .join("package")
-        .join("vendor")
-        .join(triple);
+    let vendor_triple_dir = pkg_build_dir.join("package").join("vendor").join(triple);
     let bin_dir = vendor_triple_dir.join("bin");
     let rg_dir = vendor_triple_dir.join("codex-path");
     fs::create_dir_all(&bin_dir).unwrap();
@@ -2771,11 +2768,7 @@ async fn t19_codex_zero_node_standalone_installer_verifies_checksum_and_runs_in_
     fs::set_permissions(&host_helper_path, fs::Permissions::from_mode(0o755)).unwrap();
 
     let py = find_python3();
-    let py_parent = Path::new(&py)
-        .parent()
-        .unwrap()
-        .canonicalize()
-        .unwrap();
+    let py_parent = Path::new(&py).parent().unwrap().canonicalize().unwrap();
     let codex_body = format!(
         r##"#!{py} -I
 import json, os, subprocess, sys
@@ -2866,7 +2859,9 @@ for raw in sys.stdin:
         .output()
         .unwrap();
     assert!(sha512_out.status.success());
-    let sha512_b64 = String::from_utf8_lossy(&sha512_out.stdout).trim().to_owned();
+    let sha512_b64 = String::from_utf8_lossy(&sha512_out.stdout)
+        .trim()
+        .to_owned();
     let real_integrity = format!("sha512-{sha512_b64}");
 
     // Local mock npm registry serving `/@openai/codex/latest`, `/@openai/codex/0.178.0-<plat>`, and `.tgz`.
@@ -2896,37 +2891,46 @@ for raw in sys.stdin:
                         .unwrap_or("")
                         .to_owned();
                     let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                    let (status, ctype, body): (&str, &str, Vec<u8>) =
-                        if path == "/@openai/codex/latest" {
-                            let j = json!({
-                                "name": "@openai/codex",
-                                "version": "0.178.0",
-                                "optionalDependencies": {
-                                    format!("@openai/codex-{plat_for_srv}"): format!("npm:@openai/codex@0.178.0-{plat_for_srv}")
-                                }
-                            });
-                            ("200 OK", "application/json", serde_json::to_vec(&j).unwrap())
-                        } else if path == format!("/@openai/codex/0.178.0-{plat_for_srv}") {
-                            let shasum = if tamper_flag.load(Ordering::Relaxed) {
-                                "0000000000000000000000000000000000000000"
-                            } else {
-                                shasum_for_srv.as_str()
-                            };
-                            let j = json!({
-                                "name": "@openai/codex",
-                                "version": format!("0.178.0-{plat_for_srv}"),
-                                "dist": {
-                                    "tarball": format!("http://127.0.0.1:{port}/@openai/codex/-/codex-0.178.0-{plat_for_srv}.tgz"),
-                                    "shasum": shasum,
-                                    "integrity": integrity_for_srv,
-                                }
-                            });
-                            ("200 OK", "application/json", serde_json::to_vec(&j).unwrap())
-                        } else if path.ends_with(".tgz") {
-                            ("200 OK", "application/octet-stream", tgz_for_srv.clone())
+                    let (status, ctype, body): (&str, &str, Vec<u8>) = if path
+                        == "/@openai/codex/latest"
+                    {
+                        let j = json!({
+                            "name": "@openai/codex",
+                            "version": "0.178.0",
+                            "optionalDependencies": {
+                                format!("@openai/codex-{plat_for_srv}"): format!("npm:@openai/codex@0.178.0-{plat_for_srv}")
+                            }
+                        });
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::to_vec(&j).unwrap(),
+                        )
+                    } else if path == format!("/@openai/codex/0.178.0-{plat_for_srv}") {
+                        let shasum = if tamper_flag.load(Ordering::Relaxed) {
+                            "0000000000000000000000000000000000000000"
                         } else {
-                            ("404 Not Found", "text/plain", b"not found".to_vec())
+                            shasum_for_srv.as_str()
                         };
+                        let j = json!({
+                            "name": "@openai/codex",
+                            "version": format!("0.178.0-{plat_for_srv}"),
+                            "dist": {
+                                "tarball": format!("http://127.0.0.1:{port}/@openai/codex/-/codex-0.178.0-{plat_for_srv}.tgz"),
+                                "shasum": shasum,
+                                "integrity": integrity_for_srv,
+                            }
+                        });
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::to_vec(&j).unwrap(),
+                        )
+                    } else if path.ends_with(".tgz") {
+                        ("200 OK", "application/octet-stream", tgz_for_srv.clone())
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                    };
                     let hdr = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -2991,11 +2995,17 @@ for raw in sys.stdin:
         if st.state == VendorInstallState::Failed || st.state == VendorInstallState::Succeeded {
             break st;
         }
-        assert!(t0.elapsed() < Duration::from_secs(10), "tampered install timed out");
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "tampered install timed out"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
     assert_eq!(failed_st.state, VendorInstallState::Failed);
-    assert!(!expected_codex_link.exists(), "tampered tarball must never install binary");
+    assert!(
+        !expected_codex_link.exists(),
+        "tampered tarball must never install binary"
+    );
 
     // Phase B: Valid shasum + SHA-512 integrity succeeds with ZERO Node.js/npm/bun!
     tamper_checksum.store(false, Ordering::Relaxed);
@@ -3006,7 +3016,10 @@ for raw in sys.stdin:
         if st.state == VendorInstallState::Succeeded || st.state == VendorInstallState::Failed {
             break st;
         }
-        assert!(t1.elapsed() < Duration::from_secs(15), "valid install timed out");
+        assert!(
+            t1.elapsed() < Duration::from_secs(15),
+            "valid install timed out"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
     stop_srv.store(true, Ordering::Relaxed);

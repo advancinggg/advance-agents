@@ -2116,10 +2116,9 @@ pub(crate) async fn wire_capabilities_inner(
         (None, None, None)
     };
 
-    // CONTRACT-217 production submission opens the exact durable registry
-    // before EventBus startup. The shared mutable source is seeded from that
-    // registry and updated after each successful submission, so declarations
-    // become visible to redaction without a daemon restart.
+    // CONTRACT-217/218 production composition opens and bootstraps the durable
+    // registry (including authenticated v1 -> v2 schema upgrade when opening an
+    // existing home) before seeding the EventBus sensitive-parameter source.
     let component_registry = if declares_lifecycle {
         Some(
             crate::sensitive_params::open_component_registry(workspace)
@@ -2128,6 +2127,18 @@ pub(crate) async fn wire_capabilities_inner(
         )
     } else {
         None
+    };
+    let contract218_runtime = match component_registry.as_ref() {
+        Some(registry) => Some(
+            crate::contract218_bootstrap::bootstrap_contract218_at(
+                workspace,
+                Arc::clone(registry),
+                state_root,
+            )
+            .await
+            .map_err(CliWiringError::ConfigTree)?,
+        ),
+        None => None,
     };
     let sensitive_params_source = match component_registry.as_ref() {
         Some(registry) => Arc::new(
@@ -2140,19 +2151,6 @@ pub(crate) async fn wire_capabilities_inner(
                 })?,
         ),
         None => crate::sensitive_params::build_sensitive_params_source(workspace).await,
-    };
-
-    let contract218_runtime = match component_registry.as_ref() {
-        Some(registry) => Some(
-            crate::contract218_bootstrap::bootstrap_contract218_at(
-                workspace,
-                Arc::clone(registry),
-                state_root,
-            )
-            .await
-            .map_err(CliWiringError::ConfigTree)?,
-        ),
-        None => None,
     };
     let observation_carrier_store = match contract218_runtime.as_ref() {
         Some(_) => Some(Arc::new(

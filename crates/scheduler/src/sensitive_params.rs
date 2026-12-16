@@ -42,8 +42,10 @@ use advance_shared_types::observation_identity::{
     TerminationPrepareRecoveryHandle, TrustedObservationIdentity, VerifiedGrantSubjectDrainToken,
     VerifiedSourceEmissionQuiesceReceipt,
 };
-use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -62,13 +64,14 @@ use crate::observation_anchor::{
 };
 use crate::registry::{
     checkpoint_and_sync_registry, create_observation_foundation_schema,
-    migrate_legacy_component_schema, reject_unmigrated_legacy_component_schema,
-    verify_observation_schema_fingerprint, ComponentRegistry, RegistryError, MAX_SUBMITTER_LEN,
-    MIN_RECURRING_INTERVAL_MS,
+    is_exact_v1_observation_schema, migrate_legacy_component_schema,
+    reject_unmigrated_legacy_component_schema, verify_observation_schema_fingerprint,
+    ComponentRegistry, RegistryError, MAX_SUBMITTER_LEN, MIN_RECURRING_INTERVAL_MS,
 };
 use crate::registry_codec::{
-    capture as capture_registry_snapshot, state_root as canonical_state_root,
-    validate_operation_effects, write_set_digest as canonical_write_set_digest,
+    capture as capture_registry_snapshot, compute_v1_state_root,
+    state_root as canonical_state_root, validate_operation_effects,
+    write_set_digest as canonical_write_set_digest,
 };
 
 const GENESIS_DOMAIN: &[u8] = b"advance.contract218.registry-genesis.v1\0";
@@ -3836,6 +3839,23 @@ impl RegistrySensitiveParamProvider {
                 }
                 (Err(RegistryAnchorError::Uninitialized), _) | (Ok(_), Some(_)) => {}
                 (Err(error), _) => return Err(error.clone().into()),
+            }
+            let mut existing_ledger = existing_ledger;
+            if is_exact_v1_observation_schema(&conn)? {
+                let (v1_keyring_root, v1_keyring_projection) =
+                    authenticated_persisted_keyring_projection(
+                        &config.authenticated_persisted_keyring_file,
+                        config.registry_instance,
+                    )?;
+                existing_ledger = upgrade_v1_observation_registry_to_v2(
+                    &mut conn,
+                    &db_path,
+                    anchor.as_ref(),
+                    &config,
+                    v1_keyring_root,
+                    &v1_keyring_projection,
+                    existing_ledger,
+                )?;
             }
             reject_unmigrated_legacy_component_schema(&conn)?;
             verify_observation_schema_fingerprint(&conn)?;
@@ -10967,6 +10987,574 @@ fn enforce_persisted_capacity(conn: &Connection) -> Result<(), ObservationProvid
         ));
     }
     Ok(())
+}
+
+const SCHEMA_V1_TO_V2_UPGRADE_WRITE_SET_DOMAIN: &[u8] =
+    b"advance.contract218.schema-v1-to-v2-upgrade.v1\0";
+
+fn query_value_rows(
+    conn: &Connection,
+    sql: &str,
+    expected_columns: usize,
+) -> Result<Vec<Vec<Value>>, ObservationProviderError> {
+    let mut stmt = conn.prepare(sql)?;
+    if stmt.column_count() != expected_columns {
+        return Err(ObservationProviderError::RecoveryRequired(format!(
+            "v1 upgrade query column count mismatch (observed {}, expected {expected_columns})",
+            stmt.column_count()
+        )));
+    }
+    let mut cursor = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = cursor.next()? {
+        let mut values = Vec::with_capacity(expected_columns);
+        for index in 0..expected_columns {
+            values.push(row.get::<_, Value>(index)?);
+        }
+        out.push(values);
+    }
+    Ok(out)
+}
+
+fn insert_value_rows(
+    conn: &Connection,
+    sql: &str,
+    rows: &[Vec<Value>],
+) -> Result<(), ObservationProviderError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(sql)?;
+    for row in rows {
+        stmt.execute(params_from_iter(row.iter()))?;
+    }
+    Ok(())
+}
+
+fn drop_v1_observation_schema_objects(conn: &Connection) -> Result<(), ObservationProviderError> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_components_next_fire;
+         DROP INDEX IF EXISTS idx_components_id;
+         DROP TABLE IF EXISTS components;
+         DROP TABLE IF EXISTS observation_retained_carrier_metadata;
+         DROP TABLE IF EXISTS observation_carrier_migration_rows;
+         DROP TABLE IF EXISTS observation_carrier_migrations;
+         DROP TABLE IF EXISTS observation_termination_finalizations;
+         DROP TABLE IF EXISTS observation_termination_finalize_capacity;
+         DROP TABLE IF EXISTS observation_previsible_activations;
+         DROP TABLE IF EXISTS observation_previsible_capacity;
+         DROP INDEX IF EXISTS idx_observation_identity_one_active_operation;
+         DROP TABLE IF EXISTS observation_identity_operation_members;
+         DROP TABLE IF EXISTS observation_identities;
+         DROP TABLE IF EXISTS observation_identity_authority;
+         DROP TABLE IF EXISTS observation_identity_operations;
+         DROP INDEX IF EXISTS idx_observation_one_signing_key;
+         DROP TABLE IF EXISTS observation_persisted_keyring_entries;
+         DROP TABLE IF EXISTS observation_identity_ledger;
+         DROP TABLE IF EXISTS observation_registry_head_context;",
+    )?;
+    if sqlite_table_exists(conn, "sqlite_sequence")? {
+        conn.execute("DELETE FROM sqlite_sequence WHERE name='components'", [])?;
+    }
+    Ok(())
+}
+
+fn upgrade_v1_observation_registry_to_v2(
+    conn: &mut Connection,
+    db_path: &std::path::Path,
+    anchor: &dyn RegistryAnchorTransaction,
+    config: &ObservationProviderConfig,
+    authenticated_keyring_root: [u8; 32],
+    keyring_projection: &PersistedKeyringProjection,
+    existing_ledger: Option<RegistryAnchorTuple>,
+) -> Result<Option<RegistryAnchorTuple>, ObservationProviderError> {
+    let Some(v1_ledger) = existing_ledger else {
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !is_exact_v1_observation_schema(&transaction)? || read_ledger(&transaction)?.is_some() {
+            return Err(ObservationProviderError::RecoveryRequired(
+                "unanchored v1 schema changed concurrently before upgrade".to_owned(),
+            ));
+        }
+        for table in [
+            "components",
+            "observation_identity_operations",
+            "observation_identities",
+            "observation_identity_authority",
+            "observation_identity_operation_members",
+            "observation_previsible_activations",
+            "observation_termination_finalizations",
+            "observation_carrier_migrations",
+            "observation_carrier_migration_rows",
+            "observation_persisted_keyring_entries",
+            "observation_retained_carrier_metadata",
+            "observation_identity_ledger",
+            "observation_registry_head_context",
+        ] {
+            let count: i64 =
+                transaction
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+            if count != 0 {
+                return Err(ObservationProviderError::RecoveryRequired(
+                    "unanchored v1 observation registry contains unexpected rows".to_owned(),
+                ));
+            }
+        }
+        drop_v1_observation_schema_objects(&transaction)?;
+        create_observation_foundation_schema(&transaction)?;
+        verify_observation_schema_fingerprint(&transaction)?;
+        transaction.commit()?;
+        checkpoint_and_sync_registry(conn, db_path)?;
+        return Ok(None);
+    };
+
+    if v1_ledger.registry_instance != config.registry_instance
+        || v1_ledger.keyring_root != authenticated_keyring_root
+        || v1_ledger.role_allocation_root != config.role_allocation_root
+        || v1_ledger.migration_digest != config.migration_digest
+    {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "provider construction roots do not match the durable ledger".to_owned(),
+        ));
+    }
+    verify_keyring_configuration(conn, config, keyring_projection)?;
+    let outer_context = read_head_context(conn)?;
+    match (
+        config.migration_installed_marker_root,
+        config.migration_marker_root,
+    ) {
+        (None, None) if outer_context.previous_marker_root == greenfield_marker_root() => {}
+        (Some(installed), Some(_)) if outer_context.previous_marker_root == installed => {
+            return Err(ObservationProviderError::RecoveryRequired(
+                "Installed legacy state requires the move-only carrier coordinator; a normal provider is not constructed"
+                    .to_owned(),
+            ));
+        }
+        (Some(_), Some(complete)) if outer_context.previous_marker_root == complete => {}
+        _ => {
+            return Err(ObservationProviderError::RecoveryRequired(
+                "normal provider construction marker does not match greenfield or Complete durable head context"
+                    .to_owned(),
+            ));
+        }
+    }
+    if outer_context.manifest_key_epoch != config.registry_manifest_key_epoch {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "provider construction marker/manifest epoch does not match durable head context"
+                .to_owned(),
+        ));
+    }
+    reconcile_external_anchor(anchor, &v1_ledger)?;
+    if compute_v1_state_root(conn).map_err(codec_error)? != v1_ledger.state_root {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "full SQLite v1 state-root scan disagrees with the anchored ledger".to_owned(),
+        ));
+    }
+
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !is_exact_v1_observation_schema(&transaction)?
+        || read_ledger(&transaction)?.as_ref() != Some(&v1_ledger)
+    {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "v1 registry schema or ledger changed before locked upgrade".to_owned(),
+        ));
+    }
+    let head_context = read_head_context(&transaction)?;
+    if head_context != outer_context
+        || compute_v1_state_root(&transaction).map_err(codec_error)? != v1_ledger.state_root
+    {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "locked v1 registry state disagrees with verified preimage".to_owned(),
+        ));
+    }
+
+    let operations = query_value_rows(
+        &transaction,
+        "SELECT operation_id,kind,phase,is_active,retain_until_ms,\
+                termination_emission_receipt_set_digest \
+         FROM observation_identity_operations \
+         WHERE kind IN ('register-agent','terminate-agents') \
+         ORDER BY operation_id COLLATE BINARY",
+        6,
+    )?;
+    let authority = query_value_rows(
+        &transaction,
+        "SELECT id,class,last_incarnation,last_declaration_digest \
+         FROM observation_identity_authority \
+         WHERE class IN ('agent','host') \
+         ORDER BY id COLLATE BINARY",
+        4,
+    )?;
+    let mut identities = query_value_rows(
+        &transaction,
+        "SELECT id,class,incarnation,declaration_digest,lifecycle_state,\
+                catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms \
+         FROM observation_identities \
+         WHERE class IN ('agent','host') \
+         ORDER BY id COLLATE BINARY",
+        9,
+    )?;
+    for row in &mut identities {
+        row.push(Value::Blob(vec![0, 0, 0, 0]));
+    }
+    let members = query_value_rows(
+        &transaction,
+        "SELECT operation_id,identity_id,identity_class,identity_incarnation,\
+                declaration_digest,termination_subject_receipt_digest,\
+                termination_emission_receipt_digest,gc_subject_receipt_digest,\
+                gc_reference_scan_digest,gc_challenge_nonce,gc_tombstone_state_root,\
+                gc_operation_boot,gc_phase,gc_generation,gc_registry_sequence,\
+                gc_challenge_consumed,is_active \
+         FROM observation_identity_operation_members \
+         WHERE identity_class IN ('agent','host') \
+         ORDER BY operation_id COLLATE BINARY, identity_id COLLATE BINARY",
+        17,
+    )?;
+    let activations = query_value_rows(
+        &transaction,
+        "SELECT activation_nonce,boot_id,registry_instance_id,role,operation_id,\
+                operation_kind,identity_id,identity_class,identity_incarnation,\
+                declaration_digest,registry_sequence,phase,subject_receipt_digest,\
+                table_receipt_digest,lifecycle_receipt_digest,subject_absence_digest,\
+                table_absence_digest,lifecycle_absence_digest,ready_proof_nonce,\
+                abort_proof_nonce,rejection_nonce,recovery_nonce,updated_sequence,\
+                terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes \
+         FROM observation_previsible_activations \
+         WHERE role=2 AND operation_kind='register-agent' AND identity_class='agent' \
+         ORDER BY activation_nonce",
+        27,
+    )?;
+    let finalizations = query_value_rows(
+        &transaction,
+        "SELECT operation_id,operation_kind,registry_instance_id,operation_boot_id,\
+                prepare_ack_digest,prepare_ack_nonce,prepare_sequence,member_set_digest,phase,\
+                cleanup_receipt_digest,cleanup_high_water_digest,cleanup_receipt_set_digest,\
+                cleanup_nonce,finalize_recovery_nonce,finalize_sequence,finalize_ack_digest,\
+                terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes \
+         FROM observation_termination_finalizations \
+         WHERE operation_kind='terminate-agents' \
+         ORDER BY operation_id COLLATE BINARY",
+        20,
+    )?;
+    let carrier_migrations = query_value_rows(
+        &transaction,
+        "SELECT migration_id,registry_instance_id,m019_ledger_instance_id,\
+                cross_owner_key_epoch,source_m019_sequence,source_m019_head,\
+                source_m019_state_root,target_m019_sequence,target_m019_head,\
+                target_m019_state_root,sqlite_store_instance_digest,\
+                sqlite_retained_high_water,sqlite_source_root,sqlite_target_root,\
+                jsonl_store_instance_digest,jsonl_retained_high_water,\
+                jsonl_source_inventory_root,jsonl_target_inventory_root,\
+                frozen_row_set_digest,owner_plan_digest,freeze_receipt_digest,\
+                planned_row_count,issued_row_count,finalized_row_count,\
+                actual_encoded_bytes,future_reserved_bytes,phase,updated_registry_sequence \
+         FROM observation_carrier_migrations \
+         ORDER BY migration_id",
+        28,
+    )?;
+    let carrier_migration_rows = query_value_rows(
+        &transaction,
+        "SELECT migration_id,store_kind,event_key_digest,event_cursor_digest,\
+                receipt_nonce,legacy_receipt,owner_intent_digest,owner_preimage_digest,\
+                owner_postimage_digest,phase,owner_commit_receipt_digest,\
+                finalized_registry_sequence,encoded_bytes \
+         FROM observation_carrier_migration_rows \
+         ORDER BY migration_id, store_kind, event_key_digest",
+        13,
+    )?;
+    let keyring_entries = query_value_rows(
+        &transaction,
+        "SELECT key_id,status,master_key_epoch,last_issued_at_ms,\
+                sqlite_scan_sequence,jsonl_inventory_digest,jsonl_segment_count,\
+                jsonl_byte_count,retention_high_water_ms \
+         FROM observation_persisted_keyring_entries \
+         ORDER BY key_id",
+        9,
+    )?;
+    let retained_carriers = query_value_rows(
+        &transaction,
+        "SELECT carrier_digest,event_id,cursor,identity_id,identity_class,\
+                identity_incarnation,declaration_digest,safe_event_digest,\
+                key_id,retained_until_ms \
+         FROM observation_retained_carrier_metadata \
+         WHERE identity_class IN ('agent','host') \
+         ORDER BY carrier_digest",
+        10,
+    )?;
+
+    drop_v1_observation_schema_objects(&transaction).map_err(definite_rollback)?;
+    create_observation_foundation_schema(&transaction)
+        .map_err(ObservationProviderError::from)
+        .map_err(definite_rollback)?;
+
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_identity_operations \
+            (operation_id,kind,phase,is_active,retain_until_ms,\
+             termination_emission_receipt_set_digest) \
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        &operations,
+    )
+    .map_err(definite_rollback)?;
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_identity_authority \
+            (id,class,last_incarnation,last_declaration_digest) \
+         VALUES (?1,?2,?3,?4)",
+        &authority,
+    )
+    .map_err(definite_rollback)?;
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_identities \
+            (id,class,incarnation,declaration_digest,lifecycle_state,\
+             catalog_visible,operation_id,tombstoned_at_ms,retain_until_ms,sensitive_params) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        &identities,
+    )
+    .map_err(definite_rollback)?;
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_identity_operation_members \
+            (operation_id,identity_id,identity_class,identity_incarnation,\
+             declaration_digest,termination_subject_receipt_digest,\
+             termination_emission_receipt_digest,gc_subject_receipt_digest,\
+             gc_reference_scan_digest,gc_challenge_nonce,gc_tombstone_state_root,\
+             gc_operation_boot,gc_phase,gc_generation,gc_registry_sequence,\
+             gc_challenge_consumed,is_active) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        &members,
+    )
+    .map_err(definite_rollback)?;
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_previsible_activations \
+            (activation_nonce,boot_id,registry_instance_id,role,operation_id,\
+             operation_kind,identity_id,identity_class,identity_incarnation,\
+             declaration_digest,registry_sequence,phase,subject_receipt_digest,\
+             table_receipt_digest,lifecycle_receipt_digest,subject_absence_digest,\
+             table_absence_digest,lifecycle_absence_digest,ready_proof_nonce,\
+             abort_proof_nonce,rejection_nonce,recovery_nonce,updated_sequence,\
+             terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+        &activations,
+    )
+    .map_err(definite_rollback)?;
+
+    let (previsible_actual_rows, previsible_actual_bytes, previsible_future_bytes): (
+        i64,
+        i64,
+        i64,
+    ) = transaction
+        .query_row(
+            "SELECT COUNT(*),COALESCE(SUM(encoded_bytes),0),COALESCE(SUM(future_reserved_bytes),0)
+             FROM observation_previsible_activations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(ObservationProviderError::from)
+        .map_err(definite_rollback)?;
+    let pending_previsible_reservations: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*)
+             FROM observation_identity_operations o
+             WHERE o.kind='register-agent'
+               AND o.phase='prepared' AND o.is_active=1
+               AND NOT EXISTS (
+                 SELECT 1 FROM observation_previsible_activations p
+                 WHERE p.operation_id=o.operation_id
+               )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(ObservationProviderError::from)
+        .map_err(definite_rollback)?;
+    let previsible_capacity_rows = previsible_actual_rows
+        .checked_add(pending_previsible_reservations)
+        .ok_or_else(|| {
+            ObservationProviderError::RecoveryRequired(
+                "previsible row accounting overflow during v1 upgrade".to_owned(),
+            )
+        })
+        .map_err(definite_rollback)?;
+    let previsible_capacity_future = pending_previsible_reservations
+        .checked_mul(PREVISIBLE_TOTAL_BYTES)
+        .and_then(|reserved| previsible_future_bytes.checked_add(reserved))
+        .ok_or_else(|| {
+            ObservationProviderError::RecoveryRequired(
+                "previsible byte accounting overflow during v1 upgrade".to_owned(),
+            )
+        })
+        .map_err(definite_rollback)?;
+    transaction
+        .execute(
+            "UPDATE observation_previsible_capacity
+             SET row_count=?1, actual_encoded_bytes=?2, future_reserved_bytes=?3
+             WHERE singleton=1",
+            params![
+                previsible_capacity_rows,
+                previsible_actual_bytes,
+                previsible_capacity_future,
+            ],
+        )
+        .map_err(ObservationProviderError::from)
+        .map_err(definite_rollback)?;
+
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_termination_finalizations \
+            (operation_id,operation_kind,registry_instance_id,operation_boot_id,\
+             prepare_ack_digest,prepare_ack_nonce,prepare_sequence,member_set_digest,phase,\
+             cleanup_receipt_digest,cleanup_high_water_digest,cleanup_receipt_set_digest,\
+             cleanup_nonce,finalize_recovery_nonce,finalize_sequence,finalize_ack_digest,\
+             terminal_at_ms,audit_checkpoint_sequence,encoded_bytes,future_reserved_bytes) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        &finalizations,
+    )
+    .map_err(definite_rollback)?;
+    let (finalize_rows, finalize_actual_bytes, finalize_future_bytes): (i64, i64, i64) =
+        transaction
+            .query_row(
+                "SELECT COUNT(*),COALESCE(SUM(encoded_bytes),0),COALESCE(SUM(future_reserved_bytes),0)
+                 FROM observation_termination_finalizations",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(ObservationProviderError::from)
+            .map_err(definite_rollback)?;
+    transaction
+        .execute(
+            "UPDATE observation_termination_finalize_capacity
+             SET row_count=?1, actual_encoded_bytes=?2, future_reserved_bytes=?3
+             WHERE singleton=1",
+            params![finalize_rows, finalize_actual_bytes, finalize_future_bytes],
+        )
+        .map_err(ObservationProviderError::from)
+        .map_err(definite_rollback)?;
+
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_carrier_migrations \
+            (migration_id,registry_instance_id,m019_ledger_instance_id,\
+             cross_owner_key_epoch,source_m019_sequence,source_m019_head,\
+             source_m019_state_root,target_m019_sequence,target_m019_head,\
+             target_m019_state_root,sqlite_store_instance_digest,\
+             sqlite_retained_high_water,sqlite_source_root,sqlite_target_root,\
+             jsonl_store_instance_digest,jsonl_retained_high_water,\
+             jsonl_source_inventory_root,jsonl_target_inventory_root,\
+             frozen_row_set_digest,owner_plan_digest,freeze_receipt_digest,\
+             planned_row_count,issued_row_count,finalized_row_count,\
+             actual_encoded_bytes,future_reserved_bytes,phase,updated_registry_sequence) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
+        &carrier_migrations,
+    )
+    .map_err(definite_rollback)?;
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_carrier_migration_rows \
+            (migration_id,store_kind,event_key_digest,event_cursor_digest,\
+             receipt_nonce,legacy_receipt,owner_intent_digest,owner_preimage_digest,\
+             owner_postimage_digest,phase,owner_commit_receipt_digest,\
+             finalized_registry_sequence,encoded_bytes) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        &carrier_migration_rows,
+    )
+    .map_err(definite_rollback)?;
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_persisted_keyring_entries \
+            (key_id,status,master_key_epoch,last_issued_at_ms,\
+             sqlite_scan_sequence,jsonl_inventory_digest,jsonl_segment_count,\
+             jsonl_byte_count,retention_high_water_ms) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        &keyring_entries,
+    )
+    .map_err(definite_rollback)?;
+    insert_value_rows(
+        &transaction,
+        "INSERT INTO observation_retained_carrier_metadata \
+            (carrier_digest,event_id,cursor,identity_id,identity_class,\
+             identity_incarnation,declaration_digest,safe_event_digest,\
+             key_id,retained_until_ms) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        &retained_carriers,
+    )
+    .map_err(definite_rollback)?;
+    write_head_context(
+        &transaction,
+        head_context.previous_marker_root,
+        head_context.manifest_key_epoch,
+    )
+    .map_err(definite_rollback)?;
+
+    verify_observation_schema_fingerprint(&transaction)
+        .map_err(ObservationProviderError::from)
+        .map_err(definite_rollback)?;
+    verify_keyring_configuration(&transaction, config, keyring_projection)
+        .map_err(definite_rollback)?;
+    validate_durable_invariants(&transaction).map_err(definite_rollback)?;
+
+    let v2_state_root = compute_state_root(&transaction).map_err(definite_rollback)?;
+    let sequence = v1_ledger
+        .sequence
+        .checked_add(1)
+        .filter(|value| *value <= i64::MAX as u64)
+        .ok_or_else(|| {
+            ObservationProviderError::CapacityExceeded("registry sequence exhausted".to_owned())
+        })
+        .map_err(definite_rollback)?;
+    let mut write_set_hasher = Sha256::new();
+    write_set_hasher.update(SCHEMA_V1_TO_V2_UPGRADE_WRITE_SET_DOMAIN);
+    write_set_hasher.update(v1_ledger.state_root);
+    write_set_hasher.update(v2_state_root);
+    let write_set_digest: [u8; 32] = write_set_hasher.finalize().into();
+    let next_postimage = RegistryAnchorTuple {
+        registry_instance: v1_ledger.registry_instance,
+        sequence,
+        head: [0; 32],
+        state_root: v2_state_root,
+        keyring_root: v1_ledger.keyring_root,
+        role_allocation_root: v1_ledger.role_allocation_root,
+        migration_digest: v1_ledger.migration_digest,
+    };
+    let anchor_mutation = RegistryAnchorMutation::from_scheduler_postimage(
+        anchor,
+        v1_ledger,
+        next_postimage,
+        head_context,
+        8,
+        write_set_digest,
+    )
+    .map_err(ObservationProviderError::from)
+    .map_err(definite_rollback)?;
+    let next = anchor_mutation.next().clone();
+    write_ledger(&transaction, &next).map_err(definite_rollback)?;
+    verify_complete_roots(&transaction, &next).map_err(definite_rollback)?;
+    let proof_issuer = RegistryDatabaseCommitProofIssuer::for_mutation(anchor, &anchor_mutation)?;
+    let anchored = anchor.prepare_current(anchor_mutation)?;
+    transaction.commit()?;
+    checkpoint_and_sync_registry(conn, db_path)?;
+    let durable_next = read_ledger(conn)?.ok_or_else(|| {
+        ObservationProviderError::RecoveryRequired(
+            "committed v1-to-v2 upgrade ledger disappeared after checkpoint".to_owned(),
+        )
+    })?;
+    let database_proof = proof_issuer.from_durable_reread(anchor, durable_next)?;
+    let compacted = anchored
+        .database_committed(database_proof)?
+        .select_next()?
+        .compact()?;
+    if compacted.current() != &next {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "compacted anchor tuple differs from committed v2 SQLite tuple".to_owned(),
+        ));
+    }
+    let observed = anchor.observe()?;
+    if classify_recovery(&observed, &next)? != RegistryRecoveryDecision::Clean {
+        return Err(ObservationProviderError::RecoveryRequired(
+            "v1-to-v2 schema upgrade did not finish in the compact-current world".to_owned(),
+        ));
+    }
+    Ok(Some(next))
 }
 
 fn reconcile_external_anchor(
