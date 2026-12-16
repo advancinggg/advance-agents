@@ -2074,3 +2074,270 @@ async fn t17_contractor_deliverable_import_normalizes_md_frontmatter_syncs_meta_
         !*force && paths.iter().any(|p| p == "contractors/job_test_norm_1/chart.png")
     }));
 }
+
+#[tokio::test]
+async fn t17_workspace_fallback_sqlite_autoskip_custom_vault_dest_conflict_policies_and_deliverable_slices() {
+    use advance_git::{bootstrap_repo_at, DefaultGitCommitQueue};
+    use async_trait::async_trait;
+    use cap_contractors::{
+        import_staged_deliverables_with_options, read_staged_deliverable_slice,
+        stage_outbox_deliverables, DeliverableConflictPolicy, DeliverableImportOptions,
+    };
+
+    #[derive(Default)]
+    struct TrackingObserver {
+        records: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl cap_fs::RecordObserver for TrackingObserver {
+        async fn record_file_changed(&self, _agent_id: &str, path: &str) {
+            self.records.lock().unwrap().push(path.to_string());
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault");
+    let job_ws = base.join("job_ws_direct");
+    let staging_dir = base.join("staging").join("job_direct_1");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(job_ws.join("outbox")).unwrap();
+    fs::create_dir_all(job_ws.join("inputs")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/css")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/docs")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/data")).unwrap();
+    fs::create_dir_all(job_ws.join("landing-site/node_modules/pkg")).unwrap();
+
+    // Agent left `outbox/` empty and wrote directly into `<workspace>/landing-site/`.
+    fs::write(job_ws.join("inputs/spec.txt"), b"do not stage inputs").unwrap();
+    fs::write(
+        job_ws.join("landing-site/node_modules/pkg/index.js"),
+        b"module.exports = 1;",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/index.html"),
+        b"<!doctype html><html><head><link rel=\"stylesheet\" href=\"css/styles.css\"></head><body>Hello</body></html>",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/css/styles.css"),
+        b"body { margin: 0; }",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/docs/guide.md"),
+        b"# Launch Guide\nFirst edition.\n",
+    )
+    .unwrap();
+    fs::write(
+        job_ws.join("landing-site/data/local.sqlite"),
+        b"SQLite format 3\0mock",
+    )
+    .unwrap();
+
+    let (staged_files, staging_id) = stage_outbox_deliverables(&job_ws, &staging_dir).unwrap();
+    let names: Vec<&str> = staged_files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "landing-site/css/styles.css",
+            "landing-site/data/local.sqlite",
+            "landing-site/docs/guide.md",
+            "landing-site/index.html",
+        ]
+    );
+    let sqlite_item = staged_files
+        .iter()
+        .find(|f| f.name == "landing-site/data/local.sqlite")
+        .unwrap();
+    assert!(!sqlite_item.vault_importable);
+    assert!(sqlite_item
+        .vault_skip_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("SQLite"));
+
+    // Read chunked slice for `View Output` web preview & save-to-disk.
+    let slice = read_staged_deliverable_slice(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        "job_direct_1",
+        "landing-site/index.html",
+        0,
+        15,
+    )
+    .unwrap();
+    assert_eq!(slice.content_type, "text/html; charset=utf-8");
+    assert_eq!(slice.length, 15);
+    assert!(!slice.eof);
+    assert_eq!(slice.base64, "PCFkb2N0eXBlIGh0bWw+");
+
+    bootstrap_repo_at(&vault_home).unwrap();
+    let git_queue = Arc::new(DefaultGitCommitQueue::spawn(vault_home.clone()).unwrap());
+    let schema_loader = Arc::new(cap_fs::MetaSchemaLoader::new_with_default(
+        vault_home.join(".meta-schema.yaml"),
+    ));
+    let maintainer = Arc::new(cap_fs::MetaMaintainer::new(
+        schema_loader,
+        Arc::new(cap_fs::DefaultAtomicWriter),
+    ));
+    let obs = Arc::new(TrackingObserver::default());
+    maintainer.set_record_observer(Arc::clone(&obs) as Arc<dyn cap_fs::RecordObserver>);
+
+    // 1. Import folder `"landing-site"` into custom Vault folder `"projects/marketing"`:
+    //    `local.sqlite` is automatically skipped while the 3 regular files + `.meta.yaml` sidecars
+    //    are committed cleanly!
+    let receipt = import_staged_deliverables_with_options(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Fail,
+        },
+        &vault_home,
+        "job_direct_1",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(receipt.vault_directory, "projects/marketing");
+    assert_eq!(receipt.imported_files.len(), 3);
+    assert_eq!(receipt.skipped_files.len(), 1);
+    assert_eq!(
+        receipt.skipped_files[0].name,
+        "landing-site/data/local.sqlite"
+    );
+    assert!(
+        !vault_home
+            .join("projects/marketing/landing-site/data/local.sqlite")
+            .exists(),
+        "Vault-reserved .sqlite file must never land inside Vault"
+    );
+    assert!(receipt.commit_oid.is_some());
+
+    let guide_v1 = fs::read_to_string(
+        vault_home.join("projects/marketing/landing-site/docs/guide.md"),
+    )
+    .unwrap();
+    let (fm_v1, _) = cap_fs::parse_frontmatter(guide_v1.as_bytes())
+        .unwrap()
+        .unwrap();
+    let orig_entity_id = fm_v1.id().unwrap().to_string();
+    assert!(orig_entity_id.starts_with("e-"));
+
+    // 2. Re-importing colliding path under `Fail` reports exact Vault conflict path without touching disk.
+    let err = import_staged_deliverables_with_options(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site/docs".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Fail,
+        },
+        &vault_home,
+        "job_direct_1",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "import_name_collision: projects/marketing/landing-site/docs/guide.md"
+    );
+
+    // 3. Re-importing under `Skip` cleanly skips existing file.
+    let skip_receipt = import_staged_deliverables_with_options(
+        &staging_dir,
+        staging_id,
+        &staged_files,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site/docs".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Skip,
+        },
+        &vault_home,
+        "job_direct_1",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+    assert!(skip_receipt.imported_files.is_empty());
+    assert_eq!(skip_receipt.skipped_files.len(), 1);
+
+    // 4. Second job updates `guide.md` and imports with `Overwrite` -> preserves original `e-<ULID>` entity id!
+    let job_ws_v2 = base.join("job_ws_v2");
+    let staging_v2 = base.join("staging").join("job_direct_2");
+    fs::create_dir_all(job_ws_v2.join("outbox/landing-site/docs")).unwrap();
+    fs::write(
+        job_ws_v2.join("outbox/landing-site/docs/guide.md"),
+        b"# Launch Guide\nSecond revised edition with metrics.\n",
+    )
+    .unwrap();
+    let (staged_v2, staging_id_v2) = stage_outbox_deliverables(&job_ws_v2, &staging_v2).unwrap();
+
+    let ow_receipt = import_staged_deliverables_with_options(
+        &staging_v2,
+        staging_id_v2,
+        &staged_v2,
+        &DeliverableImportOptions {
+            selected_names: Some(vec!["landing-site/docs/guide.md".into()]),
+            destination_dir: Some("projects/marketing".into()),
+            strip_prefix: None,
+            conflict_policy: DeliverableConflictPolicy::Overwrite,
+        },
+        &vault_home,
+        "job_direct_2",
+        "antigravity",
+        Some(git_queue.as_ref()),
+        Some(&maintainer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ow_receipt.overwritten_files,
+        vec!["projects/marketing/landing-site/docs/guide.md"]
+    );
+    assert!(ow_receipt.commit_oid.is_some());
+
+    let guide_v2 = fs::read_to_string(
+        vault_home.join("projects/marketing/landing-site/docs/guide.md"),
+    )
+    .unwrap();
+    assert!(guide_v2.contains("Second revised edition with metrics."));
+    let (fm_v2, _) = cap_fs::parse_frontmatter(guide_v2.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fm_v2.id(),
+        Some(orig_entity_id.as_str()),
+        "Overwrite must preserve existing Markdown entity ID"
+    );
+    let docs_meta = maintainer
+        .load(&vault_home.join("projects/marketing/landing-site/docs"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        docs_meta
+            .entries
+            .get("guide.md")
+            .and_then(|e| e.id.as_deref()),
+        Some(orig_entity_id.as_str())
+    );
+}

@@ -344,12 +344,64 @@ pub struct JobEventView {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn default_vault_importable() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedDeliverableFile {
     pub name: String,
     pub size_bytes: u64,
     pub sha256: String,
     pub imported: bool,
+    #[serde(default = "default_vault_importable")]
+    pub vault_importable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_skip_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeliverableConflictPolicy {
+    #[default]
+    Fail,
+    Overwrite,
+    Skip,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverableImportOptions {
+    /// Selected relative file or folder names in the staged deliverable manifest (`None` = all).
+    #[serde(default)]
+    pub selected_names: Option<Vec<String>>,
+    /// Target Vault relative directory (`""` or `"/"` = Vault root; `None` = `"contractors/<job_id>"`).
+    #[serde(default)]
+    pub destination_dir: Option<String>,
+    /// Optional leading folder prefix to strip from selected staged paths.
+    #[serde(default)]
+    pub strip_prefix: Option<String>,
+    /// How existing Vault files at the target relative path should be handled.
+    #[serde(default)]
+    pub conflict_policy: DeliverableConflictPolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDeliverableFile {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedDeliverableSliceView {
+    pub job_id: String,
+    pub path: String,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub length: usize,
+    pub eof: bool,
+    pub sha256: String,
+    pub content_type: String,
+    pub base64: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -385,6 +437,10 @@ pub struct DeliverableImportReceipt {
     pub vault_directory: String,
     pub imported_files: Vec<String>,
     pub commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<SkippedDeliverableFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overwritten_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

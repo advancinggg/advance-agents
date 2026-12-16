@@ -30,15 +30,17 @@ use uuid::Uuid;
 use crate::channels::drive_channel_turn;
 use crate::history_sync::export_post_exit_session_history;
 use crate::intake::{
-    copy_inputs_into_workspace, import_staged_deliverables_to_vault, stage_outbox_deliverables,
-    validate_and_scan_inputs,
+    classify_vault_deliverable_eligibility, copy_inputs_into_workspace,
+    import_staged_deliverables_with_options, read_staged_deliverable_slice,
+    stage_outbox_deliverables, validate_and_scan_inputs,
 };
 use crate::model::{
     escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, ContractorJobDetail,
     ContractorJobState, ContractorJobSummary, ContractorNetworkMode, ContractorRecipe,
     ContractorRecipeView, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
-    ContractorUsageView, ContractorVendor, DeliverableImportReceipt, JobEventView,
-    PendingCommissionView, VendorSignInSessionView, VendorSignInStatusView,
+    ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
+    DeliverableImportReceipt, JobEventView, PendingCommissionView, StagedDeliverableSliceView,
+    VendorSignInSessionView, VendorSignInStatusView,
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
@@ -995,10 +997,61 @@ impl ContractorsManager {
         Ok(summary)
     }
 
+    pub fn read_deliverable_slice(
+        &self,
+        job_id: &str,
+        rel_path: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<StagedDeliverableSliceView, String> {
+        let (contractor_root, expected_staging_id, expected_files) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| format!("job_not_found: {job_id}"))?;
+            let staging_id = rec
+                .staging_dev_ino
+                .ok_or_else(|| "import_no_staging: job has no staged deliverables".to_owned())?;
+            (
+                guard.settings.contractor_root.clone(),
+                staging_id,
+                rec.detail.staged_files.clone(),
+            )
+        };
+        let staging_dir = contractor_root.join("staging").join(job_id);
+        read_staged_deliverable_slice(
+            &staging_dir,
+            expected_staging_id,
+            &expected_files,
+            job_id,
+            rel_path,
+            offset,
+            max_bytes,
+        )
+    }
+
     pub async fn import_deliverables(
         &self,
         job_id: &str,
         selected_names: Option<Vec<String>>,
+    ) -> Result<DeliverableImportReceipt, String> {
+        self.import_deliverables_with_options(
+            job_id,
+            DeliverableImportOptions {
+                selected_names,
+                destination_dir: None,
+                strip_prefix: None,
+                conflict_policy: DeliverableConflictPolicy::Fail,
+            },
+        )
+        .await
+    }
+
+    pub async fn import_deliverables_with_options(
+        &self,
+        job_id: &str,
+        options: DeliverableImportOptions,
     ) -> Result<DeliverableImportReceipt, String> {
         let (contractor_root, recipe_id, expected_staging_id, expected_files) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1024,11 +1077,17 @@ impl ContractorsManager {
         };
 
         let staging_dir = contractor_root.join("staging").join(job_id);
-        let receipt = import_staged_deliverables_to_vault(
+        let strip_pfx = options
+            .strip_prefix
+            .as_deref()
+            .map(|s| s.trim().trim_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{s}/"));
+        let receipt = import_staged_deliverables_with_options(
             &staging_dir,
             expected_staging_id,
             &expected_files,
-            selected_names.as_deref(),
+            &options,
             &self.cfg.vault_home,
             job_id,
             &recipe_id,
@@ -1037,20 +1096,45 @@ impl ContractorsManager {
         )
         .await?;
 
-        {
+        if !receipt.imported_files.is_empty() {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let root = guard.settings.contractor_root.clone();
             if let Some(rec) = guard.jobs.get_mut(job_id) {
+                let imported_folded: BTreeSet<String> = receipt
+                    .imported_files
+                    .iter()
+                    .map(|p| p.to_lowercase())
+                    .collect();
                 for f in &mut rec.detail.staged_files {
-                    let rel = format!("contractors/{job_id}/{}", f.name);
-                    if receipt.imported_files.contains(&rel) {
+                    let rel_in_target = if let Some(ref pfx) = strip_pfx {
+                        f.name
+                            .strip_prefix(pfx.as_str())
+                            .filter(|rest| !rest.is_empty())
+                            .unwrap_or(f.name.as_str())
+                    } else {
+                        f.name.as_str()
+                    };
+                    let candidate = if receipt.vault_directory.is_empty() {
+                        rel_in_target.to_lowercase()
+                    } else {
+                        format!("{}/{rel_in_target}", receipt.vault_directory).to_lowercase()
+                    };
+                    if imported_folded.contains(&candidate) {
                         f.imported = true;
                     }
                 }
+                let dest_disp = if receipt.vault_directory.is_empty() {
+                    "/"
+                } else {
+                    receipt.vault_directory.as_str()
+                };
                 push_job_event(
                     &mut rec.detail,
                     "imported",
-                    &format!("imported {} file(s) to vault", receipt.imported_files.len()),
+                    &format!(
+                        "imported {} file(s) to vault ({dest_disp})",
+                        receipt.imported_files.len()
+                    ),
                 );
                 let _ = persist_job_record(&root, rec);
             }
@@ -1694,7 +1778,12 @@ fn load_stored_jobs(root: &Path) -> BTreeMap<String, StoredJobRecord> {
             continue;
         }
         if let Ok(bytes) = fs::read(&p) {
-            if let Ok(rec) = serde_json::from_slice::<StoredJobRecord>(&bytes) {
+            if let Ok(mut rec) = serde_json::from_slice::<StoredJobRecord>(&bytes) {
+                for f in &mut rec.detail.staged_files {
+                    let (ok, reason) = classify_vault_deliverable_eligibility(&f.name);
+                    f.vault_importable = ok;
+                    f.vault_skip_reason = reason;
+                }
                 map.insert(rec.detail.summary.job_id.clone(), rec);
             }
         }
