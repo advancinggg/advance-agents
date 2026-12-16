@@ -299,7 +299,8 @@ async fn sc_t26_write_text_upserts_content_and_meta_real_db() {
             |r| r.get(0),
         )
         .expect("content row present");
-    assert_eq!(preview, "hello slice c");
+    assert!(preview.starts_with("---\nid: e-"), "{preview}");
+    assert!(preview.ends_with("---\nhello slice c"), "{preview}");
 
     let entry: String = conn
         .query_row(

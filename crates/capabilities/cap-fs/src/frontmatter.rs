@@ -408,6 +408,149 @@ pub fn normalize_with_preferred_id(
     Ok(out)
 }
 
+/// Populate missing single-track core metadata fields (`type`, `name`, `slug`, `description`,
+/// `tags`, `lifecycle`) on a file-level frontmatter mapping so `.md` frontmatter, `.meta.yaml`,
+/// and `EntityIndex` always carry the complete progressive-loading vocabulary.
+pub fn backfill_file_core_fields(
+    fields: &mut Mapping,
+    file_name: &str,
+    markdown_body: &[u8],
+    existing_meta: Option<&crate::meta_maintainer::EntryMetaValues>,
+    schema: &MetaSchema,
+) {
+    let key = |s: &str| Value::String(s.to_string());
+    let has_non_empty_str = |m: &Mapping, k: &str| -> bool {
+        m.get(key(k))
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let title_fallback = fields
+        .get(key("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+        .map(str::to_string);
+
+    if !has_non_empty_str(fields, "type") {
+        let ty = existing_meta
+            .map(|e| e.r#type.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "document".to_string());
+        fields.insert(key("type"), Value::String(ty));
+    }
+
+    if !has_non_empty_str(fields, "name") {
+        let name = title_fallback
+            .clone()
+            .or_else(|| {
+                existing_meta
+                    .map(|e| e.name.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| schema.auto_generate("name", file_name, markdown_body))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| file_name.to_string());
+        fields.insert(key("name"), Value::String(name));
+    }
+
+    if !has_non_empty_str(fields, "slug") {
+        let slug = existing_meta
+            .map(|e| e.slug.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| schema.auto_generate("slug", file_name, markdown_body))
+            .unwrap_or_default();
+        fields.insert(key("slug"), Value::String(slug));
+    }
+
+    if !has_non_empty_str(fields, "description") {
+        let extracted = schema
+            .auto_generate("description", file_name, markdown_body)
+            .filter(|s| !s.trim().is_empty());
+        let description = extracted
+            .or(title_fallback)
+            .or_else(|| {
+                existing_meta
+                    .map(|e| e.description.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("[pending] {file_name}"));
+        fields.insert(key("description"), Value::String(description));
+    }
+
+    if !fields.contains_key(key("tags")) {
+        if let Some(tags) = existing_meta.map(|e| &e.tags).filter(|t| !t.is_empty()) {
+            fields.insert(
+                key("tags"),
+                Value::Sequence(tags.iter().cloned().map(Value::String).collect()),
+            );
+        }
+    }
+
+    if !fields.contains_key(key("lifecycle")) {
+        let lifecycle = existing_meta
+            .and_then(|e| e.lifecycle.as_deref())
+            .filter(|s| matches!(*s, "draft" | "active" | "archived"))
+            .map(str::to_string)
+            .or_else(|| {
+                schema
+                    .optional
+                    .get("lifecycle")
+                    .and_then(|spec| spec.default.as_ref())
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "active".to_string());
+        fields.insert(key("lifecycle"), Value::String(lifecycle));
+    }
+}
+
+/// Ensure a Markdown write carries a canonical `--- ... ---` YAML frontmatter block:
+/// - If `body` lacks a leading `--- ... ---` block, synthesizes one before `body`.
+/// - If `body` already carries `--- ... ---`, backfills any missing core single-track fields
+///   (`id`, `type`, `name`, `slug`, `description`, `lifecycle`), validates against `schema`,
+///   and emits canonical YAML while preserving the Markdown body bytes after `---` untouched.
+pub fn ensure_markdown_frontmatter(
+    file_name: &str,
+    body: &[u8],
+    previous: Option<&FrontmatterDoc>,
+    existing_meta: Option<&crate::meta_maintainer::EntryMetaValues>,
+    schema: &MetaSchema,
+    ids: &mut dyn IdSource,
+    now: DateTime<Utc>,
+) -> Result<Vec<u8>, FrontmatterError> {
+    let (mut doc, body_offset) = parse_frontmatter(body)?.unwrap_or_default();
+    let id_key = Value::String(ID_KEY.into());
+    if !doc.fields.contains_key(&id_key) {
+        let inherited = previous
+            .and_then(|p| p.id())
+            .or_else(|| existing_meta.and_then(|e| e.id.as_deref()))
+            .filter(|s| is_valid_entity_id_str(s));
+        if let Some(pid) = inherited {
+            doc.fields
+                .insert(id_key, Value::String(pid.to_string()));
+        }
+    }
+    backfill_file_core_fields(
+        &mut doc.fields,
+        file_name,
+        &body[body_offset..],
+        existing_meta,
+        schema,
+    );
+    normalize_doc(&mut doc, previous, schema, ids, now)?;
+    let mut out = Vec::with_capacity(body.len() + 128);
+    out.extend_from_slice(b"---\n");
+    out.extend_from_slice(canonicalize(&doc, schema).as_bytes());
+    out.extend_from_slice(b"---\n");
+    out.extend_from_slice(&body[body_offset..]);
+    Ok(out)
+}
+
 /// True when `id` conforms to the `e-` prefixed entity id format.
 pub fn is_valid_entity_id_str(id: &str) -> bool {
     id.starts_with(ENTITY_ID_PREFIX)

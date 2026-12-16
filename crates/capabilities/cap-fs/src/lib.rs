@@ -64,9 +64,9 @@ pub use events::{
     MetaSource, RebuildReportSummary, SCHEMA_RELOADED_EVENT_TYPE,
 };
 pub use frontmatter::{
-    canonicalize, is_valid_entity_id_str, normalize, normalize_doc, normalize_with_preferred_id,
-    parse_frontmatter, FrontmatterDoc, FrontmatterError, IdSource, UlidIdSource,
-    MAX_FRONTMATTER_BLOCK_BYTES, MAX_ITEMS_PER_FILE,
+    backfill_file_core_fields, canonicalize, ensure_markdown_frontmatter, is_valid_entity_id_str,
+    normalize, normalize_doc, normalize_with_preferred_id, parse_frontmatter, FrontmatterDoc,
+    FrontmatterError, IdSource, UlidIdSource, MAX_FRONTMATTER_BLOCK_BYTES, MAX_ITEMS_PER_FILE,
 };
 pub use git_sync::{Adv003GitSync, GitSync, GitSyncError, GitSyncOp, PendingFsCommit};
 pub use history_provider::{FileHistoryProvider, StubFileHistoryProvider};

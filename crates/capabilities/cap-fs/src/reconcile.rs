@@ -103,7 +103,8 @@ use crate::events::{
 };
 use crate::meta_maintainer::{EntryMetaValues, MetaFile, MetaMaintainer};
 use crate::meta_schema::{
-    entity_type, is_markdown_name, read_frontmatter_type_bounded, MetaSchemaLoader,
+    entity_type, is_markdown_name, read_frontmatter_id_bounded, read_frontmatter_type_bounded,
+    MetaSchemaLoader,
 };
 
 /// Resolve + apply the entity `type` for one reconcile entry (ADR 2026-06-29
@@ -143,6 +144,33 @@ fn backfill_entry_type(
     } else {
         false
     }
+}
+
+/// Ensure every `.meta.yaml` entry has a stable `id: e-<ULID>`, adopting any
+/// existing `.md` frontmatter `id` on newly discovered or legacy id-less entries.
+fn backfill_entry_id(dir: &Path, name: &str, is_dir: bool, entry: &mut EntryMetaValues, is_new: bool) -> bool {
+    let fm_id = if !is_dir && is_markdown_name(name) && (is_new || entry.id.is_none()) {
+        read_frontmatter_id_bounded(&dir.join(name))
+    } else {
+        None
+    };
+    if let Some(fid) = fm_id {
+        if entry.id.as_deref() != Some(fid.as_str()) {
+            entry.id = Some(fid);
+            return true;
+        }
+        return false;
+    }
+    if entry
+        .id
+        .as_deref()
+        .is_some_and(crate::frontmatter::is_valid_entity_id_str)
+    {
+        return false;
+    }
+    use crate::frontmatter::IdSource;
+    entry.id = Some(crate::frontmatter::UlidIdSource.next_id());
+    true
 }
 
 /// Cap on `ReconcileReport.errors` length. Mirrors MODULE-004's
@@ -526,6 +554,9 @@ impl WorkspaceReconciler {
         // `changed` flag is needed.
         for (name, is_dir) in entries_on_disk {
             if let Some(entry) = current.entries.get_mut(name) {
+                if backfill_entry_id(dir, name, *is_dir, entry, true) {
+                    report.fields_repaired += 1;
+                }
                 if backfill_entry_type(dir, name, *is_dir, entry, true) {
                     report.fields_repaired += 1;
                 }
@@ -599,6 +630,10 @@ impl WorkspaceReconciler {
             let repaired = self.maintainer.repair_entry_required_fields(entry, &name);
             if !repaired.is_empty() {
                 report.fields_repaired += repaired.len() as u64;
+                changed = true;
+            }
+            if backfill_entry_id(dir, &name, is_dir, entry, is_new) {
+                report.fields_repaired += 1;
                 changed = true;
             }
             if backfill_entry_type(dir, &name, is_dir, entry, is_new) {

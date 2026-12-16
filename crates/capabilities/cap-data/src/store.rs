@@ -1082,6 +1082,14 @@ impl DataStore {
         if !fields.contains_key(Yaml::String("id".into())) {
             fields.insert(Yaml::String("id".into()), Yaml::String(self.ids.next_id()));
         }
+        let file_name = path.rsplit('/').next().unwrap_or(path.as_str());
+        cap_fs::frontmatter::backfill_file_core_fields(
+            &mut fields,
+            file_name,
+            body.as_bytes(),
+            None,
+            &self.schema(),
+        );
         let id = EntityId(
             fields
                 .get(Yaml::String("id".into()))

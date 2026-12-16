@@ -380,16 +380,13 @@ struct FrontmatterType {
     r#type: Option<String>,
 }
 
-/// Hardened bounded head-read of a `.md` file's OKF frontmatter `type`.
-///
-/// Mirrors [`read_schema_bounded`]: unix `O_NOFOLLOW | O_NONBLOCK` open +
-/// handle-`fstat` regular-file re-check + bounded read. A FIFO/device/socket
-/// never blocks `open()` (`O_NONBLOCK`) and is rejected by the fstat; a leaf
-/// symlink fails the open with `ELOOP`; any of these → `None` (→ `document`
-/// fallback). This is the deliberate, bounded exception to the reconciler's
-/// "does NOT read each file's bytes" policy (MODULE-002 §1.4.6) and is called
-/// ONLY for type-absent `.md` entries during reconciliation.
-pub fn read_frontmatter_type_bounded(path: &Path) -> Option<String> {
+#[derive(Deserialize)]
+struct FrontmatterId {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+fn read_frontmatter_head_bounded(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     let opened = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -417,7 +414,55 @@ pub fn read_frontmatter_type_bounded(path: &Path) -> Option<String> {
     file.take(MAX_FRONTMATTER_HEAD_BYTES as u64)
         .read_to_end(&mut bytes)
         .ok()?;
+    Some(bytes)
+}
+
+/// Hardened bounded head-read of a `.md` file's OKF frontmatter `type`.
+///
+/// Mirrors [`read_schema_bounded`]: unix `O_NOFOLLOW | O_NONBLOCK` open +
+/// handle-`fstat` regular-file re-check + bounded read. A FIFO/device/socket
+/// never blocks `open()` (`O_NONBLOCK`) and is rejected by the fstat; a leaf
+/// symlink fails the open with `ELOOP`; any of these → `None` (→ `document`
+/// fallback). This is the deliberate, bounded exception to the reconciler's
+/// "does NOT read each file's bytes" policy (MODULE-002 §1.4.6) and is called
+/// ONLY for type-absent `.md` entries during reconciliation.
+pub fn read_frontmatter_type_bounded(path: &Path) -> Option<String> {
+    let bytes = read_frontmatter_head_bounded(path)?;
     parse_frontmatter_type(&bytes)
+}
+
+/// Hardened bounded head-read of a `.md` file's frontmatter `id` (`e-...`), used by
+/// startup reconciliation when backfilling a legacy `.meta.yaml` entry lacking `id`.
+pub fn read_frontmatter_id_bounded(path: &Path) -> Option<String> {
+    let bytes = read_frontmatter_head_bounded(path)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut end = None;
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" || trimmed == "..." {
+            end = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let block = &rest[..end?];
+    if advance_shared_types::yaml_guard::yaml_has_alias_refs(block)
+        || !advance_shared_types::yaml_guard::yaml_nesting_within_bound(block)
+    {
+        return None;
+    }
+    let fm: FrontmatterId = serde_yml::from_str(block).ok()?;
+    let id = fm.id?;
+    let id = id.trim();
+    if crate::frontmatter::is_valid_entity_id_str(id) {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 /// Strip the last `.ext` from a filename.

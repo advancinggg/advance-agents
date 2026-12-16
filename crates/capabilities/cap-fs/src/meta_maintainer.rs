@@ -515,16 +515,23 @@ impl MetaMaintainer {
     /// which every subsequent load (4 MiB+) fails and the directory becomes
     /// permanently unscannable (self-DoS, AC-10 invariant violated).
     pub async fn write(&self, dir: &Path, meta: &MetaFile) -> Result<Vec<u8>, FsError> {
+        let bytes = Self::serialize_meta_bytes(meta)?;
+        let path = Self::meta_path(dir);
+        self.writer.write(&path, &bytes).await?;
+        Ok(bytes)
+    }
+
+    /// Canonical bounded `.meta.yaml` serialization shared by `MetaMaintainer::write`
+    /// and `OperatorFiles` sidecar persistence so every write preserves `id`, `name`,
+    /// `slug`, `description`, `type`, `tags`, `lifecycle`, and extension fields.
+    pub fn serialize_meta_bytes(meta: &MetaFile) -> Result<Vec<u8>, FsError> {
         let yaml = serialize_meta_yaml(meta)?;
         if yaml.len() > MAX_META_YAML_BYTES {
             return Err(FsError::IoError(format!(
                 ".meta.yaml serialization exceeds MAX_META_YAML_BYTES ({MAX_META_YAML_BYTES} bytes)"
             )));
         }
-        let path = Self::meta_path(dir);
-        let bytes = yaml.into_bytes();
-        self.writer.write(&path, &bytes).await?;
-        Ok(bytes)
+        Ok(yaml.into_bytes())
     }
 
     /// Update `_scope` (used by update-scope host fn). Validates description

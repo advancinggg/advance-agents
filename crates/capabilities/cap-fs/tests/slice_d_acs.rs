@@ -413,7 +413,9 @@ async fn sd_t44_real_write_advances_head_with_attribution_prefix() {
     );
 
     let blob = head_tree_blob(&repo, "agent-1/notes.md").expect("notes.md blob in tree");
-    assert_eq!(blob, b"hello");
+    let blob_str = String::from_utf8(blob).unwrap();
+    assert!(blob_str.starts_with("---\nid: e-"), "{blob_str}");
+    assert!(blob_str.ends_with("---\nhello"), "{blob_str}");
     let meta = head_tree_blob(&repo, "agent-1/.meta.yaml").expect(".meta.yaml blob in tree");
     let meta_str = String::from_utf8(meta).unwrap();
     assert!(
@@ -695,10 +697,16 @@ async fn sd_t46_two_agents_produce_two_attribution_commits_deterministically() {
 
     // Tree of HEAD (agent-b's commit): both agents' files should be present
     // because the second commit's index includes both agents' staged paths.
-    let blob_a = head_tree_blob(&repo, "agent-a/notes.md").expect("agent-a notes.md");
-    assert_eq!(blob_a, b"a");
-    let blob_b = head_tree_blob(&repo, "agent-b/notes.md").expect("agent-b notes.md");
-    assert_eq!(blob_b, b"b");
+    let blob_a = String::from_utf8(
+        head_tree_blob(&repo, "agent-a/notes.md").expect("agent-a notes.md"),
+    )
+    .unwrap();
+    assert!(blob_a.starts_with("---\nid: e-") && blob_a.ends_with("---\na"), "{blob_a}");
+    let blob_b = String::from_utf8(
+        head_tree_blob(&repo, "agent-b/notes.md").expect("agent-b notes.md"),
+    )
+    .unwrap();
+    assert!(blob_b.starts_with("---\nid: e-") && blob_b.ends_with("---\nb"), "{blob_b}");
 }
 
 // SD-T47: fs.write then fs.delete of same file = 2 commits; second commit

@@ -173,10 +173,48 @@ async fn plain_md_frontmatter_md_and_binary_asset_share_single_track_projection_
         .unwrap();
     assert!(matches!(&res[0], Val::Result(Ok(None))));
 
-    // Plain `.md` bytes on disk remain pure Markdown (no forced frontmatter injection).
+    // Mandatory `.md` frontmatter invariant: writing a plain `.md` file without `---`
+    // automatically materializes canonical YAML frontmatter on disk while preserving the
+    // Markdown prose body below `---\n`, sharing the exact same entity `id` as `.meta.yaml`.
+    let initial_notes_disk = std::fs::read_to_string(ws.join("notes.md")).unwrap();
+    assert!(
+        initial_notes_disk.starts_with("---\nid: e-"),
+        "plain .md write must synthesize mandatory frontmatter:\n{initial_notes_disk}"
+    );
+    assert!(
+        initial_notes_disk.ends_with("---\n# Plain Notes\nBody text\n"),
+        "original Markdown body must remain intact after frontmatter:\n{initial_notes_disk}"
+    );
+    let (initial_fm, _) = parse_frontmatter(initial_notes_disk.as_bytes())
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        std::fs::read_to_string(ws.join("notes.md")).unwrap(),
-        "# Plain Notes\nBody text\n"
+        initial_fm
+            .fields
+            .get(serde_yml::Value::String("type".into()))
+            .and_then(|v| v.as_str()),
+        Some("document")
+    );
+    assert_eq!(
+        initial_fm
+            .fields
+            .get(serde_yml::Value::String("name".into()))
+            .and_then(|v| v.as_str()),
+        Some("notes")
+    );
+    assert_eq!(
+        initial_fm
+            .fields
+            .get(serde_yml::Value::String("slug".into()))
+            .and_then(|v| v.as_str()),
+        Some("notes")
+    );
+    assert_eq!(
+        initial_fm
+            .fields
+            .get(serde_yml::Value::String("description".into()))
+            .and_then(|v| v.as_str()),
+        Some("Plain Notes")
     );
 
     let meta_initial = maintainer.load(&ws).await.unwrap().unwrap();
@@ -185,6 +223,7 @@ async fn plain_md_frontmatter_md_and_binary_asset_share_single_track_projection_
         .get("notes.md")
         .and_then(|e| e.id.clone())
         .expect("plain .md gets an entity id in .meta.yaml");
+    assert_eq!(initial_fm.id(), Some(notes_initial_id.as_str()));
     let png_id = meta_initial
         .entries
         .get("arch.png")
@@ -301,4 +340,118 @@ async fn plain_md_frontmatter_md_and_binary_asset_share_single_track_projection_
         hits.iter().filter(|(_, p)| p == "notes.md").count() >= 3,
         "{hits:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_vault_create_edit_move_copy_delete_preserves_full_single_track_meta() {
+    use cap_fs::operator::{
+        CopyItem, FilesDelete, FilesDeleteItem, FilesMoveItem, WriteIntent,
+    };
+    use common::{operator_actor, OperatorHarness};
+
+    let h = OperatorHarness::open().await;
+
+    // 1. Human creates a `.md` file with canonical frontmatter and uploads a `.png` asset.
+    let md_v1 = b"---\nname: roadmap\nslug: roadmap\ndescription: Initial roadmap\ntype: document\nlifecycle: active\n---\n\n# Roadmap\n";
+    let created_md = h
+        .upload("roadmap.md", WriteIntent::Create, None, md_v1)
+        .await
+        .unwrap();
+    h.upload(
+        "diagram.png",
+        WriteIntent::Create,
+        None,
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    )
+    .await
+    .unwrap();
+
+    let meta1 = MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join(".meta.yaml")).unwrap())
+        .unwrap();
+    let md_entry1 = meta1.entries.get("roadmap.md").unwrap();
+    let png_entry1 = meta1.entries.get("diagram.png").unwrap();
+    let md_id = md_entry1.id.clone().expect("roadmap.md has entity id");
+    let png_id = png_entry1.id.clone().expect("diagram.png has entity id");
+    assert!(md_id.starts_with("e-"));
+    assert!(png_id.starts_with("e-"));
+    assert_eq!(md_entry1.r#type, "document");
+    assert_eq!(png_entry1.r#type, "asset");
+    assert_eq!(md_entry1.slug, "roadmap");
+    assert_eq!(png_entry1.slug, "diagram");
+
+    // 2. Human edits frontmatter in Vault -> `.meta.yaml` syncs updated title/description/tags while keeping `md_id`.
+    let md_v2 = b"---\nname: Q4 Roadmap\nslug: roadmap\ndescription: Updated Q4 summary\ntype: project\ntags:\n  - q4\nlifecycle: active\n---\n\n# Roadmap\n";
+    h.upload("roadmap.md", WriteIntent::Edit, created_md.oid, md_v2)
+        .await
+        .unwrap();
+    let meta2 = MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join(".meta.yaml")).unwrap())
+        .unwrap();
+    let md_entry2 = meta2.entries.get("roadmap.md").unwrap();
+    assert_eq!(md_entry2.id.as_deref(), Some(md_id.as_str()));
+    assert_eq!(md_entry2.name, "Q4 Roadmap");
+    assert_eq!(md_entry2.description, "Updated Q4 summary");
+    assert_eq!(md_entry2.r#type, "project");
+    assert_eq!(md_entry2.tags, vec!["q4".to_string()]);
+
+    // 3. Human copies `diagram.png` -> `diagram-copy.png` receives a fresh entity id in `.meta.yaml`.
+    h.core
+        .copy_items(
+            &operator_actor(),
+            &[CopyItem {
+                from: "diagram.png".into(),
+                to: "diagram-copy.png".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let meta3 = MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join(".meta.yaml")).unwrap())
+        .unwrap();
+    let png_copy = meta3
+        .entries
+        .get("diagram-copy.png")
+        .expect("copied asset has .meta.yaml entry");
+    assert!(png_copy.id.as_deref().unwrap_or_default().starts_with("e-"));
+    assert_ne!(png_copy.id, Some(png_id.clone()), "copy must mint a distinct entity id");
+    assert_eq!(png_copy.r#type, "asset");
+
+    // 4. Human renames `roadmap.md` -> `roadmap-2027.md`: `id`, `slug`, `type`, `tags`, `lifecycle` all survive!
+    h.core
+        .move_items(
+            &operator_actor(),
+            &[FilesMoveItem {
+                from: "roadmap.md".into(),
+                to: "roadmap-2027.md".into(),
+                base_oid: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let meta4 = MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join(".meta.yaml")).unwrap())
+        .unwrap();
+    assert!(!meta4.entries.contains_key("roadmap.md"));
+    let moved_md = meta4.entries.get("roadmap-2027.md").unwrap();
+    assert_eq!(moved_md.id.as_deref(), Some(md_id.as_str()));
+    assert_eq!(moved_md.r#type, "project");
+    assert_eq!(moved_md.tags, vec!["q4".to_string()]);
+
+    // 5. Human deletes `diagram-copy.png` -> entry is removed from `.meta.yaml` too.
+    h.core
+        .delete(
+            &operator_actor(),
+            &FilesDelete {
+                items: vec![FilesDeleteItem {
+                    path: "diagram-copy.png".into(),
+                    base_oid: None,
+                }],
+                recursive: false,
+                include_uncommitted: true,
+                confirm_unversioned: true,
+            },
+        )
+        .await
+        .unwrap();
+    let meta5 = MetaMaintainer::parse_meta_bytes(&std::fs::read(h.home.join(".meta.yaml")).unwrap())
+        .unwrap();
+    assert!(!meta5.entries.contains_key("diagram-copy.png"));
+    assert_eq!(meta5.entries.get("diagram.png").and_then(|e| e.id.as_deref()), Some(png_id.as_str()));
 }

@@ -448,35 +448,39 @@ async fn sqlite_sync_after_write(
         );
     }
 
-    // Entity-data lane E1: the entity projection of a Markdown file (its frontmatter record
-    // + inline items) replaces the path's rows in the entity index. Entity paths carry no
-    // leading slash.
-    if crate::meta_schema::is_markdown_name(file_name) {
-        let entity_path = ws_path.trim_start_matches('/').to_string();
-        let projected = crate::entity_projection::project_bytes(
-            data,
-            schema,
-            &m004_agent,
-            &entity_path,
-            chrono::Utc::now(),
+    // Unified single-track entity projection: every file (`.md` with frontmatter + inline items,
+    // and non-`.md` `asset` entries backed by `.meta.yaml`) replaces the path's rows in the
+    // entity index. Entity paths carry no leading slash.
+    let entity_path = ws_path.trim_start_matches('/').to_string();
+    let md_bytes = if crate::meta_schema::is_markdown_name(file_name) {
+        Some(data)
+    } else {
+        None
+    };
+    let projected = crate::entity_projection::project_entry_with_meta(
+        md_bytes,
+        entry,
+        schema,
+        &m004_agent,
+        &entity_path,
+        chrono::Utc::now(),
+    );
+    let outcome = match projected {
+        Ok(rows) => sync.upsert_entities(&m004_agent, &entity_path, rows).await,
+        Err(e) => Err(FsSyncError(e)),
+    };
+    if let Err(FsSyncError(msg)) = outcome {
+        emit_runtime_degraded(
+            emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            "sqlite_sync_failed",
+            serde_json::json!({
+                "vpath": path,
+                "op": "upsert_entities",
+                "error": msg,
+            }),
         );
-        let outcome = match projected {
-            Ok(rows) => sync.upsert_entities(&m004_agent, &entity_path, rows).await,
-            Err(e) => Err(FsSyncError(e)),
-        };
-        if let Err(FsSyncError(msg)) = outcome {
-            emit_runtime_degraded(
-                emitter,
-                &ctx.agent_id,
-                &ctx.trace_id,
-                "sqlite_sync_failed",
-                serde_json::json!({
-                    "vpath": path,
-                    "op": "upsert_entities",
-                    "error": msg,
-                }),
-            );
-        }
     }
 }
 
@@ -569,22 +573,20 @@ async fn sqlite_sync_after_delete(
         );
     }
 
-    // Entity-data lane E1: drop the deleted file's entity rows (idempotent).
-    if crate::meta_schema::is_markdown_name(file_name) {
-        let entity_path = ws_path.trim_start_matches('/');
-        if let Err(FsSyncError(msg)) = sync.delete_entities(&m004_agent, entity_path).await {
-            emit_runtime_degraded(
-                emitter,
-                &ctx.agent_id,
-                &ctx.trace_id,
-                "sqlite_sync_failed",
-                serde_json::json!({
-                    "vpath": path,
-                    "op": "delete_entities",
-                    "error": msg,
-                }),
-            );
-        }
+    // Unified single-track entity index: drop the deleted file's entity rows (idempotent).
+    let entity_path = ws_path.trim_start_matches('/');
+    if let Err(FsSyncError(msg)) = sync.delete_entities(&m004_agent, entity_path).await {
+        emit_runtime_degraded(
+            emitter,
+            &ctx.agent_id,
+            &ctx.trace_id,
+            "sqlite_sync_failed",
+            serde_json::json!({
+                "vpath": path,
+                "op": "delete_entities",
+                "error": msg,
+            }),
+        );
     }
 }
 
@@ -961,10 +963,11 @@ impl HostFunctionHandler for FsWriteHandler {
                 Err(e) => return Ok(ok_err_variant(&e)),
             };
 
-            // Entity-data lane E1 + unified single-track metadata: a Markdown write goes
-            // through the frontmatter codec BEFORE anything is committed, inheriting any
-            // pre-existing `.meta.yaml` `entry.id` so adding frontmatter to an existing `.md`
-            // file never splits its entity id.
+            // Entity-data lane E1 + unified single-track metadata: EVERY Markdown write goes
+            // through `ensure_markdown_frontmatter` BEFORE anything is committed, synthesizing
+            // or completing a canonical `--- ... ---` block (`id`, `type`, `name`, `slug`,
+            // `description`, `lifecycle`) and inheriting any pre-existing `.meta.yaml`
+            // `entry.id` so file frontmatter, `.meta.yaml`, and SQLite share one entity id.
             let schema = maintainer.schema();
             if crate::meta_schema::is_markdown_name(&file_name) {
                 let previous = match tokio::fs::read(&physical).await {
@@ -974,15 +977,15 @@ impl HostFunctionHandler for FsWriteHandler {
                         .map(|(doc, _)| doc),
                     Err(_) => None,
                 };
-                let preferred_id = meta_pre
+                let existing_entry = meta_pre
                     .as_ref()
-                    .and_then(|m| m.entries.get(&file_name))
-                    .and_then(|e| e.id.as_deref());
+                    .and_then(|m| m.entries.get(&file_name));
                 let mut ids = crate::frontmatter::UlidIdSource;
-                match crate::frontmatter::normalize_with_preferred_id(
+                match crate::frontmatter::ensure_markdown_frontmatter(
+                    &file_name,
                     &data,
                     previous.as_ref(),
-                    preferred_id,
+                    existing_entry,
                     &schema,
                     &mut ids,
                     chrono::Utc::now(),

@@ -905,15 +905,18 @@ impl OperatorFiles {
             return Err(FilesError::MixedDestinations);
         }
         let mut targets = Vec::new();
-        let mut touch: Vec<String> = Vec::new();
+        let mut touch_from: Vec<String> = Vec::new();
+        let mut touch_to: Vec<String> = Vec::new();
         for (from, to, _) in &normalized {
             targets.push(file_or_tree(self, from, AdoptPolicy::Always)?);
             targets.push(file_target(to, AdoptPolicy::IfDiskAbsent)?);
             push_sidecar(&mut targets, &parent_of(from))?;
             push_sidecar(&mut targets, &parent_of(to))?;
-            touch.push(from.clone());
-            touch.push(to.clone());
+            touch_from.push(from.clone());
+            touch_to.push(to.clone());
         }
+        let mut touch = touch_from;
+        touch.extend(touch_to);
         let rename = normalized.len() == 1
             && normalized
                 .first()
@@ -939,13 +942,19 @@ impl OperatorFiles {
                 refuse_write(FilesOp::CreateIn, to_chain.facts())?;
                 let st = statat_nofollow(from_chain.current_fd(), &from_leaf)?;
                 let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
-                rekey_move_sidecars(lock.core, from, to, &from_leaf, &to_leaf)?;
+                let sidecars =
+                    rekey_move_sidecars(lock.core, from, to, &from_leaf, &to_leaf, is_dir)?;
                 publish_noreplace(
                     from_chain.current_fd(),
                     &from_leaf,
                     to_chain.current_fd(),
                     &to_leaf,
                 )?;
+                for (dir_rel, yaml) in sidecars {
+                    if !yaml.is_empty() {
+                        changes.push(sidecar_put_role(&dir_rel, yaml, ChangeRole::Sidecar)?);
+                    }
+                }
                 undo.push(Undo::RenameBack {
                     from_parent: abs_rel(lock.core, &parent_of(to)),
                     from_name: to_leaf.clone(),
@@ -1079,6 +1088,20 @@ impl OperatorFiles {
                             role: ChangeRole::Primary,
                         }
                     });
+                    let parent_rel = parent_of(p);
+                    let parent_abs = abs_rel(lock.core, &parent_rel);
+                    if let Some(mut parent_meta) = load_meta_file(&parent_abs) {
+                        if take_entry(&mut parent_meta, &leaf).is_some() {
+                            let yaml = store_meta_file(&parent_abs, &parent_meta)?;
+                            if !yaml.is_empty() {
+                                changes.push(sidecar_put_role(
+                                    &parent_rel,
+                                    yaml,
+                                    ChangeRole::Sidecar,
+                                )?);
+                            }
+                        }
+                    }
                     jitems.push(JournalItem {
                         kind: JournalItemKind::Trash,
                         from_rel: Some(p.clone()),
@@ -1406,7 +1429,6 @@ impl OperatorFiles {
             targets.push(file_or_tree(self, from, AdoptPolicy::Always)?);
             targets.push(file_target(to, AdoptPolicy::IfDiskAbsent)?);
             push_sidecar(&mut targets, &parent_of(to))?;
-            touch.push(from.clone());
             touch.push(to.clone());
         }
         self.run_mutation(
@@ -1454,9 +1476,16 @@ impl OperatorFiles {
                     }
                     undo.push(Undo::Unlink {
                         parent: abs_rel(lock.core, &parent_of(to)),
-                        name: to_leaf,
+                        name: to_leaf.clone(),
                         dir: is_dir,
                     });
+                    if let Some((dir_rel, yaml)) =
+                        copy_entry_sidecar(lock.core, from, to, &from_leaf, &to_leaf, is_dir)?
+                    {
+                        if !yaml.is_empty() {
+                            changes.push(sidecar_put_role(&dir_rel, yaml, ChangeRole::Sidecar)?);
+                        }
+                    }
                     jitems.push(JournalItem {
                         kind: JournalItemKind::Write,
                         from_rel: Some(from.clone()),
@@ -1590,7 +1619,7 @@ impl OperatorFiles {
         let req = UserCommitRequest {
             actor: ext.actor.clone(),
             op: user_op,
-            changes: applied.changes,
+            changes: unique_put_changes(applied.changes),
             correlation_id: Some(ext.op_id.clone()),
             provenance: ext.provenance.clone(),
         };
@@ -1898,26 +1927,11 @@ fn load_meta_file(dir_abs: &Path) -> Option<MetaFile> {
     crate::meta_maintainer::MetaMaintainer::parse_meta_bytes(&bytes).ok()
 }
 
-fn store_meta_file(dir_abs: &Path, meta: &MetaFile) -> Result<(), FilesError> {
+fn store_meta_file(dir_abs: &Path, meta: &MetaFile) -> Result<Vec<u8>, FilesError> {
     std::fs::create_dir_all(dir_abs).map_err(io)?;
-    let desc = meta.scope.description.replace(['\n', '"'], " ");
-    let mut yaml = format!("_scope:\n  description: \"{desc}\"\n");
-    for (name, entry) in &meta.entries {
-        let safe = name.replace('"', "");
-        let ename = entry.name.replace('"', "");
-        let edesc = entry.description.replace(['\n', '"'], " ");
-        yaml.push_str(&format!(
-            "{safe}:\n  name: \"{ename}\"\n  description: \"{edesc}\"\n"
-        ));
-        if !entry.tags.is_empty() {
-            yaml.push_str("  tags:\n");
-            for tag in &entry.tags {
-                let t = tag.replace(['\n', '"'], " ");
-                yaml.push_str(&format!("    - \"{t}\"\n"));
-            }
-        }
-    }
-    std::fs::write(dir_abs.join(META_SIDECAR_NAME), yaml).map_err(io)
+    let bytes = crate::meta_maintainer::MetaMaintainer::serialize_meta_bytes(meta).map_err(io)?;
+    std::fs::write(dir_abs.join(META_SIDECAR_NAME), &bytes).map_err(io)?;
+    Ok(bytes)
 }
 
 fn purge_trash_for_op(files_state: &Path, op_id: &str) {
@@ -1945,27 +1959,111 @@ fn rekey_move_sidecars(
     to: &str,
     from_leaf: &str,
     to_leaf: &str,
-) -> Result<(), FilesError> {
-    let src_parent = abs_rel(core, &parent_of(from));
-    let dst_parent = abs_rel(core, &parent_of(to));
+    is_dir: bool,
+) -> Result<Vec<(String, Vec<u8>)>, FilesError> {
+    let src_parent_rel = parent_of(from);
+    let dst_parent_rel = parent_of(to);
+    let src_parent = abs_rel(core, &src_parent_rel);
+    let dst_parent = abs_rel(core, &dst_parent_rel);
+    let src_had_sidecar = src_parent.join(META_SIDECAR_NAME).exists();
     let mut src_meta = load_meta_file(&src_parent).unwrap_or_default();
-    let taken = take_entry(&mut src_meta, from_leaf);
+    let mut taken = take_entry(&mut src_meta, from_leaf);
+    if taken.is_none() {
+        if let Some(m) = core.maintainer.as_ref() {
+            let body = if is_dir {
+                Vec::new()
+            } else {
+                std::fs::read(abs_rel(core, from)).unwrap_or_default()
+            };
+            if let Ok((synthesized, _)) = m.add_entry_for_write(None, to_leaf, &body) {
+                if let Some(mut entry) = synthesized.entries.get(to_leaf).cloned() {
+                    if is_dir {
+                        entry.r#type = "collection".to_string();
+                        entry
+                            .extra
+                            .insert("is_dir".to_string(), serde_yml::Value::Bool(true));
+                    }
+                    taken = Some(entry);
+                }
+            }
+        }
+    }
     if src_parent == dst_parent {
         if let Some(entry) = taken {
             let _ = put_entry(&mut src_meta, to_leaf, entry);
         } else {
             let _ = rekey_entry(&mut src_meta, from_leaf, to_leaf);
         }
-        store_meta_file(&src_parent, &src_meta)?;
-        return Ok(());
+        let yaml = store_meta_file(&src_parent, &src_meta)?;
+        return Ok(vec![(src_parent_rel, yaml)]);
     }
-    store_meta_file(&src_parent, &src_meta)?;
+    let mut out = Vec::new();
+    if src_had_sidecar || !src_meta.entries.is_empty() {
+        let src_yaml = store_meta_file(&src_parent, &src_meta)?;
+        out.push((src_parent_rel, src_yaml));
+    }
     let mut dst_meta = load_meta_file(&dst_parent).unwrap_or_default();
     if let Some(entry) = taken {
         let _ = put_entry(&mut dst_meta, to_leaf, entry);
     }
-    store_meta_file(&dst_parent, &dst_meta)?;
-    Ok(())
+    let dst_yaml = store_meta_file(&dst_parent, &dst_meta)?;
+    out.push((dst_parent_rel, dst_yaml));
+    Ok(out)
+}
+
+fn copy_entry_sidecar(
+    core: &OperatorFiles,
+    from: &str,
+    to: &str,
+    from_leaf: &str,
+    to_leaf: &str,
+    is_dir: bool,
+) -> Result<Option<(String, Vec<u8>)>, FilesError> {
+    let Some(m) = core.maintainer.as_ref() else {
+        return Ok(None);
+    };
+    let src_parent = abs_rel(core, &parent_of(from));
+    let dst_parent_rel = parent_of(to);
+    let dst_parent = abs_rel(core, &dst_parent_rel);
+    let src_entry = load_meta_file(&src_parent)
+        .and_then(|mut sm| take_entry(&mut sm, from_leaf));
+    let mut dst_meta = load_meta_file(&dst_parent).unwrap_or_default();
+    let body = if is_dir {
+        Vec::new()
+    } else {
+        std::fs::read(abs_rel(core, to)).unwrap_or_default()
+    };
+    let (mut next_meta, _) = m
+        .add_entry_for_write(Some(dst_meta.clone()), to_leaf, &body)
+        .map_err(io)?;
+    if let Some(entry) = next_meta.entries.get_mut(to_leaf) {
+        use crate::frontmatter::IdSource;
+        // Every copy receives a fresh entity id in `.meta.yaml` so copying an asset or
+        // plain Markdown file never collides with the source entry's entity id.
+        entry.id = Some(crate::frontmatter::UlidIdSource.next_id());
+        if is_dir {
+            entry.r#type = "collection".to_string();
+            entry
+                .extra
+                .insert("is_dir".to_string(), serde_yml::Value::Bool(true));
+        } else if let Some(src) = src_entry {
+            if !src.description.is_empty() && !src.description.starts_with("[pending] ") {
+                entry.description = src.description;
+            }
+            if !src.tags.is_empty() {
+                entry.tags = src.tags;
+            }
+            if !src.r#type.is_empty() {
+                entry.r#type = src.r#type;
+            }
+            if src.lifecycle.is_some() {
+                entry.lifecycle = src.lifecycle;
+            }
+        }
+    }
+    dst_meta = next_meta;
+    let yaml = store_meta_file(&dst_parent, &dst_meta)?;
+    Ok(Some((dst_parent_rel, yaml)))
 }
 
 fn write_dir_sidecar(
@@ -2447,25 +2545,36 @@ fn publish_staged_item(
     let bytes = std::fs::read(&published).map_err(io)?;
     changes.push(PathChange::Put {
         path: repo_path(rel)?,
-        content: BlobSource::Bytes(bytes),
+        content: BlobSource::Bytes(bytes.clone()),
         role: ChangeRole::Primary,
         executable: None,
         stat: None,
     });
-    if create {
+    let has_frontmatter_edit = !create
+        && crate::meta_schema::is_markdown_name(&leaf)
+        && crate::frontmatter::parse_frontmatter(&bytes)
+            .ok()
+            .flatten()
+            .is_some();
+    if create || has_frontmatter_edit {
         if let Some(m) = lock.core.maintainer.as_ref() {
             let parent_abs = abs_rel(lock.core, &parent_rel);
-            let body = body_for_meta.unwrap_or_default();
+            let body = if create {
+                body_for_meta.unwrap_or_else(|| bytes.clone())
+            } else {
+                bytes
+            };
             let pre = load_meta_file(&parent_abs);
-            if let Ok((meta_new, _)) = m.add_entry_for_write(pre, &leaf, &body) {
-                store_meta_file(&parent_abs, &meta_new)?;
-                let yaml = std::fs::read(parent_abs.join(META_SIDECAR_NAME)).map_err(io)?;
-                if !yaml.is_empty() {
-                    changes.push(sidecar_put_role(&parent_rel, yaml, ChangeRole::Sidecar)?);
-                    metas.push(JournalMeta {
-                        dir_rel: parent_rel.clone(),
-                        post_oid: String::new(),
-                    });
+            if let Ok((meta_new, changed_fields)) = m.add_entry_for_write(pre, &leaf, &body) {
+                if create || !changed_fields.is_empty() {
+                    let yaml = store_meta_file(&parent_abs, &meta_new)?;
+                    if !yaml.is_empty() {
+                        changes.push(sidecar_put_role(&parent_rel, yaml, ChangeRole::Sidecar)?);
+                        metas.push(JournalMeta {
+                            dir_rel: parent_rel.clone(),
+                            post_oid: String::new(),
+                        });
+                    }
                 }
             }
         }
