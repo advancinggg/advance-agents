@@ -1623,6 +1623,24 @@ impl RoleCustodyInner {
         if current.registry_instance != anchored.registry_instance {
             return Err(RoleRootCustodyError::AnchorMismatch);
         }
+        let pending_temporary = atomic_temporary_path(&self.pending_path())?;
+        if role_file_exists(&pending_temporary)? {
+            if role_file_exists(&self.pending_path())?
+                || anchored.role_allocation_root != current_root.0
+            {
+                return Err(RoleRootCustodyError::RecoveryRequired(
+                    "interrupted role-manifest write cannot be reconciled against the selected anchor"
+                        .to_owned(),
+                ));
+            }
+            secure_remove_regular(&pending_temporary).map_err(|error| {
+                RoleRootCustodyError::Io(format!(
+                    "remove interrupted pending role-manifest temp: {error}"
+                ))
+            })?;
+            fsync_directory(&self.directory)?;
+            return Ok(RoleManifestRecovery::RolledBackPending);
+        }
         if !role_file_exists(&self.pending_path())? {
             validate_anchor(&current, current_root, anchored)?;
             return Ok(RoleManifestRecovery::Clean);

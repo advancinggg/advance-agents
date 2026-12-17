@@ -11557,6 +11557,17 @@ fn upgrade_v1_observation_registry_to_v2(
     Ok(Some(next))
 }
 
+pub(crate) fn reconcile_external_anchor_for_registry(
+    conn: &Connection,
+    anchor: &dyn RegistryAnchorTransaction,
+) -> Result<Option<RegistryAnchorTuple>, ObservationProviderError> {
+    let Some(ledger) = read_ledger(conn)? else {
+        return Ok(None);
+    };
+    reconcile_external_anchor(anchor, &ledger)?;
+    Ok(Some(ledger))
+}
+
 fn reconcile_external_anchor(
     anchor: &dyn RegistryAnchorTransaction,
     ledger: &RegistryAnchorTuple,

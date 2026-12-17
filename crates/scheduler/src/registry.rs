@@ -316,6 +316,35 @@ impl ComponentRegistry {
         .await
         .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
     }
+
+    /// Reconcile an initialized external monotonic anchor (`PendingCurrent` /
+    /// `SelectedNext` -> `CompactCurrent`) against this registry's durable
+    /// `observation_identity_ledger` row before external keyring/role manifests
+    /// run startup crash recovery. Returns `Ok(None)` only when no durable
+    /// SQLite ledger row exists yet (greenfield pre-genesis).
+    pub async fn reconcile_external_anchor_if_initialized(
+        &self,
+        anchor: Arc<dyn crate::observation_anchor::RegistryAnchorTransaction>,
+    ) -> Result<Option<RegistryAnchorTuple>, RegistryError> {
+        let mutation_lock = Arc::clone(&self.observation_mutation_lock);
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(
+            move || -> Result<Option<RegistryAnchorTuple>, RegistryError> {
+                let _guard = mutation_lock.blocking_lock();
+                let conn = conn.blocking_lock();
+                if !sqlite_user_table_exists(&conn, "observation_identity_ledger")? {
+                    return Ok(None);
+                }
+                crate::sensitive_params::reconcile_external_anchor_for_registry(
+                    &conn,
+                    anchor.as_ref(),
+                )
+                .map_err(|error| RegistryError::ObservationRecoveryRequired(error.to_string()))
+            },
+        )
+        .await
+        .map_err(|e| RegistryError::Io(format!("spawn_blocking join: {e}")))?
+    }
 }
 
 fn decode_sensitive_params_blob(blob: &[u8]) -> Result<Vec<String>, RegistryError> {

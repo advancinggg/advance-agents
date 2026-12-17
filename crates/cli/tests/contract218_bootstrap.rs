@@ -802,3 +802,228 @@ async fn offline_row_tamper_on_anchored_v1_home_fails_closed_before_v2_upgrade()
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_recovers_interrupted_pending_keyring_and_roles_across_v1_upgrade_and_v2_restarts(
+) {
+    use advance_cli::contract218_anchor::{
+        FilePlatformMonotonicAnchorStore, FilePlatformMonotonicRecord, HmacPlatformAnchorSeal,
+        HmacRegistryManifestSeal,
+    };
+    use advance_cli::contract218_keyring::FilePersistedIdentityKeyringCustody;
+    use advance_scheduler::observation_anchor::{RegistryAnchorTransaction, RegistryHeadContext};
+    use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let trigger_root = workspace.path().join(".triggers");
+    std::fs::create_dir_all(&trigger_root).unwrap();
+
+    // 1. Initialize home and register root + researcher.
+    let registry = Arc::new(
+        ComponentRegistry::open_in(&trigger_root, "components.db")
+            .await
+            .expect("initial registry"),
+    );
+    let runtime = bootstrap_contract218(workspace.path(), Arc::clone(&registry))
+        .await
+        .expect("initial bootstrap");
+    let projector = Contract219EventProjector::build(
+        Arc::clone(&runtime.provider),
+        Arc::clone(&runtime.ready_issuer),
+        runtime.boot_id,
+        Arc::new(ObservationCarrierStore::open(workspace.path()).unwrap()),
+    )
+    .await
+    .expect("initial projector");
+    projector.register_agent("root").await.expect("root");
+    projector
+        .register_agent("researcher")
+        .await
+        .expect("researcher");
+    drop(projector);
+    drop(runtime);
+    drop(registry);
+
+    // 2. Downgrade to anchored v1 AND leave `contract218.keyring.pending` on disk
+    //    (exact reproduction of iOS background SIGKILL during event carrier sealing
+    //    followed by upgrading to v0.1.95 / Along 0.1.90).
+    convert_stopped_home_to_anchored_v1(workspace.path(), false);
+
+    let canonical_workspace = std::fs::canonicalize(workspace.path()).unwrap();
+    let canonical_triggers = std::fs::canonicalize(&trigger_root).unwrap();
+    let workspace_key = hex::encode(Sha256::digest(
+        canonical_workspace.to_string_lossy().as_bytes(),
+    ));
+    let platform = std::env::temp_dir()
+        .join("advance-agents-contract218-platform")
+        .join(workspace_key);
+    let head_context = {
+        let conn = rusqlite::Connection::open(canonical_triggers.join("components.db")).unwrap();
+        let (marker_vec, epoch): (Vec<u8>, i64) = conn
+            .query_row(
+                "SELECT current_marker_root,current_manifest_key_epoch
+                 FROM observation_registry_head_context WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        RegistryHeadContext::unchanged(marker_vec.try_into().unwrap(), epoch as u32).unwrap()
+    };
+
+    {
+        let master_vec = std::fs::read(platform.join("contract218.host-master")).unwrap();
+        let master = Zeroizing::new(<[u8; 32]>::try_from(master_vec.as_slice()).unwrap());
+        let record = Arc::new(
+            FilePlatformMonotonicRecord::open(platform.join("contract218.platform-record"))
+                .unwrap(),
+        );
+        let selector =
+            Arc::new(HmacPlatformAnchorSeal::consume_platform_key(1, master.clone()).unwrap());
+        let manifest = Arc::new(
+            HmacRegistryManifestSeal::consume_host_master_keys(vec![(1, master.clone())]).unwrap(),
+        );
+        let anchor = FilePlatformMonotonicAnchorStore::acquire(
+            &platform,
+            &canonical_triggers,
+            record,
+            selector,
+            manifest,
+        )
+        .unwrap();
+        let keyring =
+            FilePersistedIdentityKeyringCustody::from_anchor_store(&anchor, vec![(1, master)])
+                .unwrap();
+        let _uncommitted_pending = keyring
+            .prepare_last_issued_replacement(1, 1_900_000_000_000, head_context.clone())
+            .expect("write contract218.keyring.pending before simulated iOS SIGKILL");
+        assert!(platform.join("contract218.keyring.pending").is_file());
+    }
+
+    // Boot must roll back `contract218.keyring.pending` AND upgrade v1 -> v2 seamlessly!
+    let upgraded_registry = Arc::new(
+        ComponentRegistry::open_in(&trigger_root, "components.db")
+            .await
+            .expect("open v1 registry"),
+    );
+    let upgraded_runtime = bootstrap_contract218(workspace.path(), Arc::clone(&upgraded_registry))
+        .await
+        .expect("bootstrap must reconcile pending keyring and upgrade v1 -> v2");
+    assert!(!platform.join("contract218.keyring.pending").exists());
+    let upgraded_projector = Contract219EventProjector::build(
+        Arc::clone(&upgraded_runtime.provider),
+        Arc::clone(&upgraded_runtime.ready_issuer),
+        upgraded_runtime.boot_id,
+        Arc::new(ObservationCarrierStore::open(workspace.path()).unwrap()),
+    )
+    .await
+    .expect("upgraded projector");
+    upgraded_projector.require_live_source("root").unwrap();
+    upgraded_projector
+        .require_live_source("researcher")
+        .unwrap();
+    drop(upgraded_projector);
+    drop(upgraded_runtime);
+    drop(upgraded_registry);
+
+    // 3. Simulate iOS SIGKILL AFTER SQLite committed keyring rotation + anchor entered
+    //    `PendingCurrent` (before `select_next`/`compact` and before `keyring.pending` rename),
+    //    plus a torn `.contract218.roles.pending.tmp`.
+    {
+        let master_vec = std::fs::read(platform.join("contract218.host-master")).unwrap();
+        let master = Zeroizing::new(<[u8; 32]>::try_from(master_vec.as_slice()).unwrap());
+        let record = Arc::new(
+            FilePlatformMonotonicRecord::open(platform.join("contract218.platform-record"))
+                .unwrap(),
+        );
+        let selector =
+            Arc::new(HmacPlatformAnchorSeal::consume_platform_key(1, master.clone()).unwrap());
+        let manifest = Arc::new(
+            HmacRegistryManifestSeal::consume_host_master_keys(vec![(1, master.clone())]).unwrap(),
+        );
+        let anchor = FilePlatformMonotonicAnchorStore::acquire(
+            &platform,
+            &canonical_triggers,
+            record,
+            selector,
+            manifest,
+        )
+        .unwrap();
+        let keyring =
+            FilePersistedIdentityKeyringCustody::from_anchor_store(&anchor, vec![(1, master)])
+                .unwrap();
+        let mut rotated = keyring
+            .prepare_rotate(1, head_context)
+            .expect("write rotated contract218.keyring.pending");
+        let next_tuple = rotated.anchor_next().clone();
+        let prep = rotated.take_anchor_preparation().unwrap();
+        let _proof = prep.database_commit_proof_for_test(&anchor).unwrap();
+        let _prepared_anchor = prep.prepare_external_anchor(&anchor).unwrap();
+
+        let conn = rusqlite::Connection::open(canonical_triggers.join("components.db")).unwrap();
+        conn.execute(
+            "UPDATE observation_persisted_keyring_entries SET status='verify-only' WHERE key_id=1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO observation_persisted_keyring_entries
+                (key_id,status,master_key_epoch,last_issued_at_ms)
+             VALUES (2,'signing',1,0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE observation_identity_ledger
+             SET committed_sequence=?1, committed_head_digest=?2, committed_keyring_root=?3
+             WHERE singleton=1",
+            rusqlite::params![
+                next_tuple.sequence as i64,
+                next_tuple.head.as_slice(),
+                next_tuple.keyring_root.as_slice(),
+            ],
+        )
+        .unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        std::fs::write(
+            platform.join(".contract218.roles.pending.tmp"),
+            b"torn-ios-role-temp",
+        )
+        .unwrap();
+        // Drop `_prepared_anchor` and `rotated` without calling `select_next`, `compact`,
+        // or `commit_anchored`: anchor is left in `PendingCurrent` AND `contract218.keyring.pending`
+        // (with signing_key_id = 2) is unpromoted!
+        assert!(matches!(
+            anchor.observe().unwrap(),
+            advance_scheduler::observation_anchor::RegistryAnchorWorld::PendingCurrent { .. }
+        ));
+    }
+
+    let recovered_registry = Arc::new(
+        ComponentRegistry::open_in(&trigger_root, "components.db")
+            .await
+            .expect("open registry with PendingCurrent anchor + pending rotated keyring"),
+    );
+    let recovered_runtime =
+        bootstrap_contract218(workspace.path(), Arc::clone(&recovered_registry))
+            .await
+            .expect("bootstrap must promote PendingCurrent anchor + pending keyring (key_id=2) + clean torn role temp");
+    assert!(!platform.join("contract218.keyring.pending").exists());
+    assert!(!platform.join(".contract218.roles.pending.tmp").exists());
+    let recovered_projector = Contract219EventProjector::build(
+        Arc::clone(&recovered_runtime.provider),
+        Arc::clone(&recovered_runtime.ready_issuer),
+        recovered_runtime.boot_id,
+        Arc::new(ObservationCarrierStore::open(workspace.path()).unwrap()),
+    )
+    .await
+    .expect("recovered projector on signing_key_id = 2");
+    recovered_projector.require_live_source("root").unwrap();
+    recovered_projector
+        .require_live_source("researcher")
+        .unwrap();
+}

@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use advance_scheduler::observation_anchor::{RegistryAnchorTransaction, RegistryAnchorWorld};
+use advance_scheduler::observation_anchor::RegistryAnchorTransaction;
 use advance_scheduler::registry::ComponentRegistry;
 use advance_scheduler::sensitive_params::{
     ObservationProviderConfig, PersistedKeyringCustody, RegistrySensitiveParamProvider,
@@ -118,6 +118,20 @@ pub(crate) async fn bootstrap_contract218_at(
     }
 
     let registry_instance = if keyring_exists {
+        let reconciled = registry
+            .reconcile_external_anchor_if_initialized(
+                Arc::new(anchor.clone()) as Arc<dyn RegistryAnchorTransaction>
+            )
+            .await
+            .map_err(|error| format!("reconcile CONTRACT-218 external anchor: {error}"))?;
+        if let Some(anchored) = reconciled {
+            keyring
+                .recover_against(&anchored)
+                .map_err(|error| format!("recover CONTRACT-218 keyring: {error}"))?;
+            roles
+                .recover_against(&anchored)
+                .map_err(|error| format!("recover CONTRACT-218 role manifest: {error}"))?;
+        }
         keyring
             .registry_instance()
             .map_err(|error| format!("read CONTRACT-218 registry identity: {error}"))?
@@ -133,13 +147,6 @@ pub(crate) async fn bootstrap_contract218_at(
     };
     let boot_id = fresh_nonzero_16()?;
 
-    if keyring_exists {
-        let anchored = selected_anchor_tuple(&anchor)?;
-        roles
-            .recover_against(&anchored)
-            .map_err(|error| format!("recover CONTRACT-218 role manifest: {error}"))?;
-    }
-
     let current_role_root = roles
         .current_root()
         .map_err(|error| format!("read CONTRACT-218 role root: {error}"))?
@@ -147,13 +154,21 @@ pub(crate) async fn bootstrap_contract218_at(
     let current_keyring = keyring
         .authenticated_current_file(registry_instance)
         .map_err(|error| format!("read CONTRACT-218 keyring file: {error}"))?;
-    let bootstrap_config = ObservationProviderConfig::greenfield(
+    let mut bootstrap_config = ObservationProviderConfig::greenfield(
         registry_instance,
         boot_id,
         current_role_root,
         current_keyring,
     )
     .map_err(|error| format!("construct CONTRACT-218 provider config: {error}"))?;
+    if !anchor
+        .is_exact_pre_genesis()
+        .map_err(|error| format!("inspect CONTRACT-218 pre-genesis state: {error}"))?
+    {
+        bootstrap_config.signing_key_id = keyring
+            .signing_key_id()
+            .map_err(|error| format!("read CONTRACT-218 signing key id: {error}"))?;
+    }
 
     // The bootstrap roles are never published.  They exist only to let the
     // provider establish/recover the anchor that authorizes the real tag-6
@@ -193,13 +208,16 @@ pub(crate) async fn bootstrap_contract218_at(
     let final_keyring = keyring
         .authenticated_current_file(registry_instance)
         .map_err(|error| format!("re-read CONTRACT-218 keyring file: {error}"))?;
-    let final_config = ObservationProviderConfig::greenfield(
+    let mut final_config = ObservationProviderConfig::greenfield(
         registry_instance,
         boot_id,
         anchored.role_allocation_root,
         final_keyring,
     )
     .map_err(|error| format!("construct final CONTRACT-218 provider config: {error}"))?;
+    final_config.signing_key_id = keyring
+        .signing_key_id()
+        .map_err(|error| format!("read final CONTRACT-218 signing key id: {error}"))?;
     let (provider, ready_issuer, cleanup_issuer) =
         open_provider(registry, &anchor, &keyring, final_config, real_roles).await?;
 
@@ -270,19 +288,6 @@ fn fresh_lifecycle_roles(
     )
     .and_then(|roots| roots.into_lifecycle_factory().split_once())
     .map_err(catalog_error("construct bootstrap lifecycle roles"))
-}
-
-fn selected_anchor_tuple(
-    anchor: &FilePlatformMonotonicAnchorStore,
-) -> Result<advance_scheduler::observation_anchor::RegistryAnchorTuple, String> {
-    match anchor
-        .authenticated_world()
-        .map_err(|error| format!("read CONTRACT-218 anchor: {error}"))?
-    {
-        RegistryAnchorWorld::PendingCurrent { previous, .. } => Ok(previous),
-        RegistryAnchorWorld::SelectedNext { next, .. } => Ok(next),
-        RegistryAnchorWorld::CompactCurrent { current, .. } => Ok(current),
-    }
 }
 
 pub(crate) fn workspace_key(workspace: &Path) -> String {
