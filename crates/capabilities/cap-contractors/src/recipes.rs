@@ -139,7 +139,7 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
         },
         ContractorRecipe {
             id: "antigravity".into(),
-            display_name: "Antigravity (ACP)".into(),
+            display_name: "Gemini (Antigravity)".into(),
             vendor: ContractorVendor::Antigravity,
             channel: ChannelKind::AcpStdio,
             binary_candidates: vec!["agy".into()],
@@ -256,6 +256,8 @@ pub fn discover_user_toolchain_bin_dirs(
             ".antigravity/bin",
             ".antigravity/antigravity/bin",
             ".gemini/antigravity-cli/bin",
+            "Applications/Gemini.app/Contents/Helpers",
+            "Applications/Google Gemini.app/Contents/Helpers",
             ".bun/bin",
             "Library/pnpm",
             ".local/share/pnpm",
@@ -352,11 +354,42 @@ pub fn discover_user_toolchain_bin_dirs(
         "/usr/local/share/npm/bin",
         "/opt/local/bin",
         "/nix/var/nix/profiles/default/bin",
+        "/Applications/Gemini.app/Contents/Helpers",
+        "/Applications/Google Gemini.app/Contents/Helpers",
         "/Applications/Antigravity.app/Contents/Resources/app/bin",
         "/usr/bin",
         "/bin",
     ] {
         push_unique(PathBuf::from(sys));
+    }
+
+    // Also detect `Gemini.app/Contents/Helpers` when the user is running `Gemini.app` directly
+    // from a mounted macOS DMG volume (`/Volumes/Gemini */Gemini.app/Contents/Helpers`), gated on
+    // `real_user_home` matching ambient `$HOME` so hermetic unit tests with synthetic user homes
+    // remain isolated from host mounts.
+    if let Some(uh) = real_user_home {
+        let is_live_host_home =
+            std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == uh);
+        if is_live_host_home {
+            if let Ok(entries) = fs::read_dir("/Volumes") {
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || !ft.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with("Gemini") {
+                        let helpers = entry.path().join("Gemini.app/Contents/Helpers");
+                        if is_executable_file(&helpers.join("agy")) {
+                            push_unique(helpers);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     for root in extra_roots {
@@ -454,12 +487,12 @@ pub fn recipe_status_note(
             ContractorVendor::Antigravity => {
                 if Path::new("/Applications/Antigravity.app").exists() {
                     Some(
-                        "Antigravity.app desktop does not bundle agy CLI — install agy v1.5+ (curl -fsSL https://antigravity.google/install.sh | sh)"
+                        "Install Gemini.app (bundles agy engine) or click Install to add agy v1.5+ — curl -fsSL https://antigravity.google/install.sh | sh"
                             .into(),
                     )
                 } else {
                     Some(
-                        "Requires Antigravity CLI (agy v1.5+) — curl -fsSL https://antigravity.google/install.sh | sh"
+                        "Install Gemini.app (bundles agy engine) or click Install for agy CLI — curl -fsSL https://antigravity.google/install.sh | sh"
                             .into(),
                     )
                 }
@@ -535,6 +568,13 @@ fn is_forbidden_real_home_vendor_state_dir(cand: &Path, real_user_home: Option<&
         if cand_canon == forbidden_canon {
             return true;
         }
+    }
+    let gemini_macos_state = uh_canon.join("Library/Application Support/com.google.GeminiMacOS");
+    let gemini_macos_canon = gemini_macos_state
+        .canonicalize()
+        .unwrap_or(gemini_macos_state);
+    if cand_canon == gemini_macos_canon || cand_canon.starts_with(&gemini_macos_canon) {
+        return true;
     }
     false
 }

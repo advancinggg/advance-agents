@@ -1673,7 +1673,10 @@ async fn t15_post_exit_sanitized_session_history_sync_across_all_four_vendors_an
     .unwrap()
     .expect("expected Antigravity history export");
     assert_eq!(agy_synced.session_id, "conv_agy_001");
-    assert_eq!(agy_synced.target_label, "Antigravity.app & agy CLI");
+    assert_eq!(
+        agy_synced.target_label,
+        "Gemini.app (Antigravity), Antigravity.app & agy CLI"
+    );
     assert!(agy_synced
         .resume_command
         .as_deref()
@@ -3092,4 +3095,349 @@ for raw in sys.stdin:
         "expected staged standalone-proof.md: {:?}",
         detail.staged_files
     );
+}
+
+#[tokio::test]
+async fn t20_gemini_app_bundled_agy_discovery_alias_routing_and_live_summaries_db_sync() {
+    use cap_contractors::export_post_exit_session_history;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let fake_user_home = base.join("fake-user-home");
+    let contractor_root = fake_user_home.join("Library/Application Support/Along/Contractors");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+    fs::write(vault_home.join("vault-secret.md"), "VAULT_SECRET").unwrap();
+
+    // Populate sensitive host `Gemini.app` auth store & host `~/.gemini` state to prove Seatbelt
+    // keeps them 100% closed even while executing `Gemini.app/Contents/Helpers/agy`!
+    let host_gemini_macos_auth = fake_user_home
+        .join("Library/Application Support/com.google.GeminiMacOS/Data/user1/auth");
+    fs::create_dir_all(host_gemini_macos_auth.parent().unwrap()).unwrap();
+    fs::write(&host_gemini_macos_auth, "HOST_GEMINI_APP_COOKIE_SECRET").unwrap();
+
+    fs::create_dir_all(fake_user_home.join(".gemini/antigravity")).unwrap();
+    fs::create_dir_all(fake_user_home.join(".gemini/antigravity-cli")).unwrap();
+    let host_gemini_secret = fake_user_home.join(".gemini/host-secret.txt");
+    fs::write(&host_gemini_secret, "HOST_DOT_GEMINI_SECRET").unwrap();
+
+    // Pre-create host `conversation_summaries.db` in BOTH `~/.gemini/antigravity` (`Gemini.app` &
+    // `Antigravity.app`) and `~/.gemini/antigravity-cli` (`agy conversations list`) matching the
+    // real 21-column `Gemini.app 1.156.8` / `Antigravity 2.42` schema.
+    let summaries_ddl = "
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            battle_id TEXT NOT NULL DEFAULT '',
+            winning_conversation_id TEXT NOT NULL DEFAULT '',
+            not_fully_idle numeric NOT NULL DEFAULT false,
+            killed numeric NOT NULL DEFAULT false,
+            last_user_input_time datetime NOT NULL,
+            last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+            app_data_dir TEXT NOT NULL DEFAULT '',
+            raw_summary BLOB,
+            group_id TEXT NOT NULL DEFAULT ''
+        );";
+    let host_gui_sum_db = fake_user_home.join(".gemini/antigravity/conversation_summaries.db");
+    let host_cli_sum_db = fake_user_home.join(".gemini/antigravity-cli/conversation_summaries.db");
+    for db_path in [&host_gui_sum_db, &host_cli_sum_db] {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch(summaries_ddl).unwrap();
+    }
+
+    // Install bundled `agy` inside `~/Applications/Gemini.app/Contents/Helpers/agy` (zero standalone
+    // `~/.local/bin/agy`!), verifying zero-install discovery from `Gemini.app`!
+    let gemini_helpers_dir = fake_user_home.join("Applications/Gemini.app/Contents/Helpers");
+    fs::create_dir_all(&gemini_helpers_dir).unwrap();
+    let py = find_python3();
+    let py_parent = Path::new(&py).parent().unwrap().canonicalize().unwrap();
+    let conv_id = "e7771111-2222-4333-8444-555566667788";
+    let agy_body = format!(
+        r##"#!{py} -I
+import json, os, sqlite3, sys
+
+if "--version" in sys.argv:
+    print("1.5.27")
+    sys.exit(0)
+
+# Verify host `Gemini.app` auth, host `~/.gemini`, and `vault_home` remain 100% blocked inside Seatbelt!
+for forbidden in [{host_app_auth:?}, {host_dot_gemini:?}, {vault_secret:?}]:
+    blocked = False
+    try:
+        with open(forbidden, "rb") as _f:
+            pass
+    except Exception:
+        blocked = True
+    assert blocked, f"Seatbelt failed to block {{forbidden}}"
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "authenticate":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "{conv_id}"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        cli_root = os.path.expanduser("~/.gemini/antigravity-cli")
+        conv_dir = os.path.join(cli_root, "conversations")
+        os.makedirs(conv_dir, exist_ok=True)
+        c_db = os.path.join(conv_dir, "{conv_id}.db")
+        conn = sqlite3.connect(c_db)
+        conn.executescript('''
+            CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+            CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
+            INSERT INTO trajectory_meta VALUES ('{conv_id}', '{conv_id}', 0, 0);
+            INSERT INTO steps VALUES (0, 14);
+            INSERT INTO steps VALUES (1, 15);
+        ''')
+        conn.commit()
+        conn.close()
+
+        sum_db = os.path.join(cli_root, "conversation_summaries.db")
+        sconn = sqlite3.connect(sum_db)
+        sconn.executescript('''{summaries_ddl}''')
+        ephemeral_uri = "file://" + os.getcwd()
+        sconn.execute(
+            '''INSERT INTO conversation_summaries (
+                conversation_id, title, preview, step_count, last_modified_time,
+                workspace_uris, status, last_user_input_time, last_user_input_step_index,
+                app_data_dir, raw_summary
+            ) VALUES (?, ?, ?, ?, '2026-12-18 21:55:00+00:00', ?, 'CASCADE_RUN_STATUS_IDLE', '2026-12-18 21:55:00+00:00', 0, 'antigravity-cli', ?)''',
+            ("{conv_id}", "Unprefixed Raw Title", "Preview text", 2, json.dumps([ephemeral_uri]), b"STALE_EPHEMERAL_PROTO_BLOB"),
+        )
+        sconn.commit()
+        sconn.close()
+
+        os.makedirs("outbox", exist_ok=True)
+        with open("outbox/gemini-widget.md", "w") as out:
+            out.write("Gemini App bundled agy deliverable\n")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "{conv_id}",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "GEMINI_BUNDLED_AGY_OK"}}}}
+            }}
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}) + "\n")
+        sys.stdout.flush()
+        break
+"##,
+        py = py,
+        host_app_auth = host_gemini_macos_auth.to_string_lossy(),
+        host_dot_gemini = host_gemini_secret.to_string_lossy(),
+        vault_secret = vault_home.join("vault-secret.md").to_string_lossy(),
+        conv_id = conv_id,
+        summaries_ddl = summaries_ddl,
+    );
+    let bundled_agy = gemini_helpers_dir.join("agy");
+    fs::write(&bundled_agy, agy_body).unwrap();
+    fs::set_permissions(&bundled_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let leak = Arc::new(DefaultLeakDetector::new());
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: leak,
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    let mut approved_toolchains = Vec::new();
+    if py_parent != Path::new("/usr/bin") && py_parent != Path::new("/bin") {
+        approved_toolchains.push(py_parent);
+    }
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(approved_toolchains),
+            job_deadline_secs: Some(25),
+            sync_session_history: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Auto-discovers `Gemini.app/Contents/Helpers/agy` with unified `"Gemini (Antigravity)"` display name.
+    let recipes = manager.list_recipes();
+    let gemini_rec = recipes.iter().find(|r| r.id == "antigravity").unwrap();
+    assert_eq!(gemini_rec.display_name, "Gemini (Antigravity)");
+    assert_eq!(
+        gemini_rec.resolved_binary.as_deref(),
+        Some(bundled_agy.to_string_lossy().as_ref())
+    );
+
+    // Seed isolated sign-in marker under `<contractor_root>/sign-ins/antigravity` and verify `"gemini"` alias!
+    let signin_dir = vendor_sign_in_dir(&contractor_root, ContractorVendor::Antigravity);
+    fs::create_dir_all(signin_dir.join(".config/antigravity")).unwrap();
+    fs::write(
+        signin_dir.join(".config/antigravity/credentials.json"),
+        r#"{"oauth":true}"#,
+    )
+    .unwrap();
+    assert!(manager.vendor_status("gemini").unwrap().signed_in);
+    assert!(
+        manager
+            .prompt_recipes_summary()
+            .unwrap()
+            .contains("gemini (antigravity)")
+    );
+
+    // 2. Commission using `recipe_id: "gemini"` alias!
+    let pending = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "gemini".into(),
+            brief: "Build Gemini Mac widget".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    assert_eq!(pending.recipe_id, "antigravity");
+
+    manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+
+    let done = manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "gemini bundled agy job failed: {:?} events={:?}",
+        done.summary.error,
+        done.events
+    );
+    assert_eq!(
+        done.final_answer_plain.as_deref(),
+        Some("GEMINI_BUNDLED_AGY_OK")
+    );
+    let synced = done
+        .summary
+        .synced_session
+        .as_ref()
+        .expect("expected synced_session");
+    assert_eq!(synced.session_id, conv_id);
+    assert_eq!(
+        synced.target_label,
+        "Gemini.app (Antigravity), Antigravity.app & agy CLI"
+    );
+
+    // 3. Verify BOTH `antigravity/conversation_summaries.db` (`Gemini.app` + `Antigravity.app`) and
+    //    `antigravity-cli/conversation_summaries.db` received the sanitized summary row with
+    //    persistent `staging` URI, `[Along]` title, and `raw_summary IS NULL`!
+    let expected_staging = contractor_root.join("staging");
+    for (db_path, expected_app_dir) in [
+        (&host_gui_sum_db, "antigravity"),
+        (&host_cli_sum_db, "antigravity-cli"),
+    ] {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let (title, uris, app_dir, raw_is_null, steps): (String, String, String, bool, i64) = conn
+            .query_row(
+                "SELECT title, workspace_uris, app_data_dir, raw_summary IS NULL, step_count
+                 FROM conversation_summaries WHERE conversation_id = ?1",
+                rusqlite::params![conv_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(title, "[Along] Build Gemini Mac widget");
+        assert_eq!(app_dir, expected_app_dir);
+        assert!(raw_is_null, "stale sandbox raw_summary protobuf must be cleared");
+        assert_eq!(steps, 2);
+        let parsed_uris: Vec<String> = serde_json::from_str(&uris).unwrap();
+        assert_eq!(parsed_uris.len(), 1);
+        assert!(
+            parsed_uris[0].starts_with("file:///") && parsed_uris[0].ends_with("/Contractors/staging"),
+            "workspace_uris must point to persistent staging URI, got: {uris}"
+        );
+        assert!(
+            !uris.contains("/jobs/"),
+            "ephemeral sandbox job workspace URI must never leak into host summary DB: {uris}"
+        );
+    }
+
+    // 4. Also verify fallback summary synthesis when a sandbox job exits without writing
+    //    `conversation_summaries.db` inside the sandbox!
+    let fb_job_dir = contractor_root.join("jobs/job_fb_summary");
+    let fb_ws = fb_job_dir.join("workspace");
+    let fb_home = fb_job_dir.join("home");
+    let fb_conv_dir = fb_home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&fb_ws).unwrap();
+    fs::create_dir_all(&fb_conv_dir).unwrap();
+    let fb_conv_id = "f8881111-2222-4333-8444-555566667799";
+    {
+        let conn = rusqlite::Connection::open(fb_conv_dir.join(format!("{fb_conv_id}.db"))).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+             CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
+             INSERT INTO trajectory_meta VALUES ('{fb_conv_id}', '{fb_conv_id}', 0, 0);
+             INSERT INTO steps VALUES (0, 14);"
+        ))
+        .unwrap();
+    }
+    let fb_synced = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &fb_home,
+        &fb_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Fallback summary check",
+        Some(fb_conv_id),
+    )
+    .unwrap()
+    .expect("expected fallback history export");
+    assert_eq!(fb_synced.session_id, fb_conv_id);
+    assert!(
+        fb_synced
+            .resume_command
+            .as_deref()
+            .unwrap()
+            .contains(&expected_staging.to_string_lossy().into_owned())
+    );
+    {
+        let conn = rusqlite::Connection::open(&host_gui_sum_db).unwrap();
+        let (title, status, app_dir): (String, String, String) = conn
+            .query_row(
+                "SELECT title, status, app_data_dir FROM conversation_summaries WHERE conversation_id = ?1",
+                rusqlite::params![fb_conv_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "[Along] Fallback summary check");
+        assert_eq!(status, "CASCADE_RUN_STATUS_IDLE");
+        assert_eq!(app_dir, "antigravity");
+    }
 }

@@ -185,9 +185,11 @@ fn sync_antigravity_history(
         return Ok(None);
     };
 
-    let clean_db_bytes = sanitize_and_checkpoint_antigravity_db(&src_db_path)?;
+    let (clean_db_bytes, step_count) = sanitize_and_checkpoint_antigravity_db(&src_db_path)?;
     let pbtxt_bytes =
         format!("title:\"{}\" tags:\"along\"\n", escape_pbtxt_string(title)).into_bytes();
+    let workspace_uris_json = serde_json::to_string(&vec![path_to_file_uri(workspace)])
+        .unwrap_or_else(|_| "[]".to_owned());
 
     // Optional sanitized transcript.jsonl + top-level markdown artifacts from `brain/<conv_id>/`.
     let mut transcript_bytes: Option<Vec<u8>> = None;
@@ -225,10 +227,9 @@ fn sync_antigravity_history(
         }
     }
 
-    // Export to BOTH `~/.gemini/antigravity` (Desktop GUI live FSEvents watcher) and
-    // `~/.gemini/antigravity-cli` (`agy conversations list` / `agy --resume`).
-    // Never touch `~/.gemini/antigravity/conversation_summaries.db` so `Antigravity.app`'s
-    // running `language_server` indexes `conversations/<conv_id>.db` natively without lock contention.
+    // Export to BOTH `~/.gemini/antigravity` (`Gemini.app` embedded Antigravity view &
+    // `Antigravity.app` Desktop GUI) and `~/.gemini/antigravity-cli` (`agy conversations list` /
+    // `agy --conversation`).
     let mut wrote_any = false;
     for dst_sub in ["antigravity", "antigravity-cli"] {
         let dst_conv_dir = ensure_dir_chain_not_symlink(
@@ -246,7 +247,7 @@ fn sync_antigravity_history(
                 .as_path(),
         )?;
 
-        // Write annotation first so when Desktop GUI's watcher notices `<conv_id>.db`, the
+        // Write annotation first so when Desktop GUI reads `<conv_id>.db`, the
         // `[Along]` title & `along` tag annotation file is already present on disk.
         let _ =
             write_atomic_noclobber_0600(&dst_ann_dir, &format!("{conv_id}.pbtxt"), &pbtxt_bytes)?;
@@ -284,25 +285,55 @@ fn sync_antigravity_history(
         }
     }
 
-    // For CLI-only `antigravity-cli/conversation_summaries.db` (no persistent GUI daemon),
-    // best-effort copy the summary row via `INSERT OR IGNORE` so `agy conversations list` works immediately.
+    // `Gemini.app` (`agy --hub --app_data_dir=antigravity`), `Antigravity.app`, and `agy` CLI read
+    // their sidebar conversation lists from `conversation_summaries.db` and do not index newly
+    // dropped `conversations/<conv_id>.db` files via FSEvents until cold-boot reconciliation.
+    // Sync the summary row into BOTH `antigravity/conversation_summaries.db` and
+    // `antigravity-cli/conversation_summaries.db` via WAL-safe `busy_timeout` + `INSERT OR IGNORE`,
+    // rewriting `workspace_uris` to persistent `workspace` (`<contractor_root>/staging`) and
+    // clearing `raw_summary` so no stale ephemeral sandbox path or unprefixed title leaks.
     let src_sum_db = src_agy_root.join("conversation_summaries.db");
-    let dst_cli_sum_db = real_user_home.join(".gemini/antigravity-cli/conversation_summaries.db");
-    if src_sum_db.exists() && is_real_regular_file(&dst_cli_sum_db) {
-        let mut overrides = BTreeMap::new();
-        overrides.insert("title".to_owned(), SqlValue::Text(title.to_owned()));
-        overrides.insert(
-            "app_data_dir".to_owned(),
-            SqlValue::Text("antigravity-cli".to_owned()),
-        );
-        let _ = copy_sqlite_row_noclobber(
-            &src_sum_db,
-            &dst_cli_sum_db,
-            "conversation_summaries",
-            "conversation_id",
-            &conv_id,
-            &overrides,
-        );
+    for dst_sub in ["antigravity", "antigravity-cli"] {
+        let dst_sum_db = real_user_home
+            .join(".gemini")
+            .join(dst_sub)
+            .join("conversation_summaries.db");
+        if is_real_regular_file(&dst_sum_db) {
+            let mut copied = false;
+            if src_sum_db.exists() {
+                let mut overrides = BTreeMap::new();
+                overrides.insert("title".to_owned(), SqlValue::Text(title.to_owned()));
+                overrides.insert(
+                    "workspace_uris".to_owned(),
+                    SqlValue::Text(workspace_uris_json.clone()),
+                );
+                overrides.insert(
+                    "app_data_dir".to_owned(),
+                    SqlValue::Text(dst_sub.to_owned()),
+                );
+                overrides.insert("raw_summary".to_owned(), SqlValue::Null);
+                if let Ok(true) = copy_sqlite_row_noclobber(
+                    &src_sum_db,
+                    &dst_sum_db,
+                    "conversation_summaries",
+                    "conversation_id",
+                    &conv_id,
+                    &overrides,
+                ) {
+                    copied = true;
+                }
+            }
+            if !copied {
+                let _ = insert_fallback_antigravity_summary_row_noclobber(
+                    &dst_sum_db,
+                    &conv_id,
+                    title,
+                    &workspace_uris_json,
+                    dst_sub,
+                    step_count,
+                );
+            }
+        }
     }
 
     if !wrote_any {
@@ -311,7 +342,7 @@ fn sync_antigravity_history(
 
     Ok(Some(SyncedSessionHistoryView {
         session_id: escape_untrusted_display_text(&conv_id),
-        target_label: "Antigravity.app & agy CLI".into(),
+        target_label: "Gemini.app (Antigravity), Antigravity.app & agy CLI".into(),
         resume_command: Some(format!(
             "cd {} && agy --conversation {}",
             shell_single_quote(workspace),
@@ -320,7 +351,7 @@ fn sync_antigravity_history(
     }))
 }
 
-fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<Vec<u8>, String> {
+fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<(Vec<u8>, i64), String> {
     let raw_db = read_regular_nofollow_bounded(src_db_path, MAX_HISTORY_FILE_BYTES)?;
     if raw_db.len() < 16 || &raw_db[..16] != b"SQLite format 3\0" {
         return Err("antigravity_history_invalid_sqlite_header".into());
@@ -338,6 +369,7 @@ fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<Vec<u8>,
     }
 
     let clean_dst = tmp_dir.path().join("clean.db");
+    let step_count: i64;
     {
         let src_conn = Connection::open(&staged_src)
             .map_err(|e| format!("open staged antigravity sqlite: {e}"))?;
@@ -362,6 +394,11 @@ fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<Vec<u8>,
             return Err("antigravity_history_missing_trajectory_tables".into());
         }
 
+        step_count = src_conn
+            .query_row("SELECT count(*) FROM steps", [], |r| r.get(0))
+            .unwrap_or(1)
+            .max(1);
+
         src_conn
             .execute(
                 "VACUUM INTO ?1",
@@ -370,7 +407,98 @@ fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<Vec<u8>,
             .map_err(|e| format!("sqlite vacuum into clean db: {e}"))?;
     }
 
-    fs::read(&clean_dst).map_err(|e| format!("read checkpointed antigravity db: {e}"))
+    let bytes =
+        fs::read(&clean_dst).map_err(|e| format!("read checkpointed antigravity db: {e}"))?;
+    Ok((bytes, step_count))
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'.'
+            | b'_'
+            | b'~'
+            | b'/' => encoded.push(*b as char),
+            other => encoded.push_str(&format!("%{other:02X}")),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn insert_fallback_antigravity_summary_row_noclobber(
+    dst_db_path: &Path,
+    conv_id: &str,
+    title: &str,
+    workspace_uris_json: &str,
+    app_data_dir: &str,
+    step_count: i64,
+) -> Result<bool, String> {
+    let dst_conn = Connection::open(dst_db_path).map_err(|e| e.to_string())?;
+    dst_conn
+        .busy_timeout(Duration::from_millis(3000))
+        .map_err(|e| e.to_string())?;
+    let dst_cols: BTreeSet<String> = table_column_names(&dst_conn, "conversation_summaries")?
+        .into_iter()
+        .collect();
+    if !dst_cols.contains("conversation_id") {
+        return Ok(false);
+    }
+
+    let now_iso = Utc::now().format("%Y-%m-%d %H:%M:%S+00:00").to_string();
+    let candidate_pairs: Vec<(&str, SqlValue)> = vec![
+        ("conversation_id", SqlValue::Text(conv_id.to_owned())),
+        ("title", SqlValue::Text(title.to_owned())),
+        ("preview", SqlValue::Text(title.to_owned())),
+        ("step_count", SqlValue::Integer(step_count)),
+        ("last_modified_time", SqlValue::Text(now_iso.clone())),
+        ("workspace_uris", SqlValue::Text(workspace_uris_json.to_owned())),
+        ("status", SqlValue::Text("CASCADE_RUN_STATUS_IDLE".to_owned())),
+        ("source", SqlValue::Text(String::new())),
+        ("project_id", SqlValue::Text(String::new())),
+        ("agent_name", SqlValue::Text(String::new())),
+        ("parent_conversation_id", SqlValue::Text(String::new())),
+        ("nesting_depth", SqlValue::Integer(0)),
+        ("battle_id", SqlValue::Text(String::new())),
+        ("winning_conversation_id", SqlValue::Text(String::new())),
+        ("not_fully_idle", SqlValue::Integer(0)),
+        ("killed", SqlValue::Integer(0)),
+        ("last_user_input_time", SqlValue::Text(now_iso)),
+        ("last_user_input_step_index", SqlValue::Integer(0)),
+        ("app_data_dir", SqlValue::Text(app_data_dir.to_owned())),
+        ("raw_summary", SqlValue::Null),
+        ("group_id", SqlValue::Text(String::new())),
+    ];
+
+    let mut cols = Vec::new();
+    let mut vals = Vec::new();
+    for (col, val) in candidate_pairs {
+        if dst_cols.contains(col) {
+            cols.push(format!("\"{col}\""));
+            vals.push(val);
+        }
+    }
+    let placeholders = (1..=cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "INSERT OR IGNORE INTO \"conversation_summaries\" ({}) VALUES ({placeholders})",
+        cols.join(", ")
+    );
+    let changed = dst_conn
+        .execute(&sql, params_from_iter(vals))
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
 }
 
 // MARK: - 2. Claude Code (`~/.claude/projects/<project-slug>/<session-id>.jsonl`)
@@ -1233,11 +1361,7 @@ fn copy_sqlite_row_noclobber(
         let _ = fs::write(tmp_dir.path().join("src.sqlite-wal"), &raw_wal);
     }
 
-    let src_conn = Connection::open_with_flags(
-        &staged_src,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| e.to_string())?;
+    let src_conn = Connection::open(&staged_src).map_err(|e| e.to_string())?;
     let dst_conn = Connection::open(dst_db_path).map_err(|e| e.to_string())?;
     dst_conn
         .busy_timeout(Duration::from_millis(3000))

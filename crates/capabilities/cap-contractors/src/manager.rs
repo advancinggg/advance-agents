@@ -425,10 +425,15 @@ impl ContractorsManager {
                 continue;
             }
             let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
-            if status.signed_in {
-                ready.push(r.id);
+            let label = if r.id == "antigravity" {
+                "gemini (antigravity)".to_owned()
             } else {
-                sign_in_needed.push(r.id);
+                r.id
+            };
+            if status.signed_in {
+                ready.push(label);
+            } else {
+                sign_in_needed.push(label);
             }
         }
         let summary = match (!ready.is_empty(), !sign_in_needed.is_empty()) {
@@ -471,7 +476,7 @@ impl ContractorsManager {
             resolve_recipe_binary(&recipe, self.cfg.real_user_home.as_deref(), &toolchains)
                 .ok_or_else(|| {
                     if recipe.vendor == ContractorVendor::Antigravity {
-                        "binary_not_found: Antigravity CLI ('agy' v1.5+) is not installed (Antigravity.app desktop does not bundle 'agy'; install via: curl -fsSL https://antigravity.google/install.sh | sh)".to_owned()
+                        "binary_not_found: Gemini / Antigravity CLI ('agy' v1.5+) is not installed (install Gemini.app or click Install / run: curl -fsSL https://antigravity.google/install.sh | sh)".to_owned()
                     } else {
                         format!(
                             "binary_not_found: could not locate executable for recipe {:?}",
@@ -2115,10 +2120,16 @@ fn combined_recipes(settings: &ContractorSettings) -> Vec<ContractorRecipe> {
 }
 
 fn find_recipe(settings: &ContractorSettings, recipe_id: &str) -> Result<ContractorRecipe, String> {
-    combined_recipes(settings)
-        .into_iter()
-        .find(|r| r.id == recipe_id)
-        .ok_or_else(|| format!("unknown_recipe: {recipe_id:?}"))
+    let all = combined_recipes(settings);
+    if let Some(r) = all.iter().find(|r| r.id == recipe_id) {
+        return Ok(r.clone());
+    }
+    if let Some(v) = ContractorVendor::parse(recipe_id) {
+        if let Some(r) = all.into_iter().find(|r| r.vendor == v) {
+            return Ok(r);
+        }
+    }
+    Err(format!("unknown_recipe: {recipe_id:?}"))
 }
 
 fn find_recipe_by_id_or_vendor(
@@ -2411,7 +2422,7 @@ fn vendor_brand_display_name(vendor: ContractorVendor) -> &'static str {
         ContractorVendor::Claude => "Claude Code",
         ContractorVendor::Codex => "Codex",
         ContractorVendor::Grok => "Grok",
-        ContractorVendor::Antigravity => "Antigravity",
+        ContractorVendor::Antigravity => "Gemini (Antigravity)",
         ContractorVendor::CustomAcp => "Custom ACP",
     }
 }
