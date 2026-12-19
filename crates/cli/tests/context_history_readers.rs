@@ -54,6 +54,7 @@ fn turn_entry(agent_id: &str, task_id: &str, digest: &str) -> TurnEntry {
         tokens_digest: 5,
         tokens_collapse_excerpt: 10,
         tokens_l0_processed: 20,
+        ..Default::default()
     }
 }
 
@@ -90,6 +91,7 @@ fn summary(agent_id: &str, task_id: &str, brief: &str) -> Summary {
             last_decisions_update: 0,
             last_state_update: 0,
             completed_at: None,
+            ..Default::default()
         },
         brief: brief.into(),
         key_decisions: vec![],

@@ -152,6 +152,16 @@ pub const RESPONSE_COMPONENTS: &[&str] = &[
     "ClientExecutionDetail",
     "ClientExecutionList",
     "ClientExecutionDeleteResult",
+    "ClientConversationReplyRef",
+    "ClientConversationToolPreview",
+    "ClientConversationUsage",
+    "ClientConversationTurn",
+    "ClientConversationPage",
+    "ClientConversationToolCallDetail",
+    "ClientConversationTurnStep",
+    "ClientConversationTurnDetail",
+    "ClientConversationTopic",
+    "ClientConversationTopicList",
 ];
 
 /// Request / filter bodies — not a response-field bag.
@@ -212,6 +222,10 @@ pub const EXCLUDED_COMPONENTS: &[&str] = &[
     "ClientUpdateExecutionRequest",
     "ClientExecutionQueryRequest",
     "ClientExecutionControlRequest",
+    "ClientMessageReplyInput",
+    "ClientConversationQueryRequest",
+    "ClientConversationTurnDetailRequest",
+    "ClientRenameTopicRequest",
 ];
 
 /// Git path of the on-disk honesty baseline, relative to the repo root.

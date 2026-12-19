@@ -208,6 +208,7 @@ mod tests {
             tokens_digest: 0,
             tokens_collapse_excerpt: 0,
             tokens_l0_processed: 0,
+            ..Default::default()
         };
         append_turn_index_archive(&path, &[entry(1)]).unwrap();
         // An append cut short: part of an entry, no newline.

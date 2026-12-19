@@ -1,6 +1,13 @@
 const API_VERSION = "2026-09-17";
 const WS_PROTOCOL = "advance.client.2026-09-17";
-const state = { token: "", csrf: "", socket: null, eventCursor: null, reconnectTimer: null };
+const state = {
+  token: "",
+  csrf: "",
+  socket: null,
+  eventCursor: null,
+  reconnectTimer: null,
+  replyTo: null,
+};
 const cf = /[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/gu;
 
 function safeText(value) {
@@ -82,6 +89,7 @@ document.querySelector("#login-form").addEventListener("submit", async event => 
   await Promise.allSettled([
     refreshGrants(),
     refreshAgents(),
+    refreshConversation(),
     refreshExecutions(),
     refreshRuns(),
     refreshTools(),
@@ -231,15 +239,139 @@ async function refreshRuns() {
 }
 document.querySelector("#refresh-runs").addEventListener("click", refreshRuns);
 
+function setReplyDraft(reply) {
+  state.replyTo = reply;
+  const hint = document.querySelector("#message-reply-hint");
+  const clearBtn = document.querySelector("#message-clear-reply");
+  if (!hint || !clearBtn) return;
+  if (reply) {
+    hint.textContent = `Replying to ${reply.role} (${reply.turn_key})`;
+    hint.hidden = false;
+    clearBtn.hidden = false;
+  } else {
+    hint.textContent = "";
+    hint.hidden = true;
+    clearBtn.hidden = true;
+  }
+}
+
+document.querySelector("#message-clear-reply")?.addEventListener("click", () => setReplyDraft(null));
+
+async function renameTopic(agent, topic, resetToAuto) {
+  const body = resetToAuto ? { reset_to_auto: true } : { title: window.prompt("New topic title", topic.title) || "" };
+  if (!resetToAuto && !body.title.trim()) return;
+  await request(
+    `/client/agents/${encodeURIComponent(agent)}/topics/${encodeURIComponent(topic.task_id)}:rename`,
+    { method: "POST", body, mutation: true },
+  );
+  await refreshConversation();
+}
+
+async function inspectTurnDetail(agent, turnKey) {
+  const target = document.querySelector("#conversation");
+  if (!target) return;
+  const detail = await request(`/client/agents/${encodeURIComponent(agent)}/conversation/turn:detail`, {
+    method: "POST",
+    body: { turn_key: turnKey },
+  });
+  render(target, detail);
+}
+
+async function refreshConversation() {
+  const agent = document.querySelector("#conversation-agent")?.value || "root";
+  const select = document.querySelector("#conversation-topic");
+  const topicsTarget = document.querySelector("#conversation-topics");
+  const turnsTarget = document.querySelector("#conversation");
+  if (!turnsTarget || !topicsTarget) return;
+  const selectedTopic = select?.value || "";
+  topicsTarget.replaceChildren();
+  turnsTarget.replaceChildren();
+  try {
+    const [topicData, pageData] = await Promise.all([
+      request(`/client/agents/${encodeURIComponent(agent)}/topics`),
+      request(`/client/agents/${encodeURIComponent(agent)}/conversation:query`, {
+        method: "POST",
+        body: selectedTopic ? { task_id: selectedTopic, limit: 30 } : { limit: 30 },
+      }),
+    ]);
+    if (select) {
+      select.replaceChildren();
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All topics";
+      select.append(allOpt);
+      for (const topic of topicData.topics || []) {
+        const opt = document.createElement("option");
+        opt.value = topic.task_id;
+        opt.textContent = `${topic.title} (${topic.turns_total})`;
+        if (topic.task_id === selectedTopic) opt.selected = true;
+        select.append(opt);
+        render(topicsTarget, topic, [
+          { label: "Rename", run: () => renameTopic(agent, topic, false) },
+          { label: "Auto title", run: () => renameTopic(agent, topic, true) },
+        ]);
+      }
+    }
+    for (const turn of pageData.turns || []) {
+      const actions = [
+        {
+          label: "Reply assistant",
+          run: () => {
+            document.querySelector("#message-to").value = `agent:${agent}`;
+            setReplyDraft({
+              turn_key: turn.turn_key,
+              message_id: turn.message_id || undefined,
+              role: "assistant",
+              excerpt: (turn.assistant_text || "").slice(0, 200),
+            });
+          },
+        },
+        {
+          label: "Reply user",
+          run: () => {
+            document.querySelector("#message-to").value = `agent:${agent}`;
+            setReplyDraft({
+              turn_key: turn.turn_key,
+              message_id: turn.message_id || undefined,
+              role: "user",
+              excerpt: (turn.user_text || "").slice(0, 200),
+            });
+          },
+        },
+      ];
+      if ((turn.tool_call_count || 0) > 0) {
+        actions.push({ label: `Tools (${turn.tool_call_count})`, run: () => inspectTurnDetail(agent, turn.turn_key) });
+      }
+      render(turnsTarget, turn, actions);
+    }
+  } catch (error) {
+    render(turnsTarget, { error: String(error.message || error) });
+  }
+}
+
+document.querySelector("#conversation-form")?.addEventListener("submit", async event => {
+  event.preventDefault();
+  await refreshConversation();
+});
+document.querySelector("#conversation-topic")?.addEventListener("change", refreshConversation);
+
 document.querySelector("#message-form").addEventListener("submit", async event => {
   event.preventDefault();
   const to = document.querySelector("#message-to").value;
   const payload = document.querySelector("#message-payload").value;
+  const selectedTopic = document.querySelector("#conversation-topic")?.value || "";
+  const body = { to, payload };
+  if (state.replyTo) {
+    body.reply_to = state.replyTo;
+  } else if (selectedTopic) {
+    body.task_id = selectedTopic;
+  }
   const data = await request("/client/messages", {
     method: "POST",
-    body: { to, payload },
+    body,
     mutation: true,
   });
+  setReplyDraft(null);
   const target = document.querySelector("#messages");
   render(target, data);
 });

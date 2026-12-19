@@ -383,6 +383,7 @@ impl Rig {
             brief_snapshot: brief.into(),
             brief_embedding: Some(vec![0.25, 0.5]),
             brief_embedding_model: None,
+            ..Default::default()
         });
     }
     /// The task-side half of a turn end of task `t1`: its row is written, then
@@ -444,6 +445,7 @@ fn turn(turn: u32, digest: &str) -> TurnEntry {
         tokens_digest: 0,
         tokens_collapse_excerpt: 0,
         tokens_l0_processed: 0,
+        ..Default::default()
     }
 }
 
@@ -462,6 +464,7 @@ fn summary_of(agent: &str, task: &str, brief: &str, turns_total: u32) -> Summary
             last_decisions_update: 0,
             last_state_update: 0,
             completed_at: None,
+            ..Default::default()
         },
         brief: brief.into(),
         key_decisions: vec![],

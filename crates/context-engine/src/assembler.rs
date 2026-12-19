@@ -78,9 +78,10 @@ use crate::ports::{
     AssemblyReportSink, AssemblySection, CheckedTurn, DecompositionReader, EmbeddingPort,
     EpochSummary, GitBlobReader, KnowledgeMapReader, L2DigestReader, L3EpochReader,
     L4TaskSummaryReader, L5SynthesisReader, L6ConsolidationReader, LightLlmFallbackPort,
-    MultiLevelContextDigest, NoRecentTurns, PortError, RecentTurn, RecentTurnsReader,
-    RuntimeInfoReader, RuntimeInfoView, SkillSummaryReader, TaskIndexPort, TurnHit, TurnView,
-    UnifiedSearchPort, UnifiedSearchResult, VectorIndexReader,
+    MultiLevelContextDigest, NoRecentTurns, NoReplyReferent, PortError, RecentTurn,
+    RecentTurnsReader, ReplyReferent, ReplyReferentReader, RuntimeInfoReader, RuntimeInfoView,
+    SkillSummaryReader, TaskIndexPort, TurnHit, TurnView, UnifiedSearchPort, UnifiedSearchResult,
+    VectorIndexReader,
 };
 use crate::processing_pipeline::{coordinate_processing, MultiLevelReaders};
 use crate::recall_section::{
@@ -135,6 +136,9 @@ pub const INPUT_VALIDATION_PREFIX: &str = "INPUT_VALIDATION";
 /// reader (production: retention-reranked top-K) already bounds its output;
 /// this is the render-side ceiling so a misbehaving reader cannot flood Tier 3.
 const MAX_L2_RENDERED: usize = 24;
+
+/// Maximum UTF-8 bytes of a quote-reply referent excerpt injected into Tier 3 (CONTRACT-263).
+const MAX_REPLY_REFERENT_EXCERPT_BYTES: usize = 1024;
 
 pub struct ContextAssemblerImpl {
     callable_inventory: Arc<dyn CallableInventoryReader>,
@@ -195,6 +199,7 @@ pub struct ContextAssemblerImpl {
     // version of the files they read (`with_git_blob_reader`; without one a turn is never
     // found stale).
     recent_turns: Arc<dyn RecentTurnsReader>,
+    reply_referent: Arc<dyn ReplyReferentReader>,
     git_blobs: Option<Arc<dyn GitBlobReader>>,
     // Internally constructed (NOT injected) — Slice-A inject_tier3_warning
     // buffer.
@@ -324,6 +329,7 @@ impl ContextAssemblerImpl {
             model_window_override: None,
             chat_model: None,
             recent_turns: Arc::new(NoRecentTurns),
+            reply_referent: Arc::new(NoReplyReferent),
             git_blobs: None,
             warnings: Arc::new(WarningQueue::new()),
             context_loading: Arc::new(ContextLoadingConfig::default()),
@@ -399,6 +405,12 @@ impl ContextAssemblerImpl {
     /// task's `turn-index.yaml` and `llm-turns.jsonl`.
     pub fn with_recent_turns(mut self, reader: Arc<dyn RecentTurnsReader>) -> Self {
         self.recent_turns = reader;
+        self
+    }
+
+    /// Set the reader resolving quote-reply referents (`MessageContext.in_reply_to`, CONTRACT-263).
+    pub fn with_reply_referent(mut self, reader: Arc<dyn ReplyReferentReader>) -> Self {
+        self.reply_referent = reader;
         self
     }
 
@@ -1026,6 +1038,64 @@ impl ContextAssembler for ContextAssemblerImpl {
             }
         };
 
+        // ── Resolve optional quote-reply referent (`MessageContext.in_reply_to`, CONTRACT-263).
+        // When resolved, locks the turn onto the quoted turn's `task_id` (if `ctx.task_id` did
+        // not already specify one) and prepends a `layer2_wrap`-bounded referent excerpt to the
+        // Tier-3 user prompt so the model has explicit anchor context.
+        let mut ctx = ctx;
+        let reply_referent: Option<ReplyReferent> = match ctx
+            .message
+            .context
+            .as_ref()
+            .and_then(|c| c.in_reply_to.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(selector) => {
+                self.reply_referent
+                    .resolve_reply_referent(&ctx.agent_id, ctx.task_id.as_deref(), selector)
+                    .await
+            }
+            None => None,
+        };
+        if ctx
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            if let Some(ref referent) = reply_referent {
+                if !referent.task_id.trim().is_empty() {
+                    ctx.task_id = Some(referent.task_id.clone());
+                }
+            }
+        }
+        let effective_prompt = match (&reply_referent, ctx.prompt.is_empty()) {
+            (Some(referent), false) if !referent.excerpt.trim().is_empty() => {
+                let role_label = if referent.role == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let bounded_excerpt = advance_shared_types::turn_log::truncate_at_char(
+                    referent.excerpt.trim(),
+                    MAX_REPLY_REFERENT_EXCERPT_BYTES,
+                );
+                let wrapped = layer2_wrap(
+                    bounded_excerpt,
+                    "memory:reply_referent",
+                    TrustLevel::Untrusted,
+                    self.prompt_injection.as_ref(),
+                );
+                format!(
+                    "[Replying to earlier {role_label} message (turn #{}):\n{wrapped}\n]\n\n{}",
+                    referent.turn, ctx.prompt
+                )
+            }
+            _ => ctx.prompt.clone(),
+        };
+
         // ── The turn's task, settled before any reader runs (PRD §11.3.1), so the
         // task summary, the decomposition, recall and the history all read the task
         // the turn runs in. Routing shares the memoized query embedding.
@@ -1201,10 +1271,10 @@ impl ContextAssembler for ContextAssemblerImpl {
         // The prompt is appended to Tier 3 ONLY when non-empty; the `used`
         // estimate mirrors that exactly (an empty prompt bills 0, not its
         // role bytes).
-        let prompt_tokens = if ctx.prompt.is_empty() {
+        let prompt_tokens = if effective_prompt.is_empty() {
             0
         } else {
-            approx_tokens_str("user", &ctx.prompt)
+            approx_tokens_str("user", &effective_prompt)
         };
 
         // L2 recent turn digests + L3 epoch summary (Tier 3 history layer), and
@@ -1306,7 +1376,8 @@ impl ContextAssembler for ContextAssemblerImpl {
             let prompt_budget = budget
                 .saturating_sub(identity_tokens as usize)
                 .saturating_sub(warnings_tokens as usize);
-            let degraded_prompt = truncate_prompt_to_tokens(&ctx.prompt, prompt_budget as u32);
+            let degraded_prompt =
+                truncate_prompt_to_tokens(&effective_prompt, prompt_budget as u32);
             let mut dmsgs: Vec<LlmMessage> = Vec::with_capacity(
                 tier1a
                     .len()
@@ -1485,10 +1556,10 @@ impl ContextAssembler for ContextAssemblerImpl {
             for w in &drained_warnings {
                 tier3.push(system(w.clone()));
             }
-            if !ctx.prompt.is_empty() {
+            if !effective_prompt.is_empty() {
                 tier3.push(LlmMessage {
                     role: "user".into(),
-                    content: ctx.prompt.clone(),
+                    content: effective_prompt,
                 });
             }
 

@@ -22,7 +22,8 @@ use advance_shared_types::token_estimate::tokens_from_bytes_u32;
 pub use advance_shared_types::turn_log::workspace_blob_id;
 use advance_shared_types::turn_log::{
     annotate_transcript, file_touch, first_sentence, l0_content, truncate_at_char, FileTouch,
-    L0Mark, TranscriptMessage, TranscriptToolCall, TurnLogLine, MAX_LOGGED_CONTENT_BYTES,
+    L0Mark, TranscriptMessage, TranscriptToolCall, TurnLogLine, TurnReplyLog, TurnToolPreview,
+    CANCELLED_TURN_NOTE, MAX_LOGGED_CONTENT_BYTES,
 };
 
 use crate::turn_index::{LogOffset, ReadFileVersion, TurnEntry};
@@ -45,6 +46,21 @@ pub const MAX_COLLAPSED_VIEW_BYTES: usize = 600;
 const MAX_COLLAPSED_CALLS: usize = 8;
 /// The most bytes of the prompt a collapsed view quotes.
 const MAX_COLLAPSED_PROMPT_BYTES: usize = 160;
+/// Maximum number of tool call previews stored on a single [`TurnEntry`].
+pub const MAX_RECORDED_TOOL_PREVIEWS: usize = 16;
+/// Maximum bytes kept for a tool call preview's `brief_arg`.
+pub const MAX_TOOL_BRIEF_ARG_BYTES: usize = 120;
+
+/// Optional per-turn envelope metadata attached when appending a turn to `llm-turns.jsonl`.
+#[derive(Clone, Debug, Default)]
+pub struct TurnLogMeta {
+    /// Attached to `seq == 0` (`user` prompt line).
+    pub message_id: Option<String>,
+    /// Attached to `seq == 0` when the turn is a quote-reply.
+    pub reply_to: Option<TurnReplyLog>,
+    /// Attached to the closing `system` note line of a failed or cancelled turn.
+    pub closing_failure_class: Option<String>,
+}
 
 /// The directory that holds an agent's task directories (PRD §11.2):
 /// `<workspace>/.agent/tasks/active`.
@@ -62,6 +78,7 @@ pub fn legacy_tasks_root(workspace: &Path) -> PathBuf {
 /// returned an error, or its actions could not be dispatched (`PostProcessorHook::turn_failed`).
 /// Such a turn gets no index entry.
 pub const FAILED_TURN_NOTE: &str = "[this turn failed before it completed]";
+pub use advance_shared_types::turn_log::CANCELLED_TURN_NOTE as TURN_CANCELLED_NOTE;
 
 /// Move the task directories a release before MODULE-010 B1 kept in [`legacy_tasks_root`] to
 /// [`tasks_root`], so that each task goes on where it stopped. Its index moves with it, so its
@@ -302,6 +319,28 @@ pub fn append_turn_log_known(
     messages: &[TranscriptMessage],
     marks: &[L0Mark],
 ) -> std::io::Result<(u32, LogOffset)> {
+    append_turn_log_known_with_meta(
+        known,
+        path,
+        turn_floor,
+        ts,
+        messages,
+        marks,
+        &TurnLogMeta::default(),
+    )
+}
+
+/// [`append_turn_log_known`] with optional envelope metadata (`message_id`, `reply_to`,
+/// and `closing_failure_class`).
+pub fn append_turn_log_known_with_meta(
+    known: &KnownLogs,
+    path: &Path,
+    turn_floor: u32,
+    ts: &str,
+    messages: &[TranscriptMessage],
+    marks: &[L0Mark],
+    log_meta: &TurnLogMeta,
+) -> std::io::Result<(u32, LogOffset)> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
         return Err(std::io::Error::other(
             "refusing a turn log that is not a regular file",
@@ -359,8 +398,12 @@ pub fn append_turn_log_known(
         buf.push(b'\n');
         lines = lines.saturating_add(1);
     }
+    let total_messages = messages.len();
     for (seq, message) in messages.iter().enumerate() {
         let mark = marks.get(seq).cloned().unwrap_or_default();
+        let is_closing_note = seq + 1 == total_messages
+            && message.role == "system"
+            && (message.content == FAILED_TURN_NOTE || message.content == CANCELLED_TURN_NOTE);
         let (message, truncated) = capped(message);
         let line = TurnLogLine {
             turn,
@@ -369,6 +412,21 @@ pub fn append_turn_log_known(
             message,
             l0: mark,
             truncated,
+            message_id: if seq == 0 {
+                log_meta.message_id.clone()
+            } else {
+                None
+            },
+            reply_to: if seq == 0 {
+                log_meta.reply_to.clone()
+            } else {
+                None
+            },
+            failure_class: if is_closing_note {
+                log_meta.closing_failure_class.clone()
+            } else {
+                None
+            },
         };
         serde_json::to_writer(&mut buf, &line).map_err(std::io::Error::other)?;
         buf.push(b'\n');
@@ -615,8 +673,10 @@ pub fn fill_turn_features(
     workspace_root: Option<&Path>,
 ) {
     entry.log_offset = logged.log_offset;
+    entry.message_id = (!msg.id.trim().is_empty()).then(|| msg.id.clone());
     entry.has_user_instruction = msg.from.starts_with("user:") && !logged.prompt.trim().is_empty();
     entry.has_tool_use = logged.messages.iter().any(|m| !m.tool_calls.is_empty());
+    entry.tool_calls = extract_tool_previews(&logged.messages);
     entry.collapsed_view = collapsed_view(logged);
     let calls: Vec<&TranscriptToolCall> = logged
         .messages
@@ -708,6 +768,52 @@ pub fn turn_touched_file_versions(
         })
         .take(MAX_READ_FILE_VERSIONS)
         .collect()
+}
+
+/// Extract up to [`MAX_RECORDED_TOOL_PREVIEWS`] lightweight tool call previews from a turn's
+/// logged messages, pairing each call with its answering `tool` message's `is_error` flag.
+pub fn extract_tool_previews(messages: &[TranscriptMessage]) -> Vec<TurnToolPreview> {
+    let failed: Vec<&TranscriptToolCall> =
+        advance_shared_types::turn_log::answered_calls(messages)
+            .into_iter()
+            .zip(messages)
+            .filter_map(|(call, m)| call.filter(|_| m.is_error))
+            .collect();
+    messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter())
+        .take(MAX_RECORDED_TOOL_PREVIEWS)
+        .map(|call| {
+            let is_error = failed.iter().any(|f| std::ptr::eq(*f, call));
+            TurnToolPreview {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                brief_arg: tool_call_brief_arg(call),
+                is_error,
+            }
+        })
+        .collect()
+}
+
+fn tool_call_brief_arg(call: &TranscriptToolCall) -> String {
+    let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(&call.arguments)
+    else {
+        return String::new();
+    };
+    const PRIORITY_KEYS: &[&str] = &[
+        "path", "query", "url", "command", "name", "task_id", "agent_id", "key", "id",
+    ];
+    let candidate = PRIORITY_KEYS
+        .iter()
+        .find_map(|key| map.get(*key).and_then(|v| v.as_str()))
+        .or_else(|| map.values().find_map(|v| v.as_str()))
+        .unwrap_or("");
+    let single: String = candidate
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncate_at_char(single.trim(), MAX_TOOL_BRIEF_ARG_BYTES).to_string()
 }
 
 /// The `path` argument of a tool call, if it has one.
@@ -888,6 +994,7 @@ mod tests {
             tokens_digest: 0,
             tokens_collapse_excerpt: 0,
             tokens_l0_processed: 0,
+            ..Default::default()
         }
     }
 

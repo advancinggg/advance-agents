@@ -11,7 +11,193 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::turn_index::Importance;
+use crate::turn_index::{Importance, MECHANICAL_TURN_DIGEST};
+
+/// Maximum character count for a topic title containing CJK characters (target 4–12, cap 16).
+pub const MAX_TOPIC_TITLE_CJK_CHARS: usize = 16;
+
+/// Maximum character count for a pure ASCII/Latin topic title (target 2–5 words, cap 36).
+pub const MAX_TOPIC_TITLE_ASCII_CHARS: usize = 36;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Provenance of [`SummaryMeta::title`] (CONTRACT-263 / ADR 2026-12-18 D3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TitleSource {
+    /// Automatically generated and evolved every 3 turns (or on Notable/Critical turns).
+    #[default]
+    Auto,
+    /// Explicitly renamed by the user; locked against automatic 3-turn overwrites.
+    User,
+}
+
+impl TitleSource {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::User => "user",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim() {
+            "user" => Self::User,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Whether `text` contains any CJK / Kana / Hangul characters.
+pub fn has_cjk_char(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3040}'..='\u{30ff}'
+                | '\u{3400}'..='\u{4dbf}'
+                | '\u{4e00}'..='\u{9fff}'
+                | '\u{ac00}'..='\u{d7af}'
+                | '\u{f900}'..='\u{faff}'
+        )
+    })
+}
+
+/// Whether `title` is empty, a mechanical fallback digest, or a raw `Task <task_id>` placeholder.
+pub fn is_placeholder_task_title(title: &str, task_id: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed == task_id
+        || (!task_id.is_empty() && trimmed == format!("Task {task_id}"))
+        || trimmed.starts_with("Task task-")
+        || trimmed.starts_with("Task _agent-")
+        || trimmed.starts_with("_agent-")
+        || trimmed == MECHANICAL_TURN_DIGEST
+        || trimmed.starts_with("Turn processed without an LLM-derived digest")
+}
+
+fn looks_like_raw_task_id(s: &str) -> bool {
+    if s.starts_with("_agent-") {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("task-") {
+        return !rest.contains(char::is_whitespace)
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    }
+    false
+}
+
+fn strip_title_decorations(mut s: &str) -> &str {
+    const WRAPPERS: &[char] = &[
+        '"', '\'', '`', '“', '”', '‘', '’', '《', '》', '「', '」', '【', '】',
+    ];
+    const TRAILING_PUNCT: &[char] = &[
+        '.', '。', '!', '！', '?', '？', ';', '；', ':', '：', ',', '，', '…', '-',
+    ];
+    loop {
+        let before = s;
+        s = s.trim();
+        s = s.trim_matches(WRAPPERS);
+        for prefix in [
+            "topic:", "title:", "Topic:", "Title:", "TOPIC:", "TITLE:", "话题:", "话题：",
+            "标题:", "标题：",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim();
+            }
+        }
+        s = s.trim_matches(WRAPPERS);
+        s = s.trim_end_matches(TRAILING_PUNCT).trim();
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+/// Sanitize and bound a semantic topic title candidate (CONTRACT-263 / MODULE-011-AC-47):
+/// single-line, stripped of surrounding quotes and trailing punctuation, rejecting raw task IDs
+/// and mechanical digests, and capped at `<= 16` chars when CJK is present or `<= 36` chars
+/// for pure ASCII/Latin.
+pub fn sanitize_topic_title(raw: &str) -> Option<String> {
+    let mut collapsed = String::with_capacity(raw.len().min(256));
+    let mut prev_space = false;
+    for ch in raw.chars().take(256) {
+        let c = if ch.is_control() || ch == '\u{feff}' || ch == '\u{2028}' || ch == '\u{2029}' {
+            ' '
+        } else {
+            ch
+        };
+        if c.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(c);
+            prev_space = false;
+        }
+    }
+    let cleaned = strip_title_decorations(&collapsed);
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("task")
+        || is_placeholder_task_title(cleaned, "")
+        || looks_like_raw_task_id(cleaned)
+    {
+        return None;
+    }
+    let cjk = has_cjk_char(cleaned);
+    let cap = if cjk {
+        MAX_TOPIC_TITLE_CJK_CHARS
+    } else {
+        MAX_TOPIC_TITLE_ASCII_CHARS
+    };
+    let char_count = cleaned.chars().count();
+    let bounded = if char_count <= cap {
+        cleaned.to_string()
+    } else if cjk {
+        cleaned.chars().take(cap).collect::<String>()
+    } else {
+        let head: String = cleaned.chars().take(cap).collect();
+        match head.rfind(' ') {
+            Some(idx) if head[..idx].chars().count() >= cap / 2 => head[..idx].to_string(),
+            _ => head,
+        }
+    };
+    let final_title = strip_title_decorations(&bounded).to_string();
+    if final_title.is_empty()
+        || is_placeholder_task_title(&final_title, "")
+        || looks_like_raw_task_id(&final_title)
+    {
+        None
+    } else {
+        Some(final_title)
+    }
+}
+
+/// Deterministic condensed fallback title when the LLM extractor did not supply `topic_title`
+/// (e.g. cooldown / mechanical fallback). Never returns `"Task <task_id>"` or
+/// [`MECHANICAL_TURN_DIGEST`].
+pub fn fallback_topic_title(task_id: &str, brief: &str, first_prompt: &str) -> String {
+    let prompt_sentence = advance_shared_types::turn_log::first_sentence(first_prompt);
+    if task_id.starts_with("_agent-") {
+        return sanitize_topic_title(&prompt_sentence)
+            .or_else(|| sanitize_topic_title(first_prompt))
+            .or_else(|| sanitize_topic_title(brief))
+            .unwrap_or_else(|| "日常对话".to_string());
+    }
+    sanitize_topic_title(brief)
+        .or_else(|| sanitize_topic_title(&prompt_sentence))
+        .or_else(|| sanitize_topic_title(first_prompt))
+        .unwrap_or_else(|| "未命名话题".to_string())
+}
 
 /// `_meta` block of [`Summary`]. Carries per-frequency update cursors
 /// (`last_brief_update`, `last_decisions_update`, `last_state_update`)
@@ -25,6 +211,10 @@ pub struct SummaryMeta {
     pub task_id: String,
     pub agent_id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "TitleSource::is_auto")]
+    pub title_source: TitleSource,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub last_title_update: u32,
     pub status: String,
     pub profile: String,
     pub turns_total: u32,
@@ -215,6 +405,19 @@ impl Summary {
             || matches!(importance, Importance::Notable | Importance::Critical)
     }
 
+    /// CONTRACT-263 / MODULE-011-AC-47: should an `auto` topic title evolve on `current_turn`?
+    /// Mirrors [`Self::should_update_brief`] (`>= 3` turns since `meta.last_title_update`, or
+    /// `importance` in `{Notable, Critical}`), and is strictly disabled when
+    /// `meta.title_source == TitleSource::User`.
+    pub fn should_update_auto_title(&self, current_turn: u32, importance: Importance) -> bool {
+        if self.meta.title_source != TitleSource::Auto {
+            return false;
+        }
+        let delta = current_turn.saturating_sub(self.meta.last_title_update);
+        delta >= BRIEF_UPDATE_THRESHOLD
+            || matches!(importance, Importance::Notable | Importance::Critical)
+    }
+
     /// MODULE-011 §1.4 AC-28 (REQ-229): should the `key_decisions` / `findings`
     /// / `open_questions` cadence group be refreshed on the current turn?
     ///
@@ -288,6 +491,7 @@ mod tests {
                 last_decisions_update: 55,
                 last_state_update: 50,
                 completed_at: None,
+                ..Default::default()
             },
             brief: "分析5家竞品Q3定价。A涨价15%因AI功能。".into(),
             key_decisions: vec![KeyDecision {
@@ -443,6 +647,7 @@ turn: 1
                 last_decisions_update: decisions,
                 last_state_update: state,
                 completed_at: None,
+                ..Default::default()
             },
             brief: String::new(),
             key_decisions: vec![],
@@ -635,5 +840,49 @@ turn: 1
         }
         assert_eq!(s.findings.len(), MAX_FINDINGS);
         assert_eq!(s.findings[0].content, "finding 2", "the oldest went");
+    }
+
+    #[test]
+    fn sanitize_topic_title_enforces_cjk_and_ascii_caps_and_rejects_placeholders() {
+        assert_eq!(
+            sanitize_topic_title(" \"Q3 竞品定价分析。\" \n"),
+            Some("Q3 竞品定价分析".to_string())
+        );
+        let cjk_long = "关于重构后底层会话架构与客户端话题筛选体验的完整技术方案探讨";
+        let cjk_out = sanitize_topic_title(cjk_long).expect("cjk title");
+        assert!(cjk_out.chars().count() <= MAX_TOPIC_TITLE_CJK_CHARS);
+
+        let ascii_long =
+            "Topic: Refactoring agent conversation history persistence and topic filtering UI.";
+        let ascii_out = sanitize_topic_title(ascii_long).expect("ascii title");
+        assert!(ascii_out.chars().count() <= MAX_TOPIC_TITLE_ASCII_CHARS);
+        assert!(!ascii_out.starts_with("Topic:"));
+
+        assert_eq!(sanitize_topic_title("Task task-20261218-a1b2c3d4"), None);
+        assert_eq!(sanitize_topic_title("task-20261218-a1b2c3d4"), None);
+        assert_eq!(sanitize_topic_title("_agent-root"), None);
+        assert_eq!(sanitize_topic_title(MECHANICAL_TURN_DIGEST), None);
+
+        assert_eq!(
+            fallback_topic_title(
+                "task-20261218-a1b2c3d4",
+                MECHANICAL_TURN_DIGEST,
+                "帮我排查 Along 客户端重启后看不到历史对话的问题。"
+            ),
+            "帮我排查 Along 客户端重启"
+        );
+    }
+
+    #[test]
+    fn should_update_auto_title_respects_user_lock_and_3_turn_cadence() {
+        let mut s = summary_with_cursors(0, 0, 0);
+        s.meta.last_title_update = 1;
+        assert!(!s.should_update_auto_title(2, Importance::Normal));
+        assert!(!s.should_update_auto_title(3, Importance::Normal));
+        assert!(s.should_update_auto_title(4, Importance::Normal));
+        assert!(s.should_update_auto_title(2, Importance::Notable));
+
+        s.meta.title_source = TitleSource::User;
+        assert!(!s.should_update_auto_title(4, Importance::Critical));
     }
 }

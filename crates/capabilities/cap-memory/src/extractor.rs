@@ -58,6 +58,9 @@ pub struct Extraction {
     /// The decisions the turn settled, one sentence each. Step 7 adds them to the
     /// task's `summary.yaml` `key_decisions` (PRD §11.4 step 6).
     pub key_decisions: Vec<String>,
+    /// Condensed semantic topic title candidate for the task (`summary.meta.title`),
+    /// sanitized and length-capped by Step 7 when `title_source == auto` (CONTRACT-263).
+    pub topic_title: Option<String>,
 }
 
 #[derive(Clone, Debug)]

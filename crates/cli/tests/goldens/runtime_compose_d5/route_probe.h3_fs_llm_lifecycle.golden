@@ -16,6 +16,7 @@ GET /client/agents/{agent_id} -> 404 error not_found "resource not found"
 GET /client/agents/{agent_id}/agents-md -> 404 error not_found "resource not found"
 GET /client/agents/{agent_id}/context -> 404 error not_found "resource not found"
 GET /client/agents/{agent_id}/executions -> 404 error not_found "resource not found"
+GET /client/agents/{agent_id}/topics -> 404 error not_found "resource not found"
 GET /client/costs/agents -> 200 data {"agents":[],"window":{}}
 GET /client/costs/agents/{agent_id} -> 200 data {"agent_id":"golden-probe-id","by_provider":[],"totals":{"cost_usd":0.0,"request_count":0,"tokens_in":0,"tokens_out":0},"window":{}}
 GET /client/costs/providers -> 200 data {"providers":[],"window":{}}
@@ -52,6 +53,8 @@ GET /client/secrets/mode -> 200 data {"master_key_source":"env-var","mode":"file
 GET /client/tasks/{task_id}/history -> 200 data {"entries":[]}
 GET /client/tools -> 503 error module_unavailable "provider not wired"
 == POST reads
+POST /client/agents/{agent_id}/conversation/turn:detail -> 400 error invalid_request "invalid turn detail request"
+POST /client/agents/{agent_id}/conversation:query -> 404 error not_found "resource not found"
 POST /client/entities:query -> 400 error invalid_request "invalid entity request body"
 POST /client/executions:query -> 200 data {"executions":[]}
 POST /client/files:read-ticket -> 400 error invalid_request "invalid files request body"
@@ -59,6 +62,7 @@ POST /client/files:write-ticket -> 400 error invalid_request "invalid files requ
 == POST mutations
 POST /client/agents -> 400 error invalid_request "invalid agent request body"
 POST /client/agents/{agent_id}/executions -> 400 error invalid_request "invalid request body"
+POST /client/agents/{agent_id}/topics/{task_id}:rename -> 400 error invalid_request "title required unless reset_to_auto is true"
 POST /client/agents/{agent_id}:delete -> 404 error not_found "resource not found"
 POST /client/agents/{agent_id}:pause -> 404 error not_found "resource not found"
 POST /client/agents/{agent_id}:resume -> 404 error not_found "resource not found"
@@ -118,14 +122,14 @@ PUT /client/files/raw/golden-probe-ticket -> 404 error not_found "file ticket no
 GET /golden-probe-unknown (Client API address) -> 404 content-type=<none> body=""
 POST /msg (Client API address) -> 404 content-type=<none> body=""
 == Web Console assets
-GET / -> 200 content-type=text/html; charset=utf-8 len=4437 sha256=ef7c9189d488391dd22d8d8e698d259de3fc9aabd2b9ed658e6037b05cf454ce
-GET /index.html -> 200 content-type=text/html; charset=utf-8 len=4437 sha256=ef7c9189d488391dd22d8d8e698d259de3fc9aabd2b9ed658e6037b05cf454ce
-GET /app.js -> 200 content-type=text/javascript; charset=utf-8 len=12041 sha256=f1f83944ec72ab1f1e7587823128e5b866bb094cc7228e41cee7470bd08f3d79
+GET / -> 200 content-type=text/html; charset=utf-8 len=5032 sha256=eab708ee95e7db410b8237f7db54fcddcd3d9ce6c5d38920535f85b0f759dc40
+GET /index.html -> 200 content-type=text/html; charset=utf-8 len=5032 sha256=eab708ee95e7db410b8237f7db54fcddcd3d9ce6c5d38920535f85b0f759dc40
+GET /app.js -> 200 content-type=text/javascript; charset=utf-8 len=16637 sha256=0b200da12cddcb3006cea93ab5fcd6617d38335dec6f697a5e55fd453349c1e8
 GET /styles.css -> 200 content-type=text/css; charset=utf-8 len=3055 sha256=41a8bab16a74c7ffcbaf9d0e0e633691eb0e19c0299e84119613925d9befabc4
 == response headers (all but date, in wire order)
 GET /client/health headers -> content-type: application/json | content-length: 284 | connection: close
 GET /client/golden-probe-unknown headers -> content-type: application/json | content-length: 160 | connection: close
-GET / headers -> content-type: text/html; charset=utf-8 | x-content-type-options: nosniff | content-security-policy: default-src 'self'; connect-src 'self' ws: wss:; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none' | cache-control: no-cache | content-length: 4437 | connection: close
+GET / headers -> content-type: text/html; charset=utf-8 | x-content-type-options: nosniff | content-security-policy: default-src 'self'; connect-src 'self' ws: wss:; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none' | cache-control: no-cache | content-length: 5032 | connection: close
 == WebSocket (protocols: advance.client.2026-09-17, advance.bearer.<session token>; delta subscribe frame {"stream_key":"golden-probe","from_cursor":"golden-probe-cursor"})
 WS /client/events/stream seed -> 101 protocol=advance.client.2026-09-17 data {"cursor":{"last_event_id":"<EVENT_ID: c1.local-k1.…>","stream_id":"ces1.u6NCCap9GF2eI3P8a6a-U1FGyPjT8Nkg8vC6GjJQn6w"},"dropped_count":0,"events":[],"raw_limit_reached":false,"redacted_count":0,"rejected_count":0,"response_limit_reached":false}
 WS /client/llm/deltas/stream seed -> 101 protocol=advance.client.2026-09-17 data {"subscribed":true}

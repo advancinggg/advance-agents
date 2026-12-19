@@ -2404,6 +2404,209 @@ impl L4TaskSummaryReader for CapMemoryHistoryReader {
     }
 }
 
+const MAX_REPLY_EXCERPT_BYTES: usize = 1024;
+const MAX_REPLY_SCAN_TASKS: usize = 64;
+
+fn truncate_reply_excerpt(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
+
+impl CapMemoryHistoryReader {
+    fn task_belongs_to_agent(&self, task_id: &str) -> bool {
+        if !is_safe_task_id(task_id) || task_id.starts_with("auto:") {
+            return false;
+        }
+        if self.default_task_partition.as_deref() == Some(task_id) {
+            return true;
+        }
+        if let Some(summary) = self.load_summary(task_id) {
+            return summary.meta.task_id == task_id && self.agent_matches(&summary.meta.agent_id);
+        }
+        if let Some(index) = self.load_turn_index(task_id) {
+            return index
+                .turns
+                .iter()
+                .any(|t| t.task_id == task_id && self.agent_matches(&t.agent_id));
+        }
+        false
+    }
+
+    fn load_turn_lines_for_referent(
+        &self,
+        task_id: &str,
+        turn: u32,
+    ) -> Vec<advance_shared_types::turn_log::TurnLogLine> {
+        let Some(dir) = self.task_dir(task_id) else {
+            return Vec::new();
+        };
+        let log_path = dir.join(advance_shared_types::turn_log::TURN_LOG_FILENAME);
+        if let Some(index) = self.load_turn_index(task_id) {
+            if let Some(entry) = index.turns.into_iter().find(|t| {
+                t.turn == turn && t.task_id == task_id && self.agent_matches(&t.agent_id)
+            }) {
+                if entry.log_offset.start_line > 0 {
+                    let lines = cap_memory::turn_log::read_turn_log(
+                        &log_path,
+                        entry.log_offset,
+                        MAX_RECENT_LOG_BYTES,
+                    );
+                    if !lines.is_empty() {
+                        return lines;
+                    }
+                }
+            }
+        }
+        let wanted = std::collections::BTreeSet::from([turn]);
+        cap_memory::turn_log::read_turns_from_tail(&log_path, &wanted, MAX_RECENT_LOG_BYTES)
+            .remove(&turn)
+            .unwrap_or_default()
+    }
+
+    fn referent_from_turn_lines(
+        &self,
+        task_id: &str,
+        turn: u32,
+        role_hint: Option<&str>,
+    ) -> Option<advance_context_engine::ReplyReferent> {
+        if turn == 0 || !self.task_belongs_to_agent(task_id) {
+            return None;
+        }
+        let lines = self.load_turn_lines_for_referent(task_id, turn);
+        if lines.is_empty() {
+            return None;
+        }
+        let user_text = lines
+            .iter()
+            .find(|l| l.message.role == "user" && !l.message.content.trim().is_empty())
+            .map(|l| l.message.content.trim().to_string())
+            .unwrap_or_default();
+        let assistant_parts: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.message.role == "assistant" && !l.message.content.trim().is_empty())
+            .map(|l| l.message.content.trim())
+            .collect();
+        let assistant_text = assistant_parts.join("\n\n");
+        let (role, raw_excerpt) = match role_hint {
+            Some("user") if !user_text.is_empty() => ("user", user_text),
+            Some("assistant") if !assistant_text.is_empty() => ("assistant", assistant_text),
+            Some("user") if !assistant_text.is_empty() => ("assistant", assistant_text),
+            Some("assistant") if !user_text.is_empty() => ("user", user_text),
+            _ if !assistant_text.is_empty() => ("assistant", assistant_text),
+            _ if !user_text.is_empty() => ("user", user_text),
+            _ => return None,
+        };
+        let excerpt = truncate_reply_excerpt(&raw_excerpt, MAX_REPLY_EXCERPT_BYTES);
+        if excerpt.is_empty() {
+            return None;
+        }
+        Some(advance_context_engine::ReplyReferent {
+            task_id: task_id.to_string(),
+            turn,
+            role: role.to_string(),
+            excerpt,
+        })
+    }
+
+    fn find_turn_by_message_id(&self, task_id: &str, message_id: &str) -> Option<u32> {
+        if !self.task_belongs_to_agent(task_id) {
+            return None;
+        }
+        if let Some(index) = self.load_turn_index(task_id) {
+            if let Some(entry) = index.turns.into_iter().find(|t| {
+                t.task_id == task_id
+                    && self.agent_matches(&t.agent_id)
+                    && t.message_id.as_deref() == Some(message_id)
+            }) {
+                return Some(entry.turn);
+            }
+        }
+        let log_path = self
+            .task_dir(task_id)?
+            .join(advance_shared_types::turn_log::TURN_LOG_FILENAME);
+        let raw = read_capped_under(&self.tasks_root, &log_path, MAX_HISTORY_FILE_BYTES)?;
+        for line in raw.lines().rev() {
+            let Ok(parsed) =
+                serde_json::from_str::<advance_shared_types::turn_log::TurnLogLine>(line)
+            else {
+                continue;
+            };
+            if parsed.message_id.as_deref() == Some(message_id) {
+                return Some(parsed.turn);
+            }
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl advance_context_engine::ReplyReferentReader for CapMemoryHistoryReader {
+    async fn resolve_reply_referent(
+        &self,
+        _agent_id: &str,
+        task_hint: Option<&str>,
+        in_reply_to: &str,
+    ) -> Option<advance_context_engine::ReplyReferent> {
+        let selector = in_reply_to.trim();
+        if selector.is_empty() {
+            return None;
+        }
+        let (base_selector, role_hint) = match selector.rsplit_once('#') {
+            Some((lhs, role)) if matches!(role, "user" | "assistant") => (lhs.trim(), Some(role)),
+            _ => (selector, None),
+        };
+        if let Some((cand_task, turn_raw)) = base_selector.rsplit_once(':') {
+            if let Ok(turn) = turn_raw.parse::<u32>() {
+                if turn > 0 && is_safe_task_id(cand_task) {
+                    return self.referent_from_turn_lines(cand_task, turn, role_hint);
+                }
+            }
+        }
+        let mut candidate_tasks: Vec<String> = Vec::new();
+        if let Some(hint) = task_hint.and_then(|h| self.resolve_task_id(h)) {
+            if is_safe_task_id(hint) {
+                candidate_tasks.push(hint.to_string());
+            }
+        }
+        if let Some(def) = self.default_task_partition.as_deref() {
+            if !candidate_tasks.iter().any(|t| t == def) {
+                candidate_tasks.push(def.to_string());
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.tasks_root) {
+            for entry in entries.flatten() {
+                if candidate_tasks.len() >= MAX_REPLY_SCAN_TASKS {
+                    break;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if is_safe_task_id(&name)
+                    && !name.starts_with("auto:")
+                    && !candidate_tasks.iter().any(|t| t == &name)
+                {
+                    candidate_tasks.push(name);
+                }
+            }
+        }
+        for task_id in candidate_tasks {
+            if let Some(turn) = self.find_turn_by_message_id(&task_id, base_selector) {
+                if let Some(referent) = self.referent_from_turn_lines(&task_id, turn, role_hint) {
+                    return Some(referent);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Construct the [`ContextAssemblerImpl`] from all 19 ports (the 8 real-able +
 /// the 3 always-stub + the 6 L-reader ports + the Stage-C SAT-E
 /// `PromptInjectionHelpers` + the Wave-12 Lane C `DecompositionReader`). The
@@ -3545,8 +3748,12 @@ pub fn build_context_assembler_for_agent_production(
                 query_aliases, // Wave-12 Lane A: colon/bare alias bridge (⑬ + Tier-3)
                 decomposition,
             );
-            match recent {
+            let built = match recent {
                 Some(reader) => built.with_recent_turns(reader),
+                None => built,
+            };
+            match history_reader {
+                Some(reader) => built.with_reply_referent(reader),
                 None => built,
             }
         }
@@ -4005,6 +4212,7 @@ mod tests {
             brief_snapshot: brief.into(),
             brief_embedding: Some(emb.to_vec()),
             brief_embedding_model: model.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -4243,6 +4451,7 @@ mod tests {
             brief_snapshot: "default partition brief".into(),
             brief_embedding: Some(vec![1.0, 0.0]),
             brief_embedding_model: None,
+            ..Default::default()
         });
         idx.upsert_task(TaskIndexRow {
             task_id: "deploy-task".into(),
@@ -4254,6 +4463,7 @@ mod tests {
             brief_snapshot: "ship the deploy pipeline".into(),
             brief_embedding: Some(vec![0.8, 0.2]),
             brief_embedding_model: None,
+            ..Default::default()
         });
         let aliases = vec!["root".to_string(), "agent:root".to_string()];
         let recall = SqliteIndexRecall::new(idx, "root", &aliases);
@@ -4333,6 +4543,7 @@ mod tests {
             tokens_digest: 0,
             tokens_collapse_excerpt: 0,
             tokens_l0_processed: 0,
+            ..Default::default()
         }
     }
 

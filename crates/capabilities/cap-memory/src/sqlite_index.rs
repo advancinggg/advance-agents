@@ -183,6 +183,8 @@ pub struct TaskIndexRow {
     pub brief_snapshot: String,
     pub brief_embedding: Option<Vec<f32>>,
     pub brief_embedding_model: Option<String>,
+    pub title: String,
+    pub title_source: String,
 }
 
 /// Row in the per-agent memory_index (AC-24; PRD §8.2 `memory_index`): one knowledge entry.
@@ -1119,6 +1121,7 @@ pub(crate) mod conformance {
                 brief_snapshot: brief.into(),
                 brief_embedding: vector,
                 brief_embedding_model: model.map(str::to_string),
+                ..Default::default()
             }
         };
         let parent = row(
@@ -1357,6 +1360,7 @@ pub(crate) mod conformance {
             brief_snapshot: brief.into(),
             brief_embedding: Some(vec![0.1; 8]),
             brief_embedding_model: model.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -2116,6 +2120,7 @@ mod tests {
             brief_snapshot: "init".into(),
             brief_embedding: None,
             brief_embedding_model: None,
+            ..Default::default()
         }
     }
 

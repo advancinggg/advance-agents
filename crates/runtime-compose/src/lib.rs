@@ -102,6 +102,7 @@ pub mod client_api_adapters;
 // production terminate-controller composition the family drives.
 pub mod client_api_agents;
 pub mod client_api_contractors;
+pub mod client_api_conversation;
 pub mod client_api_costs;
 pub mod client_api_entities;
 pub mod client_api_executions;

@@ -67,6 +67,7 @@ pub struct ChildContextDeps {
     pub context_loading: advance_runtime::config::ContextLoadingConfig,
     pub run_budget: advance_runtime::config::RunBudgetConfig,
     pub secret_dependencies: std::collections::HashMap<String, Vec<String>>,
+    pub reply_registry: Option<Arc<crate::reply::ReplyRegistry>>,
     pub log: LogHandle,
 }
 
@@ -101,6 +102,9 @@ pub fn attach_child_context(
         deps.memory_index.clone(),
         deps.meta_maintainer.clone(),
         deps.l6.as_ref(),
+        deps.reply_registry
+            .clone()
+            .map(|r| r as Arc<dyn cap_memory::TurnSettlementSource>),
     );
     driver = driver.with_post_processor(post_processor);
 

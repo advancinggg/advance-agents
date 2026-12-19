@@ -338,6 +338,8 @@ pub struct ClientApi {
     files_provider: FilesProviderSlot,
     /// Executions family (`CONTRACT-262`) provider slot.
     executions_provider: crate::provider::ExecutionsProviderSlot,
+    /// Conversation & semantic topics family (`CONTRACT-263`) provider slot.
+    conversation_provider: crate::provider::ConversationProviderSlot,
     /// Transport-owned inbound webhook dispatcher (`/webhooks/{execution_id}`).
     webhook_dispatch: crate::provider::WebhookDispatchSlot,
     /// Dedicated write-ticket store (TTL 120 s, cap 4096). Separate from the JSON-mutation store.
@@ -424,6 +426,7 @@ impl ClientApi {
             git_provider: Arc::new(RwLock::new(None)),
             files_provider: Arc::new(RwLock::new(None)),
             executions_provider: Arc::new(RwLock::new(None)),
+            conversation_provider: Arc::new(RwLock::new(None)),
             webhook_dispatch: Arc::new(RwLock::new(None)),
             files_raw_idempotency: IdempotencyStore::new(files_raw_ttl, files_raw_cap),
             raw_slots,
@@ -495,6 +498,16 @@ impl ClientApi {
         // Executions family (`CONTRACT-262` Agent-owned Automations & Services).
         let executions_slot = Arc::clone(&self.executions_provider);
         crate::executions::register(self, executions_slot);
+        // Conversation & semantic topics family (`CONTRACT-263`).
+        let conversation_slot = Arc::clone(&self.conversation_provider);
+        let conversation_codec = Arc::clone(&self.cursor_codec);
+        let conversation_detector = Arc::clone(&self.leak_detector);
+        crate::conversation::register(
+            self,
+            conversation_slot,
+            conversation_codec,
+            conversation_detector,
+        );
         // Costs family (per-agent / per-provider LLM spend) over the CostProvider slot.
         let cost_slot = Arc::clone(&self.cost_provider);
         crate::costs::register(self, cost_slot);
@@ -652,6 +665,23 @@ impl ClientApi {
         provider: Arc<dyn crate::provider::ExecutionsAdminProvider>,
     ) {
         *self.executions_provider.write().unwrap() = Some(provider);
+    }
+
+    /// Inject the conversation & semantic topics provider (`CONTRACT-263`).
+    pub fn with_conversation_provider(
+        self,
+        provider: Arc<dyn crate::provider::ConversationProvider>,
+    ) -> Self {
+        *self.conversation_provider.write().unwrap() = Some(provider);
+        self
+    }
+
+    /// Late-install the conversation & semantic topics provider into an already-bound `Arc<ClientApi>`.
+    pub fn install_conversation_provider(
+        &self,
+        provider: Arc<dyn crate::provider::ConversationProvider>,
+    ) {
+        *self.conversation_provider.write().unwrap() = Some(provider);
     }
 
     /// Inject the transport-owned inbound webhook dispatcher (`/webhooks/{execution_id}`).

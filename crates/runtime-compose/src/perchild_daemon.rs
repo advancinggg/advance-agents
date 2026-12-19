@@ -174,6 +174,8 @@ pub struct PerChildLoopManager {
     protected_turn_boundary: Option<Arc<dyn ProtectedTurnExecutionBoundary>>,
     /// Shared turn cancellation / pause registry (`CONTRACT-259`).
     turn_control: Option<Arc<advance_scheduler::TurnControlRegistry>>,
+    /// Shared Client API reply / delta-stream correlation registry (`CONTRACT-235` / `CONTRACT-263`).
+    reply_registry: Option<Arc<crate::reply::ReplyRegistry>>,
     // Witness discriminator toggles (production default: all off).
     skip_loop: bool,
     skip_routing: bool,
@@ -357,6 +359,25 @@ impl CrashCascadeSink for ServedCrashSink {
         if let Some(retained) = retained {
             self.inner.handle_crash(&retained.bare_id, reason);
         }
+    }
+}
+
+struct ChildReplyTurnObserver {
+    reply_registry: Arc<crate::reply::ReplyRegistry>,
+}
+
+impl TurnObserver for ChildReplyTurnObserver {
+    fn on_turn_complete(&self, agent_id: &str) {
+        self.reply_registry.cancel(agent_id);
+    }
+
+    fn on_turn_start(&self, agent_id: &str, message_id: &str) {
+        self.reply_registry.note_turn_start(agent_id, message_id);
+    }
+
+    fn on_turn_end(&self, agent_id: &str, end: &advance_scheduler::TurnEnd) {
+        self.reply_registry
+            .note_turn_end(agent_id, &end.message_id, end.outcome);
     }
 }
 
@@ -817,6 +838,7 @@ impl PerChildLoopManager {
             action_dispatcher: None,
             protected_turn_boundary: None,
             turn_control: None,
+            reply_registry: None,
             skip_loop: false,
             skip_routing: false,
             skip_crash: false,
@@ -854,6 +876,14 @@ impl PerChildLoopManager {
     /// wiring and passes it here.
     pub fn with_crash_sink(mut self, sink: Arc<dyn CrashCascadeSink>) -> Self {
         self.crash_sink = Some(sink);
+        self
+    }
+
+    /// Attach the shared [`crate::reply::ReplyRegistry`] so direct Client API messages to Child
+    /// serve loops correlate `CONTRACT-235` live delta streams, failure classes, and turn
+    /// settlement records identically to the Root serve loop.
+    pub fn with_reply_registry(mut self, replies: Arc<crate::reply::ReplyRegistry>) -> Self {
+        self.reply_registry = Some(replies);
         self
     }
 
@@ -1797,22 +1827,29 @@ impl SpawnObserver for PerChildLoopManager {
         // Tee slice T3, observer path (ii): fan out to the recording observer AND
         // the turn-end reap. Recording runs first so existing MODULE-001-AC-22
         // witnesses observe the same counts they always did.
-        let obs: Arc<dyn TurnObserver> = match self.llm_stream_reaper.get().cloned() {
-            Some(reaper) => Arc::new(crate::reap::CompositeTurnObserver::new(vec![
-                self.turn_observer.clone(),
-                // §5.2 item 5: the authoritative (serve-key, cap-id) pair is injected
-                // verbatim from the SAME locals this spawn serves under — never
-                // re-derived from the serve id by string surgery.
-                Arc::new(
-                    crate::reap::ReapTurnObserver::for_agent(
-                        reaper,
-                        child_colon.clone(),
-                        child_bare.to_string(),
-                    )
-                    .with_log(self.log.clone()),
-                ),
-            ])),
-            None => self.turn_observer.clone(),
+        let mut observers: Vec<Arc<dyn TurnObserver>> = vec![self.turn_observer.clone()];
+        if let Some(replies) = self.reply_registry.clone() {
+            observers.push(Arc::new(ChildReplyTurnObserver {
+                reply_registry: replies,
+            }));
+        }
+        if let Some(reaper) = self.llm_stream_reaper.get().cloned() {
+            // §5.2 item 5: the authoritative (serve-key, cap-id) pair is injected
+            // verbatim from the SAME locals this spawn serves under — never
+            // re-derived from the serve id by string surgery.
+            observers.push(Arc::new(
+                crate::reap::ReapTurnObserver::for_agent(
+                    reaper,
+                    child_colon.clone(),
+                    child_bare.to_string(),
+                )
+                .with_log(self.log.clone()),
+            ));
+        }
+        let obs: Arc<dyn TurnObserver> = if observers.len() == 1 {
+            observers.pop().expect("non-empty")
+        } else {
+            Arc::new(crate::reap::CompositeTurnObserver::new(observers))
         };
         let mut driver = match (
             self.action_dispatcher.as_ref(),

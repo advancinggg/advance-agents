@@ -24,6 +24,7 @@ pub mod compat;
 pub mod config;
 pub mod context;
 pub mod contractors;
+pub mod conversation;
 pub mod costs;
 pub mod cursor;
 pub mod deltas;
@@ -81,6 +82,14 @@ pub use contractors::{
     TPL_CONTRACTORS_JOB_GET, TPL_CONTRACTORS_JOB_IMPORT, TPL_CONTRACTORS_JOB_READ_DELIVERABLE,
     TPL_CONTRACTORS_VENDOR_INSTALL, TPL_CONTRACTORS_VENDOR_INSTALL_STATUS,
     TPL_CONTRACTORS_VENDOR_SIGN_IN, TPL_CONTRACTORS_VENDOR_SIGN_OUT, TPL_CONTRACTORS_VENDOR_STATUS,
+};
+pub use conversation::{
+    is_safe_topic_task_id, open_conversation_cursor, parse_turn_key, seal_conversation_cursor,
+    ClientConversationPage, ClientConversationQueryRequest, ClientConversationReplyRef,
+    ClientConversationToolCallDetail, ClientConversationToolPreview, ClientConversationTopic,
+    ClientConversationTopicList, ClientConversationTurn, ClientConversationTurnDetail,
+    ClientConversationTurnDetailRequest, ClientConversationTurnStep, ClientConversationUsage,
+    ClientRenameTopicRequest, DEFAULT_CONVERSATION_PAGE_LIMIT, MAX_CONVERSATION_PAGE_LIMIT,
 };
 pub use costs::{
     ClientAgentCostEntry, ClientAgentCostList, ClientAgentCostReport, ClientCostQuery,
@@ -142,8 +151,8 @@ pub use git::{
     ClientGitRollbackResult, ClientGitStatus, GitHistoryReaderProvider, ValidatedGitCommitQuery,
 };
 pub use messages::{
-    ClientMessageAck, ClientMessageStatus, ClientSendMessageRequest, FAILURE_CLASS_AGENT_ERROR,
-    FAILURE_CLASS_PROVIDER_ERROR,
+    ClientMessageAck, ClientMessageReplyInput, ClientMessageStatus, ClientSendMessageRequest,
+    FAILURE_CLASS_AGENT_ERROR, FAILURE_CLASS_PROVIDER_ERROR,
 };
 pub use packs::{
     ClientPackApplyRequest, ClientPackApplyResult, ClientPackDetail, ClientPackInstallRequest,
@@ -152,8 +161,8 @@ pub use packs::{
 };
 pub use pagination::{Cursor, Page};
 pub use provider::{
-    provider_or_unavailable, AgentAdminProvider, CostProvider, EntityProvider,
-    ExecutionsAdminProvider, FilesProvider, GitHistoryProvider, MessagingProvider,
+    provider_or_unavailable, AgentAdminProvider, ConversationProvider, CostProvider,
+    EntityProvider, ExecutionsAdminProvider, FilesProvider, GitHistoryProvider, MessagingProvider,
     PackAdminProvider, ProviderAdminProvider, ProviderError, RunControlProvider,
     SecretsAdminProvider, ToolsProvider, WebhookDispatchPort, AUTH_SOURCE_MISMATCH_DETAIL,
     GENERATE_TIMEOUT_UNSUPPORTED_DETAIL, INVALID_GENERATE_TIMEOUT_DETAIL,

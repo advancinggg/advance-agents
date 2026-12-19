@@ -8,13 +8,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::SystemTime;
 
 use advance_client_api::{
-    AgentAdminProvider, BoundGrantApprovalPort, BoundHistoryPage, BoundHistoryReadPort,
-    ClientAgentTreeNode, ClientApi, ClientCursorCodec, ClientEventProvider, ClientMcpEntry,
-    ClientMessageAck, ClientMessageStatus, ClientRunMutation, ClientRunSummary, ClientSkillEntry,
-    ClientToolEntry, ClientToolInventory, CostProvider, EntityProvider, FilesProvider,
-    GitHistoryProvider, LlmDeltaHub, MessagingProvider, NormalizedEventFilter, PackAdminProvider,
-    PendingGrantListPort, ProviderAdminProvider, ProviderError, RawEventRow, RunControlProvider,
-    SecretsAdminProvider, ToolsProvider, UnboundHistoryEntry, UnboundHistoryReadPort,
+    parse_turn_key, AgentAdminProvider, BoundGrantApprovalPort, BoundHistoryPage,
+    BoundHistoryReadPort, ClientAgentTreeNode, ClientApi, ClientCursorCodec, ClientEventProvider,
+    ClientMcpEntry, ClientMessageAck, ClientMessageStatus, ClientRunMutation, ClientRunSummary,
+    ClientSendMessageRequest, ClientSkillEntry, ClientToolEntry, ClientToolInventory,
+    ConversationProvider, CostProvider, EntityProvider, FilesProvider, GitHistoryProvider,
+    LlmDeltaHub, MessagingProvider, NormalizedEventFilter, PackAdminProvider, PendingGrantListPort,
+    ProviderAdminProvider, ProviderError, RawEventRow, RunControlProvider, SecretsAdminProvider,
+    ToolsProvider, UnboundHistoryEntry, UnboundHistoryReadPort,
 };
 use advance_event_bus::{EventFilter, ObservabilityReadApi, ReadApiError, ReadCursor, ReadEvent};
 use advance_messaging::{MailboxStore, Message, MessageKind, MsgError};
@@ -668,16 +669,19 @@ impl TrackedSends {
     }
 }
 
-/// CLI-served CONTRACT-190 messaging port: deliver a User message onto the
-/// same mailbox the root serve loop recvs (POST `/msg` generate path).
+/// CLI-served CONTRACT-190/263 messaging port: deliver a User message onto the
+/// target `Root` or `Child` serve loop's mailbox.
 pub struct ServeLoopMessagingProvider {
     store: Arc<MailboxStore>,
     ingress: Option<Arc<ExecutionTurnIngress>>,
     replies: Arc<ReplyRegistry>,
     counter: AtomicU64,
     sent: Mutex<TrackedSends>,
-    /// The served root mailbox key (`agent:<handle>`), the only accepted `to`.
+    /// The served root mailbox key (`agent:<handle>`).
     serve_agent: String,
+    /// Shared agent tree snapshot (`Some` when `fs` / `lifecycle` tree is active), enabling direct
+    /// user messaging to any active `Root` or `Child` agent while rejecting ephemeral `Sub` agents.
+    agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
 }
 
 impl ServeLoopMessagingProvider {
@@ -694,12 +698,144 @@ impl ServeLoopMessagingProvider {
             counter: AtomicU64::new(0),
             sent: Mutex::new(TrackedSends::new()),
             serve_agent: serve_agent.into(),
+            agent_tree: None,
         }
+    }
+
+    pub fn with_agent_tree(mut self, tree: Option<Arc<dyn AgentTreeSnapshot>>) -> Self {
+        self.agent_tree = tree;
+        self
     }
 
     #[cfg(feature = "test-support")]
     pub fn for_test(store: Arc<MailboxStore>, replies: Arc<ReplyRegistry>) -> Self {
         Self::new(store, None, replies, SERVE_LOOP_AGENT)
+    }
+
+    fn resolve_target(&self, raw_to: &str) -> Result<String, ProviderError> {
+        let Some(bare) = raw_to.strip_prefix("agent:") else {
+            return Err(ProviderError::NotFound("target".to_owned()));
+        };
+        if bare.is_empty() {
+            return Err(ProviderError::NotFound("target".to_owned()));
+        }
+        if let Some(tree) = self.agent_tree.as_ref() {
+            let snap = tree.snapshot();
+            if let Some(node) = snap
+                .nodes
+                .iter()
+                .find(|n| snap.handle_of(&n.id) == bare || n.id.0 == bare)
+            {
+                if node.kind == AgentKind::Sub {
+                    return Err(ProviderError::InvalidRequest(
+                        "sub_agent_not_conversational".to_owned(),
+                    ));
+                }
+                if node.status == AgentStatus::Terminated {
+                    return Err(ProviderError::InvalidState("terminated".to_owned()));
+                }
+                let handle = snap.handle_of(&node.id);
+                return Ok(format!("agent:{handle}"));
+            }
+            if raw_to == self.serve_agent {
+                return Ok(self.serve_agent.clone());
+            }
+            return Err(ProviderError::NotFound("target".to_owned()));
+        }
+        if raw_to == self.serve_agent {
+            Ok(self.serve_agent.clone())
+        } else {
+            Err(ProviderError::NotFound("target".to_owned()))
+        }
+    }
+
+    fn deliver_internal(
+        &self,
+        raw_to: &str,
+        payload: &[u8],
+        task_id: Option<&str>,
+        reply_to: Option<&advance_client_api::ClientMessageReplyInput>,
+    ) -> Result<ClientMessageAck, ProviderError> {
+        let target = self.resolve_target(raw_to)?;
+        let seq = self.counter.fetch_add(1, Ordering::SeqCst);
+        let message_id = format!("cmsg-{}-{seq}", uuid::Uuid::new_v4().simple());
+
+        let effective_task_id: Option<String> = match (task_id, reply_to) {
+            (Some(explicit), _) => Some(explicit.to_string()),
+            (None, Some(reply)) => parse_turn_key(&reply.turn_key).map(|(tid, _)| tid.to_string()),
+            (None, None) => None,
+        };
+        let in_reply_to: Option<String> =
+            reply_to.map(|r| format!("{}#{}", r.turn_key, r.role));
+        let context = if effective_task_id.is_some() || in_reply_to.is_some() {
+            Some(advance_shared_types::mailbox::MessageContext {
+                task_id: effective_task_id,
+                run_id: None,
+                execution_id: None,
+                trace_id: None,
+                in_reply_to,
+                correlation_id: None,
+            })
+        } else {
+            None
+        };
+
+        let msg = Message {
+            id: message_id.clone(),
+            kind: MessageKind::User,
+            from: "user:client-api".to_string(),
+            to: target.clone(),
+            payload: payload.to_vec(),
+            context,
+            timestamp: SystemTime::now(),
+            origin: None,
+        };
+        if let Some(reply) = reply_to {
+            self.replies.note_message_reply_to(
+                &message_id,
+                advance_shared_types::turn_log::TurnReplyLog {
+                    turn_key: reply.turn_key.clone(),
+                    message_id: reply.message_id.clone(),
+                    role: reply.role.clone(),
+                    excerpt: reply
+                        .excerpt
+                        .as_deref()
+                        .map(|s| {
+                            advance_shared_types::turn_log::truncate_at_char(s.trim(), 280)
+                                .to_string()
+                        })
+                        .unwrap_or_default(),
+                },
+            );
+        }
+        // Tracked and in flight before it is published: the serve loop may run the
+        // turn — and observe its model failure or its end — before this call returns.
+        self.replies.note_pending_message(&target, &message_id);
+        let delivery = match self.ingress.as_deref() {
+            Some(ingress) => ingress.publish(msg),
+            None => self
+                .store
+                .get_or_create(&target)
+                .and_then(|mailbox| mailbox.deliver(msg)),
+        };
+        if let Err(e) = delivery {
+            self.replies.forget_unpublished_message(&target, &message_id);
+            return Err(match e {
+                MsgError::MailboxFull => ProviderError::Unavailable("mailbox_full".to_owned()),
+                MsgError::InvalidPayload(_) => ProviderError::TooLarge("payload".to_owned()),
+                _ => ProviderError::Unavailable("deliver".to_owned()),
+            });
+        }
+        self.replies.clear_last_outbound(&target);
+        self.sent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(message_id.clone(), target.clone());
+        Ok(ClientMessageAck {
+            message_id,
+            to: target,
+            delivery_state: "delivered".to_string(),
+        })
     }
 }
 
@@ -710,58 +846,38 @@ pub fn install_serve_loop_messaging(
     replies: Arc<ReplyRegistry>,
     serve_agent: &str,
 ) -> ClientApi {
-    api.with_messaging_provider(Arc::new(ServeLoopMessagingProvider::new(
-        store,
-        ingress,
-        replies,
-        serve_agent,
-    )))
+    install_serve_loop_messaging_with_tree(api, store, ingress, replies, serve_agent, None)
+}
+
+pub fn install_serve_loop_messaging_with_tree(
+    api: ClientApi,
+    store: Arc<MailboxStore>,
+    ingress: Option<Arc<ExecutionTurnIngress>>,
+    replies: Arc<ReplyRegistry>,
+    serve_agent: &str,
+    agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
+) -> ClientApi {
+    api.with_messaging_provider(Arc::new(
+        ServeLoopMessagingProvider::new(store, ingress, replies, serve_agent)
+            .with_agent_tree(agent_tree),
+    ))
 }
 
 impl MessagingProvider for ServeLoopMessagingProvider {
     fn send(&self, to: &str, payload: &[u8]) -> Result<ClientMessageAck, ProviderError> {
-        if to != self.serve_agent {
-            return Err(ProviderError::NotFound("target".to_owned()));
-        }
-        let message_id = format!("cmsg-{}", self.counter.fetch_add(1, Ordering::SeqCst));
-        let msg = Message {
-            id: message_id.clone(),
-            kind: MessageKind::User,
-            from: "user:client-api".to_string(),
-            to: to.to_string(),
-            payload: payload.to_vec(),
-            context: None,
-            timestamp: SystemTime::now(),
-            origin: None,
-        };
-        // Tracked and in flight before it is published: the serve loop may run the
-        // turn — and observe its model failure or its end — before this call returns.
-        self.replies.note_pending_message(to, &message_id);
-        let delivery = match self.ingress.as_deref() {
-            Some(ingress) => ingress.publish(msg),
-            None => self
-                .store
-                .get_or_create(to)
-                .and_then(|mailbox| mailbox.deliver(msg)),
-        };
-        if let Err(e) = delivery {
-            self.replies.forget_unpublished_message(to, &message_id);
-            return Err(match e {
-                MsgError::MailboxFull => ProviderError::Unavailable("mailbox_full".to_owned()),
-                MsgError::InvalidPayload(_) => ProviderError::TooLarge("payload".to_owned()),
-                _ => ProviderError::Unavailable("deliver".to_owned()),
-            });
-        }
-        self.replies.clear_last_outbound(to);
-        self.sent
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(message_id.clone(), to.to_string());
-        Ok(ClientMessageAck {
-            message_id,
-            to: to.to_string(),
-            delivery_state: "delivered".to_string(),
-        })
+        self.deliver_internal(to, payload, None, None)
+    }
+
+    fn send_message(
+        &self,
+        request: &ClientSendMessageRequest,
+    ) -> Result<ClientMessageAck, ProviderError> {
+        self.deliver_internal(
+            &request.to,
+            request.payload.as_bytes(),
+            request.task_id.as_deref(),
+            request.reply_to.as_ref(),
+        )
     }
 
     fn message_status(&self, message_id: &str) -> Result<ClientMessageStatus, ProviderError> {
@@ -796,6 +912,9 @@ pub struct FirstPartyClientCompose {
     /// The root serve key (`agent:<handle>`) the messaging provider accepts as `to`; `None`
     /// (a harness composition) ⇒ the default handle's key `agent:root`.
     pub serve_agent: Option<String>,
+    /// Shared agent tree snapshot (`Some` when `fs` / `lifecycle` is active), enabling direct
+    /// Client API messaging to any active `Root` or `Child` agent.
+    pub agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
     pub(crate) ingress: Option<Arc<ExecutionTurnIngress>>,
     pub replies: Option<Arc<ReplyRegistry>>,
     pub history: Option<Arc<dyn BoundHistoryReadPort>>,
@@ -829,6 +948,8 @@ pub struct FirstPartyClientCompose {
     pub files: Option<Arc<dyn FilesProvider>>,
     /// CONTRACT-262 Agent-owned executions family over `ExecutionReconciler`.
     pub executions: Option<Arc<dyn advance_client_api::ExecutionsAdminProvider>>,
+    /// CONTRACT-263 Agent conversation timeline, turn detail & semantic topics over `cap-memory`.
+    pub conversation: Option<Arc<dyn ConversationProvider>>,
     /// CONTRACT-260 multiplexed webhook authentication & trigger dispatch port.
     pub webhook_dispatch: Option<Arc<dyn advance_client_api::WebhookDispatchPort>>,
     /// MODULE-020-AC-18: history of a home without CONTRACT-219.
@@ -842,12 +963,13 @@ pub fn compose_first_party_client(mut api: ClientApi, parts: FirstPartyClientCom
         api = api.with_run_provider(run);
     }
     if let (Some(store), Some(replies)) = (parts.mailbox, parts.replies) {
-        api = install_serve_loop_messaging(
+        api = install_serve_loop_messaging_with_tree(
             api,
             store,
             parts.ingress,
             replies,
             parts.serve_agent.as_deref().unwrap_or(SERVE_LOOP_AGENT),
+            parts.agent_tree,
         );
     }
     if let Some(history) = parts.history {
@@ -906,6 +1028,9 @@ pub fn compose_first_party_client(mut api: ClientApi, parts: FirstPartyClientCom
     }
     if let Some(executions) = parts.executions {
         api = api.with_executions_provider(executions);
+    }
+    if let Some(conversation) = parts.conversation {
+        api = api.with_conversation_provider(conversation);
     }
     if let Some(wh) = parts.webhook_dispatch {
         api = api.with_webhook_dispatch(wh);

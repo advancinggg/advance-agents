@@ -395,6 +395,59 @@ impl AgentAdminAdapter {
             .map_err(|_| ProviderError::Unavailable("agent config write".into()))
     }
 
+    /// Capabilities of `parent_handle` that are BOTH held on the live parent node AND covered by
+    /// the persisted `root/.agent/config.yaml` hierarchy (when `parent_handle` is persisted there),
+    /// so default Child capability inheritance never writes a declaration that fails
+    /// [`check_hierarchy_capabilities_with`] on disk or at the next boot.
+    fn persisted_parent_capabilities(
+        &self,
+        parent_handle: &str,
+        parent_live: &[String],
+    ) -> Vec<String> {
+        let Ok(root_ws) = self.root_workspace() else {
+            return Vec::new();
+        };
+        let bytes = read_agent_yaml(&root_ws);
+        if parent_handle == self.handle_of(&self.root_id) {
+            let root_doc_caps: Vec<String> = crate::agent_config::active_capabilities_with(
+                bytes.as_deref(),
+                &self.capabilities,
+            )
+            .into_iter()
+            .map(|c| c.capability.as_str().to_string())
+            .collect();
+            return parent_live
+                .iter()
+                .filter(|c| root_doc_caps.contains(c))
+                .cloned()
+                .collect();
+        }
+        let Ok(decls) = parse_agents_config_with(bytes.as_deref(), &self.capabilities) else {
+            return Vec::new();
+        };
+        fn find_decl_caps<'a>(decls: &'a [AgentDecl], alias: &str) -> Option<&'a [String]> {
+            for decl in decls {
+                if decl.alias == alias {
+                    return Some(&decl.capabilities);
+                }
+                if let Some(found) = find_decl_caps(&decl.children, alias) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        match find_decl_caps(&decls, parent_handle) {
+            Some(decl_caps) => parent_live
+                .iter()
+                .filter(|c| decl_caps.contains(c))
+                .cloned()
+                .collect(),
+            // Undeclared (guest-spawned) parent: `record_declared_child` returns `Ok(false)` without
+            // rewriting `root/.agent/config.yaml`, so live parent capabilities apply directly.
+            None => parent_live.to_vec(),
+        }
+    }
+
     /// Record `alias` under `parent_id` in the root document. Returns `Ok(true)` when persisted,
     /// `Ok(false)` when the parent is not itself declared (nothing to nest under).
     fn record_declared_child(
@@ -625,8 +678,20 @@ impl AgentAdminAdapter {
         {
             return Err(ProviderError::AlreadyExists("workspace".into()));
         }
-        let capabilities: Vec<Capability> = request
-            .capabilities
+        let effective_cap_names: Vec<String> =
+            if request.capabilities.is_empty() && request.config_yaml.is_none() {
+                let parent_live: Vec<String> = parent
+                    .capabilities
+                    .iter()
+                    .filter(|c| is_whole_capability(&c.params))
+                    .map(|c| c.id.as_str().to_string())
+                    .collect();
+                let allowed = self.persisted_parent_capabilities(&parent_handle, &parent_live);
+                default_delegated_capabilities(&allowed, true)
+            } else {
+                request.capabilities.clone()
+            };
+        let capabilities: Vec<Capability> = effective_cap_names
             .iter()
             .map(|c| Capability {
                 id: CapabilityId::new(c.as_str()),
@@ -639,7 +704,7 @@ impl AgentAdminAdapter {
             &handle,
             &request.template_ref,
             &relative,
-            &request.capabilities,
+            &effective_cap_names,
         )?;
         let cfg = SpawnChildConfig {
             handle: Some(handle.clone()),

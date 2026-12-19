@@ -774,6 +774,67 @@ pub fn generate_schema_artifact() -> SchemaArtifact {
         ] {
             m.insert(name.to_string(), schema);
         }
+        // Conversation & semantic topics family (`CONTRACT-263`) DTOs (additive).
+        for (name, schema) in [
+            (
+                "ClientMessageReplyInput",
+                schema_value::<crate::messages::ClientMessageReplyInput>(),
+            ),
+            (
+                "ClientConversationQueryRequest",
+                schema_value::<crate::conversation::ClientConversationQueryRequest>(),
+            ),
+            (
+                "ClientConversationTurnDetailRequest",
+                schema_value::<crate::conversation::ClientConversationTurnDetailRequest>(),
+            ),
+            (
+                "ClientRenameTopicRequest",
+                schema_value::<crate::conversation::ClientRenameTopicRequest>(),
+            ),
+            (
+                "ClientConversationReplyRef",
+                schema_value::<crate::conversation::ClientConversationReplyRef>(),
+            ),
+            (
+                "ClientConversationToolPreview",
+                schema_value::<crate::conversation::ClientConversationToolPreview>(),
+            ),
+            (
+                "ClientConversationUsage",
+                schema_value::<crate::conversation::ClientConversationUsage>(),
+            ),
+            (
+                "ClientConversationTurn",
+                schema_value::<crate::conversation::ClientConversationTurn>(),
+            ),
+            (
+                "ClientConversationPage",
+                schema_value::<crate::conversation::ClientConversationPage>(),
+            ),
+            (
+                "ClientConversationToolCallDetail",
+                schema_value::<crate::conversation::ClientConversationToolCallDetail>(),
+            ),
+            (
+                "ClientConversationTurnStep",
+                schema_value::<crate::conversation::ClientConversationTurnStep>(),
+            ),
+            (
+                "ClientConversationTurnDetail",
+                schema_value::<crate::conversation::ClientConversationTurnDetail>(),
+            ),
+            (
+                "ClientConversationTopic",
+                schema_value::<crate::conversation::ClientConversationTopic>(),
+            ),
+            (
+                "ClientConversationTopicList",
+                schema_value::<crate::conversation::ClientConversationTopicList>(),
+            ),
+        ] {
+            m.insert(name.to_string(), schema);
+        }
     }
 
     let schema = json!({

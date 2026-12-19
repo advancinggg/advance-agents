@@ -603,6 +603,7 @@ async fn l6_i_10_post_processor_step9_emit() {
         description_indexer: None,
         relation_judge: None,
         epoch_generator: None,
+        settlement_source: None,
     };
     let pp = PostProcessor::with_components(components);
     let msg = Message {
@@ -1073,6 +1074,7 @@ async fn l6_invalidates_existing_topic_synthesis_when_cluster_becomes_contested_
             last_decisions_update: 1,
             last_state_update: 0,
             completed_at: Some("2026-12-06T00:00:00Z".into()),
+            ..Default::default()
         },
         brief: "Comprehensive review of system latency and throughput under load. ".repeat(8),
         key_decisions: vec![],

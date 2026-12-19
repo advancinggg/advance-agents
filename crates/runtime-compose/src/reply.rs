@@ -29,6 +29,7 @@ use advance_shared_types::outbound::DeliveryReport;
 use advance_shared_types::traits::{
     LlmDeltaEvent, LlmDeltaFrame, LlmDeltaSink, LlmDeltaUsage, LlmTerminalReason,
 };
+use advance_shared_types::turn_log::{TurnReplyLog, TurnUsageRecord};
 
 use crate::api::log_keys;
 use crate::compose_log::LogHandle;
@@ -147,6 +148,24 @@ impl MessageStream {
             has_text: false,
             lost_text: false,
         }
+    }
+
+    fn settled_usage(&self) -> Option<TurnUsageRecord> {
+        if self.calls.is_empty() {
+            return None;
+        }
+        let mut input_tokens: u64 = 0;
+        let mut output_tokens: u64 = 0;
+        let mut cost_usd: f64 = 0.0;
+        for call in self.calls.values() {
+            let (_, Some(usage)) = call.terminal? else {
+                return None;
+            };
+            input_tokens = input_tokens.saturating_add(usage.input_tokens);
+            output_tokens = output_tokens.saturating_add(usage.output_tokens);
+            cost_usd += usage.cost_usd;
+        }
+        Some(TurnUsageRecord::new(input_tokens, output_tokens, cost_usd))
     }
 
     /// The `Terminal` that ends the stream at the end of its turn: the reason of the call
@@ -531,6 +550,46 @@ impl MessageFailureClasses {
             }
         }
     }
+
+    fn is_tracked(&self, message_id: &str) -> bool {
+        self.by_message.contains_key(message_id)
+    }
+}
+
+#[derive(Default)]
+struct StoredSettlement {
+    reply_to: Option<TurnReplyLog>,
+    usage: Option<TurnUsageRecord>,
+}
+
+#[derive(Default)]
+struct BoundedSettlements {
+    by_message: HashMap<String, StoredSettlement>,
+    order: VecDeque<String>,
+}
+
+impl BoundedSettlements {
+    fn entry_mut(&mut self, message_id: &str) -> &mut StoredSettlement {
+        if !self.by_message.contains_key(message_id) {
+            while self.order.len() >= crate::client_api_adapters::MAX_TRACKED_CLIENT_MESSAGES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.by_message.remove(&oldest);
+                }
+            }
+            self.order.push_back(message_id.to_string());
+            self.by_message
+                .insert(message_id.to_string(), StoredSettlement::default());
+        }
+        self.by_message
+            .get_mut(message_id)
+            .expect("inserted above")
+    }
+
+    fn take(&mut self, message_id: &str) -> Option<StoredSettlement> {
+        let out = self.by_message.remove(message_id)?;
+        self.order.retain(|id| id != message_id);
+        Some(out)
+    }
 }
 
 /// Correlates a `POST /msg` turn with the reply its dispatch produces.
@@ -577,6 +636,8 @@ pub struct ReplyRegistry {
     message_streams: Mutex<MessageStreams>,
     /// The hub the message streams are published to ([`StreamKeyAnnouncer::new`]).
     delta_sink: Mutex<Option<Arc<dyn LlmDeltaSink>>>,
+    /// Per-message quote-reply metadata and settled LLM token/cost usage for Step 0/Step 7.
+    settlements: Mutex<BoundedSettlements>,
 }
 
 impl ReplyRegistry {
@@ -594,6 +655,7 @@ impl ReplyRegistry {
             replied_in_turn: Mutex::new(HashSet::new()),
             message_streams: Mutex::new(MessageStreams::default()),
             delta_sink: Mutex::new(None),
+            settlements: Mutex::new(BoundedSettlements::default()),
         }
     }
 
@@ -710,6 +772,28 @@ impl ReplyRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .untrack(message_id);
+        self.settlements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(message_id);
+    }
+
+    /// Attach quote-reply metadata to a Client API message before its turn executes so
+    /// Step 0 / Step 7 persist `reply_to` in `llm-turns.jsonl` and `turn-index.yaml`.
+    pub fn note_message_reply_to(&self, message_id: &str, reply_to: TurnReplyLog) {
+        self.settlements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry_mut(message_id)
+            .reply_to = Some(reply_to);
+    }
+
+    fn note_message_usage(&self, message_id: &str, usage: TurnUsageRecord) {
+        self.settlements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry_mut(message_id)
+            .usage = Some(usage);
     }
 
     fn drop_inflight(inflight: &mut HashMap<String, Vec<String>>, key: &str, message_id: &str) {
@@ -830,6 +914,9 @@ impl ReplyRegistry {
     /// attached hub, nothing. Called with the message streams locked, so it follows every
     /// frame of the stream.
     fn publish_stream_end(&self, stream: &MessageStream, end: StreamEnd<'_>) {
+        if let Some(usage) = stream.settled_usage() {
+            self.note_message_usage(&stream.message_id, usage);
+        }
         let sink = self
             .delta_sink
             .lock()
@@ -1161,6 +1248,65 @@ impl cap_llm::FailureClassNote for ReplyRegistry {
 
     fn note_model_failure(&self, agent_id: &str) {
         self.record_model_failure(agent_id);
+    }
+}
+
+impl cap_memory::TurnSettlementSource for ReplyRegistry {
+    fn take_turn_settlement(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Option<cap_memory::TurnSettlement> {
+        let stored = self
+            .settlements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(message_id)
+            .unwrap_or_default();
+        let slot = self.pending_slot(agent_id);
+        let usage = stored.usage.or_else(|| {
+            self.message_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .by_slot
+                .get(&slot)
+                .filter(|stream| stream.message_id == message_id)
+                .and_then(MessageStream::settled_usage)
+        });
+        let failure_class = self.failure_class_for_message(message_id).or_else(|| {
+            let replied = self
+                .replied_in_turn
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&slot);
+            let tracked = self
+                .failure_by_message
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_tracked(message_id);
+            if replied || !tracked {
+                return None;
+            }
+            let pending = self
+                .pending_model_failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&slot)
+                .copied();
+            Some(
+                match pending {
+                    Some(ModelFailure::UsageLimit) => cap_llm::SUBSCRIPTION_USAGE_LIMIT_CLASS,
+                    Some(ModelFailure::Provider) => advance_client_api::FAILURE_CLASS_PROVIDER_ERROR,
+                    None => advance_client_api::FAILURE_CLASS_AGENT_ERROR,
+                }
+                .to_string(),
+            )
+        });
+        Some(cap_memory::TurnSettlement {
+            reply_to: stored.reply_to,
+            usage,
+            failure_class,
+        })
     }
 }
 

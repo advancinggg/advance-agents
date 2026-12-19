@@ -2675,6 +2675,7 @@ pub(crate) async fn wire_capabilities_inner(
                 )
                 .with_crash_sink(crash_sink)
                 .with_turn_control(Arc::clone(&turn_control))
+                .with_reply_registry(reply_registry.clone())
                 .with_log(log.clone()),
             );
             perchild_manager = Some(mgr.clone());
@@ -4530,6 +4531,7 @@ pub(crate) async fn wire_capabilities_inner(
             let root_colon_for_api = root_colon.clone();
             let root_uid_for_api = root_uid.clone();
             let root_handle_for_api = root.handle.clone();
+            let workspace_for_api = workspace.to_path_buf();
             let reconciler_for_api = Arc::clone(&execution_reconciler);
             let webhook_router_for_api = Arc::clone(&webhook_router);
             // The factory runs inside the bind and moves its captures, so the run-control
@@ -4581,6 +4583,7 @@ pub(crate) async fn wire_capabilities_inner(
                     ingress: ingress_port.clone(),
                     replies: Some(replies_for_api.clone()),
                     serve_agent: Some(root_colon_for_api.clone()),
+                    agent_tree: tree_for_api.clone(),
                     tools: Some(bind_time_tools),
                     history: bound_history_for_api,
                     unbound_history: unbound_history_for_api,
@@ -4605,10 +4608,18 @@ pub(crate) async fn wire_capabilities_inner(
                     executions: Some(Arc::new(
                         crate::client_api_executions::WiredExecutionsAdminProvider::new_tracked(
                             reconciler_for_api,
-                            root_uid_for_api,
-                            root_handle_for_api,
+                            root_uid_for_api.clone(),
+                            root_handle_for_api.clone(),
                             tree_store_for_api,
                             &mut workers,
+                        ),
+                    )),
+                    conversation: Some(Arc::new(
+                        crate::client_api_conversation::AgentConversationAdapter::new(
+                            workspace_for_api,
+                            root_uid_for_api,
+                            root_handle_for_api,
+                            tree_for_api,
                         ),
                     )),
                     webhook_dispatch: Some(

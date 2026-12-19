@@ -55,14 +55,17 @@ use crate::sqlite_index::{
     TaskIndexRow, TurnIndexRow, RECENT_TURN_WINDOW,
 };
 use crate::store::MemoryStore;
-use crate::summary::{Confidence, Summary, SummaryMeta};
+use crate::summary::{
+    fallback_topic_title, is_placeholder_task_title, sanitize_topic_title, Confidence, Summary,
+    SummaryMeta, TitleSource,
+};
 use crate::task_storage::{TASK_SUMMARY_FILENAME, TASK_TURN_INDEX_FILENAME};
 use crate::turn_index::{
     apply_turn_digest, GitAssociation, Importance, LogOffset, TurnEntry, TurnIndex, TurnIndexMeta,
 };
 use crate::turn_log::{
-    append_turn_log_known, bump_references, fill_turn_features, prompt_from_payload, KnownLogs,
-    LoggedTurn, FAILED_TURN_NOTE,
+    append_turn_log_known_with_meta, bump_references, fill_turn_features, prompt_from_payload,
+    KnownLogs, LoggedTurn, TurnLogMeta, FAILED_TURN_NOTE, TURN_CANCELLED_NOTE,
 };
 
 /// 9 canonical step labels — verbatim from MODULE-011 §1.3.5.
@@ -156,6 +159,22 @@ pub struct IndexedDescription {
 #[async_trait]
 pub trait DescriptionIndexer: Send + Sync {
     async fn index_description(&self, agent_id: &str, path: &str) -> Option<IndexedDescription>;
+}
+
+/// Host-recorded settlement metadata for a completed, cancelled, or failed turn (CONTRACT-263):
+/// token/cost usage summed across the turn's model calls, any redacted failure class, and any
+/// inbound quote-reply reference.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnSettlement {
+    pub usage: Option<advance_shared_types::turn_log::TurnUsageRecord>,
+    pub failure_class: Option<String>,
+    pub reply_to: Option<advance_shared_types::turn_log::TurnReplyLog>,
+}
+
+/// Source from which the post-processor drains a turn's [`TurnSettlement`] by inbound
+/// `message_id` (implemented by `runtime-compose`'s `ReplyRegistry`).
+pub trait TurnSettlementSource: Send + Sync {
+    fn take_turn_settlement(&self, agent_id: &str, message_id: &str) -> Option<TurnSettlement>;
 }
 
 /// Cross-collaborator wiring bundle. The `store` field is shared by reference
@@ -253,6 +272,9 @@ pub struct Components {
     // epoch at a turn end that owes one (a gateway adapter, asked as the agent). `None` ⇒
     // Step 7 makes no epoch. The composition root sets it via `with_epoch_generator`. ──
     pub epoch_generator: Option<Arc<dyn crate::epoch::EpochGenerator>>,
+    // ── CONTRACT-263: optional host turn-settlement source (token/cost usage, failure_class,
+    // inbound quote-reply provenance). `None` keeps existing unit/integration tests unchanged. ──
+    pub settlement_source: Option<Arc<dyn TurnSettlementSource>>,
 }
 
 impl std::fmt::Debug for Components {
@@ -315,6 +337,13 @@ impl std::fmt::Debug for Components {
             .field(
                 "epoch_generator",
                 &self.epoch_generator.as_ref().map(|_| "<EpochGenerator>"),
+            )
+            .field(
+                "settlement_source",
+                &self
+                    .settlement_source
+                    .as_ref()
+                    .map(|_| "<TurnSettlementSource>"),
             )
             .finish()
     }
@@ -449,6 +478,7 @@ impl Components {
             description_indexer: None,
             relation_judge: None,
             epoch_generator: None,
+            settlement_source: None,
         }
     }
 
@@ -546,6 +576,7 @@ impl Components {
             description_indexer: None,
             relation_judge: None,
             epoch_generator: None,
+            settlement_source: None,
         }
     }
 
@@ -658,6 +689,13 @@ impl Components {
         generator: Arc<dyn crate::epoch::EpochGenerator>,
     ) -> Self {
         self.epoch_generator = Some(generator);
+        self
+    }
+
+    /// Attach the host [`TurnSettlementSource`] (`ReplyRegistry`) so Step 0 and Step 7 persist
+    /// `reply_to`, `usage`, and `failure_class` alongside each turn (CONTRACT-263).
+    pub fn with_settlement_source(mut self, source: Arc<dyn TurnSettlementSource>) -> Self {
+        self.settlement_source = Some(source);
         self
     }
 
@@ -846,6 +884,8 @@ impl Components {
             brief_snapshot: summary.brief.clone(),
             brief_embedding,
             brief_embedding_model,
+            title: summary.meta.title.clone(),
+            title_source: summary.meta.title_source.as_str().to_string(),
         });
         failure.map_or(Ok(()), Err)
     }
@@ -2907,6 +2947,7 @@ impl PostProcessor {
         msg: &Message,
         extraction: Option<&Extraction>,
         logged: Option<&LoggedTurn>,
+        settlement: Option<&TurnSettlement>,
     ) -> Result<TaskFiles, PostProcessorError> {
         self.push(STEP_7);
         self.update_summary_inner();
@@ -2991,6 +3032,7 @@ impl PostProcessor {
             tokens_digest: 0,
             tokens_collapse_excerpt: 0,
             tokens_l0_processed: 0,
+            ..Default::default()
         };
         // The gated path always has `Some(extraction)` (step_2 returns
         // `Ok(Some(..))` whenever components is Some — real or mechanical
@@ -3003,6 +3045,8 @@ impl PostProcessor {
             msg,
             components.workspace_root.as_deref(),
         );
+        entry.reply_to = settlement.and_then(|s| s.reply_to.clone());
+        entry.usage = settlement.and_then(|s| s.usage);
         entry.tokens_digest = tokens_from_bytes_u32(entry.digest.len());
         // 7b.iv: the older turns this turn refers to gain a reference.
         let referenced = bump_references(&mut turn_index.turns, &entry, &logged.prompt);
@@ -3062,10 +3106,6 @@ impl PostProcessor {
         // ── summary.yaml (update _meta cursors) ──
         summary.meta.task_id = task_id.clone();
         summary.meta.agent_id = write_id.to_string();
-        if summary.meta.title.is_empty() {
-            // Non-empty title — the DB rebuild scanner skips empty-title summaries.
-            summary.meta.title = format!("Task {task_id}");
-        }
         summary.meta.turns_total = summary.meta.turns_total.saturating_add(1);
         summary.meta.last_turn_at = ts.clone();
         summary.meta.last_updated = ts.clone();
@@ -3117,6 +3157,32 @@ impl PostProcessor {
         {
             summary.brief = entry.digest.clone();
             summary.meta.last_brief_update = current_turn;
+        }
+
+        // ── summary.yaml condensed semantic topic title (CONTRACT-263 / MODULE-011-AC-47..48) ──
+        // Under `TitleSource::Auto`, evolve `summary.meta.title` on Turn 1 (or any placeholder
+        // title) and every 3 turns / Notable / Critical turn thereafter. Under
+        // `TitleSource::User`, manual user renames remain permanently locked.
+        if summary.meta.title_source == TitleSource::Auto {
+            let needs_initial = is_placeholder_task_title(&summary.meta.title, &task_id);
+            let cadence_due = summary.meta.last_title_update == 0
+                || summary.should_update_auto_title(current_turn, entry.importance);
+            let llm_candidate = ex
+                .topic_title
+                .as_deref()
+                .and_then(sanitize_topic_title)
+                .or_else(|| sanitize_topic_title(&entry.digest));
+            if let Some(clean_title) = llm_candidate {
+                if needs_initial || cadence_due {
+                    summary.meta.title = clean_title;
+                    summary.meta.last_title_update = current_turn;
+                }
+            } else if needs_initial {
+                summary.meta.title =
+                    fallback_topic_title(&task_id, &summary.brief, &logged.prompt);
+            }
+        } else if summary.meta.title.trim().is_empty() {
+            summary.meta.title = fallback_topic_title(&task_id, &summary.brief, &logged.prompt);
         }
 
         // ── summary.yaml key_decisions + findings (PRD §11.4 step 6) ──
@@ -3223,6 +3289,8 @@ impl PostProcessor {
                 brief_snapshot: summary.brief.clone(),
                 brief_embedding: prev.as_ref().and_then(|r| r.brief_embedding.clone()),
                 brief_embedding_model: prev.and_then(|r| r.brief_embedding_model),
+                title: summary.meta.title.clone(),
+                title_source: summary.meta.title_source.as_str().to_string(),
             });
             let turns = summary.meta.turns_total;
             components.cursor_store.record_task_completed(
@@ -3314,7 +3382,22 @@ impl PostProcessor {
     ///
     /// `failed`: the turn failed (`PostProcessorHook::turn_failed`). Its messages are logged,
     /// then [`FAILED_TURN_NOTE`], and nothing else is done with it.
-    fn step_0_log_turn(&self, write_id: &str, msg: &Message, failed: bool) -> Option<LoggedTurn> {
+    fn take_settlement(&self, write_id: &str, msg: &Message) -> Option<TurnSettlement> {
+        let components = self.components.as_ref()?;
+        let source = components.settlement_source.as_ref()?;
+        if msg.id.trim().is_empty() {
+            return None;
+        }
+        source.take_turn_settlement(write_id, &msg.id)
+    }
+
+    fn step_0_log_turn(
+        &self,
+        write_id: &str,
+        msg: &Message,
+        outcome: Step0Outcome,
+        settlement: Option<&TurnSettlement>,
+    ) -> Option<LoggedTurn> {
         let components = self.components.as_ref()?;
         let transcript = components
             .transcript_source
@@ -3336,26 +3419,51 @@ impl PostProcessor {
             prompt_from_payload(&msg.payload),
             transcript,
         );
-        if failed {
-            logged
-                .messages
-                .push(advance_shared_types::turn_log::TranscriptMessage::new(
-                    "system",
-                    FAILED_TURN_NOTE,
-                ));
-            logged
-                .marks
-                .push(advance_shared_types::turn_log::L0Mark::Keep);
+        match outcome {
+            Step0Outcome::Completed => {}
+            Step0Outcome::Failed => {
+                logged
+                    .messages
+                    .push(advance_shared_types::turn_log::TranscriptMessage::new(
+                        "system",
+                        FAILED_TURN_NOTE,
+                    ));
+                logged
+                    .marks
+                    .push(advance_shared_types::turn_log::L0Mark::Keep);
+            }
+            Step0Outcome::Cancelled => {
+                logged
+                    .messages
+                    .push(advance_shared_types::turn_log::TranscriptMessage::new(
+                        "system",
+                        TURN_CANCELLED_NOTE,
+                    ));
+                logged
+                    .marks
+                    .push(advance_shared_types::turn_log::L0Mark::Keep);
+            }
         }
         let ts = utc_now_string(&*components.clock);
         let log = logged.task_dir.join(TURN_LOG_FILENAME);
-        match append_turn_log_known(
+        let log_meta = TurnLogMeta {
+            message_id: (!msg.id.trim().is_empty()).then(|| msg.id.clone()),
+            reply_to: settlement.and_then(|s| s.reply_to.clone()),
+            closing_failure_class: match outcome {
+                Step0Outcome::Completed => None,
+                Step0Outcome::Failed | Step0Outcome::Cancelled => {
+                    settlement.and_then(|s| s.failure_class.clone())
+                }
+            },
+        };
+        match append_turn_log_known_with_meta(
             &self.known_logs,
             &log,
             next_indexed,
             &ts,
             &logged.messages,
             &logged.marks,
+            &log_meta,
         ) {
             Ok((turn, range)) => {
                 logged.turn = turn;
@@ -3615,6 +3723,13 @@ fn now() -> SystemTime {
     SystemTime::now()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step0Outcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
 #[async_trait]
 impl PostProcessorHook for PostProcessor {
     async fn run(
@@ -3632,7 +3747,9 @@ impl PostProcessorHook for PostProcessor {
             .as_ref()
             .and_then(|c| c.write_agent_id.as_deref())
             .unwrap_or(agent_id);
-        let logged = self.step_0_log_turn(write_id, msg, false);
+        let settlement = self.take_settlement(write_id, msg);
+        let logged =
+            self.step_0_log_turn(write_id, msg, Step0Outcome::Completed, settlement.as_ref());
         let remembered = self.claim_remembered(write_id, logged.as_ref());
         self.step_1_collect_changes(agent_id, msg, result).await?;
         let extraction = self.step_2_batch_llm_call(agent_id, msg, result).await?;
@@ -3650,6 +3767,7 @@ impl PostProcessorHook for PostProcessor {
                 msg,
                 extraction.as_ref(),
                 logged.as_ref(),
+                settlement.as_ref(),
             )
             .await?;
         // Step 8 fails only on an embedding request (its rows are written either
@@ -3682,7 +3800,26 @@ impl PostProcessorHook for PostProcessor {
         if let Some(c) = &self.components {
             c.cursor_store.clear_pending_completions(write_id);
         }
-        let logged = self.step_0_log_turn(write_id, msg, true);
+        let settlement = self.take_settlement(write_id, msg);
+        let logged = self.step_0_log_turn(write_id, msg, Step0Outcome::Failed, settlement.as_ref());
+        self.claim_remembered(write_id, logged.as_ref());
+    }
+
+    /// MODULE-011 Step 0 for a turn that was cooperatively cancelled (`:stop`): logs
+    /// [`TURN_CANCELLED_NOTE`] so timeline queries distinguish `cancelled` from `failed`,
+    /// without adding an entry to `turn-index.yaml`.
+    async fn turn_cancelled(&self, agent_id: &str, msg: &Message) {
+        let write_id = self
+            .components
+            .as_ref()
+            .and_then(|c| c.write_agent_id.as_deref())
+            .unwrap_or(agent_id);
+        if let Some(c) = &self.components {
+            c.cursor_store.clear_pending_completions(write_id);
+        }
+        let settlement = self.take_settlement(write_id, msg);
+        let logged =
+            self.step_0_log_turn(write_id, msg, Step0Outcome::Cancelled, settlement.as_ref());
         self.claim_remembered(write_id, logged.as_ref());
     }
 }

@@ -31,6 +31,10 @@ pub const TURN_LOG_FILENAME: &str = "llm-turns.jsonl";
 /// boundary and the line is marked [`TurnLogLine::truncated`].
 pub const MAX_LOGGED_CONTENT_BYTES: usize = 256 * 1024;
 
+/// The closing `system` note logged when a turn is cooperatively cancelled before completion
+/// (`PostProcessorHook::turn_cancelled`).
+pub const CANCELLED_TURN_NOTE: &str = "[this turn was cancelled before it completed]";
+
 /// The most bytes of a conclusion a skeleton keeps.
 const MAX_CONCLUSION_BYTES: usize = 240;
 
@@ -343,6 +347,75 @@ pub fn truncate_at_char(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// Quote-reply provenance recorded on a turn's inbound message (`seq == 0` in
+/// `llm-turns.jsonl` and `TurnEntry.reply_to` in `turn-index.yaml`, CONTRACT-263).
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct TurnReplyLog {
+    pub turn_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// `"user" | "assistant"`.
+    pub role: String,
+    pub excerpt: String,
+}
+
+/// Lightweight summary of one tool call executed in a turn, stored in `TurnEntry.tool_calls`
+/// so timeline list queries never need to re-parse full tool arguments/results (CONTRACT-263).
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct TurnToolPreview {
+    pub call_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brief_arg: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+}
+
+/// Settled token and USD cost usage of a turn (summed across model calls of the turn).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TurnUsageRecord {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl TurnUsageRecord {
+    pub fn new(input_tokens: u64, output_tokens: u64, cost_usd: f64) -> Self {
+        let normalized_cost = if cost_usd.is_finite() && cost_usd >= 0.0 {
+            cost_usd + 0.0
+        } else {
+            0.0
+        };
+        Self {
+            input_tokens,
+            output_tokens,
+            cost_usd: normalized_cost,
+        }
+    }
+}
+
+impl PartialEq for TurnUsageRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.input_tokens == other.input_tokens
+            && self.output_tokens == other.output_tokens
+            && self.cost_usd.to_bits() == other.cost_usd.to_bits()
+    }
+}
+
+impl Eq for TurnUsageRecord {}
+
+impl std::hash::Hash for TurnUsageRecord {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.input_tokens.hash(state);
+        self.output_tokens.hash(state);
+        self.cost_usd.to_bits().hash(state);
+    }
+}
+
 /// One line of `llm-turns.jsonl`: one message of one turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnLogLine {
@@ -358,6 +431,15 @@ pub struct TurnLogLine {
     /// The content was cut at [`MAX_LOGGED_CONTENT_BYTES`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Inbound client/mailbox message id (`seq == 0` line), when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Quote-reply reference (`seq == 0` line), when the user replied to a specific turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<TurnReplyLog>,
+    /// Redacted failure class on a failed/cancelled closing `system` note line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
 }
 
 /// The git blob id of `bytes` (what `git hash-object` prints): the `read_file_versions[*]
@@ -732,6 +814,7 @@ mod tests {
             message: result("c1", "x"),
             l0: L0Mark::Keep,
             truncated: false,
+            ..Default::default()
         };
         let text = serde_json::to_string(&line).unwrap();
         assert_eq!(

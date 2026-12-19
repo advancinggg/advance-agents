@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS cap_task_index (
     brief_snapshot  TEXT    NOT NULL,
     brief_embedding BLOB,
     brief_embedding_model TEXT,
+    title           TEXT    NOT NULL DEFAULT '',
+    title_source    TEXT    NOT NULL DEFAULT '',
     PRIMARY KEY (agent_id, task_id)
 );
 CREATE TABLE IF NOT EXISTS cap_memory_index (
@@ -211,6 +213,8 @@ impl RusqliteSqliteIndex {
         ensure_text_column(&conn, "cap_turn_index", "embedding_model")?;
         ensure_text_column(&conn, "cap_task_index", "brief_embedding_model")?;
         ensure_text_column(&conn, "cap_task_index", "status")?;
+        ensure_text_column(&conn, "cap_task_index", "title")?;
+        ensure_text_column(&conn, "cap_task_index", "title_source")?;
         // ... and one created before task rows were kept per agent still has the
         // `task_id`-only key. Runs after the column exists: the rebuild copies it.
         ensure_task_rows_per_agent(&mut conn)?;
@@ -279,8 +283,8 @@ impl RusqliteSqliteIndex {
         conn.execute(
             "INSERT INTO cap_task_index
                (task_id, agent_id, status, last_turn_at, turns_total, updated_at, brief_snapshot,
-                brief_embedding, brief_embedding_model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                brief_embedding, brief_embedding_model, title, title_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(agent_id, task_id) DO UPDATE SET
                status          = excluded.status,
                last_turn_at    = excluded.last_turn_at,
@@ -288,7 +292,9 @@ impl RusqliteSqliteIndex {
                updated_at      = excluded.updated_at,
                brief_snapshot  = excluded.brief_snapshot,
                brief_embedding = excluded.brief_embedding,
-               brief_embedding_model = excluded.brief_embedding_model",
+               brief_embedding_model = excluded.brief_embedding_model,
+               title           = excluded.title,
+               title_source    = excluded.title_source",
             params![
                 row.task_id,
                 row.agent_id,
@@ -299,6 +305,8 @@ impl RusqliteSqliteIndex {
                 row.brief_snapshot,
                 brief_blob,
                 row.brief_embedding_model,
+                row.title,
+                row.title_source,
             ],
         )
         .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
@@ -337,7 +345,7 @@ impl RusqliteSqliteIndex {
             .map_err(|e| SqliteIndexError::Pool(e.to_string()))?;
         conn.query_row(
             "SELECT task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
-                    brief_embedding, brief_embedding_model, status
+                    brief_embedding, brief_embedding_model, status, title, title_source
              FROM cap_task_index WHERE agent_id = ?1 AND task_id = ?2",
             params![agent_id, task_id],
             row_to_task,
@@ -430,7 +438,7 @@ impl RusqliteSqliteIndex {
         let mut stmt = conn
             .prepare(
                 "SELECT task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
-                    brief_embedding, brief_embedding_model, status
+                    brief_embedding, brief_embedding_model, status, title, title_source
                  FROM cap_task_index
                  WHERE agent_id = ?1
                    AND trim(brief_snapshot, ?4) != ''
@@ -595,7 +603,7 @@ impl RusqliteSqliteIndex {
         let mut stmt = conn
             .prepare(
                 "SELECT task_id, agent_id, last_turn_at, turns_total, updated_at, brief_snapshot,
-                    brief_embedding, brief_embedding_model, status
+                    brief_embedding, brief_embedding_model, status, title, title_source
                  FROM cap_task_index WHERE agent_id = ?1",
             )
             .map_err(|e| SqliteIndexError::Sql(e.to_string()))?;
@@ -848,6 +856,8 @@ fn row_to_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnIndexRow> {
 fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskIndexRow> {
     let brief_blob: Option<Vec<u8>> = r.get(6)?;
     let status: Option<String> = r.get(8)?;
+    let title: Option<String> = r.get(9)?;
+    let title_source: Option<String> = r.get(10)?;
     Ok(TaskIndexRow {
         task_id: r.get(0)?,
         agent_id: r.get(1)?,
@@ -860,6 +870,8 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskIndexRow> {
         brief_snapshot: r.get(5)?,
         brief_embedding: brief_blob.map(|b| blob_to_embedding(&b)),
         brief_embedding_model: r.get(7)?,
+        title: title.unwrap_or_default(),
+        title_source: title_source.unwrap_or_default(),
     })
 }
 
@@ -958,13 +970,16 @@ fn ensure_task_rows_per_agent(conn: &mut rusqlite::Connection) -> Result<(), Sql
                  brief_snapshot  TEXT    NOT NULL,
                  brief_embedding BLOB,
                  brief_embedding_model TEXT,
+                 title           TEXT    NOT NULL DEFAULT '',
+                 title_source    TEXT    NOT NULL DEFAULT '',
                  PRIMARY KEY (agent_id, task_id)
              );
              INSERT INTO cap_task_index_per_agent
                  (task_id, agent_id, status, last_turn_at, turns_total, updated_at, brief_snapshot,
-                  brief_embedding, brief_embedding_model)
+                  brief_embedding, brief_embedding_model, title, title_source)
              SELECT task_id, agent_id, COALESCE(status, 'active'), last_turn_at, turns_total,
-                    updated_at, brief_snapshot, brief_embedding, brief_embedding_model
+                    updated_at, brief_snapshot, brief_embedding, brief_embedding_model,
+                    COALESCE(title, ''), COALESCE(title_source, '')
              FROM cap_task_index;
              DROP TABLE cap_task_index;
              ALTER TABLE cap_task_index_per_agent RENAME TO cap_task_index;
@@ -1088,6 +1103,7 @@ mod tests {
             brief_snapshot: "init".into(),
             brief_embedding: Some(vec![1.0_f32, 2.0, 3.0]),
             brief_embedding_model: Some("embed-model-a".into()),
+            ..Default::default()
         }
     }
 
@@ -1485,6 +1501,7 @@ mod tests {
             brief_snapshot: "brief one".into(),
             brief_embedding: Some(vec![3.0, -1.5]),
             brief_embedding_model: Some("embed-a".into()),
+            ..Default::default()
         };
         assert_eq!(ix.get_task("agent:r", "task-001"), Some(first.clone()));
         let second = ix.get_task("agent:s", "task-002").expect("second row");

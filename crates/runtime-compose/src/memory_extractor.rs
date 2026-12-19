@@ -46,6 +46,7 @@ const EXTRACTION_SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
     "digest": { "type": "string", "maxLength": 4096 },
+    "topic_title": { "type": "string", "maxLength": 128 },
     "descriptions": {
       "type": "array",
       "maxItems": 64,
@@ -87,6 +88,8 @@ const EXTRACTION_SCHEMA: &str = r#"{
 struct ExtractionDto {
     #[serde(default)]
     digest: Option<String>,
+    #[serde(default)]
+    topic_title: Option<String>,
     #[serde(default)]
     importance: Option<String>,
     #[serde(default)]
@@ -178,7 +181,10 @@ impl LlmBatchExtractor {
              something that changed, only its new state: not what it was before, nor that it \
              changed), not when or how to apply it. Leave out greetings, acknowledgements and \
              general knowledge. Give file `descriptions` for the files the turn created or \
-             changed. Respond ONLY with JSON matching the schema.",
+             changed. Also provide a condensed noun-phrase `topic_title` summarizing this task's \
+             topic in the user's language (4–12 characters for Chinese/Japanese/Korean, max 16; \
+             2–5 words for English/Latin, max 36 characters; no quotes or trailing period). \
+             Respond ONLY with JSON matching the schema.",
         );
         s
     }
@@ -302,6 +308,7 @@ impl BatchExtractor for LlmBatchExtractor {
             has_decision: dto.has_decision,
             findings,
             key_decisions: dto.key_decisions,
+            topic_title: dto.topic_title,
         })
     }
 }

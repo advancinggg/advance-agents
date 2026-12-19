@@ -547,6 +547,7 @@ mod tests {
             tokens_digest: 5,
             tokens_collapse_excerpt: 0,
             tokens_l0_processed: 0,
+            ..Default::default()
         }
     }
 

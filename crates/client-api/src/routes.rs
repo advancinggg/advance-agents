@@ -106,6 +106,12 @@ pub const TPL_AGENT_SET_AGENTS_MD: &str = "/client/agents/{agent_id}:set-agents-
 /// The agent's latest assembled context (tiers / sections / budget / recall), GET. Same
 /// segment count as `TPL_AGENT_AGENTS_MD`; the literal third segment disambiguates.
 pub const TPL_AGENT_CONTEXT: &str = "/client/agents/{agent_id}/context";
+/// Conversation timeline, turn detail & semantic topics (`CONTRACT-263`, under `agents`).
+pub const TPL_AGENT_CONVERSATION_QUERY: &str = "/client/agents/{agent_id}/conversation:query";
+pub const TPL_AGENT_CONVERSATION_TURN_DETAIL: &str =
+    "/client/agents/{agent_id}/conversation/turn:detail";
+pub const TPL_AGENT_TOPICS: &str = "/client/agents/{agent_id}/topics";
+pub const TPL_AGENT_TOPIC_RENAME: &str = "/client/agents/{agent_id}/topics/{task_id}:rename";
 /// Packs family templated routes: one installed pack (`{name}@{version}`), uninstall it.
 pub const TPL_PACK_GET: &str = "/client/packs/{pack_id}";
 pub const TPL_PACK_UNINSTALL: &str = "/client/packs/{pack_id}:uninstall";

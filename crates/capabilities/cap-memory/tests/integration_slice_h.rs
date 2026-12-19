@@ -88,6 +88,7 @@ fn t05_b_summary_serde_yaml_roundtrip_via_public_api() {
             last_decisions_update: 3,
             last_state_update: 1,
             completed_at: None,
+            ..Default::default()
         },
         brief: "AC-05 SPEC contract via TASK_STORAGE_FILES".into(),
         key_decisions: vec![KeyDecision {
@@ -201,6 +202,7 @@ fn t05_c_turn_index_serde_yaml_roundtrip_via_public_api() {
             tokens_digest: 18,
             tokens_collapse_excerpt: 64,
             tokens_l0_processed: 1500,
+            ..Default::default()
         }],
         epochs: vec![Epoch {
             id: "epoch-slice-h-01".into(),

@@ -356,6 +356,7 @@ pub(crate) async fn compose_graph(
             context_loading: host.config().context_loading.clone(),
             run_budget: host.config().run_budget.clone(),
             secret_dependencies: host.config().secrets.dependencies.clone(),
+            reply_registry: Some(wiring_handles.reply_registry.clone()),
             log: log.clone(),
         }));
     }
@@ -1167,6 +1168,7 @@ async fn try_spawn_agent_loop(
         extras.memory_index.clone(),
         extras.meta_maintainer.clone(),
         extras.l6.as_ref(),
+        Some(reply_registry.clone() as Arc<dyn cap_memory::TurnSettlementSource>),
     );
     driver = driver.with_post_processor(post_processor);
     // Backbone Step 2: when llm is wired, install the REAL ContextAssemblerImpl
@@ -1828,6 +1830,7 @@ pub async fn spawn_test_agent_loop(
             context_loading: host.config().context_loading.clone(),
             run_budget: host.config().run_budget.clone(),
             secret_dependencies: host.config().secrets.dependencies.clone(),
+            reply_registry: Some(handles.reply_registry.clone()),
             log: LogHandle::null(),
         }));
     }
@@ -2448,6 +2451,7 @@ pub(crate) fn build_live_post_processor(
     // the children and rollback-memory). `None` ⇒ this agent's L6 runs alone, its cursor
     // kept in memory.
     l6_home: Option<&crate::l6_wiring::L6Home>,
+    settlement_source: Option<Arc<dyn cap_memory::TurnSettlementSource>>,
 ) -> (
     Arc<dyn PostProcessorHook>,
     Option<Arc<dyn cap_memory::SqliteIndex + Send + Sync>>,
@@ -2499,6 +2503,9 @@ pub(crate) fn build_live_post_processor(
             gateway.clone() as Arc<dyn advance_shared_types::turn_log::TurnTranscriptSource>
         )
         .with_write_agent_id(write_agent_id);
+    if let Some(settlement) = settlement_source {
+        components = components.with_settlement_source(settlement);
+    }
     // PRD §11.5.1: a new fact is compared with the agent's stored facts, and the closest
     // pairs are judged — duplicate, contradiction or supplement — as the agent, on its own
     // route: one call at a turn end that found a pair.
@@ -2659,6 +2666,7 @@ mod satb_gate_tests {
             None,
             None,
             None,
+            None,
         );
         assert!(index.is_none(), "trace-only path shares no index");
         pp.run("root", &fixture_msg(), &fixture_result())
@@ -2680,6 +2688,7 @@ mod satb_gate_tests {
             None,
             None,
             &log,
+            None,
             None,
             None,
             None,

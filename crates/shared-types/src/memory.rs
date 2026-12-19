@@ -280,4 +280,12 @@ pub trait PostProcessorHook: Send + Sync {
     /// record of every turn records this one too (cap-memory logs it, MODULE-011 Step 0); the
     /// default does nothing. It cannot fail the turn, which has failed already.
     async fn turn_failed(&self, _agent_id: &str, _msg: &Message) {}
+
+    /// The turn of `msg` was cooperatively cancelled (`:stop` / cancel token) before completion.
+    /// Defaults to [`Self::turn_failed`] for backward compatibility; `cap-memory` logs
+    /// [`crate::turn_log::CANCELLED_TURN_NOTE`] so timeline readers distinguish `cancelled`
+    /// from `failed`.
+    async fn turn_cancelled(&self, agent_id: &str, msg: &Message) {
+        self.turn_failed(agent_id, msg).await;
+    }
 }

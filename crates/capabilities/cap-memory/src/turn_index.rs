@@ -25,7 +25,7 @@ pub struct TurnIndexMeta {
 /// `start_line <= end_line` so a tampered fixture with
 /// `{"start_line": 100, "end_line": 50}` can be rejected at the caller's
 /// boundary (Adversarial Round 2 fix).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LogOffset {
     pub start_line: u32,
     pub end_line: u32,
@@ -43,9 +43,10 @@ impl LogOffset {
 /// Turn importance gating. Drives the per-frequency update cadence of
 /// the summary (MODULE-011 §1.3.3) and the L3 epoch trigger logic
 /// (§1.3.6, AC-20). Wire form is lowercase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Importance {
+    #[default]
     Normal,
     Notable,
     Critical,
@@ -61,7 +62,7 @@ pub struct ReadFileVersion {
 
 /// Per-turn index entry. MODULE-011 §1.3.4 `turns[]`. Carries L0
 /// `collapsed_view` + L2 `digest` + token counters + git fields.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TurnEntry {
     pub turn: u32,
     pub timestamp: String,
@@ -86,6 +87,14 @@ pub struct TurnEntry {
     pub tokens_digest: u32,
     pub tokens_collapse_excerpt: u32,
     pub tokens_l0_processed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<advance_shared_types::turn_log::TurnReplyLog>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<advance_shared_types::turn_log::TurnToolPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<advance_shared_types::turn_log::TurnUsageRecord>,
 }
 
 /// Deterministic single-sentence digest used when no LLM-derived digest is
@@ -391,6 +400,7 @@ mod tests {
                 tokens_digest: 25,
                 tokens_collapse_excerpt: 85,
                 tokens_l0_processed: 2400,
+                ..Default::default()
             }],
             epochs: vec![Epoch {
                 id: "epoch-001".into(),
@@ -690,6 +700,7 @@ epochs:
             tokens_digest: 0,
             tokens_collapse_excerpt: 0,
             tokens_l0_processed: 0,
+            ..Default::default()
         }
     }
 

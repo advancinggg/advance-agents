@@ -95,6 +95,7 @@ fn test_turn_entry(turn: u32, task_id: &str, digest: &str, collapsed_view: &str)
         tokens_digest: 0,
         tokens_collapse_excerpt: 0,
         tokens_l0_processed: 0,
+        ..Default::default()
     }
 }
 
@@ -116,6 +117,7 @@ fn test_summary(task_id: &str, agent_id: &str, brief: &str, turns_total: u32) ->
             last_decisions_update: 0,
             last_state_update: 0,
             completed_at: None,
+            ..Default::default()
         },
         brief: brief.into(),
         key_decisions: vec![],

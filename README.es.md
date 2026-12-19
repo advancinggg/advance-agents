@@ -90,7 +90,7 @@ El workspace tiene 39 crates. Todo está invertido en dependencias a través de 
 
 | Ruta | Rol |
 |---|---|
-| `clients/web-console/` | Consola web de referencia embebida (Agents, Automations, Services) sobre la client API. |
+| `clients/web-console/` | Consola web de referencia embebida (Agents, Conversación y Temas Semánticos, Automations, Services) sobre la client API. |
 | `crates/client-api/sdk-artifacts/` | Contrato SDK cliente CONTRACT-192 generado. |
 
 ## Compilar y probar

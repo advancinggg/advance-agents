@@ -57,10 +57,19 @@
       <div id="context" class="records" aria-live="polite"></div>
     </section>
     <section aria-labelledby="messages-title">
-      <h2 id="messages-title">Messages</h2>
+      <h2 id="messages-title">Messages &amp; conversation</h2>
+      <form id="conversation-form">
+        <label>Agent <input id="conversation-agent" value="root" required></label>
+        <label>Topic <select id="conversation-topic"><option value="">All topics</option></select></label>
+        <button type="submit">Load stream</button>
+      </form>
+      <div id="conversation-topics" class="records" aria-live="polite"></div>
+      <div id="conversation" class="records" aria-live="polite"></div>
       <form id="message-form">
         <label>To <input id="message-to" value="agent:root" required></label>
         <label>Payload <input id="message-payload" required></label>
+        <span id="message-reply-hint" hidden></span>
+        <button id="message-clear-reply" type="button" hidden>Clear reply</button>
         <button type="submit">Send</button>
       </form>
       <div id="messages" class="records" aria-live="polite"></div>

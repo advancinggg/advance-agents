@@ -831,7 +831,7 @@ impl AgentLoopDriverImpl {
                 (state, ended(TurnOutcome::Failed))
             }
             Err(HookError::Cancelled) => {
-                self.post_processor.turn_failed(agent_id, &msg).await;
+                self.post_processor.turn_cancelled(agent_id, &msg).await;
                 if let (Some(boundary), Some(lease_id)) =
                     (self.turn_persistence_boundary.as_ref(), turn_lease.as_ref())
                 {

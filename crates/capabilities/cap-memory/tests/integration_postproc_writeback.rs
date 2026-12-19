@@ -617,6 +617,7 @@ fn bad_turn_entry() -> TurnEntry {
         tokens_digest: 0,
         tokens_collapse_excerpt: 0,
         tokens_l0_processed: 0,
+        ..Default::default()
     }
 }
 
@@ -1981,4 +1982,216 @@ async fn t68_remembered_entries_take_the_turn_they_were_written_in() {
             turn: 2
         }]
     );
+}
+
+#[tokio::test]
+async fn topic_title_evolves_on_3_turn_cadence_and_respects_user_rename_lock() {
+    use advance_shared_types::turn_log::{
+        TranscriptMessage, TranscriptToolCall, TurnLogLine, TurnReplyLog, TurnUsageRecord,
+        CANCELLED_TURN_NOTE,
+    };
+    use cap_memory::{
+        Importance, RusqliteSqliteIndex, SqliteIndex, Summary, TitleSource, TurnSettlement,
+        TurnSettlementSource, MAX_TOPIC_TITLE_CJK_CHARS,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct FakeSettlements(Mutex<HashMap<String, TurnSettlement>>);
+    impl TurnSettlementSource for FakeSettlements {
+        fn take_turn_settlement(
+            &self,
+            _agent_id: &str,
+            message_id: &str,
+        ) -> Option<TurnSettlement> {
+            self.0.lock().unwrap().remove(message_id)
+        }
+    }
+
+    struct FakeTranscripts(Mutex<Vec<TranscriptMessage>>);
+    impl advance_shared_types::turn_log::TurnTranscriptSource for FakeTranscripts {
+        fn take_turn_transcript(&self, _agent_id: &str) -> Vec<TranscriptMessage> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tasks_root = tmp.path().join("tasks");
+    let db_path = tmp.path().join("index.sqlite");
+    let sqlite = Arc::new(RusqliteSqliteIndex::open(&db_path).unwrap());
+    let store = Arc::new(MemoryStore::new());
+    let stub = Arc::new(StubBatchExtractor::with_extraction(Extraction {
+        digest: Some("Initial investigation into missing chat history on launch.".into()),
+        topic_title: Some("客户端历史对话恢复与分页加载方案细节补充超长截断验证".into()),
+        importance: Some(Importance::Normal),
+        ..Default::default()
+    }));
+    let settlements = Arc::new(FakeSettlements(Mutex::new(HashMap::new())));
+    let transcripts = Arc::new(FakeTranscripts(Mutex::new(Vec::new())));
+
+    let pp = PostProcessor::with_components(
+        ok_components(store, stub.clone())
+            .with_tasks_root(&tasks_root)
+            .with_sqlite_index(sqlite.clone())
+            .with_write_agent_id("root")
+            .with_settlement_source(settlements.clone())
+            .with_transcript_source(transcripts.clone()),
+    );
+
+    let mk_msg = |id: &str, text: &str| {
+        let mut m = message(Some("task-20261218-a1b2c3d4"));
+        m.id = id.to_string();
+        m.payload = text.as_bytes().to_vec();
+        m
+    };
+
+    // Turn 1: initial title generated & capped <= 16 CJK chars, tool preview + reply_to + usage stored.
+    settlements.0.lock().unwrap().insert(
+        "cmsg-1".into(),
+        TurnSettlement {
+            usage: Some(TurnUsageRecord::new(120, 45, 0.0025)),
+            failure_class: None,
+            reply_to: Some(TurnReplyLog {
+                turn_key: "task-20261218-a1b2c3d4:0".into(),
+                message_id: Some("cmsg-0".into()),
+                role: "assistant".into(),
+                excerpt: "Earlier point".into(),
+            }),
+        },
+    );
+    *transcripts.0.lock().unwrap() = vec![
+        TranscriptMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: vec![TranscriptToolCall {
+                id: "call-1".into(),
+                name: "fs.read".into(),
+                arguments: r#"{"path":"docs/PRD.md"}"#.into(),
+            }],
+            tool_call_id: None,
+            is_error: false,
+        },
+        TranscriptMessage {
+            role: "tool".into(),
+            content: "PRD text".into(),
+            tool_calls: vec![],
+            tool_call_id: Some("call-1".into()),
+            is_error: false,
+        },
+        TranscriptMessage::new("assistant", "Checked PRD."),
+    ];
+    pp.run("agent:root", &mk_msg("cmsg-1", "检查历史记录"), &result())
+        .await
+        .unwrap();
+
+    let summary_path = tasks_root
+        .join("task-20261218-a1b2c3d4")
+        .join("summary.yaml");
+    let ti_path = tasks_root
+        .join("task-20261218-a1b2c3d4")
+        .join("turn-index.yaml");
+    let read_summary = || -> Summary {
+        serde_yml::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap()
+    };
+
+    let s1 = read_summary();
+    assert_eq!(s1.meta.title_source, TitleSource::Auto);
+    assert_eq!(s1.meta.last_title_update, 1);
+    assert!(s1.meta.title.chars().count() <= MAX_TOPIC_TITLE_CJK_CHARS);
+    let title_t1 = s1.meta.title.clone();
+
+    let ti1 = read_turn_index(&ti_path);
+    assert_eq!(ti1.turns[0].message_id.as_deref(), Some("cmsg-1"));
+    assert_eq!(ti1.turns[0].tool_calls.len(), 1);
+    assert_eq!(ti1.turns[0].tool_calls[0].brief_arg, "docs/PRD.md");
+    assert!(ti1.turns[0].reply_to.is_some());
+    assert_eq!(
+        ti1.turns[0].usage,
+        Some(TurnUsageRecord::new(120, 45, 0.0025))
+    );
+    let task_row1 = sqlite.get_task("root", "task-20261218-a1b2c3d4").unwrap();
+    assert_eq!(task_row1.title, title_t1);
+    assert_eq!(task_row1.title_source, "auto");
+
+    // Turn 2 & Turn 3 (Normal): title stays fixed at Turn 1's condensed title.
+    stub.set_response_ok(Extraction {
+        digest: Some("Turn 2 follow-up detail.".into()),
+        topic_title: Some("话题演进二轮候选".into()),
+        importance: Some(Importance::Normal),
+        ..Default::default()
+    });
+    pp.run("agent:root", &mk_msg("cmsg-2", "继续讨论"), &result())
+        .await
+        .unwrap();
+    assert_eq!(read_summary().meta.title, title_t1);
+
+    pp.run("agent:root", &mk_msg("cmsg-3", "再补充一点"), &result())
+        .await
+        .unwrap();
+    assert_eq!(read_summary().meta.title, title_t1);
+
+    // Turn 4 (delta = 4 - 1 = 3): auto title evolves!
+    stub.set_response_ok(Extraction {
+        digest: Some("Shifted focus to semantic topic filtering and quote reply.".into()),
+        topic_title: Some("话题筛选与引用回复设计".into()),
+        importance: Some(Importance::Normal),
+        ..Default::default()
+    });
+    pp.run("agent:root", &mk_msg("cmsg-4", "加上引用回复"), &result())
+        .await
+        .unwrap();
+    let s4 = read_summary();
+    assert_eq!(s4.meta.title, "话题筛选与引用回复设计");
+    assert_eq!(s4.meta.last_title_update, 4);
+
+    // User manual rename locks `title_source: User` against Critical automatic overwrites.
+    let mut locked = s4;
+    locked.meta.title = "我的自定义话题名".into();
+    locked.meta.title_source = TitleSource::User;
+    std::fs::write(&summary_path, serde_yml::to_string(&locked).unwrap()).unwrap();
+
+    stub.set_response_ok(Extraction {
+        digest: Some("Critical architectural pivot.".into()),
+        topic_title: Some("不应覆盖用户命名".into()),
+        importance: Some(Importance::Critical),
+        ..Default::default()
+    });
+    pp.run("agent:root", &mk_msg("cmsg-5", "关键变更"), &result())
+        .await
+        .unwrap();
+    let s5 = read_summary();
+    assert_eq!(s5.meta.title, "我的自定义话题名");
+    assert_eq!(s5.meta.title_source, TitleSource::User);
+    assert_eq!(s5.brief, "Critical architectural pivot.");
+    let task_row5 = sqlite.get_task("root", "task-20261218-a1b2c3d4").unwrap();
+    assert_eq!(task_row5.title, "我的自定义话题名");
+    assert_eq!(task_row5.title_source, "user");
+
+    // Cancelled turn logs CANCELLED_TURN_NOTE + failure_class to llm-turns.jsonl without indexing.
+    settlements.0.lock().unwrap().insert(
+        "cmsg-cancel".into(),
+        TurnSettlement {
+            usage: None,
+            failure_class: Some("cancelled".into()),
+            reply_to: None,
+        },
+    );
+    pp.turn_cancelled("agent:root", &mk_msg("cmsg-cancel", "中断这轮"))
+        .await;
+    assert_eq!(
+        read_turn_index(&ti_path).turns.len(),
+        5,
+        "cancelled turn gets no turn-index entry"
+    );
+    let log_raw = std::fs::read_to_string(
+        tasks_root
+            .join("task-20261218-a1b2c3d4")
+            .join("llm-turns.jsonl"),
+    )
+    .unwrap();
+    let last_line: TurnLogLine =
+        serde_json::from_str(log_raw.lines().last().unwrap()).expect("parse last log line");
+    assert_eq!(last_line.message.role, "system");
+    assert_eq!(last_line.message.content, CANCELLED_TURN_NOTE);
+    assert_eq!(last_line.failure_class.as_deref(), Some("cancelled"));
 }

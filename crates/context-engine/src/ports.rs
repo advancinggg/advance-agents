@@ -731,6 +731,44 @@ impl RecentTurnsReader for NoRecentTurns {
     }
 }
 
+/// Resolved target of a quote-reply (`MessageContext.in_reply_to`, CONTRACT-263 / MODULE-010-AC-21).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyReferent {
+    pub task_id: String,
+    pub turn: u32,
+    /// `"user" | "assistant"`.
+    pub role: String,
+    /// Bounded excerpt of the referenced message (capped by the assembler at <= 1024 bytes).
+    pub excerpt: String,
+}
+
+/// Port resolving `MessageContext.in_reply_to` (either `"<task_id>:<turn>#<role>"`,
+/// `"<task_id>:<turn>"`, or a raw `message_id`) from the agent's own persisted turn logs.
+#[async_trait]
+pub trait ReplyReferentReader: Send + Sync {
+    async fn resolve_reply_referent(
+        &self,
+        agent_id: &str,
+        task_hint: Option<&str>,
+        in_reply_to: &str,
+    ) -> Option<ReplyReferent>;
+}
+
+/// Default no-op [`ReplyReferentReader`] for rootless / unit-test assemblers.
+pub struct NoReplyReferent;
+
+#[async_trait]
+impl ReplyReferentReader for NoReplyReferent {
+    async fn resolve_reply_referent(
+        &self,
+        _agent_id: &str,
+        _task_hint: Option<&str>,
+        _in_reply_to: &str,
+    ) -> Option<ReplyReferent> {
+        None
+    }
+}
+
 /// AC-08 — current git blob id by path. **B1: no upstream §6.1 CONTRACT.**
 /// `Ok(None)` means the path no longer exists in the current working tree
 /// (genuine staleness); `Err` is an I/O / lookup failure that the staleness

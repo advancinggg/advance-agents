@@ -90,7 +90,7 @@ The workspace is 39 crates. Everything is dependency-inverted through `shared-ty
 
 | Path | Role |
 |---|---|
-| `clients/web-console/` | Embedded reference web console (Agents, Automations, Services) over the client API. |
+| `clients/web-console/` | Embedded reference web console (Agents, Conversation & Semantic Topics, Automations, Services) over the client API. |
 | `crates/client-api/sdk-artifacts/` | Generated CONTRACT-192 client SDK contract. |
 
 ## Build & test

@@ -195,6 +195,7 @@ fn ac25_three_in_crate_write_paths_lifecycle_distinctness() {
             last_decisions_update: 0,
             last_state_update: 0,
             completed_at: None,
+            ..Default::default()
         },
         brief: "test brief".into(),
         key_decisions: vec![],
@@ -275,6 +276,7 @@ fn ac25_summary_write_path_does_not_touch_memorystore() {
             last_decisions_update: 0,
             last_state_update: 0,
             completed_at: None,
+            ..Default::default()
         },
         brief: "test".into(),
         key_decisions: vec![],

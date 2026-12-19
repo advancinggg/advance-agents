@@ -147,6 +147,7 @@ impl Fixture {
             description_indexer: None,
             relation_judge: None,
             epoch_generator: None,
+            settlement_source: None,
         }
     }
 

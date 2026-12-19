@@ -115,7 +115,7 @@ pub use persistence::{
 pub use post_processor::{
     default_task_partition, is_default_task_partition, CatchUpError, Components,
     DescriptionIndexer, IndexedDescription, L6Dispatch, L6Hold, L6RunControl, L6Start,
-    PostProcessor,
+    PostProcessor, TurnSettlement, TurnSettlementSource,
 };
 pub use reconcile::{
     cosine, merged_entry, same_text, FactRelation, InMemorySimilarityIndex, MemoryAction,
@@ -143,8 +143,10 @@ pub use store::{
     DEFAULT_MAX_ACTIVE_PER_AGENT, FROM_AGENT_TAG_PREFIX, MAX_ENTRY_BYTES,
 };
 pub use summary::{
-    Confidence, Correction, Finding, KeyDecision, Summary, SummaryMeta, MAX_FINDINGS,
-    MAX_KEY_DECISIONS, MAX_SUMMARY_ITEM_CHARS,
+    fallback_topic_title, has_cjk_char, is_placeholder_task_title, sanitize_topic_title,
+    Confidence, Correction, Finding, KeyDecision, Summary, SummaryMeta, TitleSource, MAX_FINDINGS,
+    MAX_KEY_DECISIONS, MAX_SUMMARY_ITEM_CHARS, MAX_TOPIC_TITLE_ASCII_CHARS,
+    MAX_TOPIC_TITLE_CJK_CHARS,
 };
 pub use task_storage::{
     TASK_DECOMPOSITION_FILENAME, TASK_LLM_TURNS_FILENAME, TASK_STORAGE_DIR_TEMPLATE,

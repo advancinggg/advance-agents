@@ -8,11 +8,33 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ClientApi, HandlerSpec};
+use crate::conversation::{is_safe_topic_task_id, parse_turn_key};
 use crate::envelope::{ClientError, ClientErrorCode};
 use crate::provider::{provider_or_unavailable, MessagingProviderSlot, ProviderError};
 use crate::request::Method;
 use crate::routes;
 use crate::session::Scope;
+
+/// Maximum optional quote-reply preview excerpt accepted on `POST /client/messages`.
+pub const MAX_REPLY_TO_EXCERPT_BYTES: usize = 4096;
+/// Maximum optional quote-reply `message_id` byte length on `POST /client/messages`.
+pub const MAX_REPLY_TO_MESSAGE_ID_BYTES: usize = 256;
+
+/// Optional quote-reply reference attached to `POST /client/messages` (`CONTRACT-263`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientMessageReplyInput {
+    /// Target turn key (`"<task_id>:<turn>"`).
+    pub turn_key: String,
+    /// Optional original Client API message id (`"cmsg-..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Quoted bubble role (`"user" | "assistant"`).
+    pub role: String,
+    /// Optional bounded excerpt fallback for UI display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
 
 /// The body of `POST /client/messages`. The idempotency key is envelope-level
 /// (`ClientRequest.idempotency_key`), NOT in the body.
@@ -22,6 +44,12 @@ pub struct ClientSendMessageRequest {
     pub to: String,
     /// UTF-8 text payload delivered to the target's mailbox.
     pub payload: String,
+    /// Optional topic/task pin (`CONTRACT-263` Option-A topic-filtered send).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Optional quote-reply binding (`CONTRACT-263`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ClientMessageReplyInput>,
 }
 
 /// The acknowledgement returned by `POST /client/messages`.
@@ -103,16 +131,66 @@ pub(crate) fn register(api: &mut ClientApi, slot: MessagingProviderSlot) {
         Method::Post,
         routes::PATH_MESSAGES,
         HandlerSpec::mutation(true, move |ctx| {
-            let req: ClientSendMessageRequest =
+            let mut req: ClientSendMessageRequest =
                 serde_json::from_value(ctx.body.clone()).map_err(|_| {
                     ClientError::new(ClientErrorCode::ProjectionRejected, "invalid message body")
                 })?;
             if req.to.is_empty() {
                 return Err(ClientError::new(ClientErrorCode::NotFound, "empty target"));
             }
+            if let Some(ref raw_task) = req.task_id {
+                let trimmed = raw_task.trim();
+                if !is_safe_topic_task_id(trimmed) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::InvalidRequest,
+                        "invalid task_id",
+                    ));
+                }
+                req.task_id = Some(trimmed.to_string());
+            }
+            if let Some(ref mut reply) = req.reply_to {
+                let trimmed_key = reply.turn_key.trim().to_string();
+                let Some((reply_task, _)) = parse_turn_key(&trimmed_key) else {
+                    return Err(ClientError::new(
+                        ClientErrorCode::InvalidRequest,
+                        "invalid reply_to.turn_key",
+                    ));
+                };
+                if !matches!(reply.role.as_str(), "user" | "assistant") {
+                    return Err(ClientError::new(
+                        ClientErrorCode::InvalidRequest,
+                        "invalid reply_to.role",
+                    ));
+                }
+                if let Some(ref mid) = reply.message_id {
+                    if mid.is_empty() || mid.len() > MAX_REPLY_TO_MESSAGE_ID_BYTES {
+                        return Err(ClientError::new(
+                            ClientErrorCode::InvalidRequest,
+                            "invalid reply_to.message_id",
+                        ));
+                    }
+                }
+                if let Some(ref ex) = reply.excerpt {
+                    if ex.len() > MAX_REPLY_TO_EXCERPT_BYTES {
+                        return Err(ClientError::new(
+                            ClientErrorCode::RequestTooLarge,
+                            "reply_to.excerpt too large",
+                        ));
+                    }
+                }
+                if let Some(ref explicit_task) = req.task_id {
+                    if explicit_task != reply_task {
+                        return Err(ClientError::new(
+                            ClientErrorCode::InvalidRequest,
+                            "task_id conflicts with reply_to.turn_key",
+                        ));
+                    }
+                }
+                reply.turn_key = trimmed_key;
+            }
             let provider = provider_or_unavailable(&s)?;
             let ack = provider
-                .send(&req.to, req.payload.as_bytes())
+                .send_message(&req)
                 .map_err(ProviderError::into_client_error)?;
             Ok(serde_json::to_value(ack).expect("ClientMessageAck serializes"))
         })

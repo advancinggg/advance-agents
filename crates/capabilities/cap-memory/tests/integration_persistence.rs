@@ -272,6 +272,7 @@ fn task_row(task: &str, agent: &str) -> TaskIndexRow {
         brief_snapshot: "brief".into(),
         brief_embedding: Some(vec![1.0_f32, 2.0]),
         brief_embedding_model: Some("embed-model-a".into()),
+        ..Default::default()
     }
 }
 

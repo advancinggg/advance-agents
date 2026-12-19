@@ -24,6 +24,11 @@ use crate::agents::{
     ClientCreateAgentRequest, ClientDeleteAgentRequest, ClientSetAgentsMdRequest,
     ClientStopAgentRequest, ClientUpdateAgentRequest,
 };
+use crate::conversation::{
+    ClientConversationPage, ClientConversationQueryRequest, ClientConversationTopic,
+    ClientConversationTopicList, ClientConversationTurnDetail, ClientConversationTurnDetailRequest,
+    ClientRenameTopicRequest,
+};
 use crate::costs::{
     ClientAgentCostEntry, ClientAgentCostReport, ClientProviderCostEntry, ClientProviderCostReport,
     ValidatedCostWindow,
@@ -52,7 +57,7 @@ use crate::git::{
     ClientGitCreateCheckpointRequest, ClientGitFileAt, ClientGitFileHistory,
     ClientGitRollbackResult, ClientGitStatus, ValidatedGitCommitQuery,
 };
-use crate::messages::{ClientMessageAck, ClientMessageStatus};
+use crate::messages::{ClientMessageAck, ClientMessageStatus, ClientSendMessageRequest};
 use crate::packs::{
     ClientPackApplyResult, ClientPackDetail, ClientPackInstallRequest, ClientPackInstallResult,
     ClientPackSummary, ClientPackUninstallResult,
@@ -270,6 +275,12 @@ pub trait RunControlProvider: Send + Sync {
 /// id present in the tree) is owned by the adapter, not the client-api layer.
 pub trait MessagingProvider: Send + Sync {
     fn send(&self, to: &str, payload: &[u8]) -> Result<ClientMessageAck, ProviderError>;
+    fn send_message(
+        &self,
+        request: &ClientSendMessageRequest,
+    ) -> Result<ClientMessageAck, ProviderError> {
+        self.send(&request.to, request.payload.as_bytes())
+    }
     fn message_status(&self, message_id: &str) -> Result<ClientMessageStatus, ProviderError>;
 }
 
@@ -693,7 +704,40 @@ pub type SecretsProviderSlot = ProviderSlot<dyn SecretsAdminProvider>;
 pub type GitProviderSlot = ProviderSlot<dyn GitHistoryProvider>;
 pub type FilesProviderSlot = ProviderSlot<dyn FilesProvider>;
 pub type ExecutionsProviderSlot = ProviderSlot<dyn ExecutionsAdminProvider>;
+pub type ConversationProviderSlot = ProviderSlot<dyn ConversationProvider>;
 pub type WebhookDispatchSlot = ProviderSlot<dyn WebhookDispatchPort>;
+
+/// Agent conversation timeline, turn tool detail & semantic topics provider (`CONTRACT-263`).
+pub trait ConversationProvider: Send + Sync {
+    fn query_conversation(
+        &self,
+        agent_id: &str,
+        request: &ClientConversationQueryRequest,
+        cursor_codec: Option<&dyn ClientCursorCodec>,
+        leak_detector: Option<&dyn LeakDetector>,
+    ) -> Result<ClientConversationPage, ProviderError>;
+
+    fn turn_detail(
+        &self,
+        agent_id: &str,
+        request: &ClientConversationTurnDetailRequest,
+        leak_detector: Option<&dyn LeakDetector>,
+    ) -> Result<ClientConversationTurnDetail, ProviderError>;
+
+    fn list_topics(
+        &self,
+        agent_id: &str,
+        leak_detector: Option<&dyn LeakDetector>,
+    ) -> Result<ClientConversationTopicList, ProviderError>;
+
+    fn rename_topic(
+        &self,
+        agent_id: &str,
+        task_id: &str,
+        request: &ClientRenameTopicRequest,
+        leak_detector: Option<&dyn LeakDetector>,
+    ) -> Result<ClientConversationTopic, ProviderError>;
+}
 
 /// Orthogonal 4-axis Agent-owned executions provider (`CONTRACT-262`).
 pub trait ExecutionsAdminProvider: Send + Sync {
