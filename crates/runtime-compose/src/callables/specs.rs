@@ -26,6 +26,18 @@ pub fn register_fs_callables(
     fs: &cap_fs::DirectFsHandlers,
     read: super::fs_read::FsReadPaging,
 ) {
+    register_fs_callables_with_pack_skills(callables, fs, read, None);
+}
+
+/// [`register_fs_callables`] whose `read` also serves an installed pack's `SKILL.md` for
+/// `.agent/skills/<name>/SKILL.md` when the agent's own skills hold no such file (the
+/// `# Available Skills` section lists pack skills under that path).
+pub fn register_fs_callables_with_pack_skills(
+    callables: &dyn CallableRegistry,
+    fs: &cap_fs::DirectFsHandlers,
+    read: super::fs_read::FsReadPaging,
+    pack_skill_docs: Option<super::fs_read::PackSkillDocs>,
+) {
     callables.register(CallableSpec {
         capability: "fs".into(),
         name: "write".into(),
@@ -53,7 +65,9 @@ pub fn register_fs_callables(
         parameters: super::fs_read::read_parameters(),
         idempotent: true,
         original_function: format!("{FS_NS}::read"),
-        handler: Arc::new(super::fs_read::PagedRead::new(read)),
+        handler: Arc::new(
+            super::fs_read::PagedRead::new(read).with_pack_skill_docs(pack_skill_docs),
+        ),
     });
 
     let path_schema = json!({

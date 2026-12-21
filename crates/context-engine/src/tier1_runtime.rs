@@ -103,7 +103,8 @@ pub fn format_runtime_architecture_section(info: &RuntimeInfoView) -> Option<Str
     if info.skills_enabled {
         s.push_str(
             "- skill loading: progressive — L0 summaries in `# Available Skills`; load full \
-             instructions on demand via `fs_read` on `.agent/skills/<name>/SKILL.md`\n",
+             instructions on demand via `fs_read` on `.agent/skills/<name>/SKILL.md` (skills \
+             of installed packs included)\n",
         );
     }
     if info.mcp_enabled {

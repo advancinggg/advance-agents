@@ -323,10 +323,23 @@ impl EntityProvider for WiredEntityProvider {
     ) -> Result<ClientEntityRow, ProviderError> {
         let store = Arc::clone(&self.store);
         let agent = request.agent_id.clone();
-        let parent = Target::Path(request.parent.clone());
         let record = Record::from_json(request.record.clone());
-        let id = Self::block_on(async move { store.create(&agent, parent, record).await })?
-            .map_err(map_err)?;
+        let id = match &request.path {
+            // A new Markdown file whose frontmatter is the record.
+            Some(path) => {
+                let target = Target::Path(path.clone());
+                let body = request.body.clone().unwrap_or_default();
+                Self::block_on(
+                    async move { store.create_file(&agent, target, record, &body).await },
+                )?
+                .map_err(map_err)?
+            }
+            None => {
+                let parent = Target::Path(request.parent.clone());
+                Self::block_on(async move { store.create(&agent, parent, record).await })?
+                    .map_err(map_err)?
+            }
+        };
         self.row_by_id(&request.agent_id, &id)
     }
 

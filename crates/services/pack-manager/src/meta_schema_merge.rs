@@ -201,7 +201,7 @@ pub fn merge_meta_schema_extension_file_with(
 /// declaration with different content, presentation included, is a conflict; an identical one
 /// is idempotent), and a field name shared by two aspects must carry an identical spec. Field
 /// specs may omit `default` and may carry the v2 attributes (`transitions` / `derive` /
-/// `ensure` / `inherit`). `queries`, `views` and the presentation block `display` are copied
+/// `ensure` / `inherit` / `requires`). `queries`, `views` and the presentation block `display` are copied
 /// verbatim; their inner grammar is cap-fs's to check. Presentation lives outside the field
 /// specs, so two aspects may present a shared field differently.
 pub fn merge_documents(
@@ -588,6 +588,7 @@ const FIELD_SPEC_KEYS: &[&str] = &[
     "derive",
     "ensure",
     "inherit",
+    "requires",
 ];
 
 /// The cap-fs field grammar: `type` (scalar name or enum list), an optional `default` that

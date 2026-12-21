@@ -16,6 +16,7 @@
 //! share.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -28,6 +29,7 @@ use cap_fs::read_page::{
     READ_PAGE_SCAN_BYTES,
 };
 use cap_fs::resolver::VirtualPathResolver;
+use cap_fs::FsError;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
@@ -87,10 +89,18 @@ pub struct FsReadPaging {
     pub page_tokens: ReadPageTokens,
 }
 
+/// The `SKILL.md` an installed pack ships for a skill name (`None` when no applied pack ships
+/// that skill). Backs the read-only fallback of `read` on `.agent/skills/<name>/SKILL.md`.
+pub type PackSkillDocs = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
+/// The bound on a pack skill document `read` serves through the fallback.
+const MAX_PACK_SKILL_DOC_BYTES: u64 = 64 * 1024;
+
 /// The `read` callable.
 pub(crate) struct PagedRead {
     paging: FsReadPaging,
     concurrency: Arc<Semaphore>,
+    pack_skill_docs: Option<PackSkillDocs>,
 }
 
 impl PagedRead {
@@ -98,8 +108,63 @@ impl PagedRead {
         Self {
             paging,
             concurrency: Arc::new(Semaphore::new(cap_fs::host_fn::DEFAULT_FS_CONCURRENCY)),
+            pack_skill_docs: None,
         }
     }
+
+    /// Serve an installed pack's `SKILL.md` when the agent reads
+    /// `.agent/skills/<name>/SKILL.md` and its own skills hold no such file. The prompt's
+    /// `# Available Skills` lists pack skills next to the agent's own and tells it to load the
+    /// full instructions from that path, while the pack itself lives under the operator's
+    /// packs dir, which no agent reads.
+    pub(crate) fn with_pack_skill_docs(mut self, docs: Option<PackSkillDocs>) -> Self {
+        self.pack_skill_docs = docs;
+        self
+    }
+}
+
+/// The skill name of a `.agent/skills/<name>/SKILL.md` path (a leading `/` or `./` allowed).
+pub(crate) fn pack_skill_name(path: &str) -> Option<&str> {
+    let rest = path.trim_start_matches("./").trim_start_matches('/');
+    let name = rest
+        .strip_prefix(".agent/skills/")?
+        .strip_suffix("/SKILL.md")?;
+    cap_skills::security_scan::validate_skill_name(name).ok()?;
+    Some(name)
+}
+
+/// A page of a pack's `SKILL.md` (a regular file of at most [`MAX_PACK_SKILL_DOC_BYTES`]), in
+/// the shape of a `read` page, with a note naming where it comes from.
+pub(crate) fn pack_skill_page(name: &str, doc: &Path, offset: u64, limit: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(doc).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_PACK_SKILL_DOC_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(std::fs::read(doc).ok()?).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len() as u64;
+    let first = offset.max(1);
+    if first > total.max(1) {
+        return None;
+    }
+    let last = (first - 1).saturating_add(limit).min(total);
+    let mut content = String::new();
+    for line in &lines[(first - 1) as usize..last as usize] {
+        content.push_str(line);
+        content.push('\n');
+    }
+    let mut note = format!(
+        "[fs.read: the instructions of skill `{name}`, shipped by an installed pack (read-only)"
+    );
+    if last < total {
+        note.push_str(&format!(
+            "; lines {first}–{last} of {total}; read on with offset {}",
+            last + 1
+        ));
+    }
+    note.push(']');
+    content.push_str(&note);
+    Some(content)
 }
 
 impl CallableHandler for PagedRead {
@@ -112,6 +177,7 @@ impl CallableHandler for PagedRead {
     {
         let paging = self.paging.clone();
         let concurrency = Arc::clone(&self.concurrency);
+        let pack_docs = self.pack_skill_docs.clone();
         Box::pin(async move {
             let path = arguments
                 .get("path")
@@ -138,6 +204,18 @@ impl CallableHandler for PagedRead {
                 request,
             )
             .await;
+            if let (Err(PageError::Fs(FsError::NotFound(_))), Some(docs)) = (&read, &pack_docs) {
+                if let Some(content) = pack_skill_name(&path).and_then(|name| {
+                    let doc = docs(name)?;
+                    pack_skill_page(name, &doc, offset, limit)
+                }) {
+                    return Ok(CallableOutcome {
+                        call_id,
+                        content,
+                        is_error: false,
+                    });
+                }
+            }
             Ok(match read {
                 Ok(page) => CallableOutcome {
                     call_id,
@@ -392,5 +470,44 @@ mod tests {
             "offset 5 is past the end of the file, which has 1 line"
         );
         assert!(error_content(&PageError::Binary, 1).contains("binary"));
+    }
+
+    #[test]
+    fn pack_skill_paths_are_recognized_only_in_the_skills_layout() {
+        assert_eq!(
+            pack_skill_name(".agent/skills/agenda/SKILL.md"),
+            Some("agenda")
+        );
+        assert_eq!(
+            pack_skill_name("/.agent/skills/agenda/SKILL.md"),
+            Some("agenda")
+        );
+        assert_eq!(
+            pack_skill_name("./.agent/skills/agenda/SKILL.md"),
+            Some("agenda")
+        );
+        assert_eq!(pack_skill_name(".agent/skills/agenda/notes.md"), None);
+        assert_eq!(pack_skill_name(".agent/skills/../secrets/SKILL.md"), None);
+        assert_eq!(pack_skill_name(".agent/skills/a/b/SKILL.md"), None);
+        assert_eq!(pack_skill_name("skills/agenda/SKILL.md"), None);
+    }
+
+    #[test]
+    fn a_pack_skill_doc_reads_as_a_page_with_its_origin_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("SKILL.md");
+        std::fs::write(&doc, "---\nname: agenda\n---\n\n# Agenda\n\nline\n").unwrap();
+        let page = pack_skill_page("agenda", &doc, 1, 2000).unwrap();
+        assert!(page.starts_with("---\nname: agenda\n---\n"), "{page}");
+        assert!(page.contains("# Agenda\n"), "{page}");
+        assert!(
+            page.ends_with("shipped by an installed pack (read-only)]"),
+            "{page}"
+        );
+        let part = pack_skill_page("agenda", &doc, 2, 1).unwrap();
+        assert!(part.starts_with("name: agenda\n"), "{part}");
+        assert!(part.contains("read on with offset 3"), "{part}");
+        assert!(pack_skill_page("agenda", &doc, 99, 1).is_none());
+        assert!(pack_skill_page("agenda", &dir.path().join("missing"), 1, 1).is_none());
     }
 }

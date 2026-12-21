@@ -2944,7 +2944,18 @@ pub(crate) async fn wire_capabilities_inner(
             Arc::clone(&maintainer),
         );
         let page_gateway = Arc::clone(&read_page_gateway);
-        crate::callables::register_fs_callables(
+        // `read` on `.agent/skills/<name>/SKILL.md` falls back to the SKILL.md an installed
+        // pack ships (the `# Available Skills` section lists pack skills under that path).
+        // Weak: the callable registry must not keep the pack runtime alive.
+        let pack_docs_runtime = Arc::downgrade(&pack_runtime);
+        let pack_skill_docs: crate::callables::PackSkillDocs = Arc::new(move |name: &str| {
+            pack_docs_runtime
+                .upgrade()?
+                .skill_docs()
+                .into_iter()
+                .find_map(|(skill, doc)| (skill == name).then_some(doc))
+        });
+        crate::callables::register_fs_callables_with_pack_skills(
             &*builder.callable_registry(),
             &direct_fs,
             crate::callables::FsReadPaging {
@@ -2963,6 +2974,7 @@ pub(crate) async fn wire_capabilities_inner(
                     }))
                 }),
             },
+            Some(pack_skill_docs),
         );
         data_fs_parts = Some(crate::data_wiring::DataFsParts {
             workspace_root: workspace.to_path_buf(),

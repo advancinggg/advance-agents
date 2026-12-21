@@ -111,6 +111,16 @@ pub struct EnsureRule {
     pub field: String,
 }
 
+/// `requires: { <field>: <value> }` — a record carrying the declaring field must carry
+/// `field` as well; a write that leaves it out gets `value` (filled before validation, so the
+/// value is type-checked and seen by `derive`). Declared on a field of an aspect, it names a
+/// field of the same aspect; on an enum field the value must be one of its variants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequiresRule {
+    pub field: String,
+    pub value: Value,
+}
+
 /// One `where` clause of a named query.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WhereClause {
@@ -454,6 +464,8 @@ struct YamlField {
     ensure: Option<BTreeMap<String, String>>,
     #[serde(default)]
     inherit: Option<bool>,
+    #[serde(default)]
+    requires: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -823,6 +835,30 @@ fn parse_field(
             })
         }
     };
+    let requires = match &ys.requires {
+        None => None,
+        Some(r) => {
+            if r.len() != 1 {
+                return Err(err(format!(
+                    "field {name}: `requires` takes exactly one field"
+                )));
+            }
+            let (field, value) = r.iter().next().expect("len == 1");
+            check_field_name(field)?;
+            if field == name {
+                return Err(err(format!("field {name}: `requires` cannot name itself")));
+            }
+            if !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+                return Err(err(format!(
+                    "field {name}: requires.{field} must be a scalar value"
+                )));
+            }
+            Some(RequiresRule {
+                field: field.clone(),
+                value: value.clone(),
+            })
+        }
+    };
     Ok(FieldSpec {
         field_type,
         auto: None,
@@ -831,6 +867,7 @@ fn parse_field(
         derive,
         ensure,
         inherit: ys.inherit.unwrap_or(false),
+        requires,
     })
 }
 
@@ -1363,6 +1400,28 @@ fn check_cross_refs(
                 }
             }
         }
+        if let Some(r) = &spec.requires {
+            let Some(other) = fields.get(&r.field) else {
+                return Err(err(format!(
+                    "{scope}: field {fname}: requires references undeclared field {:?}",
+                    r.field
+                )));
+            };
+            let fits = match (&other.field_type, &r.value) {
+                (FieldType::EnumString(variants), Value::String(v)) => variants.contains(v),
+                (FieldType::EnumString(_), _) => false,
+                (FieldType::String, Value::String(_)) => true,
+                (FieldType::Integer, Value::Number(n)) => n.is_i64() || n.is_u64(),
+                (FieldType::Boolean, Value::Bool(_)) => true,
+                _ => false,
+            };
+            if !fits {
+                return Err(err(format!(
+                    "{scope}: field {fname}: requires.{} does not match that field's type",
+                    r.field
+                )));
+            }
+        }
         if let Some(e) = &spec.ensure {
             let Some(other) = fields.get(&e.field) else {
                 return Err(err(format!(
@@ -1646,6 +1705,12 @@ pub(crate) fn field_spec_json(f: &FieldSpec) -> serde_json::Value {
     }
     if f.inherit {
         o.insert("inherit".into(), serde_json::json!(true));
+    }
+    if let Some(r) = &f.requires {
+        o.insert(
+            "requires".into(),
+            serde_json::json!({ r.field.clone(): yaml_to_json(&r.value) }),
+        );
     }
     serde_json::Value::Object(o)
 }

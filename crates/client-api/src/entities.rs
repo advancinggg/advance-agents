@@ -349,15 +349,25 @@ pub struct ClientEntityQueryRequest {
     pub limit: Option<usize>,
 }
 
-/// `POST /client/entities:create` body: a new inline item under the file at `parent`
-/// (workspace-relative path); `record` is the item's fields (`id` is assigned by the host).
+/// `POST /client/entities:create` body: a new inline item under the file at `parent`, or a new
+/// Markdown file at `path` whose frontmatter is the record (with an optional Markdown `body`).
+/// Paths are workspace-relative; exactly one of `parent` / `path` is given. `record` is the
+/// record's fields (`id` is assigned by the host).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClientEntityCreateRequest {
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub parent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     pub record: Value,
 }
+
+/// Bound on the Markdown `body` of a created record file.
+pub const MAX_CREATE_BODY_BYTES: usize = 256 * 1024;
 
 /// `{ "set": "<field>", "value": … }`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -525,7 +535,28 @@ pub fn validate_query_request(req: &ClientEntityQueryRequest) -> Result<(), Clie
 /// Validate a create request: agent id, parent path, an object record without `items`.
 pub fn validate_create_request(req: &ClientEntityCreateRequest) -> Result<(), ClientError> {
     validate_agent_id(&req.agent_id)?;
-    validate_entity_path(&req.parent)?;
+    match (req.parent.is_empty(), &req.path) {
+        (false, None) => {
+            validate_entity_path(&req.parent)?;
+            if req.body.is_some() {
+                return Err(invalid("body goes with path (a new file)"));
+            }
+        }
+        (true, Some(path)) => {
+            validate_entity_path(path)?;
+            if !path.to_ascii_lowercase().ends_with(".md") {
+                return Err(invalid("a record file is a Markdown file"));
+            }
+            if req
+                .body
+                .as_ref()
+                .is_some_and(|b| b.len() > MAX_CREATE_BODY_BYTES)
+            {
+                return Err(invalid("body too large"));
+            }
+        }
+        _ => return Err(invalid("create takes either parent or path")),
+    }
     let Some(obj) = req.record.as_object() else {
         return Err(invalid("record must be an object"));
     };
@@ -846,6 +877,28 @@ mod tests {
             ..c
         };
         assert!(validate_create_request(&scalar).is_err());
+        let file: ClientEntityCreateRequest = serde_json::from_value(json!({
+            "agent_id": "alice", "path": "Home/Renew passport.md", "body": "notes",
+            "record": { "title": "Renew passport", "status": "todo" }
+        }))
+        .unwrap();
+        assert!(validate_create_request(&file).is_ok());
+        let both = ClientEntityCreateRequest {
+            parent: "launch.md".into(),
+            ..file.clone()
+        };
+        assert!(validate_create_request(&both).is_err(), "parent and path");
+        let neither = ClientEntityCreateRequest {
+            path: None,
+            body: None,
+            ..file.clone()
+        };
+        assert!(validate_create_request(&neither).is_err(), "neither");
+        let not_md = ClientEntityCreateRequest {
+            path: Some("Home/x.txt".into()),
+            ..file
+        };
+        assert!(validate_create_request(&not_md).is_err(), "not Markdown");
         let a: ClientEntityApplyRequest = serde_json::from_value(json!({
             "agent_id": "alice", "op": "detach_occurrence", "args": { "at": "2026-10-05T02:00:00Z" }
         }))

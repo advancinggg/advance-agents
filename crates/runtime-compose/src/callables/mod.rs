@@ -15,11 +15,14 @@ pub use dispatch::{
     INVOKE_MCP_TOOL_FUNCTION, TOOL_INVOKE_FUNCTION,
 };
 pub use executions::{register_execution_callables, ExecutionCallableDeps};
-pub use fs_read::{read_page_tokens, FsReadPaging, ReadPageTokens};
+pub use fs_read::{read_page_tokens, FsReadPaging, PackSkillDocs, ReadPageTokens};
 pub use host_fn::register_agent_callables;
 pub use layer3::HomeLayer3Caps;
 pub use multi_agent::{
     register_lifecycle_callables, register_messaging_callables, LifecycleCallableDeps,
     MessagingCallableDeps,
 };
-pub use specs::{register_fs_callables, register_genui_callables, register_memory_callables};
+pub use specs::{
+    register_fs_callables, register_fs_callables_with_pack_skills, register_genui_callables,
+    register_memory_callables,
+};

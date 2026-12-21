@@ -224,3 +224,92 @@ fn e1_ulid_auto_rule_exists_and_is_deterministic_in_shape() {
         .unwrap();
     assert!(v.starts_with("e-") && v.len() == 28, "{v}");
 }
+
+// `status` is what makes a to-do: the shipped aspect declares `requires: { status: todo }` on
+// `due` and `priority`, so a note (or inline item) given a due date without a status becomes a
+// `todo`, an explicit status is kept, and an event (`starts` only) is left without one.
+#[test]
+fn e1_normalize_fills_status_todo_when_due_or_priority_arrive_without_one() {
+    let out = normalize(
+        b"---\ntitle: Renew passport\ndue: 2027-01-10T00:00:00Z\n---\nnotes\n",
+        None,
+        &schema(),
+        &mut Counter(0),
+        now(),
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("status: todo\n"),
+        "due requires status: {text}"
+    );
+    assert!(text.ends_with("---\nnotes\n"), "the body is kept: {text}");
+
+    let kept = normalize(
+        b"---\ntitle: t\nstatus: doing\npriority: 2\n---\n",
+        None,
+        &schema(),
+        &mut Counter(0),
+        now(),
+    )
+    .unwrap();
+    let kept = String::from_utf8(kept).unwrap();
+    assert!(kept.contains("status: doing\n"), "{kept}");
+    assert!(!kept.contains("status: todo"), "{kept}");
+
+    let event = normalize(
+        b"---\ntitle: Standup\nstarts: 2026-09-22T10:00:00Z\n---\n",
+        None,
+        &schema(),
+        &mut Counter(0),
+        now(),
+    )
+    .unwrap();
+    let event = String::from_utf8(event).unwrap();
+    assert!(
+        !event.contains("status:"),
+        "an event needs no status: {event}"
+    );
+
+    let items = normalize(
+        b"---\ntitle: Launch\nitems:\n  - title: Book the venue\n    priority: 1\n---\n",
+        None,
+        &schema(),
+        &mut Counter(0),
+        now(),
+    )
+    .unwrap();
+    let items = String::from_utf8(items).unwrap();
+    assert!(
+        items.contains("status: todo"),
+        "inline items follow the rule too: {items}"
+    );
+    assert!(
+        items.contains("type: agenda"),
+        "an item without a type is typed after its aspect: {items}"
+    );
+}
+
+#[test]
+fn e1_requires_is_checked_against_the_named_field() {
+    let undeclared = "aspect: a\nkey: [s]\nfields:\n  s: { type: [x, y] }\n  d:\n    type: datetime\n    requires: { nope: x }\n";
+    let err = MetaSchemaLoader::from_yaml(PathBuf::from("/n"), undeclared)
+        .err()
+        .expect("rejected");
+    assert!(err.to_string().contains("undeclared"), "{err}");
+
+    let bad_variant = "aspect: a\nkey: [s]\nfields:\n  s: { type: [x, y] }\n  d:\n    type: datetime\n    requires: { s: z }\n";
+    let err = MetaSchemaLoader::from_yaml(PathBuf::from("/n"), bad_variant)
+        .err()
+        .expect("rejected");
+    assert!(err.to_string().contains("does not match"), "{err}");
+
+    let two = "aspect: a\nkey: [s]\nfields:\n  s: { type: [x, y] }\n  t: { type: string }\n  d:\n    type: datetime\n    requires: { s: x, t: q }\n";
+    let err = MetaSchemaLoader::from_yaml(PathBuf::from("/n"), two)
+        .err()
+        .expect("rejected");
+    assert!(err.to_string().contains("exactly one"), "{err}");
+
+    let ok = "aspect: a\nkey: [s]\nfields:\n  s: { type: [x, y] }\n  d:\n    type: datetime\n    requires: { s: y }\n";
+    MetaSchemaLoader::from_yaml(PathBuf::from("/n"), ok).expect("a variant of the named enum");
+}

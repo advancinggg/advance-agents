@@ -92,6 +92,9 @@ pub struct FieldSpec {
     pub ensure: Option<EnsureRule>,
     /// Inline items inherit the parent file's value when they lack their own (projection only).
     pub inherit: bool,
+    /// `requires: { <field>: <value> }` — a record that carries this field also carries
+    /// `<field>`; a write that omits it gets `<value>` (e.g. `due` requires `status: todo`).
+    pub requires: Option<RequiresRule>,
 }
 
 impl FieldSpec {
@@ -109,6 +112,7 @@ impl FieldSpec {
             derive: None,
             ensure: None,
             inherit: false,
+            requires: None,
         }
     }
 }
@@ -126,8 +130,8 @@ pub struct MetaSchema {
 
 pub use crate::schema_v2::{
     AspectDisplay, AspectSpec, Cmp, DeriveElse, DeriveRule, DisplayFormat, EnsureRule,
-    FieldDisplay, OperationBinding, QuerySpec, Tone, ValueDisplay, ValueExpr, ViewDisplay,
-    ViewKind, ViewSpec, WhereClause,
+    FieldDisplay, OperationBinding, QuerySpec, RequiresRule, Tone, ValueDisplay, ValueExpr,
+    ViewDisplay, ViewKind, ViewSpec, WhereClause,
 };
 
 /// The built-in default schema as a meta-schema document; [`MetaSchema::default`] is its
@@ -179,6 +183,7 @@ impl Default for MetaSchema {
                 derive: None,
                 ensure: None,
                 inherit: false,
+                requires: None,
             },
         );
         required.insert(
@@ -191,6 +196,7 @@ impl Default for MetaSchema {
                 derive: None,
                 ensure: None,
                 inherit: false,
+                requires: None,
             },
         );
         required.insert(
@@ -203,6 +209,7 @@ impl Default for MetaSchema {
                 derive: None,
                 ensure: None,
                 inherit: false,
+                requires: None,
             },
         );
         // Entity `type` — first-class required discriminator (ADR 2026-06-29
@@ -218,6 +225,7 @@ impl Default for MetaSchema {
                 derive: None,
                 ensure: None,
                 inherit: false,
+                requires: None,
             },
         );
         let mut optional = BTreeMap::new();
@@ -231,6 +239,7 @@ impl Default for MetaSchema {
                 derive: None,
                 ensure: None,
                 inherit: false,
+                requires: None,
             },
         );
         // The entry's lifecycle marker. It is named `lifecycle`, not `status`, so that a pack
@@ -249,6 +258,7 @@ impl Default for MetaSchema {
                 derive: None,
                 ensure: None,
                 inherit: false,
+                requires: None,
             },
         );
         Self {

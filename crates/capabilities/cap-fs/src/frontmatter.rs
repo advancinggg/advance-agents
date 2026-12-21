@@ -782,11 +782,6 @@ pub fn normalize_doc(
         }
         let label = format!("items[{i}]");
         check_id(item, &label)?;
-        if !item.contains_key(Value::String(TYPE_KEY.into())) {
-            return Err(FrontmatterError::Schema(format!(
-                "{label}: `type` is required"
-            )));
-        }
         let id = item
             .get(&id_key)
             .and_then(Value::as_str)
@@ -800,6 +795,16 @@ pub fn normalize_doc(
         seen_ids.push(id.clone());
         let prev_item = previous.and_then(|p| p.item(&id));
         validate_record(item, prev_item, schema, now, &label)?;
+        if !item.contains_key(Value::String(TYPE_KEY.into())) {
+            // Every record carries a `type`; an inline item written without one (by hand or by
+            // an agent) is typed after the first aspect it has, else as a plain `item`.
+            let default_type = schema
+                .aspects_of(item)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "item".to_string());
+            item.insert(Value::String(TYPE_KEY.into()), Value::String(default_type));
+        }
     }
     Ok(())
 }
@@ -832,6 +837,23 @@ pub fn validate_record(
     label: &str,
 ) -> Result<(), FrontmatterError> {
     let key = |s: &str| Value::String(s.to_string());
+    // 0. requires rules: a record that carries a field with `requires` also carries the field
+    //    it names; one left out gets the declared value (validated below like any other).
+    let mut required_fills: Vec<(String, Value)> = Vec::new();
+    for aspect in schema.aspects.values() {
+        for (fname, spec) in &aspect.fields {
+            let Some(rule) = &spec.requires else { continue };
+            if record.contains_key(key(fname))
+                && !record.contains_key(key(&rule.field))
+                && !required_fills.iter().any(|(f, _)| f == &rule.field)
+            {
+                required_fills.push((rule.field.clone(), rule.value.clone()));
+            }
+        }
+    }
+    for (field, value) in required_fills {
+        record.insert(key(&field), value);
+    }
     // 1. types + enums + transitions on present fields.
     let present: Vec<String> = record
         .keys()

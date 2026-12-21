@@ -1,14 +1,40 @@
 ---
 name: agenda
-description: Agenda items are entities with a status and/or a start time; manage them with the runtime's `data` tool (describe / query / get / create / patch / delete / apply), never by rewriting files.
+description: Turn notes into to-dos and events by adding agenda fields to their frontmatter; read and write them with the runtime's `data` tool, never by rewriting files.
 ---
 
 # Agenda
 
-An entity is an agenda item when it has `status` (todo / doing / done / cancelled) or
-`starts`. Call `data.describe` for the exact fields, queries (`open`, `overdue`, `day`,
-`upcoming`) and operations; the runtime validates every write, enforces status transitions
-and fills `completed_at` for you. `data.create` with `path` starts a new Markdown file whose
-frontmatter is the record; with `parent` it adds an item to an existing file. `data.delete`
-removes an item or a whole file. The bundled tool provides `detach-occurrence` and
-`shift-series` for repeating events through `data.apply`.
+A to-do is a Markdown note (or an inline item of a note) whose frontmatter has `status`; an event has `starts`. Add one with `data.patch` on the related note, or `data.create` with `path: "<folder>/<title>.md"`, `record: {title, status: "todo", due}`. Folders and names organize it.
+
+## Where a to-do goes
+
+Folders, file names and titles are how the user sees the agenda organized, so place every
+to-do with care. Never collect to-dos into one catch-all file such as `agenda.md`.
+
+1. **It belongs to a note that exists** (a project, a meeting, a document): put the fields on
+   that note.
+   `data.patch {target: "Projects/Launch.md", ops: [{set: "status", value: "todo"}, {set: "due", value: "2026-12-22"}]}`
+2. **Several small to-dos belong to one note** (the steps of a project): add each as an inline
+   item of that note.
+   `data.create {parent: "Projects/Launch.md", record: {title: "Book the venue", status: "todo"}}`
+3. **Nothing related exists**: create a note named after the to-do in the folder whose meaning
+   fits (look with `fs.list`). When no folder fits, create one with a clear name first
+   (`fs.mkdir`), next to related folders.
+   `data.create {path: "Home/Renew passport.md", record: {title: "Renew passport", status: "todo", due: "2027-01-10"}, body: "Notes…"}`
+
+## Rules
+
+- `status` (todo / doing / done / cancelled) makes a to-do. `due` and `priority` need a status:
+  a write that sets them without one gets `status: todo`.
+- `starts` (with `ends`, `all_day`, `repeat` as an RRULE, `exdates`, `tz`) makes an event; an
+  event needs no status.
+- Transitions: todo → doing / done / cancelled, doing → todo / done / cancelled,
+  done → todo, cancelled → todo. `completed_at` is filled when status becomes done; never set it.
+- A target is a workspace-relative path with its extension (`notes/plan.md`), or
+  `path#e-…` for an inline item. `data.create` takes `parent` (an inline item) or `path`
+  (a new note), never both.
+- Find to-dos with `data.query {query: "open"}`; also `overdue`, `upcoming` and `day`
+  (`args: {day: "2026-12-22"}`). `data.describe` lists every field, query and operation.
+- Repeating events: `data.apply {op: "detach_occurrence" | "shift_series", target, args}` when
+  `data.describe` reports the operation available.

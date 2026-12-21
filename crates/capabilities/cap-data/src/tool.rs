@@ -387,7 +387,12 @@ fn map_error(e: DataError) -> ToolError {
             ToolError::InputValidationFailed(e.to_string())
         }
         DataError::PromoteRequired { .. } => ToolError::InputValidationFailed(e.to_string()),
-        DataError::NotFound(m) => ToolError::NotFound(m),
+        // A missing file or record is a bad target, not a missing tool: `ToolError::NotFound`
+        // renders as "tool not found: …", which reads as if the `data` tool were absent.
+        DataError::NotFound(m) => ToolError::InputValidationFailed(format!(
+            "no such file or record: {m} (a target is a workspace-relative Markdown path with \
+             its extension, e.g. `notes/plan.md`, or `path#e-…` for an inline item)"
+        )),
         DataError::Forbidden(m) => ToolError::PermissionDenied(m),
         DataError::OpUnavailable(m) => ToolError::MethodNotFound(m),
         DataError::Io(m) => ToolError::InvocationFailed(m),

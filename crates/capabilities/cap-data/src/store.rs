@@ -366,6 +366,21 @@ pub struct OperationDescription {
     pub method: String,
     /// `true` iff the tool is registered right now (`apply` would run).
     pub available: bool,
+    /// Why `apply` would not run, when `available` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// The reason an operation bound to `tool` cannot run.
+fn unavailable_reason(tool: &str, wired: bool) -> String {
+    if wired {
+        format!(
+            "tool {tool} is not registered: the installed pack ships no tool.wasm for it, or the \
+             tool failed to load (see the runtime log)"
+        )
+    } else {
+        "no operation reducer is wired into this runtime".to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -778,9 +793,12 @@ impl DataStore {
                     .iter()
                     .map(|(n, o)| {
                         let tool = format!("{SKILL_TOOL_PREFIX}{}", o.tool);
+                        let available = available(&tool);
                         OperationDescription {
                             name: n.clone(),
-                            available: available(&tool),
+                            available,
+                            unavailable_reason: (!available)
+                                .then(|| unavailable_reason(&tool, true)),
                             tool,
                             method: o.method.clone(),
                         }
@@ -801,11 +819,14 @@ impl DataStore {
     /// `describe` that consults the wired reducer for operation availability.
     pub async fn describe_async(&self, _agent: &str) -> SchemaDescription {
         let mut d = self.describe_with(|_| false);
-        if let Some(r) = &self.reducer {
-            for a in &mut d.aspects {
-                for o in &mut a.operations {
-                    o.available = r.available(&o.tool).await;
-                }
+        for a in &mut d.aspects {
+            for o in &mut a.operations {
+                o.available = match &self.reducer {
+                    Some(r) => r.available(&o.tool).await,
+                    None => false,
+                };
+                o.unavailable_reason =
+                    (!o.available).then(|| unavailable_reason(&o.tool, self.reducer.is_some()));
             }
         }
         d

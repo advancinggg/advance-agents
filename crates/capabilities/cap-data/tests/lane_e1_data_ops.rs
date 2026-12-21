@@ -1008,7 +1008,10 @@ async fn e1_data_tool_requires_identity_and_maps_errors() {
 
     let missing = serde_json::to_vec(&json!({ "target": "launch.md#e-nope" })).unwrap();
     let err = tool.execute_as("alice", "get", &missing).await.unwrap_err();
-    assert!(matches!(err, ToolError::NotFound(_)), "{err:?}");
+    assert!(
+        matches!(&err, ToolError::InputValidationFailed(m) if m.starts_with("no such file or record")),
+        "{err:?}"
+    );
 
     let apply = serde_json::to_vec(&json!({ "op": "nope", "target": target, "args": {} })).unwrap();
     let err = tool.execute_as("alice", "apply", &apply).await.unwrap_err();
@@ -1199,7 +1202,7 @@ async fn data_tool_creates_a_record_file_and_deletes_records() {
     assert_eq!(open_count(&s).await, 1);
     assert!(matches!(
         call("delete", json!({ "target": item_target })).await,
-        Err(ToolError::NotFound(_))
+        Err(ToolError::InputValidationFailed(m)) if m.starts_with("no such file or record")
     ));
 
     call("delete", json!({ "target": "review.md" }))
@@ -1236,4 +1239,77 @@ async fn sync_path_follows_raw_writes_and_deletes() {
     s.sync_path("alice", "raw.md").await;
     assert_eq!(open_count(&s).await, 0);
     assert_eq!(events.snapshot().last().unwrap().payload["op"], "fs_delete");
+}
+
+// The agenda lives in the notes themselves: giving an existing note a due date makes it a
+// to-do (`due` requires `status`, filled as `todo`), a new note created with only a due date
+// is a to-do as well, and both show in the `open` query next to the inline items.
+#[tokio::test]
+async fn agenda_fields_on_notes_make_them_todos_with_status_first() {
+    let ws = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(ws.path().join("Home")).unwrap();
+    std::fs::write(
+        ws.path().join("Home/Taxes.md"),
+        "---\nid: e-01J9K3ZQ7A0000000000000T\ntitle: Taxes\n---\n# Taxes\n\nreceipts in the drawer\n",
+    )
+    .unwrap();
+    let (s, _) = store(&ws);
+    let s = Arc::new(s);
+    let tool = DataTool::new(s.clone(), Arc::new(AllowAll));
+    let call = |method: &'static str, params: Value| {
+        let tool = &tool;
+        async move {
+            tool.execute_as("alice", method, &serde_json::to_vec(&params).unwrap())
+                .await
+        }
+    };
+    assert_eq!(open_count(&s).await, 0);
+
+    call(
+        "patch",
+        json!({ "target": "Home/Taxes.md", "ops": [{ "set": "due", "value": "2027-04-15T00:00:00Z" }] }),
+    )
+    .await
+    .expect("put a due date on an existing note");
+    let text = std::fs::read_to_string(ws.path().join("Home/Taxes.md")).unwrap();
+    assert!(text.contains("status: todo\n"), "{text}");
+    assert!(
+        text.ends_with("# Taxes\n\nreceipts in the drawer\n"),
+        "{text}"
+    );
+
+    call(
+        "create",
+        json!({ "path": "Home/Renew passport.md", "record": { "title": "Renew passport", "due": "2027-01-10T00:00:00Z" } }),
+    )
+    .await
+    .expect("a new note in a fitting folder");
+    let text = std::fs::read_to_string(ws.path().join("Home/Renew passport.md")).unwrap();
+    assert!(text.contains("status: todo\n"), "{text}");
+    assert_eq!(open_count(&s).await, 2);
+
+    let err = call(
+        "create",
+        json!({ "parent": "agenda", "record": { "title": "x", "status": "todo" } }),
+    )
+    .await
+    .unwrap_err();
+    let ToolError::InputValidationFailed(message) = &err else {
+        panic!("a missing parent is a bad target, not a missing tool: {err:?}");
+    };
+    assert!(
+        message.starts_with("no such file or record: agenda")
+            && message.contains("`notes/plan.md`"),
+        "{message}"
+    );
+
+    let d: Value = serde_json::from_slice(&call("describe", json!({})).await.unwrap()).unwrap();
+    let ops = d["aspects"][0]["operations"].as_array().unwrap();
+    assert!(
+        ops.iter().all(|o| o["available"] == false
+            && o["unavailable_reason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())),
+        "{ops:?}"
+    );
 }

@@ -1,6 +1,12 @@
 # Aspect `agenda` — the one aspect this pack owns.
 # An entity has it iff `status` or `starts` is present. Grammar = meta-schema v2. Install only
 # checks the file exists; the runtime merges it into the live schema when the pack applies.
+#
+# Any Markdown file is a to-do when its frontmatter carries `status`, and an event when it
+# carries `starts`; a file may also hold several to-dos as inline `items:`. The file, its name
+# and its folder are what organizes the agenda — there is no agenda store of its own.
+# `status` is what makes a to-do: `due` and `priority` require it, and a write that sets them
+# without a status gets `status: todo`.
 aspect: agenda
 key: [status, starts]
 
@@ -14,8 +20,10 @@ fields:
       cancelled: [todo]
   due:
     type: datetime
+    requires: { status: todo }
   priority:
     type: integer
+    requires: { status: todo }
   assignee:
     type: string
     inherit: true

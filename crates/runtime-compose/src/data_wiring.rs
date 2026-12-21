@@ -150,6 +150,16 @@ impl WorkspaceFs for ChainedWorkspaceFs {
             .resolve_write(agent, path)
             .map_err(fs_err)?;
         let (parent_dir, file_name) = split(&physical)?;
+        if !tokio::fs::metadata(&parent_dir)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            return Err(DataError::Invalid(format!(
+                "the folder `{folder}` of {path} does not exist: create it first (`fs.mkdir`)"
+            )));
+        }
         let maintainer = &self.parts.maintainer;
         let meta_path = MetaMaintainer::meta_path(&parent_dir);
         let pending = {
