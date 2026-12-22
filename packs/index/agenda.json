@@ -20,6 +20,11 @@
       "sha256": "b178a65a50cfa9df13b90c538ad360695ed326845d70e577b002fbb967f97496",
       "size": 51915,
       "tarball": "agenda-0.1.3.tar.gz"
+    },
+    "0.1.4": {
+      "sha256": "f51590271f1d8978a0d0e9dde374968ef0de4277ddd200ef01e4854dffa03c5b",
+      "size": 52109,
+      "tarball": "agenda-0.1.4.tar.gz"
     }
   }
 }
