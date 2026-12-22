@@ -1304,6 +1304,7 @@ async fn agenda_fields_on_notes_make_them_todos_with_status_first() {
     );
 
     let d: Value = serde_json::from_slice(&call("describe", json!({})).await.unwrap()).unwrap();
+    assert_eq!(d["inline_items_key"], "items");
     let ops = d["aspects"][0]["operations"].as_array().unwrap();
     assert!(
         ops.iter().all(|o| o["available"] == false
@@ -1312,4 +1313,218 @@ async fn agenda_fields_on_notes_make_them_todos_with_status_first() {
                 .is_some_and(|r| !r.is_empty())),
         "{ops:?}"
     );
+}
+
+#[tokio::test]
+async fn child_territory_inline_items_sync_to_shared_root_index_with_isolation() {
+    use async_trait::async_trait;
+    use cap_data::{
+        Clock, DataError, DataStore, DataTool, EntityIds, FileVersion, QueryRequest, Target,
+        UlidEntityIds, WorkspaceFs, WriteReceipt,
+    };
+    use std::path::PathBuf;
+
+    struct TerritoryDirFs {
+        root: PathBuf,
+        root_agent: String,
+        territories: std::collections::HashMap<String, String>,
+    }
+
+    impl TerritoryDirFs {
+        fn prefix(&self, agent: &str) -> Result<String, DataError> {
+            if agent == self.root_agent {
+                return Ok(String::new());
+            }
+            self.territories
+                .get(agent)
+                .cloned()
+                .ok_or_else(|| DataError::NotFound(format!("unknown agent {agent}")))
+        }
+        fn abs(&self, agent: &str, path: &str) -> Result<PathBuf, DataError> {
+            let pfx = self.prefix(agent)?;
+            let base = if pfx.is_empty() {
+                self.root.clone()
+            } else {
+                self.root.join(pfx)
+            };
+            Ok(base.join(path.trim_start_matches('/')))
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceFs for TerritoryDirFs {
+        fn resolve_index_territory(&self, agent: &str) -> Result<(String, String), DataError> {
+            Ok((self.root_agent.clone(), self.prefix(agent)?))
+        }
+        fn resolve_index_path(
+            &self,
+            agent: &str,
+            path: &str,
+        ) -> Result<(String, String), DataError> {
+            let pfx = self.prefix(agent)?;
+            let clean = path.trim_start_matches('/').to_string();
+            let rel = if pfx.is_empty() {
+                clean
+            } else if clean.is_empty() {
+                pfx
+            } else {
+                format!("{pfx}/{clean}")
+            };
+            Ok((self.root_agent.clone(), rel))
+        }
+        async fn read(&self, agent: &str, path: &str) -> Result<Option<Vec<u8>>, DataError> {
+            let p = self.abs(agent, path)?;
+            match std::fs::read(&p) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(DataError::Io(e.to_string())),
+            }
+        }
+        async fn write(
+            &self,
+            agent: &str,
+            path: &str,
+            bytes: &[u8],
+            _message: &str,
+        ) -> Result<WriteReceipt, DataError> {
+            let p = self.abs(agent, path)?;
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| DataError::Io(e.to_string()))?;
+            }
+            std::fs::write(&p, bytes).map_err(|e| DataError::Io(e.to_string()))?;
+            Ok(WriteReceipt { commit: None })
+        }
+        async fn remove(
+            &self,
+            agent: &str,
+            path: &str,
+            _message: &str,
+        ) -> Result<WriteReceipt, DataError> {
+            let _ = std::fs::remove_file(self.abs(agent, path)?);
+            Ok(WriteReceipt { commit: None })
+        }
+        async fn rename(
+            &self,
+            agent: &str,
+            from: &str,
+            to: &str,
+            _message: &str,
+        ) -> Result<WriteReceipt, DataError> {
+            let to_abs = self.abs(agent, to)?;
+            if let Some(parent) = to_abs.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| DataError::Io(e.to_string()))?;
+            }
+            std::fs::rename(self.abs(agent, from)?, to_abs)
+                .map_err(|e| DataError::Io(e.to_string()))?;
+            Ok(WriteReceipt { commit: None })
+        }
+        async fn history(
+            &self,
+            _agent: &str,
+            _path: &str,
+            _limit: usize,
+        ) -> Result<Vec<FileVersion>, DataError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct FixedClock;
+    impl Clock for FixedClock {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now()
+        }
+    }
+
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("build/along/modules")).unwrap();
+    std::fs::create_dir_all(ws.path().join("invest")).unwrap();
+    std::fs::write(
+        ws.path().join("build/along/modules/compute-use.md"),
+        "---\nid: e-01MA9K54B0G4Z9C2D7F3H6J8K1\ntype: document\ntitle: Compute use\n---\n# Compute use\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("invest/thesis.md"),
+        "---\nid: e-01MA9K54B0G4Z9C2D7F3H6J8K2\ntype: document\ntitle: Thesis\nstatus: todo\n---\n# Thesis\n",
+    )
+    .unwrap();
+
+    let loader = agenda_schema();
+    let index = Arc::new(cap_data::test_support::MemoryEntityIndex::default());
+    let mut territories = std::collections::HashMap::new();
+    territories.insert("agent-build".to_string(), "build".to_string());
+    territories.insert("agent-invest".to_string(), "invest".to_string());
+
+    let store = Arc::new(DataStore::new(
+        Arc::new(TerritoryDirFs {
+            root: ws.path().to_path_buf(),
+            root_agent: "root".to_string(),
+            territories,
+        }),
+        index,
+        loader,
+        Arc::new(UlidEntityIds) as Arc<dyn EntityIds>,
+        Arc::new(FixedClock),
+    ));
+    store
+        .sync_path("root", "build/along/modules/compute-use.md")
+        .await;
+    store.sync_path("root", "invest/thesis.md").await;
+
+    let tool = DataTool::new(Arc::clone(&store), Arc::new(AllowAll));
+
+    // Child `agent-build` creates two inline items in its territory-relative path.
+    for title in ["Gemini's Mac file provider", "ChatGPT's Skydive"] {
+        tool.execute_as(
+            "agent-build",
+            "create",
+            &serde_json::to_vec(&json!({
+                "parent": "along/modules/compute-use.md",
+                "record": { "title": title, "status": "todo" }
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("child agent inline item create");
+    }
+
+    // Root's named `open` query (which powers the Agenda plugin UI) immediately sees all 3 items:
+    // invest/thesis.md + the 2 inline items under build/along/modules/compute-use.md!
+    let root_open = store
+        .query("root", QueryRequest::named("open", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(root_open.len(), 3, "root open rows: {root_open:?}");
+    assert!(root_open
+        .iter()
+        .any(|r| r.path == "build/along/modules/compute-use.md"
+            && r.title.as_deref() == Some("Gemini's Mac file provider")));
+    assert!(root_open
+        .iter()
+        .any(|r| r.path == "build/along/modules/compute-use.md"
+            && r.title.as_deref() == Some("ChatGPT's Skydive")));
+
+    // Child `agent-build` querying `open` sees ONLY its 2 items with territory-relative paths,
+    // never sibling `invest/thesis.md`.
+    let build_open = store
+        .query("agent-build", QueryRequest::named("open", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(build_open.len(), 2, "build open rows: {build_open:?}");
+    assert!(build_open
+        .iter()
+        .all(|r| r.path == "along/modules/compute-use.md" && r.agent_id == "agent-build"));
+
+    // `data.get` on the parent file includes the `items` summary in `fields`.
+    let parent_row = store
+        .get(
+            "root",
+            Target::parse("build/along/modules/compute-use.md").unwrap(),
+        )
+        .await
+        .unwrap();
+    let inline_summary = parent_row.fields["items"]
+        .as_array()
+        .expect("inline items summary");
+    assert_eq!(inline_summary.len(), 2);
 }

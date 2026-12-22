@@ -5,7 +5,7 @@ description: Turn notes into to-dos and events by adding agenda fields to their 
 
 # Agenda
 
-A to-do is a Markdown note (or an inline item of a note) whose frontmatter has `status`; an event has `starts`. Add one with `data.patch` on the related note, or `data.create` with `path: "<folder>/<title>.md"`, `record: {title, status: "todo", due}`. Folders and names organize it.
+Manage to-dos (`status`) and events (`starts`) in Markdown frontmatter. Single-note to-do: `data__patch` an existing note or `data__create` with `path: "<folder>/<slug>.md"`, `record: {title, status: "todo", due}`. Multiple to-dos inside one note: call `data__create` with `parent: "<note>.md"`, `record: {title, status: "todo", due}` for each item (stored under frontmatter `items: [{id, title, status, ...}]`, never under an `agenda:` list).
 
 ## Where a to-do goes
 

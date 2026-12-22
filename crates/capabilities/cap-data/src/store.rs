@@ -110,6 +110,16 @@ pub enum ReceiptKind {
 /// git sync); tests use a plain directory. Paths are workspace-relative, no leading slash.
 #[async_trait]
 pub trait WorkspaceFs: Send + Sync {
+    /// Map `(caller_agent, caller_rel_path)` to `(index_agent, index_rel_path)` when a root
+    /// workspace and its child territories share one physical tree and entity index.
+    fn resolve_index_path(&self, agent: &str, path: &str) -> Result<(String, String), DataError> {
+        Ok((agent.to_string(), path.trim_start_matches('/').to_string()))
+    }
+    /// Map `caller_agent` to `(index_agent, territory_prefix)` (`""` for workspace root,
+    /// `"build"` for a child territory at `<workspace_root>/build`).
+    fn resolve_index_territory(&self, agent: &str) -> Result<(String, String), DataError> {
+        Ok((agent.to_string(), String::new()))
+    }
     async fn read(&self, agent: &str, path: &str) -> Result<Option<Vec<u8>>, DataError>;
     /// Optional `.meta.yaml` entry lookup for `path`, enabling unified single-track entity
     /// projection across Frontmatter `.md`, plain `.md`, and non-`.md` (`asset`) files.
@@ -404,9 +414,17 @@ pub struct AspectDescription {
     pub view_order: Vec<String>,
 }
 
+fn default_inline_items_key() -> String {
+    "items".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaDescription {
     pub hash: String,
+    /// Reserved frontmatter sequence key (`"items"`) holding multiple inline records inside one
+    /// Markdown file (`data.create` with `parent`).
+    #[serde(default = "default_inline_items_key")]
+    pub inline_items_key: String,
     pub aspects: Vec<AspectDescription>,
 }
 
@@ -584,6 +602,8 @@ impl DataStore {
         op: &str,
         touched: &[EntityId],
     ) -> Result<(Vec<EntityRow>, Option<String>), DataError> {
+        let (index_agent, index_path) = self.fs.resolve_index_path(agent, path)?;
+        let (_, prefix) = self.fs.resolve_index_territory(agent)?;
         let schema = self.schema();
         let now = self.clock.now();
         let mut ids = IdsAdapter(self.ids.as_ref());
@@ -594,15 +614,35 @@ impl DataStore {
             .write(agent, path, &bytes, &commit_message(op, path))
             .await?;
         let meta_entry = self.fs.read_entry_meta(agent, path).await;
-        let rows =
-            project_entry_with_meta(Some(&bytes), meta_entry.as_ref(), &schema, agent, path, now)
-                .unwrap_or_else(|_| project_entities(&doc, &schema, agent, path, now));
+        let index_rows = project_entry_with_meta(
+            Some(&bytes),
+            meta_entry.as_ref(),
+            &schema,
+            &index_agent,
+            &index_path,
+            now,
+        )
+        .unwrap_or_else(|_| project_entities(&doc, &schema, &index_agent, &index_path, now));
         self.index
-            .replace_path(agent, path, rows.clone())
+            .replace_path(&index_agent, &index_path, index_rows.clone())
             .await
             .map_err(|e| DataError::Io(e.to_string()))?;
-        self.emit(agent, path, op, touched, receipt.commit.as_deref());
-        Ok((rows, receipt.commit))
+        self.emit(
+            &index_agent,
+            &index_path,
+            op,
+            touched,
+            receipt.commit.as_deref(),
+        );
+        let caller_rows = if prefix.is_empty() && index_agent == agent {
+            index_rows
+        } else {
+            index_rows
+                .into_iter()
+                .filter_map(|r| scope_row_to_caller(r, agent, &prefix))
+                .collect()
+        };
+        Ok((caller_rows, receipt.commit))
     }
 
     /// Bring the index in line with `path` as it is on disk now, after a write or delete that
@@ -612,7 +652,10 @@ impl DataStore {
     /// truth, so a failure here leaves a stale index, never a failed write.
     pub async fn sync_path(&self, agent: &str, path: &str) {
         let path = path.trim_start_matches('/');
-        let _guard = self.lock_for(path);
+        let Ok((index_agent, index_path)) = self.fs.resolve_index_path(agent, path) else {
+            return;
+        };
+        let _guard = self.lock_for(&index_path);
         let _guard = _guard.lock().await;
         let bytes = match self.fs.read(agent, path).await {
             Ok(b) => b,
@@ -628,8 +671,8 @@ impl DataStore {
                 bytes.as_deref(),
                 meta_entry.as_ref(),
                 &self.schema(),
-                agent,
-                path,
+                &index_agent,
+                &index_path,
                 self.clock.now(),
             )
             .unwrap_or_default()
@@ -638,9 +681,11 @@ impl DataStore {
         };
         let ids: Vec<EntityId> = rows.iter().map(|r| r.id.clone()).collect();
         let outcome = if rows.is_empty() {
-            self.index.delete_path(agent, path).await
+            self.index.delete_path(&index_agent, &index_path).await
         } else {
-            self.index.replace_path(agent, path, rows).await
+            self.index
+                .replace_path(&index_agent, &index_path, rows)
+                .await
         };
         if outcome.is_ok() {
             let op = if bytes.is_some() {
@@ -648,7 +693,7 @@ impl DataStore {
             } else {
                 "fs_delete"
             };
-            self.emit(agent, path, op, &ids, None);
+            self.emit(&index_agent, &index_path, op, &ids, None);
         }
     }
 
@@ -812,6 +857,7 @@ impl DataStore {
             .collect();
         SchemaDescription {
             hash: schema.schema_hash(),
+            inline_items_key: default_inline_items_key(),
             aspects,
         }
     }
@@ -836,39 +882,89 @@ impl DataStore {
 
     pub async fn get(&self, agent: &str, target: Target) -> Result<EntityRow, DataError> {
         match &target {
-            Target::Anchored { id, .. } => self
-                .index
-                .get(agent, id)
-                .await
-                .map_err(|e| DataError::Io(e.to_string()))?
-                .ok_or_else(|| DataError::NotFound(target.render())),
+            Target::Anchored {
+                path: target_path,
+                id,
+            } => {
+                let (index_agent, expected_index_path) =
+                    self.fs.resolve_index_path(agent, target_path)?;
+                let (_, prefix) = self.fs.resolve_index_territory(agent)?;
+                let row = self
+                    .index
+                    .get(&index_agent, id)
+                    .await
+                    .map_err(|e| DataError::Io(e.to_string()))?
+                    .ok_or_else(|| DataError::NotFound(target.render()))?;
+                let expected_dir = cap_fs::entity_projection::dir_of_index(&expected_index_path);
+                let path_matches = row.path == expected_index_path
+                    || expected_dir.as_deref() == Some(row.path.as_str());
+                if !path_matches {
+                    return Err(DataError::NotFound(target.render()));
+                }
+                scope_row_to_caller(row, agent, &prefix)
+                    .ok_or_else(|| DataError::NotFound(target.render()))
+            }
             Target::Path(path) => {
                 let (doc, _) = self.read_doc(agent, path).await?;
                 let schema = self.schema();
-                let rows = project_entities(&doc, &schema, agent, path, self.clock.now());
-                rows.into_iter()
+                let mut rows =
+                    project_entities(&doc, &schema, agent, path, self.clock.now()).into_iter();
+                let mut file_row = rows
                     .next()
-                    .ok_or_else(|| DataError::NotFound(format!("{path}: record has no id")))
+                    .ok_or_else(|| DataError::NotFound(format!("{path}: record has no id")))?;
+                let inline: Vec<Value> = rows
+                    .map(|item| {
+                        let target_ref = match &item.anchor {
+                            Some(anchor) => format!("{}#{}", item.path, anchor.0),
+                            None => item.path.clone(),
+                        };
+                        json!({
+                            "id": item.id.0,
+                            "target": target_ref,
+                            "type": item.r#type,
+                            "title": item.title,
+                            "aspects": item.aspects,
+                            "status": item.status,
+                            "priority": item.priority,
+                            "due_at": item.due_at,
+                            "starts_at": item.starts_at,
+                            "ends_at": item.ends_at,
+                        })
+                    })
+                    .collect();
+                if !inline.is_empty() {
+                    if let Value::Object(ref mut map) = file_row.fields {
+                        map.entry("items".to_string())
+                            .or_insert_with(|| Value::Array(inline));
+                    }
+                }
+                Ok(file_row)
             }
         }
     }
 
     pub async fn query(&self, agent: &str, req: QueryRequest) -> Result<Vec<EntityRow>, DataError> {
-        let (q, post) = match req {
-            QueryRequest::AdHoc(q) => {
+        let (index_agent, prefix) = self.fs.resolve_index_territory(agent)?;
+        let (mut q, post) = match req {
+            QueryRequest::AdHoc(mut q) => {
                 if q.agent_id != agent {
                     return Err(DataError::Forbidden(
                         "query agent does not match caller".into(),
                     ));
                 }
+                q.agent_id = index_agent.clone();
                 (q, Vec::new())
             }
-            QueryRequest::Named { name, args } => self.compile_query(agent, &name, &args)?,
+            QueryRequest::Named { name, args } => self.compile_query(&index_agent, &name, &args)?,
         };
-        if q.limit == 0 || q.limit > MAX_ENTITY_QUERY_LIMIT {
+        let requested_limit = q.limit;
+        if requested_limit == 0 || requested_limit > MAX_ENTITY_QUERY_LIMIT {
             return Err(DataError::Invalid(format!(
                 "limit must be 1..={MAX_ENTITY_QUERY_LIMIT}"
             )));
+        }
+        if !prefix.is_empty() {
+            q.limit = MAX_ENTITY_QUERY_LIMIT;
         }
         let rows = self.index.query(&q).await.map_err(|e| match e {
             advance_shared_types::entity::EntityIndexError::InvalidQuery(m) => {
@@ -876,15 +972,22 @@ impl DataStore {
             }
             other => DataError::Io(other.to_string()),
         })?;
+        let scoped_iter = rows.into_iter().filter_map(|r| {
+            if prefix.is_empty() && index_agent == agent {
+                Some(r)
+            } else {
+                scope_row_to_caller(r, agent, &prefix)
+            }
+        });
         if post.is_empty() {
-            return Ok(rows);
+            return Ok(scoped_iter.take(requested_limit).collect());
         }
-        Ok(rows
-            .into_iter()
+        Ok(scoped_iter
             .filter(|r| {
                 post.iter()
                     .all(|(field, clause)| where_holds(r, field, clause))
             })
+            .take(requested_limit)
             .collect())
     }
 
@@ -1034,7 +1137,8 @@ impl DataStore {
         if record.0.contains_key("items") {
             return Err(DataError::Invalid("a record cannot carry `items`".into()));
         }
-        let lock = self.lock_for(&parent_path);
+        let (_, index_path) = self.fs.resolve_index_path(agent, &parent_path)?;
+        let lock = self.lock_for(&index_path);
         let _guard = lock.lock().await;
         let (prev, body) = self.read_doc(agent, &parent_path).await?;
         if prev.items.len() >= MAX_ITEMS_PER_FILE {
@@ -1088,7 +1192,8 @@ impl DataStore {
         if record.0.contains_key("items") {
             return Err(DataError::Invalid("a record cannot carry `items`".into()));
         }
-        let lock = self.lock_for(&path);
+        let (_, index_path) = self.fs.resolve_index_path(agent, &path)?;
+        let lock = self.lock_for(&index_path);
         let _guard = lock.lock().await;
         if self.fs.read(agent, &path).await?.is_some() {
             return Err(DataError::Invalid(format!("{path} already exists")));
@@ -1133,7 +1238,8 @@ impl DataStore {
     /// file (and with it every inline item it holds).
     pub async fn delete(&self, agent: &str, target: Target) -> Result<(), DataError> {
         let path = target.path().to_string();
-        let lock = self.lock_for(&path);
+        let (index_agent, index_path) = self.fs.resolve_index_path(agent, &path)?;
+        let lock = self.lock_for(&index_path);
         let _guard = lock.lock().await;
         let (prev, body) = self.read_doc(agent, &path).await?;
         match &target {
@@ -1173,10 +1279,16 @@ impl DataStore {
                     .remove(agent, &path, &commit_message("delete", &path))
                     .await?;
                 self.index
-                    .delete_path(agent, &path)
+                    .delete_path(&index_agent, &index_path)
                     .await
                     .map_err(|e| DataError::Io(e.to_string()))?;
-                self.emit(agent, &path, "delete", &ids, receipt.commit.as_deref());
+                self.emit(
+                    &index_agent,
+                    &index_path,
+                    "delete",
+                    &ids,
+                    receipt.commit.as_deref(),
+                );
             }
         }
         Ok(())
@@ -1192,7 +1304,8 @@ impl DataStore {
             return Err(DataError::Invalid("patch needs at least one op".into()));
         }
         let path = target.path().to_string();
-        let lock = self.lock_for(&path);
+        let (_, index_path) = self.fs.resolve_index_path(agent, &path)?;
+        let lock = self.lock_for(&index_path);
         let _guard = lock.lock().await;
         let (prev, body) = self.read_doc(agent, &path).await?;
         let mut doc = prev.clone();
@@ -1250,7 +1363,8 @@ impl DataStore {
         parent_path: &str,
         id: &EntityId,
     ) -> Result<Target, DataError> {
-        let lock = self.lock_for(parent_path);
+        let (_, index_parent_path) = self.fs.resolve_index_path(agent, parent_path)?;
+        let lock = self.lock_for(&index_parent_path);
         let _guard = lock.lock().await;
         let (prev, body) = self.read_doc(agent, parent_path).await?;
         let item = prev
@@ -1336,7 +1450,8 @@ impl DataStore {
         if cap_fs::entity_projection::dir_of_index(path).is_some() {
             return Err(DataError::Invalid("already a directory entity".into()));
         }
-        let lock = self.lock_for(path);
+        let (index_agent, index_path) = self.fs.resolve_index_path(agent, path)?;
+        let lock = self.lock_for(&index_path);
         let _guard = lock.lock().await;
         let (prev, body) = self.read_doc(agent, path).await?;
         let stem = path.strip_suffix(".md").unwrap_or(path).to_string();
@@ -1344,7 +1459,7 @@ impl DataStore {
         let message = commit_message("promote", path);
         self.fs.rename(agent, path, &new_path, &message).await?;
         self.index
-            .delete_path(agent, path)
+            .delete_path(&index_agent, &index_path)
             .await
             .map_err(|e| DataError::Io(e.to_string()))?;
         let id = EntityId(prev.id().unwrap_or_default().to_string());
@@ -1365,7 +1480,8 @@ impl DataStore {
         let Target::Path(child_path) = target else {
             return Err(DataError::Invalid("demote takes a file path".into()));
         };
-        let child_lock = self.lock_for(&child_path);
+        let (index_agent, index_child_path) = self.fs.resolve_index_path(agent, &child_path)?;
+        let child_lock = self.lock_for(&index_child_path);
         let _child_guard = child_lock.lock().await;
         let (child, _) = self.read_doc(agent, &child_path).await?;
         if !child.items.is_empty() {
@@ -1382,7 +1498,8 @@ impl DataStore {
                 DataError::Invalid(format!("{child_path} has no `parent` back-reference"))
             })?;
         let id = EntityId(child.id().unwrap_or_default().to_string());
-        let parent_lock = self.lock_for(&parent_path);
+        let (_, index_parent_path) = self.fs.resolve_index_path(agent, &parent_path)?;
+        let parent_lock = self.lock_for(&index_parent_path);
         let _parent_guard = parent_lock.lock().await;
         let (prev, body) = self.read_doc(agent, &parent_path).await?;
         let mut record = child.fields.clone();
@@ -1407,7 +1524,7 @@ impl DataStore {
         let message = commit_message("demote", &child_path);
         self.fs.remove(agent, &child_path, &message).await?;
         self.index
-            .delete_path(agent, &child_path)
+            .delete_path(&index_agent, &index_child_path)
             .await
             .map_err(|e| DataError::Io(e.to_string()))?;
         self.commit_doc(
@@ -1466,7 +1583,8 @@ impl DataStore {
         }
 
         let path = target.path().to_string();
-        let lock = self.lock_for(&path);
+        let (_, index_path) = self.fs.resolve_index_path(agent, &path)?;
+        let lock = self.lock_for(&index_path);
         let _guard = lock.lock().await;
         let (prev, body) = self.read_doc(agent, &path).await?;
         let self_record = match &target {
@@ -1897,4 +2015,22 @@ fn where_holds(row: &EntityRow, field: &str, clause: &ResolvedClause) -> bool {
             op.holds(&a, &b)
         }
     }
+}
+
+fn scope_row_to_caller(mut row: EntityRow, caller_agent: &str, prefix: &str) -> Option<EntityRow> {
+    if prefix.is_empty() {
+        row.agent_id = caller_agent.to_string();
+        return Some(row);
+    }
+    let rel = if row.path == prefix {
+        String::new()
+    } else {
+        row.path
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_prefix('/'))?
+            .to_string()
+    };
+    row.agent_id = caller_agent.to_string();
+    row.path = rel;
+    Some(row)
 }

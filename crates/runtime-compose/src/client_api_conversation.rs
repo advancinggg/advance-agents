@@ -559,7 +559,7 @@ fn collect_task_turns(
             (None, None) => (0, Vec::new()),
         };
 
-        let usage = entry_opt.and_then(|e| e.usage.clone());
+        let usage = entry_opt.and_then(|e| e.usage);
 
         turns.push(RawProjectedTurn {
             task_id: task_id.to_string(),

@@ -635,6 +635,13 @@ pub fn normalize_imported_markdown_frontmatter(
                             }
                         }
                     }
+                } else if schema.aspects.contains_key(&name) {
+                    if let Some(old_val) = doc.fields.remove(key(&name)) {
+                        let backup_key = key(&format!("imported_{name}"));
+                        if !doc.fields.contains_key(&backup_key) {
+                            doc.fields.insert(backup_key, old_val);
+                        }
+                    }
                 }
             }
             backfill_file_core_fields(
@@ -656,7 +663,9 @@ pub fn normalize_imported_markdown_frontmatter(
                     let mut clean = FrontmatterDoc::default();
                     for (k, v) in &doc.fields {
                         if let Some(name) = k.as_str() {
-                            if schema.record_field(name).is_none() {
+                            if schema.record_field(name).is_none()
+                                && !schema.aspects.contains_key(name)
+                            {
                                 clean.fields.insert(k.clone(), v.clone());
                             }
                         }
@@ -864,6 +873,11 @@ pub fn validate_record(
             continue;
         }
         let Some(spec) = schema.record_field(name) else {
+            if schema.aspects.contains_key(name) {
+                return Err(FrontmatterError::Schema(format!(
+                    "{label}: `{name}` is an aspect name, not a frontmatter field; to store multiple inline records in one Markdown file, use top-level `items: [{{ title: \"...\", status: \"todo\" }}]` (or call `data.create` with `parent`)"
+                )));
+            }
             continue; // undeclared keys are free-form
         };
         let v = record.get(key(name)).expect("present");
@@ -1043,5 +1057,40 @@ mod tests {
         let (doc, off) = parse_frontmatter(b"---\n---\nx").unwrap().unwrap();
         assert!(doc.fields.is_empty());
         assert_eq!(off, 8);
+    }
+
+    #[test]
+    fn reject_aspect_name_as_frontmatter_field_but_recover_on_import() {
+        let ext_yaml = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../packs/agenda/meta-schema-extensions/agenda.yaml"
+        ));
+        let loader = crate::meta_schema::MetaSchemaLoader::from_yaml(
+            std::path::PathBuf::from("/nonexistent/meta-schema.yaml"),
+            ext_yaml,
+        )
+        .unwrap();
+        let schema = loader.current();
+
+        let raw = b"---\ntitle: Compute use\nstatus: todo\nagenda:\n  - Gemini's Mac file provider\n  - ChatGPT's Skydive\n---\n# Compute use\n";
+        let mut ids = crate::frontmatter::UlidIdSource;
+        let now = chrono::Utc::now();
+
+        let err = ensure_markdown_frontmatter("compute-use.md", raw, None, None, &schema, &mut ids, now)
+            .expect_err("aspect name used as field key must fail closed with guidance");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("`agenda` is an aspect name") && msg.contains("items:"),
+            "unexpected error message: {msg}"
+        );
+
+        let imported =
+            normalize_imported_markdown_frontmatter("compute-use.md", raw, None, None, &schema, &mut ids, now)
+                .expect("external import must preserve colliding aspect key under imported_agenda");
+        let imported_str = String::from_utf8(imported).unwrap();
+        assert!(
+            imported_str.contains("imported_agenda:") && !imported_str.contains("\nagenda:\n"),
+            "unexpected imported frontmatter:\n{imported_str}"
+        );
     }
 }

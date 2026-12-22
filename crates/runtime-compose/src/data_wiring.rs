@@ -70,11 +70,45 @@ fn split(physical: &Path) -> Result<(PathBuf, String), DataError> {
 /// Production [`WorkspaceFs`].
 pub struct ChainedWorkspaceFs {
     parts: DataFsParts,
+    index_agent_id: Option<String>,
 }
 
 impl ChainedWorkspaceFs {
     pub fn new(parts: DataFsParts) -> Self {
-        Self { parts }
+        Self {
+            parts,
+            index_agent_id: None,
+        }
+    }
+
+    pub fn with_index_agent(parts: DataFsParts, index_agent_id: impl Into<String>) -> Self {
+        let id = index_agent_id.into();
+        Self {
+            parts,
+            index_agent_id: (!id.is_empty()).then_some(id),
+        }
+    }
+
+    fn territory_prefix_for(&self, agent: &str) -> Result<Option<String>, DataError> {
+        let Some(territory) = self
+            .parts
+            .resolver
+            .territory_root(agent)
+            .or_else(|| self.parts.resolver.resolve_read(agent, ".").ok())
+        else {
+            return Err(DataError::NotFound("agent territory not found".into()));
+        };
+        let Ok(rel) = territory.strip_prefix(&self.parts.workspace_root) else {
+            return Ok(None);
+        };
+        let raw = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = raw.trim_matches('/');
+        let prefix = if trimmed.is_empty() || trimmed == "." {
+            String::new()
+        } else {
+            cap_fs::operator::stored_nfc(trimmed)
+        };
+        Ok(Some(prefix))
     }
 
     /// R-c: submit while the caller still holds L1; `None` when git is unwired.
@@ -111,6 +145,29 @@ impl ChainedWorkspaceFs {
 
 #[async_trait]
 impl WorkspaceFs for ChainedWorkspaceFs {
+    fn resolve_index_territory(&self, agent: &str) -> Result<(String, String), DataError> {
+        let Some(root_agent) = self.index_agent_id.as_deref() else {
+            return Ok((agent.to_string(), String::new()));
+        };
+        match self.territory_prefix_for(agent)? {
+            Some(prefix) => Ok((root_agent.to_string(), prefix)),
+            None => Ok((agent.to_string(), String::new())),
+        }
+    }
+
+    fn resolve_index_path(&self, agent: &str, path: &str) -> Result<(String, String), DataError> {
+        let clean = cap_fs::operator::stored_nfc(path.trim_start_matches('/'));
+        let Some(root_agent) = self.index_agent_id.as_deref() else {
+            return Ok((agent.to_string(), clean));
+        };
+        match self.territory_prefix_for(agent)? {
+            Some(prefix) if prefix.is_empty() => Ok((root_agent.to_string(), clean)),
+            Some(prefix) if clean.is_empty() => Ok((root_agent.to_string(), prefix)),
+            Some(prefix) => Ok((root_agent.to_string(), format!("{prefix}/{clean}"))),
+            None => Ok((agent.to_string(), clean)),
+        }
+    }
+
     async fn read(&self, agent: &str, path: &str) -> Result<Option<Vec<u8>>, DataError> {
         let physical = self
             .parts
@@ -406,7 +463,7 @@ pub(crate) async fn build_data_store_with(
     let maintainer = Arc::clone(&parts.maintainer);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let store = DataStore::new(
-        Arc::new(ChainedWorkspaceFs::new(parts)),
+        Arc::new(ChainedWorkspaceFs::with_index_agent(parts, seed_agent_id)),
         Arc::clone(&index),
         Arc::clone(&schema),
         Arc::new(UlidEntityIds),
