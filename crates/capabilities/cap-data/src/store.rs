@@ -933,9 +933,28 @@ impl DataStore {
                     })
                     .collect();
                 if !inline.is_empty() {
+                    let rollup = cap_fs::frontmatter::derive_parent_status_rollup(&doc.items, &schema);
+                    if let Some(r) = rollup {
+                        if file_row.status.is_none() {
+                            file_row.status = Some(r.derived.to_string());
+                        }
+                    }
                     if let Value::Object(ref mut map) = file_row.fields {
                         map.entry("items".to_string())
                             .or_insert_with(|| Value::Array(inline));
+                        if let Some(r) = rollup {
+                            map.insert(
+                                "items_rollup".to_string(),
+                                json!({
+                                    "status": r.derived,
+                                    "total": r.total,
+                                    "todo": r.todo,
+                                    "doing": r.doing,
+                                    "done": r.done,
+                                    "cancelled": r.cancelled,
+                                }),
+                            );
+                        }
                     }
                 }
                 Ok(file_row)
@@ -1308,6 +1327,36 @@ impl DataStore {
         let lock = self.lock_for(&index_path);
         let _guard = lock.lock().await;
         let (prev, body) = self.read_doc(agent, &path).await?;
+        if matches!(target, Target::Path(_)) {
+            let schema = self.schema();
+            if let Some(rollup) = cap_fs::frontmatter::derive_parent_status_rollup(&prev.items, &schema) {
+                for op in &ops {
+                    match op {
+                        PatchOp::Set(field, value) if field == "status" => {
+                            if value.as_str() != Some(rollup.derived) {
+                                return Err(DataError::Invalid(format!(
+                                    "{path}: status cannot be set to {:?} while inline items derive status {:?} ({} done, {} doing, {} todo, {} cancelled); patch individual inline items via {path}#<item-id> instead",
+                                    value.as_str().unwrap_or_default(),
+                                    rollup.derived,
+                                    rollup.done,
+                                    rollup.doing,
+                                    rollup.todo,
+                                    rollup.cancelled,
+                                )));
+                            }
+                        }
+                        PatchOp::Unset(field) if field == "status" => {
+                            return Err(DataError::Invalid(format!(
+                                "{path}: status is derived from {} inline items ({:?}) and cannot be unset while status-bearing inline items exist",
+                                rollup.total,
+                                rollup.derived,
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let mut doc = prev.clone();
         let record = record_mut(&mut doc, &target)?;
         for op in &ops {

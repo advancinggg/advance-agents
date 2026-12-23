@@ -5,7 +5,7 @@ description: Turn notes into to-dos and events by adding agenda fields to their 
 
 # Agenda
 
-Manage to-dos (`status`) and events (`starts`) in Markdown frontmatter. Single-note to-do: `data__patch` an existing note or `data__create` with `path: "<folder>/<slug>.md"`, `record: {title, status: "todo", due}`. Multiple to-dos inside one note: call `data__create` with `parent: "<note>.md"`, `record: {title, status: "todo", due}` for each item (stored under frontmatter `items: [{id, title, status, ...}]`, never under an `agenda:` list).
+Manage to-dos (`status`) and events (`starts`) in Markdown frontmatter. Single-note to-do: `data__patch` a note or `data__create` with `path: "<folder>/<slug>.md"`, `record: {title, status: "todo", due, priority}`. Multiple to-dos in one note: call `data__create` with `parent: "<note>.md"`, `record: {title, status: "todo", due, priority}` per item (stored under `items:`; each item supports independent `due`, `priority`, `assignee`, `status` via `<note>.md#<id>`).
 
 ## Where a to-do goes
 
@@ -34,6 +34,12 @@ to-do with care. Never collect to-dos into one catch-all file such as `agenda.md
 - A target is a workspace-relative path with its extension (`notes/plan.md`), or
   `path#e-…` for an inline item. `data.create` takes `parent` (an inline item) or `path`
   (a new note), never both.
+- Every inline item under `items:` is a first-class agenda entity with the exact same fields
+  and constraints as a standalone `.md` note (`status`, `due`, `priority`, `assignee`,
+  `completed_at`, `starts`, `ends`, `repeat`, etc.). When a note holds status-bearing `items:`,
+  its file-level `status` automatically rolls up from its items (`todo`, `doing`, `done`,
+  `cancelled`) — update the individual inline items (`path.md#e-…`) rather than patching
+  `status` on the parent note directly.
 - Find to-dos with `data.query {query: "open"}`; also `overdue`, `upcoming` and `day`
   (`args: {day: "2026-12-22"}`). `data.describe` lists every field, query and operation.
 - Repeating events: `data.apply {op: "detach_occurrence" | "shift_series", target, args}` when

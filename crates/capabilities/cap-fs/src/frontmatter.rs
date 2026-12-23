@@ -764,6 +764,70 @@ pub fn is_valid_entity_id_str(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Aggregated status breakdown across inline `items:` of a Markdown document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineStatusRollup {
+    pub derived: &'static str,
+    pub total: usize,
+    pub todo: usize,
+    pub doing: usize,
+    pub done: usize,
+    pub cancelled: usize,
+}
+
+/// Compute the deterministic parent `status` and status breakdown from `items` when `schema`
+/// declares a `status` enum containing `todo`, `doing`, `done`, and `cancelled`, and at least
+/// one inline item carries one of those status values.
+pub fn derive_parent_status_rollup(
+    items: &[Mapping],
+    schema: &MetaSchema,
+) -> Option<InlineStatusRollup> {
+    let supports_agenda_status = match schema.record_field("status").map(|s| &s.field_type) {
+        Some(FieldType::EnumString(variants)) => ["todo", "doing", "done", "cancelled"]
+            .iter()
+            .all(|req| variants.iter().any(|v| v == req)),
+        _ => false,
+    };
+    if !supports_agenda_status {
+        return None;
+    }
+    let status_key = Value::String("status".into());
+    let mut todo = 0usize;
+    let mut doing = 0usize;
+    let mut done = 0usize;
+    let mut cancelled = 0usize;
+    for item in items {
+        match item.get(&status_key).and_then(Value::as_str) {
+            Some("todo") => todo += 1,
+            Some("doing") => doing += 1,
+            Some("done") => done += 1,
+            Some("cancelled") => cancelled += 1,
+            _ => {}
+        }
+    }
+    let total = todo + doing + done + cancelled;
+    if total == 0 {
+        return None;
+    }
+    let derived = if todo == 0 && doing == 0 && done == 0 {
+        "cancelled"
+    } else if todo == 0 && doing == 0 && done > 0 {
+        "done"
+    } else if doing > 0 || (done > 0 && todo > 0) {
+        "doing"
+    } else {
+        "todo"
+    };
+    Some(InlineStatusRollup {
+        derived,
+        total,
+        todo,
+        doing,
+        done,
+        cancelled,
+    })
+}
+
 /// The in-place half of [`normalize`]: ids, validation, transitions, derive, ensure on `doc`.
 pub fn normalize_doc(
     doc: &mut FrontmatterDoc,
@@ -778,8 +842,6 @@ pub fn normalize_doc(
             .insert(id_key.clone(), Value::String(ids.next_id()));
     }
     check_id(&doc.fields, "file")?;
-    let prev_file = previous.map(|p| &p.fields);
-    validate_record(&mut doc.fields, prev_file, schema, now, "file")?;
 
     let mut seen_ids: Vec<String> = Vec::new();
     if let Some(id) = doc.id() {
@@ -815,6 +877,51 @@ pub fn normalize_doc(
             item.insert(Value::String(TYPE_KEY.into()), Value::String(default_type));
         }
     }
+
+    let status_key = Value::String("status".into());
+    let mut adjusted_prev_file: Option<Mapping> = None;
+    if let Some(rollup) = derive_parent_status_rollup(&doc.items, schema) {
+        let cur_status = doc
+            .fields
+            .get(&status_key)
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let prev_status = previous
+            .and_then(|p| p.fields.get(&status_key))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if previous.is_some()
+            && cur_status != prev_status
+            && cur_status.as_deref() != Some(rollup.derived)
+        {
+            return Err(FrontmatterError::Schema(format!(
+                "file: status cannot be set to {:?} while inline items derive status {:?} ({} done, {} doing, {} todo, {} cancelled); update the individual inline items instead",
+                cur_status.as_deref().unwrap_or("<unset>"),
+                rollup.derived,
+                rollup.done,
+                rollup.doing,
+                rollup.todo,
+                rollup.cancelled,
+            )));
+        }
+        if cur_status.is_some() {
+            doc.fields.insert(
+                status_key.clone(),
+                Value::String(rollup.derived.to_string()),
+            );
+            if let Some(prev) = previous {
+                let mut cloned = prev.fields.clone();
+                if cloned.contains_key(&status_key) {
+                    cloned.insert(status_key, Value::String(rollup.derived.to_string()));
+                }
+                adjusted_prev_file = Some(cloned);
+            }
+        }
+    }
+    let prev_file = adjusted_prev_file
+        .as_ref()
+        .or_else(|| previous.map(|p| &p.fields));
+    validate_record(&mut doc.fields, prev_file, schema, now, "file")?;
     Ok(())
 }
 
@@ -1092,5 +1199,74 @@ mod tests {
             imported_str.contains("imported_agenda:") && !imported_str.contains("\nagenda:\n"),
             "unexpected imported frontmatter:\n{imported_str}"
         );
+    }
+
+    #[test]
+    fn parent_file_status_rolls_up_from_inline_items_and_blocks_conflicts() {
+        let ext_yaml = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../packs/agenda/meta-schema-extensions/agenda.yaml"
+        ));
+        let loader = crate::meta_schema::MetaSchemaLoader::from_yaml(
+            std::path::PathBuf::from("/nonexistent/meta-schema.yaml"),
+            ext_yaml,
+        )
+        .unwrap();
+        let schema = loader.current();
+        let mut ids = crate::frontmatter::UlidIdSource;
+        let now = chrono::Utc::now();
+
+        // 1. One doing + one todo -> parent automatically upgrades from `todo` to `doing`.
+        let step1 = normalize(
+            b"---\nid: e-parent01\ntitle: Compute use\nstatus: todo\nitems:\n  - id: e-item01\n    title: A\n    status: doing\n  - id: e-item02\n    title: B\n    status: todo\n---\n",
+            None,
+            &schema,
+            &mut ids,
+            now,
+        )
+        .unwrap();
+        let (doc1, _) = parse_frontmatter(&step1).unwrap().unwrap();
+        assert_eq!(
+            doc1.fields.get(Value::String("status".into())).and_then(Value::as_str),
+            Some("doing")
+        );
+
+        // 2. Trying to force parent status to `done` while item B is `todo` fails closed.
+        let bad = b"---\nid: e-parent01\ntitle: Compute use\nstatus: done\nitems:\n  - id: e-item01\n    title: A\n    status: doing\n  - id: e-item02\n    title: B\n    status: todo\n---\n";
+        let err = normalize(bad, Some(&doc1), &schema, &mut ids, now).unwrap_err();
+        assert!(err.to_string().contains("inline items derive status"), "{err}");
+
+        // 3. Completing both items rolls parent up to `done` and derives `completed_at`.
+        let step2 = normalize(
+            b"---\nid: e-parent01\ntitle: Compute use\nstatus: doing\nitems:\n  - id: e-item01\n    title: A\n    status: done\n  - id: e-item02\n    title: B\n    status: done\n---\n",
+            Some(&doc1),
+            &schema,
+            &mut ids,
+            now,
+        )
+        .unwrap();
+        let (doc2, _) = parse_frontmatter(&step2).unwrap().unwrap();
+        assert_eq!(
+            doc2.fields.get(Value::String("status".into())).and_then(Value::as_str),
+            Some("done")
+        );
+        assert!(doc2.fields.contains_key(Value::String("completed_at".into())));
+
+        // 4. Adding a new `todo` item to a `done` parent automatically reopens parent to `doing`
+        //    and unsets `completed_at` without tripping manual `done -> doing` transition checks.
+        let step3 = normalize(
+            b"---\nid: e-parent01\ntitle: Compute use\nstatus: done\ncompleted_at: 2026-12-22T00:00:00Z\nitems:\n  - id: e-item01\n    title: A\n    status: done\n  - id: e-item02\n    title: B\n    status: done\n  - id: e-item03\n    title: C\n    status: todo\n---\n",
+            Some(&doc2),
+            &schema,
+            &mut ids,
+            now,
+        )
+        .unwrap();
+        let (doc3, _) = parse_frontmatter(&step3).unwrap().unwrap();
+        assert_eq!(
+            doc3.fields.get(Value::String("status".into())).and_then(Value::as_str),
+            Some("doing")
+        );
+        assert!(!doc3.fields.contains_key(Value::String("completed_at".into())));
     }
 }

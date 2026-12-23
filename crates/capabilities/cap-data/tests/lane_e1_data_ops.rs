@@ -1527,4 +1527,131 @@ async fn child_territory_inline_items_sync_to_shared_root_index_with_isolation()
         .as_array()
         .expect("inline items summary");
     assert_eq!(inline_summary.len(), 2);
+    assert_eq!(parent_row.fields["items_rollup"]["total"], json!(2));
+    assert_eq!(parent_row.fields["items_rollup"]["todo"], json!(2));
+}
+
+#[tokio::test]
+async fn inline_items_carry_independent_agenda_fields_and_drive_parent_status_rollup() {
+    let ws = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        ws.path().join("compute-use.md"),
+        "---\nid: e-01PARENTCOMPUTE0000000000\ntype: document\ntitle: Compute use\nstatus: todo\n---\n# Compute use\n",
+    )
+    .unwrap();
+    let (s, _) = store(&ws);
+    let note = Target::Path("compute-use.md".into());
+
+    let item1 = s
+        .create(
+            "alice",
+            note.clone(),
+            Record::from_json(json!({
+                "title": "Gemini's Mac file provider",
+                "status": "todo",
+                "due": "2026-12-25",
+                "priority": 1
+            })),
+        )
+        .await
+        .unwrap();
+    let item2 = s
+        .create(
+            "alice",
+            note.clone(),
+            Record::from_json(json!({
+                "title": "ChatGPT's Skydive",
+                "status": "todo",
+                "due": "2026-12-28",
+                "priority": 2
+            })),
+        )
+        .await
+        .unwrap();
+
+    // Each inline item has independent due / priority.
+    let r1 = s
+        .get(
+            "alice",
+            Target::Anchored {
+                path: "compute-use.md".into(),
+                id: item1.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let r2 = s
+        .get(
+            "alice",
+            Target::Anchored {
+                path: "compute-use.md".into(),
+                id: item2.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.priority, Some(1));
+    assert_eq!(r2.priority, Some(2));
+    assert_ne!(r1.due_at, r2.due_at);
+
+    // Move item1 to `doing` -> parent `compute-use.md` automatically upgrades to `doing`.
+    s.patch(
+        "alice",
+        Target::Anchored {
+            path: "compute-use.md".into(),
+            id: item1.clone(),
+        },
+        vec![PatchOp::Set("status".into(), json!("doing"))],
+    )
+    .await
+    .unwrap();
+    let parent_doing = s.get("alice", note.clone()).await.unwrap();
+    assert_eq!(parent_doing.status.as_deref(), Some("doing"));
+    assert_eq!(parent_doing.fields["items_rollup"]["doing"], json!(1));
+    assert_eq!(parent_doing.fields["items_rollup"]["todo"], json!(1));
+
+    // Trying to manually patch parent `compute-use.md` to `done` while item2 is `todo` fails closed.
+    let conflict = s
+        .patch(
+            "alice",
+            note.clone(),
+            vec![PatchOp::Set("status".into(), json!("done"))],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        conflict.to_string().contains("inline items derive status"),
+        "expected rollup conflict error, got: {conflict}"
+    );
+
+    // Complete item1 -> parent stays `doing` because item2 is still `todo`.
+    s.patch(
+        "alice",
+        Target::Anchored {
+            path: "compute-use.md".into(),
+            id: item1.clone(),
+        },
+        vec![PatchOp::Set("status".into(), json!("done"))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.get("alice", note.clone()).await.unwrap().status.as_deref(),
+        Some("doing")
+    );
+
+    // Complete item2 -> parent automatically transitions to `done` with `completed_at`.
+    s.patch(
+        "alice",
+        Target::Anchored {
+            path: "compute-use.md".into(),
+            id: item2.clone(),
+        },
+        vec![PatchOp::Set("status".into(), json!("done"))],
+    )
+    .await
+    .unwrap();
+    let parent_done = s.get("alice", note.clone()).await.unwrap();
+    assert_eq!(parent_done.status.as_deref(), Some("done"));
+    assert!(parent_done.fields.get("completed_at").is_some());
 }
