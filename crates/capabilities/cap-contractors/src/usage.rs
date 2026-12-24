@@ -195,7 +195,21 @@ pub fn fetch_live_vendor_usage_blocking(
             extra_toolchain_roots,
             fetched_at_ms,
         ),
-        ContractorVendor::Grok | ContractorVendor::CustomAcp => None,
+        ContractorVendor::Deepseek => probe_deepseek_usage(
+            policy,
+            contractor_root,
+            along_homes,
+            real_user_home,
+            recipe,
+            extra_toolchain_roots,
+            fetched_at_ms,
+        ),
+        ContractorVendor::Grok
+        | ContractorVendor::Kimi
+        | ContractorVendor::Minimax
+        | ContractorVendor::Qwen
+        | ContractorVendor::Zcode
+        | ContractorVendor::CustomAcp => None,
     }
 }
 
@@ -490,8 +504,317 @@ fn inspect_local_plan_metadata(
         ContractorVendor::Claude => inspect_claude_local_metadata(&dir),
         ContractorVendor::Codex => inspect_codex_local_metadata(&dir),
         ContractorVendor::Grok => inspect_grok_local_metadata(&dir),
+        ContractorVendor::Kimi => inspect_kimi_local_metadata(&dir),
+        ContractorVendor::Minimax => inspect_minimax_local_metadata(&dir),
+        ContractorVendor::Deepseek => inspect_deepseek_local_metadata(&dir),
+        ContractorVendor::Qwen => inspect_qwen_local_metadata(&dir),
+        ContractorVendor::Zcode => inspect_zcode_local_metadata(&dir),
         ContractorVendor::Antigravity | ContractorVendor::CustomAcp => LocalPlanMetadata::default(),
     }
+}
+
+fn probe_deepseek_usage(
+    policy: ProcessPolicy,
+    contractor_root: &Path,
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+    recipe: &ContractorRecipe,
+    extra_toolchain_roots: &[PathBuf],
+    fetched_at_ms: u64,
+) -> Option<ContractorUsageView> {
+    let sign_in_dir = vendor_sign_in_dir(contractor_root, ContractorVendor::Deepseek);
+    let key = extract_deepseek_api_key(&sign_in_dir)?;
+    if !is_safe_curl_header_token(&key) {
+        return None;
+    }
+    let curl_cfg = format!(
+        "url = \"https://api.deepseek.com/user/balance\"\n\
+         header = \"Authorization: Bearer {key}\"\n\
+         header = \"Accept: application/json\"\n\
+         header = \"User-Agent: deepseek-harness/0.3\"\n"
+    );
+    let body = run_sandboxed_curl(
+        policy,
+        contractor_root,
+        along_homes,
+        real_user_home,
+        recipe,
+        extra_toolchain_roots,
+        &curl_cfg,
+    )?;
+    parse_deepseek_balance_json(&body, fetched_at_ms)
+}
+
+fn extract_deepseek_api_key(sign_in_dir: &Path) -> Option<String> {
+    if let Some(val) = read_signin_json_safely(&sign_in_dir.join(".along-api-key.json")) {
+        if let Some(k) = val
+            .get("api_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(k.to_owned());
+        }
+    }
+    let cred_yaml = sign_in_dir.join(".dsh/.credentials.yaml");
+    let text = read_signin_text_safely(&cred_yaml)?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("DEEPSEEK_API_KEY:") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_deepseek_balance_json(raw: &str, fetched_at_ms: u64) -> Option<ContractorUsageView> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let infos = val.get("balance_infos").and_then(Value::as_array)?;
+    if infos.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for info in infos {
+        let currency = info
+            .get("currency")
+            .and_then(Value::as_str)
+            .unwrap_or("USD")
+            .trim();
+        let total = info
+            .get("total_balance")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_f64().map(|f| format!("{f:.2}")))
+            })
+            .unwrap_or_default();
+        let total_trimmed = total.trim();
+        if total_trimmed.is_empty() {
+            continue;
+        }
+        let formatted = match currency.to_ascii_uppercase().as_str() {
+            "CNY" | "RMB" => format!("¥{total_trimmed}"),
+            "USD" => format!("${total_trimmed}"),
+            other => format!("{total_trimmed} {other}"),
+        };
+        if let Some(clean) = sanitize_short_label(&formatted, 32) {
+            parts.push(clean);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(ContractorUsageView {
+        secondary_group_note: Some(format!("Balance: {}", parts.join(" · "))),
+        fetched_at_ms: Some(fetched_at_ms),
+        ..ContractorUsageView::default()
+    })
+}
+
+fn inspect_kimi_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
+    for rel in [
+        ".kimi-code/credentials/kimi-code.json",
+        ".kimi-code/kimi-code.json",
+    ] {
+        if let Some(val) = read_signin_json_safely(&sign_in_dir.join(rel)) {
+            let raw_plan = val
+                .get("plan")
+                .or_else(|| val.get("membership_tier"))
+                .or_else(|| val.get("tier"))
+                .and_then(Value::as_str);
+            let is_global = read_signin_text_safely(&sign_in_dir.join(".along-region"))
+                .is_some_and(|r| r.trim() == "global")
+                || read_signin_text_safely(&sign_in_dir.join(".kimi-code/region"))
+                    .is_some_and(|r| r.trim() == "global");
+            let (plan_tier, monthly_price_usd) = match (
+                raw_plan.unwrap_or("").trim().to_ascii_lowercase().as_str(),
+                is_global,
+            ) {
+                ("plus" | "andante", true) => (Some("Kimi Plus".to_owned()), Some(19.0)),
+                ("plus" | "andante", false) => (Some("Kimi Plus (CN)".to_owned()), Some(14.0)),
+                ("pro" | "moderato", true) => (Some("Kimi Pro".to_owned()), Some(39.0)),
+                ("pro" | "moderato", false) => (Some("Kimi Pro (CN)".to_owned()), Some(28.0)),
+                ("max" | "allegretto", true) => (Some("Kimi Max".to_owned()), Some(99.0)),
+                ("max" | "allegretto", false) => (Some("Kimi Max (CN)".to_owned()), Some(98.0)),
+                ("ultra" | "allegro", true) => (Some("Kimi Ultra".to_owned()), Some(199.0)),
+                ("ultra" | "allegro", false) => (Some("Kimi Ultra (CN)".to_owned()), Some(196.0)),
+                _ => (None, None),
+            };
+            let expires_or_renews_at = val
+                .get("expires_at")
+                .or_else(|| val.get("renews_at"))
+                .and_then(Value::as_str)
+                .and_then(|s| sanitize_short_label(s, 64));
+            if plan_tier.is_some() || expires_or_renews_at.is_some() {
+                return LocalPlanMetadata {
+                    plan_tier,
+                    monthly_price_usd,
+                    expires_or_renews_at,
+                };
+            }
+        }
+    }
+    LocalPlanMetadata::default()
+}
+
+fn inspect_minimax_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
+    for rel in [
+        ".minimax/auth/prod/cn/mcode-public/auth.json",
+        ".minimax/auth/prod/global/mcode-public/auth.json",
+        ".minimax/auth.json",
+    ] {
+        let Some(val) = read_signin_json_safely(&sign_in_dir.join(rel)) else {
+            continue;
+        };
+        let raw_plan = val
+            .get("plan")
+            .or_else(|| val.get("plan_tier"))
+            .or_else(|| val.get("tier"))
+            .and_then(Value::as_str);
+        let (plan_tier, monthly_price_usd) =
+            match raw_plan.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                "go" | "m_plan_go" => (Some("M Plan Go".to_owned()), Some(22.0)),
+                "explore" | "m_plan_explore" => (Some("M Plan Explore".to_owned()), Some(55.0)),
+                "build" | "m_plan_build" => (Some("M Plan Build".to_owned()), Some(132.0)),
+                "scale" | "m_plan_scale" => (Some("M Plan Scale".to_owned()), Some(200.0)),
+                _ => (None, None),
+            };
+        let expires_or_renews_at = val
+            .get("expires_at")
+            .or_else(|| val.get("renews_at"))
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_short_label(s, 64));
+        if plan_tier.is_some() || expires_or_renews_at.is_some() {
+            return LocalPlanMetadata {
+                plan_tier,
+                monthly_price_usd,
+                expires_or_renews_at,
+            };
+        }
+    }
+    LocalPlanMetadata::default()
+}
+
+fn inspect_deepseek_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
+    if extract_deepseek_api_key(sign_in_dir).is_some() {
+        return LocalPlanMetadata {
+            plan_tier: Some("DeepSeek API (Pay-as-you-go)".to_owned()),
+            monthly_price_usd: None,
+            expires_or_renews_at: None,
+        };
+    }
+    LocalPlanMetadata::default()
+}
+
+fn inspect_qwen_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
+    if let Some(val) = read_signin_json_safely(&sign_in_dir.join(".qwen/settings.json")) {
+        let selected_auth = val
+            .pointer("/security/auth/selectedType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if selected_auth == "qwen-subscription" {
+            return LocalPlanMetadata {
+                plan_tier: Some("Qwen Subscription".to_owned()),
+                monthly_price_usd: None,
+                expires_or_renews_at: None,
+            };
+        }
+        let base_url = val
+            .pointer("/model/baseUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if base_url.contains("coding.dashscope") || base_url.contains("coding-intl.dashscope") {
+            let tier = if base_url.contains("coding-intl") {
+                "Bailian Coding Plan (Global/SG)"
+            } else {
+                "Bailian Coding Plan (CN)"
+            };
+            return LocalPlanMetadata {
+                plan_tier: Some(tier.to_owned()),
+                monthly_price_usd: None,
+                expires_or_renews_at: None,
+            };
+        }
+        if base_url.contains("dashscope") {
+            let tier = if base_url.contains("dashscope-us") {
+                "DashScope API (US Virginia)"
+            } else if base_url.contains("cn-hongkong") {
+                "DashScope API (Hong Kong)"
+            } else if base_url.contains("dashscope-intl") {
+                "DashScope API (Singapore)"
+            } else {
+                "DashScope API (CN Beijing)"
+            };
+            return LocalPlanMetadata {
+                plan_tier: Some(tier.to_owned()),
+                monthly_price_usd: None,
+                expires_or_renews_at: None,
+            };
+        }
+    }
+    if sign_in_dir
+        .join(".qwen/subscription_credentials.json")
+        .is_file()
+    {
+        return LocalPlanMetadata {
+            plan_tier: Some("Qwen Subscription".to_owned()),
+            monthly_price_usd: None,
+            expires_or_renews_at: None,
+        };
+    }
+    LocalPlanMetadata::default()
+}
+
+fn inspect_zcode_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
+    if let Some(val) = read_signin_json_safely(&sign_in_dir.join(".zcode/v2/provider_config.json"))
+    {
+        if let Some(providers) = val
+            .pointer("/config/personalProviders")
+            .and_then(Value::as_array)
+        {
+            if let Some(first) = providers.first() {
+                let base_url = first.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+                let tier = if base_url.contains("z.ai") {
+                    "GLM Coding Plan (Z.ai)"
+                } else {
+                    "GLM Coding Plan (BigModel)"
+                };
+                return LocalPlanMetadata {
+                    plan_tier: Some(tier.to_owned()),
+                    monthly_price_usd: None,
+                    expires_or_renews_at: None,
+                };
+            }
+        }
+    }
+    LocalPlanMetadata::default()
+}
+
+fn read_signin_text_safely(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CREDENTIAL_FILE_BYTES as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path).ok()?;
+
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_CREDENTIAL_FILE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    String::from_utf8(buf).ok()
 }
 
 fn inspect_claude_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
@@ -1213,5 +1536,19 @@ mod tests {
         let codex_json = serde_json::to_string(&codex_composed).unwrap();
         assert!(!codex_json.contains("tok_secret"));
         assert!(!codex_json.contains("acct_secret"));
+
+        // 3. DeepSeek live balance JSON parser & local metadata privacy
+        let ds_raw = r#"{
+          "is_available": true,
+          "balance_infos": [
+            { "currency": "CNY", "total_balance": "128.50" },
+            { "currency": "USD", "total_balance": "15.00" }
+          ]
+        }"#;
+        let ds_usage = parse_deepseek_balance_json(ds_raw, 789).expect("deepseek balance");
+        assert_eq!(
+            ds_usage.secondary_group_note.as_deref(),
+            Some("Balance: ¥128.50 · $15.00")
+        );
     }
 }

@@ -19,6 +19,11 @@ pub enum ContractorVendor {
     Codex,
     Grok,
     Antigravity,
+    Kimi,
+    Minimax,
+    Deepseek,
+    Qwen,
+    Zcode,
     CustomAcp,
 }
 
@@ -29,6 +34,11 @@ impl ContractorVendor {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::Antigravity => "antigravity",
+            Self::Kimi => "kimi",
+            Self::Minimax => "minimax",
+            Self::Deepseek => "deepseek",
+            Self::Qwen => "qwen",
+            Self::Zcode => "zcode",
             Self::CustomAcp => "custom-acp",
         }
     }
@@ -39,6 +49,11 @@ impl ContractorVendor {
             "codex" | "openai-codex" | "chatgpt" | "codex-chatgpt" => Some(Self::Codex),
             "grok" => Some(Self::Grok),
             "antigravity" | "agy" | "gemini" | "gemini-antigravity" => Some(Self::Antigravity),
+            "kimi" | "kimi-code" | "moonshot" => Some(Self::Kimi),
+            "minimax" | "minimax-code" | "mcode" => Some(Self::Minimax),
+            "deepseek" | "dsh" | "deepseek-harness" => Some(Self::Deepseek),
+            "qwen" | "qwen-code" | "tongyi" => Some(Self::Qwen),
+            "zcode" | "glm" | "zhipu" | "zai" | "glm-zcode" => Some(Self::Zcode),
             "custom-acp" => Some(Self::CustomAcp),
             _ => None,
         }
@@ -180,6 +195,25 @@ impl ContractorUsageView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractorRegionOption {
+    pub id: String,
+    pub label: String,
+    pub endpoint_note: String,
+    #[serde(default)]
+    pub supports_oauth: bool,
+    #[serde(default)]
+    pub supports_api_key: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorSignInOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContractorRecipeView {
     pub id: String,
@@ -200,6 +234,10 @@ pub struct ContractorRecipeView {
     pub status_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ContractorUsageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_regions: Vec<ContractorRegionOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_region: Option<String>,
 }
 
 fn default_sync_session_history() -> bool {
@@ -275,6 +313,8 @@ pub struct VendorSignInSessionView {
     pub signed_in: bool,
     pub auth_url: Option<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_region: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +324,8 @@ pub struct VendorSignInStatusView {
     pub credential_files_present: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ContractorUsageView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_region: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

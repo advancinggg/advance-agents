@@ -40,15 +40,18 @@ use crate::model::{
     ContractorRecipeView, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
     ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
     DeliverableImportReceipt, JobEventView, PendingCommissionView, StagedDeliverableSliceView,
-    VendorInstallState, VendorInstallStatusView, VendorSignInSessionView, VendorSignInStatusView,
+    VendorInstallState, VendorInstallStatusView, VendorSignInOptions, VendorSignInSessionView,
+    VendorSignInStatusView,
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
     collect_binary_path_dirs, collect_binary_read_roots_with_extras,
-    discover_user_toolchain_bin_dirs, prepare_job_home_and_symlinks, recipe_install_command,
-    recipe_status_note, resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark,
-    unlock_isolated_keychain, verify_antigravity_cli_version,
+    configure_vendor_credential_key, discover_user_toolchain_bin_dirs,
+    prepare_job_home_and_symlinks, recipe_install_command, recipe_status_note,
+    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark_and_region,
+    unlock_isolated_keychain, vendor_available_regions, verify_antigravity_cli_version,
+    ZCODE_BRIEF_FILENAME,
 };
 use crate::usage::{
     compose_vendor_usage, fetch_live_vendor_usage_blocking, sanitize_vendor_plan_override,
@@ -383,6 +386,8 @@ impl ContractorsManager {
                     cached_live,
                     manual_plan,
                 );
+                let available_regions = vendor_available_regions(r.vendor);
+                let active_region = status.active_region.clone();
                 ContractorRecipeView {
                     id: r.id,
                     display_name: r.display_name,
@@ -398,6 +403,8 @@ impl ContractorsManager {
                     install_command,
                     status_note,
                     usage,
+                    available_regions,
+                    active_region,
                 }
             })
             .collect()
@@ -428,6 +435,9 @@ impl ContractorsManager {
             let label = match r.id.as_str() {
                 "antigravity" => "gemini (antigravity)".to_owned(),
                 "codex" => "codex (chatgpt)".to_owned(),
+                "minimax" => "minimax (mcode)".to_owned(),
+                "deepseek" => "deepseek (dsh)".to_owned(),
+                "zcode" => "glm (zcode)".to_owned(),
                 _ => r.id,
             };
             if status.signed_in {
@@ -456,6 +466,41 @@ impl ContractorsManager {
         &self,
         vendor_or_recipe: &str,
     ) -> Result<VendorSignInSessionView, String> {
+        self.vendor_sign_in_with_options(vendor_or_recipe, VendorSignInOptions::default())
+            .await
+    }
+
+    pub async fn vendor_sign_in_with_options(
+        &self,
+        vendor_or_recipe: &str,
+        options: VendorSignInOptions,
+    ) -> Result<VendorSignInSessionView, String> {
+        if let Some(raw_key) = options
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (recipe, root, prior_mark) = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+                let prior = guard.active_sign_ins.remove(&r.vendor);
+                guard.usage_cache.remove(r.vendor.as_str());
+                let _ = save_usage_cache(&guard.settings.contractor_root, &guard.usage_cache);
+                (r, guard.settings.contractor_root.clone(), prior)
+            };
+            if let Some(old_mark) = prior_mark {
+                let _ = kill_marked_tree(&old_mark, Duration::from_millis(80));
+            }
+            scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
+            return configure_vendor_credential_key(
+                &root,
+                &recipe,
+                options.region.as_deref(),
+                raw_key,
+            );
+        }
+
         let mark = SandboxMark::new_random();
         let (recipe, root, toolchains, prior_mark) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,7 +530,7 @@ impl ContractorsManager {
                     }
                 })?;
 
-        start_sandboxed_vendor_sign_in_with_mark(
+        start_sandboxed_vendor_sign_in_with_mark_and_region(
             self.cfg.process_policy,
             &root,
             &self.cfg.along_homes,
@@ -493,6 +538,7 @@ impl ContractorsManager {
             &recipe,
             &binary,
             &toolchains,
+            options.region.as_deref(),
             mark,
         )
         .await
@@ -1850,6 +1896,15 @@ impl ContractorsManager {
         let sign_in_targets = prepare_job_home_and_symlinks(&contractor_root, &job_home, &recipe)
             .map_err(|e| e.to_string())?;
         copy_inputs_into_workspace(&entry.input_paths, &workspace)?;
+        if recipe.vendor == ContractorVendor::Zcode {
+            let brief_path = workspace.join(ZCODE_BRIEF_FILENAME);
+            fs::write(&brief_path, entry.raw_brief.as_bytes()).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&brief_path, fs::Permissions::from_mode(0o600));
+            }
+        }
 
         let mut proxy_guard = None;
         let network_rule = match entry.view.network_mode {
@@ -2031,6 +2086,9 @@ impl ContractorsManager {
         }
         let _ = kill_marked_tree(mark, Duration::from_millis(120));
         keeper.stop();
+        if recipe.vendor == ContractorVendor::Zcode {
+            let _ = fs::remove_file(workspace.join(ZCODE_BRIEF_FILENAME));
+        }
 
         match turn_res {
             Ok(Ok(turn)) => Ok((turn.final_answer, turn.vendor_session_id)),
@@ -2423,8 +2481,108 @@ fn vendor_brand_display_name(vendor: ContractorVendor) -> &'static str {
         ContractorVendor::Codex => "Codex",
         ContractorVendor::Grok => "Grok",
         ContractorVendor::Antigravity => "Gemini (Antigravity)",
+        ContractorVendor::Kimi => "Kimi Code",
+        ContractorVendor::Minimax => "MiniMax Code",
+        ContractorVendor::Deepseek => "DeepSeek",
+        ContractorVendor::Qwen => "Qwen Code",
+        ContractorVendor::Zcode => "GLM (ZCode)",
         ContractorVendor::CustomAcp => "Custom ACP",
     }
+}
+
+fn build_portable_node_npm_install_script(
+    pkg_spec: &str,
+    bin_name: &str,
+    brand_label: &str,
+) -> String {
+    [
+        "set -eo pipefail",
+        "ALONG_NODE_TMP=\"\"",
+        "trap '[ -n \"$ALONG_NODE_TMP\" ] && /bin/rm -rf \"$ALONG_NODE_TMP\"' EXIT",
+        "/bin/mkdir -p \"$HOME/.local/bin\" \"$HOME/.local/share/along-npm\"",
+        "",
+        "ensure_along_portable_node() {",
+        "  local node_root=\"$HOME/.local/share/along-node\"",
+        "  if [ -x \"$node_root/bin/node\" ] && [ -x \"$node_root/bin/npm\" ]; then",
+        "    export PATH=\"$node_root/bin:$PATH\"",
+        "    return 0",
+        "  fi",
+        "  local arch plat_suffix dist_base shasums_txt line expected_sha tarball_name actual_sha stage_dir extracted",
+        "  arch=\"$(/usr/bin/uname -m)\"",
+        "  if [ \"$arch\" = \"x86_64\" ] && [ \"$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)\" = \"1\" ]; then",
+        "    arch=\"arm64\"",
+        "  fi",
+        "  case \"$arch\" in",
+        "    arm64|aarch64) plat_suffix=\"darwin-arm64\" ;;",
+        "    x86_64)        plat_suffix=\"darwin-x64\" ;;",
+        "    *) echo \"Unsupported macOS CPU architecture: $arch\" >&2; return 1 ;;",
+        "  esac",
+        "  dist_base=\"${ALONG_NODEJS_DIST_BASE_URL:-https://nodejs.org/dist/latest-v22.x}\"",
+        "  echo \"Node.js not found on this Mac — bootstrapping isolated portable Node.js 22 LTS ($plat_suffix)…\"",
+        "  shasums_txt=\"$(/usr/bin/curl -fsSL \"${dist_base}/SHASUMS256.txt\")\"",
+        "  line=\"$(printf '%s\\n' \"$shasums_txt\" | /usr/bin/grep -E \"node-v22\\.[0-9.]+-${plat_suffix}\\.tar\\.gz$\" | /usr/bin/head -n 1)\"",
+        "  expected_sha=\"$(printf '%s' \"$line\" | /usr/bin/awk '{print $1}')\"",
+        "  tarball_name=\"$(printf '%s' \"$line\" | /usr/bin/awk '{print $2}')\"",
+        "  if [ -z \"$expected_sha\" ] || [ -z \"$tarball_name\" ]; then",
+        "    echo \"Failed to resolve Node.js 22 LTS tarball for $plat_suffix\" >&2",
+        "    return 1",
+        "  fi",
+        "  ALONG_NODE_TMP=\"$(/usr/bin/mktemp -d \"${TMPDIR:-/tmp}/along-node-install.XXXXXX\")\"",
+        "  echo \"Downloading $tarball_name…\"",
+        "  /usr/bin/curl -fL --progress-bar -o \"$ALONG_NODE_TMP/node.tar.gz\" \"${dist_base}/${tarball_name}\"",
+        "  echo \"Verifying SHA-256 checksum…\"",
+        "  actual_sha=\"$(/usr/bin/openssl dgst -sha256 -r \"$ALONG_NODE_TMP/node.tar.gz\" | /usr/bin/awk '{print $1}')\"",
+        "  if [ \"$actual_sha\" != \"$expected_sha\" ]; then",
+        "    echo \"SHA-256 mismatch for $tarball_name (expected $expected_sha, got $actual_sha)\" >&2",
+        "    return 1",
+        "  fi",
+        "  stage_dir=\"$HOME/.local/share/.along-node-stage-$$\"",
+        "  /bin/rm -rf \"$stage_dir\"",
+        "  /bin/mkdir -p \"$stage_dir\"",
+        "  /usr/bin/tar -xzf \"$ALONG_NODE_TMP/node.tar.gz\" -C \"$stage_dir\"",
+        "  extracted=\"$(/usr/bin/find \"$stage_dir\" -mindepth 1 -maxdepth 1 -type d | /usr/bin/head -n 1)\"",
+        "  if [ -z \"$extracted\" ] || [ ! -x \"$extracted/bin/node\" ]; then",
+        "    /bin/rm -rf \"$stage_dir\"",
+        "    echo \"Unexpected Node.js archive layout\" >&2",
+        "    return 1",
+        "  fi",
+        "  /usr/bin/xattr -dr com.apple.quarantine \"$extracted\" 2>/dev/null || true",
+        "  /bin/rm -rf \"$node_root\"",
+        "  /bin/mv \"$extracted\" \"$node_root\"",
+        "  /bin/rm -rf \"$stage_dir\"",
+        "  export PATH=\"$node_root/bin:$PATH\"",
+        "}",
+        "",
+        "link_installed_bin() {",
+        "  local candidate=\"$1\"",
+        "  if [ -x \"$candidate\" ]; then",
+        "    /bin/ln -sf \"$candidate\" \"$HOME/.local/bin/.along-bin.tmp.$$\"",
+        &format!("    /bin/mv -f \"$HOME/.local/bin/.along-bin.tmp.$$\" \"$HOME/.local/bin/{bin_name}\""),
+        "  fi",
+        "}",
+        "",
+        "if command -v npm >/dev/null 2>&1; then",
+        "  npm_prefix=\"$(npm prefix -g 2>/dev/null || true)\"",
+        "  if [ -z \"$npm_prefix\" ] || { [ ! -w \"$npm_prefix\" ] && [ ! -w \"$npm_prefix/lib\" ]; }; then",
+        "    export NPM_CONFIG_PREFIX=\"$HOME/.local/share/along-npm\"",
+        "    echo \"Using user-writable npm prefix: $NPM_CONFIG_PREFIX\"",
+        "  fi",
+        &format!("  echo 'Installing {brand_label} ({pkg_spec}) via npm…'"),
+        &format!("  npm install -g {pkg_spec}"),
+        &format!("  link_installed_bin \"${{NPM_CONFIG_PREFIX:-$npm_prefix}}/bin/{bin_name}\""),
+        "elif command -v bun >/dev/null 2>&1; then",
+        &format!("  echo 'Installing {brand_label} ({pkg_spec}) via bun…'"),
+        &format!("  bun install -g {pkg_spec}"),
+        &format!("  link_installed_bin \"$HOME/.bun/bin/{bin_name}\""),
+        "else",
+        "  ensure_along_portable_node",
+        "  export NPM_CONFIG_PREFIX=\"$HOME/.local/share/along-npm\"",
+        &format!("  echo 'Installing {brand_label} ({pkg_spec}) into isolated prefix…'"),
+        &format!("  \"$HOME/.local/share/along-node/bin/npm\" install -g --prefix \"$HOME/.local/share/along-npm\" {pkg_spec}"),
+        &format!("  link_installed_bin \"$HOME/.local/share/along-npm/bin/{bin_name}\""),
+        "fi",
+    ]
+    .join("\n")
 }
 
 /// Official vetted macOS CLI installer script for `vendor`.
@@ -2612,6 +2770,38 @@ pub fn build_vetted_vendor_install_script(vendor: ContractorVendor) -> String {
             "curl -fsSL https://antigravity.google/install.sh | sh",
         ]
         .join("\n"),
+        ContractorVendor::Kimi => [
+            "set -eo pipefail",
+            "mkdir -p \"$HOME/.local/bin\"",
+            "echo 'Downloading official standalone Kimi Code CLI installer…'",
+            "if ! curl -fsSL https://code.kimi.com/kimi-code/install.sh | KIMI_NO_MODIFY_PATH=1 bash; then",
+            "  echo 'Retrying Kimi Code CLI installer via Global mirror (code.kimi.ai)…'",
+            "  curl -fsSL https://code.kimi.ai/kimi-code/install.sh | KIMI_NO_MODIFY_PATH=1 bash",
+            "fi",
+            "if [ -x \"$HOME/.kimi-code/bin/kimi\" ] && [ ! -e \"$HOME/.local/bin/kimi\" ]; then",
+            "  ln -sf \"$HOME/.kimi-code/bin/kimi\" \"$HOME/.local/bin/kimi\"",
+            "fi",
+        ]
+        .join("\n"),
+        ContractorVendor::Minimax => [
+            "set -eo pipefail",
+            "mkdir -p \"$HOME/.local/bin\"",
+            "echo 'Downloading official self-contained MiniMax Code CLI installer…'",
+            "curl -fsSL https://filecdn.minimax.chat/public/install.sh | MCODE_NO_MODIFY_PATH=1 bash",
+            "if [ -x \"$HOME/.minimax-code/bin/mcode\" ] && [ ! -e \"$HOME/.local/bin/mcode\" ]; then",
+            "  ln -sf \"$HOME/.minimax-code/bin/mcode\" \"$HOME/.local/bin/mcode\"",
+            "fi",
+        ]
+        .join("\n"),
+        ContractorVendor::Deepseek => {
+            build_portable_node_npm_install_script("@deepseek-ai/dsh", "dsh", "DeepSeek CLI")
+        }
+        ContractorVendor::Qwen => {
+            build_portable_node_npm_install_script("@qwen-code/qwen-code", "qwen", "Qwen Code CLI")
+        }
+        ContractorVendor::Zcode => {
+            build_portable_node_npm_install_script("zcode-app-cli", "zcode", "GLM (ZCode) CLI")
+        }
         ContractorVendor::CustomAcp => "echo 'Unsupported custom ACP installer' >&2; exit 1".into(),
     }
 }

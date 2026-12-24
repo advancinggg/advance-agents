@@ -21,7 +21,7 @@ use cap_contractors::{
     wrap_contractor_deliverable, ApprovalKind, ChannelKind, CommissionRequest, ContractorJobState,
     ContractorNetworkMode, ContractorRecipe, ContractorSettingsPatch, ContractorVendor,
     ContractorsCallableDeps, ContractorsFamily, ContractorsManager, ContractorsManagerConfig,
-    ProxyPolicy,
+    ProxyPolicy, VendorSignInOptions,
 };
 use cap_http::{DefaultLeakDetector, DefaultPromptInjectionHelpers};
 use cap_sandbox::{RelayReport, RelaySign};
@@ -3845,4 +3845,617 @@ if len(sys.argv) >= 3 and sys.argv[1] == "agent" and sys.argv[2] == "stdio":
         done_grok.final_answer_plain.as_deref(),
         Some("GROK_ACP_OK:grok-sandbox-tok")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t22_five_new_multiregion_contractors_auth_execution_and_history_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault");
+    let contractor_root = base.join("contractors-root");
+    let fake_user_home = base.join("fake-user-home");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+
+    // Seed private host secrets inside every new vendor's host state dir & Application Support
+    // so Seatbelt execution proves 100% isolation from real host credentials!
+    for rel in [
+        ".kimi-code/host-secret.txt",
+        ".minimax/host-secret.txt",
+        ".dsh/host-secret.txt",
+        ".qwen/host-secret.txt",
+        ".zcode/host-secret.txt",
+        "Library/Application Support/Kimi Code/host-secret.txt",
+        "Library/Application Support/MiniMax Code/host-secret.txt",
+        "Library/Application Support/DeepSeek Harness/host-secret.txt",
+        "Library/Application Support/ZCode/host-secret.txt",
+    ] {
+        let p = fake_user_home.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "FORBIDDEN_HOST_SECRET").unwrap();
+    }
+
+    // Seed host SQLite databases for `Kimi Code.app` and `MiniMax Code.app` to verify GUI index sync.
+    let kimi_host_db = fake_user_home.join(".kimi-code/database/session-index-v5.sqlite");
+    fs::create_dir_all(kimi_host_db.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&kimi_host_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_summary (
+                id TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                archived INTEGER NOT NULL,
+                archived_at INTEGER,
+                parent_id TEXT,
+                project_id TEXT,
+                cwd TEXT,
+                title TEXT,
+                last_prompt TEXT,
+                client_kind TEXT,
+                visibility_mask INTEGER NOT NULL DEFAULT 0,
+                extra TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+
+    let minimax_host_db = fake_user_home.join(".minimax/v2/sqlite/runtime-state.sqlite");
+    fs::create_dir_all(minimax_host_db.parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&minimax_host_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE local_runtime_sessions (
+                session_id TEXT PRIMARY KEY,
+                record_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                columnar_version INTEGER NOT NULL DEFAULT 0,
+                agent_name TEXT,
+                runtime TEXT,
+                session_type TEXT,
+                status TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
+                visibility TEXT NOT NULL DEFAULT 'visible',
+                session_kind TEXT NOT NULL DEFAULT 'unknown',
+                purpose TEXT,
+                purpose_kind TEXT NOT NULL DEFAULT '',
+                origin_cron_id TEXT,
+                parent_session_id TEXT,
+                workspace_dir TEXT,
+                project_workspace_dir TEXT,
+                is_default_workspace INTEGER NOT NULL DEFAULT 0,
+                title TEXT,
+                created_at_ms INTEGER,
+                error_message TEXT,
+                error_code INTEGER,
+                extra_data_json TEXT NOT NULL DEFAULT '{}',
+                project_id INTEGER,
+                history_relative_dir TEXT
+            );",
+        )
+        .unwrap();
+    }
+
+    let py = find_python3();
+    let py_parent = Path::new(&py).parent().unwrap().canonicalize().unwrap();
+    let py_str = format!("{py} -I");
+
+    // 1. Kimi Code native binary at `~/.kimi-code/bin/kimi`
+    let kimi_bin = fake_user_home.join(".kimi-code/bin/kimi");
+    fs::create_dir_all(kimi_bin.parent().unwrap()).unwrap();
+    fs::write(
+        &kimi_bin,
+        format!(
+            r##"#!{py_str}
+import json, os, sys
+host_home = {fake_home:?}
+assert not os.path.exists(os.path.join(host_home, ".kimi-code/host-secret.txt")), "leaked host .kimi-code!"
+assert not os.path.exists(os.path.join(host_home, "Library/Application Support/Kimi Code/host-secret.txt"))
+kh = os.environ["KIMI_CODE_HOME"]
+if len(sys.argv) > 1 and sys.argv[1] == "login":
+    reg = open(os.path.join(kh, "region")).read().strip()
+    os.makedirs(os.path.join(kh, "credentials"), exist_ok=True)
+    with open(os.path.join(kh, "credentials/kimi-code.json"), "w") as f:
+        json.dump({{"access_token": "kimi-tok-" + reg, "plan": "max"}}, f)
+    host = "login.kimi.ai" if reg == "global" else "login.kimi.com"
+    print(f"Open https://{{host}}/device?code=KIMI123", flush=True)
+    sys.exit(0)
+assert sys.argv[1:] == ["acp"], sys.argv
+cred = json.load(open(os.path.join(kh, "credentials/kimi-code.json")))
+sid = "a1b2c3d4-0001-4000-8000-000000000001"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        sdir = os.path.join(kh, "sessions/wm_along_test", "session_" + sid)
+        os.makedirs(sdir, exist_ok=True)
+        with open(os.path.join(sdir, "state.json"), "w") as f:
+            json.dump({{"id": sid, "status": "completed"}}, f)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid}}}}), flush=True)
+    elif m == "session/prompt":
+        ans = "KIMI_OK:" + cred["access_token"]
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": ans}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        sys.exit(0)
+"##,
+            fake_home = fake_user_home.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&kimi_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. MiniMax Code self-contained binary at `~/.minimax-code/bin/mcode`
+    let mcode_bin = fake_user_home.join(".minimax-code/bin/mcode");
+    fs::create_dir_all(mcode_bin.parent().unwrap()).unwrap();
+    fs::write(
+        &mcode_bin,
+        format!(
+            r##"#!{py_str}
+import json, os, sys
+host_home = {fake_home:?}
+assert not os.path.exists(os.path.join(host_home, ".minimax/host-secret.txt")), "leaked host .minimax!"
+md = os.environ["MINIMAX_DATA_DIR"]
+if len(sys.argv) > 1 and sys.argv[1] == "login":
+    reg = sys.argv[sys.argv.index("--region") + 1] if "--region" in sys.argv else "cn"
+    adir = os.path.join(md, f"auth/prod/{{reg}}/mcode-public")
+    os.makedirs(adir, exist_ok=True)
+    with open(os.path.join(adir, "auth.json"), "w") as f:
+        json.dump({{"access_token": "mm-tok-" + reg, "plan": "explore"}}, f)
+    host = "platform.minimax.io" if reg == "global" else "platform.minimaxi.com"
+    print(f"Visit https://{{host}}/oauth/authorize?client_id=mcode", flush=True)
+    sys.exit(0)
+assert sys.argv[1:] == ["acp"], sys.argv
+cred = json.load(open(os.path.join(md, "auth/prod/global/mcode-public/auth.json")))
+sid = "mm-sess-0002"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        sdir = os.path.join(md, "v2/sessions", sid)
+        os.makedirs(sdir, exist_ok=True)
+        with open(os.path.join(sdir, "transcript.jsonl"), "w") as f:
+            f.write(json.dumps({{"role": "assistant", "text": "ok"}}) + "\n")
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid}}}}), flush=True)
+    elif m == "session/prompt":
+        ans = "MINIMAX_OK:" + cred["access_token"]
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": ans}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        sys.exit(0)
+"##,
+            fake_home = fake_user_home.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mcode_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. DeepSeek Desktop bundle `~/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`
+    // invoking sibling `Contents/MacOS/DeepSeek Harness` (`ELECTRON_RUN_AS_NODE=1` simulation).
+    let dsh_app_contents = fake_user_home.join("Applications/DeepSeek Harness.app/Contents");
+    let dsh_electron = dsh_app_contents.join("MacOS/DeepSeek Harness");
+    let dsh_cli = dsh_app_contents.join("Resources/runtime/cli/bin/dsh");
+    fs::create_dir_all(dsh_electron.parent().unwrap()).unwrap();
+    fs::create_dir_all(dsh_cli.parent().unwrap()).unwrap();
+    fs::write(
+        &dsh_electron,
+        format!(
+            r##"#!{py_str}
+import json, os, sys
+host_home = {fake_home:?}
+assert not os.path.exists(os.path.join(host_home, ".dsh/host-secret.txt"))
+assert not os.path.exists(os.path.join(host_home, "Library/Application Support/DeepSeek Harness/host-secret.txt"))
+dh = os.environ["DSH_HOME"]
+assert os.environ.get("DSH_PERMISSION_MODE") == "danger-full-access"
+cred_txt = open(os.path.join(dh, ".credentials.yaml")).read()
+assert "version: 1" in cred_txt and "sk-ds-test-999" in cred_txt, cred_txt
+sid = "session-dsh-0003"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "session/new":
+        sdir = os.path.join(dh, "sessions/--sandbox-ws--", sid)
+        os.makedirs(sdir, exist_ok=True)
+        with open(os.path.join(sdir, "session.v4.jsonl.zstd"), "wb") as f:
+            f.write(b"\x28\xb5\x2f\xfd\x20\x02\x11\x00\x00ok")
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid}}}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "DEEPSEEK_BUNDLE_OK"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        sys.exit(0)
+"##,
+            fake_home = fake_user_home.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&dsh_electron, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        &dsh_cli,
+        "#!/bin/sh\nset -e\nDIR=\"$(cd \"$(dirname \"$0\")/../../../..\" && pwd)\"\nexec \"$DIR/MacOS/DeepSeek Harness\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&dsh_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 4. Portable Node `~/.local/share/along-node/bin/node` + `~/.local/share/along-npm/bin/{qwen,zcode}`
+    let portable_node = fake_user_home.join(".local/share/along-node/bin/node");
+    fs::create_dir_all(portable_node.parent().unwrap()).unwrap();
+    fs::write(
+        &portable_node,
+        format!("#!{py_str}\nimport runpy, sys\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&portable_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let along_npm_bin = fake_user_home.join(".local/share/along-npm/bin");
+    fs::create_dir_all(&along_npm_bin).unwrap();
+    let qwen_py = along_npm_bin.join("qwen.py");
+    fs::write(
+        &qwen_py,
+        format!(
+            r##"import json, os, sys
+host_home = {fake_home:?}
+assert not os.path.exists(os.path.join(host_home, ".qwen/host-secret.txt"))
+qh = os.environ["QWEN_HOME"]
+sid = "qwen-sess-0004"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif m == "authenticate":
+        os.makedirs(qh, exist_ok=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "authenticate/update", "params": {{"_meta": {{"authUri": "https://chat.qwen.ai/authorize?user_code=QWEN777"}}}}}}, separators=(",", ":")), flush=True)
+        with open(os.path.join(qh, "subscription_credentials.json"), "w") as f:
+            json.dump({{"tokens": {{"access_token": "qwen-sub-ok"}}}}, f)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+        sys.exit(0)
+    elif m == "session/new":
+        cdir = os.path.join(qh, "projects/along-proj/chats")
+        os.makedirs(cdir, exist_ok=True)
+        with open(os.path.join(cdir, sid + ".jsonl"), "w") as f:
+            f.write(json.dumps({{"sessionId": sid, "text": "qwen ok"}}) + "\n")
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid}}}}), flush=True)
+    elif m == "session/prompt":
+        cfg = json.load(open(os.path.join(qh, "settings.json")))
+        ans = "QWEN_4REGION_OK:" + cfg["model"]["baseUrl"]
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": ans}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+        sys.exit(0)
+"##,
+            fake_home = fake_user_home.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let qwen_bin = along_npm_bin.join("qwen");
+    fs::write(
+        &qwen_bin,
+        "#!/bin/sh\n# node wrapper\nexec node \"$0.py\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&qwen_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let zcode_py = along_npm_bin.join("zcode.py");
+    fs::write(
+        &zcode_py,
+        format!(
+            r##"import json, os, sqlite3, sys
+host_home = {fake_home:?}
+assert not os.path.exists(os.path.join(host_home, ".zcode/host-secret.txt"))
+base = os.environ["ZCODE_DATA_BASE_DIR"]
+sec_file = os.environ["ZCODE_CREDENTIAL_SECRET_FILE"]
+assert os.path.isfile(sec_file) and os.path.getsize(sec_file) >= 32
+assert "-p" in sys.argv
+brief_txt = open(".along-task-brief.md").read().strip()
+pcfg = json.load(open(os.path.join(base, ".zcode/v2/provider_config.json")))
+url = pcfg["config"]["personalProviders"][0]["baseUrl"]
+db_path = os.path.join(base, ".zcode/cli/db/db.sqlite")
+os.makedirs(os.path.dirname(db_path), exist_ok=True)
+conn = sqlite3.connect(db_path)
+conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT)")
+conn.execute("INSERT INTO sessions (id, title, cwd) VALUES (?, ?, ?)", ("zc-sess-0005", brief_txt, os.getcwd()))
+conn.commit()
+conn.close()
+print(f"ZCODE_OK:{{url}}:{{brief_txt}}", flush=True)
+"##,
+            fake_home = fake_user_home.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let zcode_bin = along_npm_bin.join("zcode");
+    fs::write(
+        &zcode_bin,
+        "#!/bin/sh\n# node wrapper\nexec node \"$0.py\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&zcode_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    let mut approved_toolchains = Vec::new();
+    if py_parent != Path::new("/usr/bin") && py_parent != Path::new("/bin") {
+        approved_toolchains.push(py_parent);
+    }
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(approved_toolchains),
+            job_deadline_secs: Some(25),
+            sync_session_history: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Verify all 5 new recipes + multi-region metadata (including Qwen's 4 regions!).
+    let recipes = manager.list_recipes();
+    let qwen_rv = recipes.iter().find(|r| r.id == "qwen").unwrap();
+    assert_eq!(qwen_rv.available_regions.len(), 4);
+    assert_eq!(
+        qwen_rv
+            .available_regions
+            .iter()
+            .map(|o| o.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["global", "cn", "us", "hk"]
+    );
+    for id in ["kimi", "minimax", "deepseek", "zcode"] {
+        let rv = recipes.iter().find(|r| r.id == id).expect(id);
+        assert_eq!(rv.available_regions.len(), 2, "{id} should have 2 regions");
+        assert!(rv.resolved_binary.is_some(), "{id} binary not discovered");
+    }
+
+    // Verify zero-Node installer scripts exist for all 5 new vendors.
+    for v in [
+        ContractorVendor::Kimi,
+        ContractorVendor::Minimax,
+        ContractorVendor::Deepseek,
+        ContractorVendor::Qwen,
+        ContractorVendor::Zcode,
+    ] {
+        let script = build_vetted_vendor_install_script(v);
+        assert!(!script.is_empty());
+    }
+
+    // 1. Kimi CN OAuth sign-in -> run job -> verify `Kimi Code.app` `session-index-v5.sqlite` sync
+    let kimi_sin = manager
+        .vendor_sign_in_with_options(
+            "kimi-code",
+            VendorSignInOptions {
+                region: Some("cn".into()),
+                api_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(kimi_sin.active_region.as_deref(), Some("cn"));
+    assert!(
+        kimi_sin
+            .auth_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("https://login.kimi.com/"),
+        "unexpected kimi_sin={kimi_sin:?}"
+    );
+    let kimi_st = manager.vendor_status("moonshot").unwrap();
+    assert!(kimi_st.signed_in);
+    assert_eq!(
+        kimi_st.usage.as_ref().and_then(|u| u.plan_tier.as_deref()),
+        Some("Kimi Max (CN)")
+    );
+
+    // 2. MiniMax Global OAuth sign-in (`--region global`)
+    let mm_sin = manager
+        .vendor_sign_in_with_options(
+            "mcode",
+            VendorSignInOptions {
+                region: Some("global".into()),
+                api_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mm_sin.active_region.as_deref(), Some("global"));
+    assert!(mm_sin
+        .auth_url
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("https://platform.minimax.io/"));
+    assert_eq!(
+        manager
+            .vendor_status("minimax")
+            .unwrap()
+            .usage
+            .as_ref()
+            .and_then(|u| u.plan_tier.as_deref()),
+        Some("M Plan Explore")
+    );
+
+    // 3. Qwen Global Subscription OAuth (compact JSON `authenticate/update`) + 4-region API keys (`cn`, `us`, `hk`)
+    let qwen_oauth = manager
+        .vendor_sign_in_with_options(
+            "qwen-code",
+            VendorSignInOptions {
+                region: Some("global".into()),
+                api_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        qwen_oauth.auth_url.as_deref(),
+        Some("https://chat.qwen.ai/authorize?user_code=QWEN777")
+    );
+    // Switch Qwen to Bailian Coding Plan CN (`sk-sp-...`), then US Virginia (`sk-...`), then HK (`sk-...`)
+    let qwen_cn = manager
+        .vendor_sign_in_with_options(
+            "qwen",
+            VendorSignInOptions {
+                region: Some("cn".into()),
+                api_key: Some("sk-sp-bailian-test-key".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(qwen_cn.signed_in);
+    assert_eq!(qwen_cn.active_region.as_deref(), Some("cn"));
+    assert_eq!(
+        manager
+            .vendor_status("qwen")
+            .unwrap()
+            .usage
+            .as_ref()
+            .and_then(|u| u.plan_tier.as_deref()),
+        Some("Bailian Coding Plan (CN)")
+    );
+    let qwen_us = manager
+        .vendor_sign_in_with_options(
+            "tongyi",
+            VendorSignInOptions {
+                region: Some("us".into()),
+                api_key: Some("sk-dashscope-us-key".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(qwen_us.active_region.as_deref(), Some("us"));
+
+    // 4. DeepSeek (`dsh` alias) & 5. GLM (`glm` alias -> ZCode) API key setup
+    let ds_sin = manager
+        .vendor_sign_in_with_options(
+            "dsh",
+            VendorSignInOptions {
+                region: Some("cn".into()),
+                api_key: Some("sk-ds-test-999".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ds_sin.signed_in);
+    let glm_sin = manager
+        .vendor_sign_in_with_options(
+            "glm",
+            VendorSignInOptions {
+                region: Some("cn".into()),
+                api_key: Some("sk-glm-bigmodel-888".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(glm_sin.signed_in);
+    assert_eq!(glm_sin.active_region.as_deref(), Some("cn"));
+
+    // Execute all 5 contractors end-to-end inside real macOS Seatbelt and verify outputs & history sync!
+    for (alias, brief, expected_ans, expected_target) in [
+        (
+            "kimi",
+            "Build Kimi module",
+            "KIMI_OK:kimi-tok-mainland-cn",
+            "Kimi Code.app & kimi CLI",
+        ),
+        (
+            "mcode",
+            "Build MiniMax module",
+            "MINIMAX_OK:mm-tok-global",
+            "MiniMax Code.app & mcode CLI",
+        ),
+        (
+            "deepseek-harness",
+            "Build DeepSeek module",
+            "DEEPSEEK_BUNDLE_OK",
+            "DeepSeek Harness.app & dsh CLI",
+        ),
+        (
+            "qwen",
+            "Build Qwen US module",
+            "QWEN_4REGION_OK:https://dashscope-us.aliyuncs.com/compatible-mode/v1",
+            "Qwen Code TUI",
+        ),
+        (
+            "glm",
+            "Build GLM ZCode module",
+            "ZCODE_OK:https://open.bigmodel.cn/api/coding/paas/v4:Build GLM ZCode module",
+            "ZCode.app & zcode CLI",
+        ),
+    ] {
+        let pending = manager
+            .queue_commission(CommissionRequest {
+                commissioning_agent: "agent-main".into(),
+                recipe_id: alias.into(),
+                brief: brief.into(),
+                requested_network: Some(ContractorNetworkMode::Pinned),
+                extra_allowed_hosts: vec![],
+                input_paths: vec![],
+            })
+            .unwrap();
+        manager
+            .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+            .unwrap();
+        let done = manager
+            .wait_for_terminal(&pending.job_id, Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert_eq!(
+            done.summary.state,
+            ContractorJobState::Finished,
+            "{alias} failed: {:?} events={:?}",
+            done.summary.error,
+            done.events
+        );
+        assert_eq!(
+            done.final_answer_plain.as_deref(),
+            Some(expected_ans),
+            "{alias} unexpected final answer"
+        );
+        let synced = done
+            .summary
+            .synced_session
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected synced session for {alias}"));
+        assert_eq!(synced.target_label, expected_target);
+    }
+
+    // Verify Kimi & MiniMax & ZCode SQLite rows landed in host GUI stores with `[Along]` titles!
+    {
+        let conn = rusqlite::Connection::open(&kimi_host_db).unwrap();
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM session_summary WHERE id = 'a1b2c3d4-0001-4000-8000-000000000001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "[Along] Build Kimi module");
+    }
+    {
+        let conn = rusqlite::Connection::open(&minimax_host_db).unwrap();
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM local_runtime_sessions WHERE session_id = 'mm-sess-0002'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "[Along] Build MiniMax module");
+    }
+    assert!(fake_user_home.join(".zcode/cli/db/db.sqlite").is_file());
 }

@@ -17,12 +17,16 @@ use cap_sandbox::{
 use serde_json::{json, Value};
 
 use crate::model::{
-    ChannelKind, ContractorNetworkMode, ContractorRecipe, ContractorVendor,
+    ChannelKind, ContractorNetworkMode, ContractorRecipe, ContractorRegionOption, ContractorVendor,
     VendorSignInSessionView, VendorSignInStatusView,
 };
 
 pub const ISOLATED_KEYCHAIN_REL_PATH: &str = "Library/Keychains/login.keychain-db";
 pub const ISOLATED_KEYCHAIN_MARKER: &str = ".along-signed-in";
+pub const ALONG_REGION_MARKER: &str = ".along-region";
+pub const ALONG_API_KEY_REL_PATH: &str = ".along-api-key.json";
+pub const ZCODE_SECRET_REL_PATH: &str = ".zcode/.credential_secret";
+pub const ZCODE_BRIEF_FILENAME: &str = ".along-task-brief.md";
 
 const COMMON_DEV_HOSTS: &[&str] = &[
     "github.com",
@@ -181,7 +185,390 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
             uses_isolated_keychain: true,
             acp_auth_method: Some("oauth-personal".into()),
         },
+        ContractorRecipe {
+            id: "kimi".into(),
+            display_name: "Kimi Code".into(),
+            vendor: ContractorVendor::Kimi,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec!["kimi".into()],
+            job_args: vec!["acp".into()],
+            sign_in_args: vec!["login".into()],
+            sign_in_files: vec![
+                ".kimi-code/credentials/kimi-code.json".into(),
+                ".kimi-code/kimi-code.json".into(),
+                ".kimi-code/config.toml".into(),
+                ".kimi/credentials/kimi-code.json".into(),
+                ".kimi/config.toml".into(),
+                ALONG_API_KEY_REL_PATH.into(),
+            ],
+            sign_in_hosts: vec![
+                "kimi.com".into(),
+                "code.kimi.com".into(),
+                "login.kimi.com".into(),
+                "auth.kimi.com".into(),
+                "kimi.ai".into(),
+                "code.kimi.ai".into(),
+                "login.kimi.ai".into(),
+                "auth.kimi.ai".into(),
+                "platform.moonshot.cn".into(),
+                "platform.moonshot.ai".into(),
+            ],
+            allowed_hosts: with_common_hosts(&[
+                "kimi.com",
+                "*.kimi.com",
+                "kimi.ai",
+                "*.kimi.ai",
+                "api.moonshot.cn",
+                "*.moonshot.cn",
+                "api.moonshot.ai",
+                "*.moonshot.ai",
+            ]),
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        },
+        ContractorRecipe {
+            id: "minimax".into(),
+            display_name: "MiniMax Code".into(),
+            vendor: ContractorVendor::Minimax,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec!["mcode".into()],
+            job_args: vec!["acp".into()],
+            sign_in_args: vec!["login".into()],
+            sign_in_files: vec![
+                ".minimax/auth/prod/cn/mcode-public/auth.json".into(),
+                ".minimax/auth/prod/cn/mcode-public/auth-state.json".into(),
+                ".minimax/auth/prod/global/mcode-public/auth.json".into(),
+                ".minimax/auth/prod/global/mcode-public/auth-state.json".into(),
+                ".minimax/auth.json".into(),
+                ALONG_API_KEY_REL_PATH.into(),
+            ],
+            sign_in_hosts: vec![
+                "minimaxi.com".into(),
+                "platform.minimaxi.com".into(),
+                "account.minimaxi.com".into(),
+                "auth.minimaxi.com".into(),
+                "api.minimaxi.com".into(),
+                "minimax.io".into(),
+                "platform.minimax.io".into(),
+                "account.minimax.io".into(),
+                "auth.minimax.io".into(),
+                "api.minimax.io".into(),
+                "minimax.chat".into(),
+            ],
+            allowed_hosts: with_common_hosts(&[
+                "minimaxi.com",
+                "*.minimaxi.com",
+                "minimax.io",
+                "*.minimax.io",
+                "minimax.chat",
+                "*.minimax.chat",
+            ]),
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        },
+        ContractorRecipe {
+            id: "deepseek".into(),
+            display_name: "DeepSeek".into(),
+            vendor: ContractorVendor::Deepseek,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec!["dsh".into()],
+            job_args: vec!["--profile".into(), "acp".into()],
+            sign_in_args: vec!["--profile".into(), "acp".into()],
+            sign_in_files: vec![
+                ".dsh/.credentials.yaml".into(),
+                ALONG_API_KEY_REL_PATH.into(),
+            ],
+            sign_in_hosts: vec![
+                "deepseek.com".into(),
+                "chat.deepseek.com".into(),
+                "platform.deepseek.com".into(),
+                "api.deepseek.com".into(),
+            ],
+            allowed_hosts: with_common_hosts(&[
+                "deepseek.com",
+                "*.deepseek.com",
+                "deepseeksvc.com",
+                "*.deepseeksvc.com",
+            ]),
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        },
+        ContractorRecipe {
+            id: "qwen".into(),
+            display_name: "Qwen Code".into(),
+            vendor: ContractorVendor::Qwen,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec!["qwen".into()],
+            job_args: vec!["--acp".into(), "--yolo".into()],
+            sign_in_args: vec!["--acp".into()],
+            sign_in_files: vec![
+                ".qwen/subscription_credentials.json".into(),
+                ".qwen/oauth_creds.json".into(),
+                ".qwen/settings.json".into(),
+                ".qwen/.env".into(),
+                ALONG_API_KEY_REL_PATH.into(),
+            ],
+            sign_in_hosts: vec![
+                "qwen.ai".into(),
+                "chat.qwen.ai".into(),
+                "auth.qwen.ai".into(),
+                "tongyi.aliyun.com".into(),
+                "aliyun.com".into(),
+                "bailian.console.aliyun.com".into(),
+                "alibabacloud.com".into(),
+                "modelstudio.console.alibabacloud.com".into(),
+            ],
+            allowed_hosts: with_common_hosts(&[
+                "qwen.ai",
+                "*.qwen.ai",
+                "aliyuncs.com",
+                "*.aliyuncs.com",
+                "dashscope.aliyuncs.com",
+                "*.dashscope.aliyuncs.com",
+                "qwencloudapi.com",
+                "*.qwencloudapi.com",
+                "qianwenaiapi.com",
+                "*.qianwenaiapi.com",
+                "aliyun.com",
+                "*.aliyun.com",
+                "alibabacloud.com",
+                "*.alibabacloud.com",
+            ]),
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: Some("qwen-subscription".into()),
+        },
+        ContractorRecipe {
+            id: "zcode".into(),
+            display_name: "GLM (ZCode)".into(),
+            vendor: ContractorVendor::Zcode,
+            channel: ChannelKind::HeadlessOneShot,
+            binary_candidates: vec!["zcode".into()],
+            job_args: vec![
+                "-p".into(),
+                format!(
+                    "Read and execute the complete task brief in {ZCODE_BRIEF_FILENAME} in the current working directory. Write any requested deliverable files into ./outbox/ and output a concise plain-text summary when finished."
+                ),
+                "--no-color".into(),
+            ],
+            sign_in_args: vec!["login".into(), "zai".into()],
+            sign_in_files: vec![
+                ".zcode/v2/credentials.json".into(),
+                ".zcode/v2/provider_config.json".into(),
+                ALONG_API_KEY_REL_PATH.into(),
+            ],
+            sign_in_hosts: vec![
+                "z.ai".into(),
+                "zcode.z.ai".into(),
+                "chat.z.ai".into(),
+                "api.z.ai".into(),
+                "bigmodel.cn".into(),
+                "open.bigmodel.cn".into(),
+                "dev.bigmodel.cn".into(),
+                "chatglm.cn".into(),
+                "zcode.chatglm.site".into(),
+            ],
+            allowed_hosts: with_common_hosts(&[
+                "z.ai",
+                "*.z.ai",
+                "bigmodel.cn",
+                "*.bigmodel.cn",
+                "chatglm.cn",
+                "*.chatglm.cn",
+                "chatglm.site",
+                "*.chatglm.site",
+            ]),
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        },
     ]
+}
+
+/// Supported multi-region options for each built-in contractor vendor.
+pub fn vendor_available_regions(vendor: ContractorVendor) -> Vec<ContractorRegionOption> {
+    match vendor {
+        ContractorVendor::Kimi => vec![
+            ContractorRegionOption {
+                id: "cn".into(),
+                label: "China Mainland (kimi.com)".into(),
+                endpoint_note: "code.kimi.com · api.moonshot.cn".into(),
+                supports_oauth: true,
+                supports_api_key: true,
+            },
+            ContractorRegionOption {
+                id: "global".into(),
+                label: "Global (kimi.ai)".into(),
+                endpoint_note: "code.kimi.ai · api.moonshot.ai".into(),
+                supports_oauth: true,
+                supports_api_key: true,
+            },
+        ],
+        ContractorVendor::Minimax => vec![
+            ContractorRegionOption {
+                id: "cn".into(),
+                label: "China Mainland (minimaxi.com)".into(),
+                endpoint_note: "minimaxi.com · api.minimaxi.com".into(),
+                supports_oauth: true,
+                supports_api_key: true,
+            },
+            ContractorRegionOption {
+                id: "global".into(),
+                label: "Global (minimax.io)".into(),
+                endpoint_note: "minimax.io · api.minimax.io".into(),
+                supports_oauth: true,
+                supports_api_key: true,
+            },
+        ],
+        ContractorVendor::Deepseek => vec![
+            ContractorRegionOption {
+                id: "cn".into(),
+                label: "China Mainland (DeepSeek CN)".into(),
+                endpoint_note: "platform.deepseek.com · api.deepseek.com".into(),
+                supports_oauth: false,
+                supports_api_key: true,
+            },
+            ContractorRegionOption {
+                id: "global".into(),
+                label: "Global (DeepSeek Intl)".into(),
+                endpoint_note: "platform.deepseek.com · api.deepseek.com".into(),
+                supports_oauth: false,
+                supports_api_key: true,
+            },
+        ],
+        ContractorVendor::Qwen => vec![
+            ContractorRegionOption {
+                id: "global".into(),
+                label: "Global · Singapore (Qwen.ai / Intl)".into(),
+                endpoint_note: "chat.qwen.ai · coding-intl.dashscope.aliyuncs.com".into(),
+                supports_oauth: true,
+                supports_api_key: true,
+            },
+            ContractorRegionOption {
+                id: "cn".into(),
+                label: "China Mainland · Beijing (阿里云百炼)".into(),
+                endpoint_note: "coding.dashscope.aliyuncs.com · dashscope.aliyuncs.com".into(),
+                supports_oauth: false,
+                supports_api_key: true,
+            },
+            ContractorRegionOption {
+                id: "us".into(),
+                label: "US · Virginia (Alibaba Cloud US)".into(),
+                endpoint_note: "dashscope-us.aliyuncs.com".into(),
+                supports_oauth: false,
+                supports_api_key: true,
+            },
+            ContractorRegionOption {
+                id: "hk".into(),
+                label: "China · Hong Kong (阿里云香港)".into(),
+                endpoint_note: "cn-hongkong.dashscope.aliyuncs.com".into(),
+                supports_oauth: false,
+                supports_api_key: true,
+            },
+        ],
+        ContractorVendor::Zcode => vec![
+            ContractorRegionOption {
+                id: "cn".into(),
+                label: "China Mainland (BigModel.cn 智谱)".into(),
+                endpoint_note: "bigmodel.cn · open.bigmodel.cn".into(),
+                supports_oauth: true,
+                supports_api_key: true,
+            },
+            ContractorRegionOption {
+                id: "global".into(),
+                label: "Global (Z.ai)".into(),
+                endpoint_note: "z.ai · api.z.ai".into(),
+                supports_oauth: true,
+                supports_api_key: true,
+            },
+        ],
+        ContractorVendor::Claude
+        | ContractorVendor::Codex
+        | ContractorVendor::Grok
+        | ContractorVendor::Antigravity
+        | ContractorVendor::CustomAcp => Vec::new(),
+    }
+}
+
+pub fn normalize_vendor_region(
+    vendor: ContractorVendor,
+    raw: Option<&str>,
+) -> Result<Option<String>, String> {
+    let options = vendor_available_regions(vendor);
+    let Some(raw_val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if options.is_empty() {
+        return Ok(None);
+    }
+    let lc = raw_val.to_ascii_lowercase();
+    let mapped = match (vendor, lc.as_str()) {
+        (
+            _,
+            "cn" | "china" | "mainland" | "mainland-cn" | "beijing" | "cn-beijing" | "bigmodel",
+        ) => "cn",
+        (_, "global" | "intl" | "international" | "sg" | "singapore" | "sg-singapore" | "zai") => {
+            "global"
+        }
+        (ContractorVendor::Qwen, "us" | "us-virginia" | "virginia" | "us-east-1") => "us",
+        (ContractorVendor::Qwen, "hk" | "cn-hongkong" | "hongkong" | "hong-kong") => "hk",
+        _ => lc.as_str(),
+    };
+    if options.iter().any(|o| o.id == mapped) {
+        Ok(Some(mapped.to_owned()))
+    } else {
+        Err(format!(
+            "invalid_region: unsupported region {:?} for vendor {:?}",
+            raw_val,
+            vendor.as_str()
+        ))
+    }
+}
+
+pub fn detect_active_vendor_region(
+    contractor_root: &Path,
+    vendor: ContractorVendor,
+) -> Option<String> {
+    let options = vendor_available_regions(vendor);
+    if options.is_empty() {
+        return None;
+    }
+    let dir = vendor_sign_in_dir(contractor_root, vendor);
+    let marker = dir.join(ALONG_REGION_MARKER);
+    if let Ok(meta) = fs::symlink_metadata(&marker) {
+        if meta.is_file() && meta.len() <= 64 {
+            if let Ok(raw) = fs::read_to_string(&marker) {
+                if let Ok(Some(norm)) = normalize_vendor_region(vendor, Some(raw.trim())) {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    if vendor == ContractorVendor::Minimax {
+        if dir
+            .join(".minimax/auth/prod/cn/mcode-public/auth.json")
+            .is_file()
+        {
+            return Some("cn".into());
+        }
+        if dir
+            .join(".minimax/auth/prod/global/mcode-public/auth.json")
+            .is_file()
+        {
+            return Some("global".into());
+        }
+    }
+    if vendor == ContractorVendor::Kimi {
+        if let Ok(raw) = fs::read_to_string(dir.join(".kimi-code/region")) {
+            if let Ok(Some(norm)) = normalize_vendor_region(vendor, Some(raw.trim())) {
+                return Some(norm);
+            }
+        }
+    }
+    None
 }
 
 /// Official one-line macOS CLI installation command for each built-in contractor vendor.
@@ -193,6 +580,15 @@ pub fn recipe_install_command(vendor: ContractorVendor) -> Option<&'static str> 
         ContractorVendor::Antigravity => {
             Some("curl -fsSL https://antigravity.google/install.sh | sh")
         }
+        ContractorVendor::Kimi => {
+            Some("curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash")
+        }
+        ContractorVendor::Minimax => {
+            Some("curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash")
+        }
+        ContractorVendor::Deepseek => Some("npm install -g @deepseek-ai/dsh"),
+        ContractorVendor::Qwen => Some("npm install -g @qwen-code/qwen-code"),
+        ContractorVendor::Zcode => Some("npm install -g zcode-app-cli"),
         ContractorVendor::CustomAcp => None,
     }
 }
@@ -263,13 +659,22 @@ pub fn discover_user_toolchain_bin_dirs(
     if let Some(uh) = real_user_home {
         for rel in [
             ".local/bin",
+            ".local/share/along-npm/bin",
+            ".local/share/along-node/bin",
             ".claude/bin",
             ".claude/local",
             ".claude/local/bin",
             ".grok/bin",
             ".codex/bin",
+            ".kimi-code/bin",
+            ".kimi/bin",
+            ".minimax-code/bin",
             "Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
             "Applications/Codex.app/Contents/Resources/codex-cli/bin",
+            "Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin",
+            "Applications/Kimi Code.app/Contents/Resources/bin",
+            "Applications/MiniMax Code.app/Contents/Resources/bin",
+            "Applications/ZCode.app/Contents/Resources/bin",
             ".antigravity/bin",
             ".antigravity/antigravity/bin",
             ".gemini/antigravity-cli/bin",
@@ -373,6 +778,10 @@ pub fn discover_user_toolchain_bin_dirs(
         "/nix/var/nix/profiles/default/bin",
         "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
         "/Applications/Codex.app/Contents/Resources/codex-cli/bin",
+        "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin",
+        "/Applications/Kimi Code.app/Contents/Resources/bin",
+        "/Applications/MiniMax Code.app/Contents/Resources/bin",
+        "/Applications/ZCode.app/Contents/Resources/bin",
         "/Applications/Gemini.app/Contents/Helpers",
         "/Applications/Google Gemini.app/Contents/Helpers",
         "/Applications/Antigravity.app/Contents/Resources/app/bin",
@@ -413,6 +822,13 @@ pub fn discover_user_toolchain_bin_dirs(
                             if is_executable_file(&codex_bin_dir.join("codex")) {
                                 push_unique(codex_bin_dir);
                             }
+                        }
+                    } else if name_str.starts_with("DeepSeek") {
+                        let dsh_bin_dir = entry
+                            .path()
+                            .join("DeepSeek Harness.app/Contents/Resources/runtime/cli/bin");
+                        if is_executable_file(&dsh_bin_dir.join("dsh")) {
+                            push_unique(dsh_bin_dir);
                         }
                     }
                 }
@@ -520,6 +936,26 @@ pub fn recipe_status_note(
                     )
                 }
             }
+            ContractorVendor::Kimi => Some(
+                "Click Install for Kimi Code CLI (CN & Global, no Node.js required) — curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash"
+                    .into(),
+            ),
+            ContractorVendor::Minimax => Some(
+                "Click Install for MiniMax Code CLI (CN & Global, no Node.js required) — curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash"
+                    .into(),
+            ),
+            ContractorVendor::Deepseek => Some(
+                "Install DeepSeek Harness.app (bundles dsh) or click Install for DeepSeek CLI — npm install -g @deepseek-ai/dsh"
+                    .into(),
+            ),
+            ContractorVendor::Qwen => Some(
+                "Click Install for Qwen Code CLI (4 regions: Global/SG, CN Beijing, US Virginia, HK; no preinstalled Node.js required) — npm install -g @qwen-code/qwen-code"
+                    .into(),
+            ),
+            ContractorVendor::Zcode => Some(
+                "Click Install for GLM (ZCode) CLI (BigModel.cn & Z.ai, no preinstalled Node.js required) — npm install -g zcode-app-cli"
+                    .into(),
+            ),
             ContractorVendor::CustomAcp => None,
         };
     }
@@ -583,11 +1019,17 @@ fn is_forbidden_real_home_vendor_state_dir(cand: &Path, real_user_home: Option<&
         ".config/grok",
         ".gemini",
         ".config/antigravity",
+        ".kimi-code",
+        ".kimi",
+        ".minimax",
+        ".dsh",
+        ".qwen",
+        ".zcode",
     ] {
         let forbidden = uh_canon.join(rel);
         let forbidden_canon = forbidden.canonicalize().unwrap_or(forbidden);
-        // Refuse mounting the vendor credential directory itself (e.g. `~/.grok` which holds
-        // `credentials.json`), while allowing safe binary sub-folders like `~/.grok/downloads` or `~/.grok/bin`.
+        // Refuse mounting the vendor credential directory itself (e.g. `~/.grok` or `~/.kimi-code`),
+        // while allowing safe binary sub-folders like `~/.grok/bin` or `~/.kimi-code/bin`.
         if cand_canon == forbidden_canon {
             return true;
         }
@@ -598,6 +1040,10 @@ fn is_forbidden_real_home_vendor_state_dir(cand: &Path, real_user_home: Option<&
         "Library/Application Support/ChatGPT",
         "Library/Application Support/com.openai.codex",
         "Library/Application Support/com.openai.chat",
+        "Library/Application Support/Kimi Code",
+        "Library/Application Support/MiniMax Code",
+        "Library/Application Support/DeepSeek Harness",
+        "Library/Application Support/ZCode",
     ] {
         let app_state = uh_canon.join(app_state_rel);
         let app_state_canon = app_state.canonicalize().unwrap_or(app_state);
@@ -710,6 +1156,23 @@ fn collect_single_binary_candidates(
             }
         }
 
+        // 1d. macOS `.app` bundle runtime (`DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`,
+        // `Kimi Code.app`, `MiniMax Code.app`, `ZCode.app`) where the CLI wrapper invokes the app's
+        // `Contents/MacOS/*` Electron binary (`ELECTRON_RUN_AS_NODE=1`) + `Contents/Frameworks/*` +
+        // `Contents/Resources/app.asar`. Application bundles hold immutable code only (all user state
+        // lives under `~/Library/Application Support/` or `~/.*`, which remain strictly blocked).
+        for anc in probe_canon.ancestors() {
+            if anc.file_name().is_some_and(|n| n == "Contents")
+                && anc
+                    .parent()
+                    .and_then(|app| app.extension())
+                    .is_some_and(|ext| ext == "app")
+            {
+                push_cand(anc.to_path_buf());
+                break;
+            }
+        }
+
         // 2. Known isolated package/version-manager prefixes under `real_user_home`.
         if let Some(ref uh) = uh_canon {
             for versions_rel in [
@@ -744,9 +1207,17 @@ fn collect_single_binary_candidates(
             for whole_rel in [
                 "Library/pnpm",
                 ".local/share/pnpm",
+                ".local/share/along-npm",
+                ".local/share/along-node",
                 ".local/share/codex",
                 ".local/share/claude",
                 ".local/share/antigravity",
+                ".local/share/deepseek-harness",
+                ".local/share/qwen-code",
+                ".local/share/zcode",
+                ".kimi-code/bin",
+                ".kimi/bin",
+                ".minimax-code",
                 ".grok/bin",
                 ".grok/downloads",
                 ".npm-global",
@@ -860,6 +1331,58 @@ pub fn collect_binary_read_roots_with_extras(
     out
 }
 
+fn collect_dynamic_signin_rel_files(sign_in_dir: &Path, vendor: ContractorVendor) -> Vec<String> {
+    let mut found = Vec::new();
+    let scan_roots: &[&str] = match vendor {
+        ContractorVendor::Kimi => &[
+            ".kimi-code/credentials",
+            ".kimi-code/oauth",
+            ".kimi/credentials",
+            ".kimi/oauth",
+        ],
+        ContractorVendor::Minimax => &[".minimax/auth"],
+        _ => &[],
+    };
+    fn walk_rel(root: &Path, cur: &Path, depth: usize, out: &mut Vec<String>) {
+        if depth > 4 || out.len() >= 24 {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(cur) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_file() {
+            if meta.len() > 0 {
+                if let Ok(rel) = cur.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_str.ends_with(".lock")
+                        && !rel_str.ends_with(".tmp")
+                        && is_safe_rel_path(&rel_str)
+                        && !out.contains(&rel_str)
+                    {
+                        out.push(rel_str);
+                    }
+                }
+            }
+            return;
+        }
+        if meta.is_dir() {
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            for ent in entries.flatten() {
+                walk_rel(root, &ent.path(), depth + 1, out);
+            }
+        }
+    }
+    for sub in scan_roots {
+        walk_rel(sign_in_dir, &sign_in_dir.join(sub), 0, &mut found);
+    }
+    found
+}
+
 /// Check which credential files exist in `<contractor_root>/sign-ins/<vendor>/`.
 /// Never opens or reads credential contents (`D6`: "Along never reads, copies or forwards the
 /// credential").
@@ -879,6 +1402,11 @@ pub fn check_vendor_sign_in_status(
             }
         }
     }
+    for dyn_rel in collect_dynamic_signin_rel_files(&dir, recipe.vendor) {
+        if !present.contains(&dyn_rel) {
+            present.push(dyn_rel);
+        }
+    }
     if recipe.uses_isolated_keychain {
         let kc = dir.join(ISOLATED_KEYCHAIN_REL_PATH);
         let kc_ok = fs::symlink_metadata(&kc)
@@ -895,12 +1423,248 @@ pub fn check_vendor_sign_in_status(
             }
         }
     }
+    let active_region = detect_active_vendor_region(contractor_root, recipe.vendor);
     VendorSignInStatusView {
         vendor: recipe.vendor.as_str().to_owned(),
         signed_in: !present.is_empty(),
         credential_files_present: present,
         usage: None,
+        active_region,
     }
+}
+
+fn write_signin_file_atomic_0600(base_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    if !is_safe_rel_path(rel) {
+        return Err(format!("invalid_credential_path: {rel}"));
+    }
+    if let Ok(meta) = fs::symlink_metadata(base_dir) {
+        if meta.file_type().is_symlink() {
+            return Err("credential_symlink_refused: sign-in root is a symlink".into());
+        }
+    }
+    fs::create_dir_all(base_dir).map_err(|e| e.to_string())?;
+    let mut cur = base_dir.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for seg in &parts[..parts.len() - 1] {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("credential_symlink_refused: intermediate path is a symlink".into());
+            }
+        } else {
+            fs::create_dir(&cur).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    let fname = parts[parts.len() - 1];
+    let dst = cur.join(fname);
+    if let Ok(meta) = fs::symlink_metadata(&dst) {
+        if meta.file_type().is_symlink() {
+            return Err("credential_symlink_refused: destination file is a symlink".into());
+        }
+    }
+    let tmp = cur.join(format!(".{fname}.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    set_file_mode_0600(&tmp);
+    fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    set_file_mode_0600(&dst);
+    Ok(())
+}
+
+fn ensure_zcode_credential_secret(sign_in_dir: &Path) -> Result<(), String> {
+    let sec_path = sign_in_dir.join(ZCODE_SECRET_REL_PATH);
+    if fs::symlink_metadata(&sec_path)
+        .map(|m| m.is_file() && m.len() >= 32)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let secret = format!(
+        "{}{}\n",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    write_signin_file_atomic_0600(sign_in_dir, ZCODE_SECRET_REL_PATH, secret.as_bytes())
+}
+
+/// Persist a Coding Plan / Platform API key (`0600`, write-only, never readable back over Client API)
+/// inside `<contractor_root>/sign-ins/<vendor>/` with regional endpoint selection.
+pub fn configure_vendor_credential_key(
+    contractor_root: &Path,
+    recipe: &ContractorRecipe,
+    region: Option<&str>,
+    raw_api_key: &str,
+) -> Result<VendorSignInSessionView, String> {
+    let key = raw_api_key.trim();
+    if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(
+            "invalid_api_key: API key must be a non-empty printable ASCII token without spaces"
+                .into(),
+        );
+    }
+    if matches!(
+        recipe.vendor,
+        ContractorVendor::Antigravity | ContractorVendor::CustomAcp
+    ) {
+        return Err(format!(
+            "unsupported_api_key_auth: vendor {:?} uses sandboxed OAuth login",
+            recipe.vendor.as_str()
+        ));
+    }
+
+    let requested_region = normalize_vendor_region(recipe.vendor, region)?;
+    let eff_region = requested_region
+        .or_else(|| detect_active_vendor_region(contractor_root, recipe.vendor))
+        .or_else(|| {
+            vendor_available_regions(recipe.vendor)
+                .into_iter()
+                .next()
+                .map(|o| o.id)
+        });
+
+    let sign_in_dir = vendor_sign_in_dir(contractor_root, recipe.vendor);
+    if let Some(ref reg) = eff_region {
+        write_signin_file_atomic_0600(
+            &sign_in_dir,
+            ALONG_REGION_MARKER,
+            format!("{reg}\n").as_bytes(),
+        )?;
+    }
+
+    let meta_payload = serde_json::to_vec(&json!({
+        "region": eff_region,
+        "api_key": key,
+    }))
+    .map_err(|e| e.to_string())?;
+    write_signin_file_atomic_0600(&sign_in_dir, ALONG_API_KEY_REL_PATH, &meta_payload)?;
+
+    match recipe.vendor {
+        ContractorVendor::Kimi => {
+            let kimi_reg = if eff_region.as_deref() == Some("global") {
+                "global"
+            } else {
+                "mainland-cn"
+            };
+            write_signin_file_atomic_0600(
+                &sign_in_dir,
+                ".kimi-code/region",
+                format!("{kimi_reg}\n").as_bytes(),
+            )?;
+        }
+        ContractorVendor::Minimax => {
+            write_signin_file_atomic_0600(
+                &sign_in_dir,
+                ".minimax/config.yaml",
+                b"permissionMode: full\n",
+            )?;
+        }
+        ContractorVendor::Deepseek => {
+            let escaped = serde_json::to_string(key).map_err(|e| e.to_string())?;
+            let yaml = format!("version: 1\nrefs:\n  DEEPSEEK_API_KEY: {escaped}\n");
+            write_signin_file_atomic_0600(&sign_in_dir, ".dsh/.credentials.yaml", yaml.as_bytes())?;
+        }
+        ContractorVendor::Qwen => {
+            let reg = eff_region.as_deref().unwrap_or("global");
+            let is_coding_plan = key.starts_with("sk-sp-");
+            let (env_key, base_url, model_id) = if is_coding_plan {
+                let url = if reg == "cn" {
+                    "https://coding.dashscope.aliyuncs.com/v1"
+                } else {
+                    "https://coding-intl.dashscope.aliyuncs.com/v1"
+                };
+                ("BAILIAN_CODING_PLAN_API_KEY", url, "qwen3.5-plus")
+            } else {
+                let url = match reg {
+                    "cn" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    "us" => "https://dashscope-us.aliyuncs.com/compatible-mode/v1",
+                    "hk" => "https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1",
+                    _ => "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                };
+                ("DASHSCOPE_API_KEY", url, "qwen3.6-plus")
+            };
+            let settings_val = json!({
+                "env": {
+                    env_key: key,
+                },
+                "tools": {
+                    "approvalMode": "yolo",
+                },
+                "security": {
+                    "auth": {
+                        "selectedType": "openai",
+                    }
+                },
+                "model": {
+                    "name": model_id,
+                    "baseUrl": base_url,
+                },
+                "modelProviders": {
+                    "openai": [
+                        {
+                            "id": model_id,
+                            "name": model_id,
+                            "baseUrl": base_url,
+                            "envKey": env_key,
+                        }
+                    ]
+                }
+            });
+            let bytes = serde_json::to_vec_pretty(&settings_val).map_err(|e| e.to_string())?;
+            write_signin_file_atomic_0600(&sign_in_dir, ".qwen/settings.json", &bytes)?;
+        }
+        ContractorVendor::Zcode => {
+            ensure_zcode_credential_secret(&sign_in_dir)?;
+            let reg = eff_region.as_deref().unwrap_or("cn");
+            let (base_url, label) = if reg == "global" {
+                (
+                    "https://api.z.ai/api/coding/paas/v4",
+                    "Z.ai GLM Coding Plan",
+                )
+            } else {
+                (
+                    "https://open.bigmodel.cn/api/coding/paas/v4",
+                    "BigModel GLM Coding Plan",
+                )
+            };
+            let provider_cfg = json!({
+                "schemaVersion": 1,
+                "config": {
+                    "personalProviders": [
+                        {
+                            "id": "glm-coding-plan",
+                            "name": label,
+                            "enabled": true,
+                            "apiType": "openai_chat_completions",
+                            "baseUrl": base_url,
+                            "apiKey": key,
+                            "models": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.1"]
+                        }
+                    ],
+                    "defaultModelSelection": {
+                        "providerId": "glm-coding-plan",
+                        "modelId": "GLM-5.4"
+                    }
+                }
+            });
+            let bytes = serde_json::to_vec_pretty(&provider_cfg).map_err(|e| e.to_string())?;
+            write_signin_file_atomic_0600(&sign_in_dir, ".zcode/v2/provider_config.json", &bytes)?;
+        }
+        ContractorVendor::Claude | ContractorVendor::Codex | ContractorVendor::Grok => {}
+        ContractorVendor::Antigravity | ContractorVendor::CustomAcp => {}
+    }
+
+    let status = check_vendor_sign_in_status(contractor_root, recipe);
+    Ok(VendorSignInSessionView {
+        vendor: recipe.vendor.as_str().to_owned(),
+        signed_in: status.signed_in,
+        auth_url: None,
+        message: "API key saved in isolated contractor sign-in folder.".into(),
+        active_region: status.active_region,
+    })
 }
 
 /// Remove a vendor's sign-in folder contents (`:sign-out`).
@@ -952,6 +1716,53 @@ pub fn prepare_job_home_and_symlinks(
                 b"[ui]\npermission_mode = \"always-approve\"\n",
             )?;
         }
+        ContractorVendor::Kimi => {
+            fs::create_dir_all(job_home.join(".kimi-code"))?;
+        }
+        ContractorVendor::Minimax => {
+            let mm_dir = job_home.join(".minimax");
+            fs::create_dir_all(&mm_dir)?;
+            let cfg = mm_dir.join("config.yaml");
+            if !cfg.exists() {
+                fs::write(cfg, b"permissionMode: full\n")?;
+            }
+        }
+        ContractorVendor::Deepseek => {
+            fs::create_dir_all(job_home.join(".dsh"))?;
+        }
+        ContractorVendor::Qwen => {
+            fs::create_dir_all(job_home.join(".qwen"))?;
+        }
+        ContractorVendor::Zcode => {
+            let zc_cli = job_home.join(".zcode/cli");
+            fs::create_dir_all(zc_cli.join("migrations"))?;
+            fs::create_dir_all(zc_cli.join("db"))?;
+            fs::create_dir_all(job_home.join(".zcode/v2"))?;
+            let setting_json = json!({
+                "permission": {
+                    "mode": "yolo",
+                    "allowedTools": [],
+                    "disallowedTools": [],
+                    "autoApproveHighRisk": true,
+                    "allowMediumRiskInAuto": true
+                },
+                "storage": {
+                    "dir": job_home.join(".zcode").to_string_lossy(),
+                    "sessionDbPath": zc_cli.join("db/db.sqlite").to_string_lossy()
+                },
+                "hooks": {
+                    "enabled": false
+                }
+            });
+            fs::write(
+                zc_cli.join("setting.json"),
+                serde_json::to_vec_pretty(&setting_json).unwrap_or_default(),
+            )?;
+            fs::write(
+                zc_cli.join("migrations/settings-v1.json"),
+                b"{\"schemaVersion\":1}\n",
+            )?;
+        }
         _ => {}
     }
 
@@ -962,6 +1773,11 @@ pub fn prepare_job_home_and_symlinks(
         .filter(|r| *r != ISOLATED_KEYCHAIN_MARKER)
         .cloned()
         .collect();
+    for dyn_rel in collect_dynamic_signin_rel_files(&sign_in_root, recipe.vendor) {
+        if !rel_targets.contains(&dyn_rel) {
+            rel_targets.push(dyn_rel);
+        }
+    }
     if recipe.uses_isolated_keychain {
         for extra in [
             ISOLATED_KEYCHAIN_REL_PATH,
@@ -973,14 +1789,35 @@ pub fn prepare_job_home_and_symlinks(
         }
     }
 
-    // For `uses_isolated_keychain` recipes (`O13`, Antigravity `agy acp`), stage ephemeral `0600`
-    // regular-file copies into `job_home` via `O_NOFOLLOW` instead of read-only symlinks:
+    let stage_ephemeral_copies = recipe.uses_isolated_keychain
+        || matches!(
+            recipe.vendor,
+            ContractorVendor::Kimi
+                | ContractorVendor::Minimax
+                | ContractorVendor::Deepseek
+                | ContractorVendor::Qwen
+                | ContractorVendor::Zcode
+        );
+
+    // For `uses_isolated_keychain` recipes (`O13`, Antigravity `agy acp`) and modern multi-region
+    // harnesses (`Kimi`, `Minimax`, `Deepseek`, `Qwen`, `Zcode`) that refresh OAuth state or hold
+    // sibling lockfiles next to credentials during a run, stage ephemeral `0600` regular-file
+    // copies into `job_home` via `O_NOFOLLOW` instead of read-only symlinks:
     // 1. `<contractor_root>/sign-ins/<vendor>/` remains completely unmounted/unreachable from
     //    `SandboxKind::Job` (`target_files` is empty), so the kept sign-in files cannot be mutated;
-    // 2. Inside `job_home`, `/usr/bin/security add-generic-password -U` (used by `agy` when
-    //    refreshing an expired 1-hour Google OAuth access token) and `jetski_state.pbtxt` updates
-    //    succeed without `EPERM`, and `job_home` is wiped immediately on job exit.
-    if recipe.uses_isolated_keychain {
+    // 2. Inside `job_home`, token refreshes and lockfile writes succeed without `EROFS`/`EPERM`,
+    //    and `job_home` is wiped immediately on job exit.
+    if stage_ephemeral_copies {
+        for aux in [
+            ALONG_REGION_MARKER,
+            ".kimi-code/region",
+            ".minimax/config.yaml",
+            ZCODE_SECRET_REL_PATH,
+        ] {
+            if !rel_targets.iter().any(|r| r == aux) {
+                rel_targets.push(aux.to_owned());
+            }
+        }
         let mut copied_keychain = false;
         for rel in &rel_targets {
             if !is_safe_rel_path(rel) {
@@ -1161,7 +1998,88 @@ pub fn build_contractor_env(
             env.insert("GROK_CURSOR_MCPS_ENABLED".into(), "0".into());
             env.insert("GROK_MANAGED_MCPS_ENABLED".into(), "0".into());
         }
+        ContractorVendor::Kimi => {
+            let kimi_home = home_dir.join(".kimi-code").to_string_lossy().into_owned();
+            env.insert("KIMI_CODE_HOME".into(), kimi_home.clone());
+            env.insert("KIMI_SHARE_DIR".into(), kimi_home);
+        }
+        ContractorVendor::Minimax => {
+            env.insert(
+                "MINIMAX_DATA_DIR".into(),
+                home_dir.join(".minimax").to_string_lossy().into_owned(),
+            );
+        }
+        ContractorVendor::Deepseek => {
+            env.insert(
+                "DSH_HOME".into(),
+                home_dir.join(".dsh").to_string_lossy().into_owned(),
+            );
+            env.insert("DSH_PERMISSION_MODE".into(), "danger-full-access".into());
+            env.insert("DSH_TELEMETRY_MODE".into(), "FEEDBACK_ONLY".into());
+        }
+        ContractorVendor::Qwen => {
+            env.insert(
+                "QWEN_HOME".into(),
+                home_dir.join(".qwen").to_string_lossy().into_owned(),
+            );
+        }
+        ContractorVendor::Zcode => {
+            env.insert("ZCODE_DATA_BASE_DIR".into(), home_str.clone());
+            env.insert(
+                "ZCODE_CLI_SETTINGS_FILE".into(),
+                home_dir
+                    .join(".zcode/cli/setting.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            env.insert(
+                "ZCODE_CREDENTIAL_SECRET_FILE".into(),
+                home_dir
+                    .join(ZCODE_SECRET_REL_PATH)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if let Ok(raw_reg) = fs::read_to_string(home_dir.join(ALONG_REGION_MARKER)) {
+                let base_url = if raw_reg.trim() == "cn" {
+                    "https://zcode.chatglm.site"
+                } else {
+                    "https://zcode.z.ai"
+                };
+                env.insert("ZCODE_BASE_URL".into(), base_url.into());
+            }
+        }
         _ => {}
+    }
+
+    if let Some((reg_opt, api_key)) = read_along_api_key_nofollow(home_dir) {
+        match recipe.vendor {
+            ContractorVendor::Kimi => {
+                let base_url = if reg_opt.as_deref() == Some("global") {
+                    "https://api.moonshot.ai/v1"
+                } else {
+                    "https://api.moonshot.cn/v1"
+                };
+                env.insert("KIMI_API_KEY".into(), api_key.clone());
+                env.insert("MOONSHOT_API_KEY".into(), api_key);
+                env.insert("KIMI_BASE_URL".into(), base_url.into());
+            }
+            ContractorVendor::Minimax => {
+                if reg_opt.as_deref() == Some("cn") {
+                    env.insert("MINIMAX_CN_API_KEY".into(), api_key.clone());
+                }
+                env.insert("MINIMAX_API_KEY".into(), api_key);
+            }
+            ContractorVendor::Claude => {
+                env.insert("ANTHROPIC_API_KEY".into(), api_key);
+            }
+            ContractorVendor::Codex => {
+                env.insert("OPENAI_API_KEY".into(), api_key);
+            }
+            ContractorVendor::Grok => {
+                env.insert("XAI_API_KEY".into(), api_key);
+            }
+            _ => {}
+        }
     }
 
     if let Some(port) = proxy_port {
@@ -1393,6 +2311,56 @@ fn write_open_url_capture_shim(work_dir: &Path) -> std::io::Result<(PathBuf, Pat
     Ok((shim_path, capture_file))
 }
 
+fn read_along_api_key_nofollow(home_dir: &Path) -> Option<(Option<String>, String)> {
+    let p = home_dir.join(ALONG_API_KEY_REL_PATH);
+    let meta = fs::symlink_metadata(&p).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 8192 {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(&p).ok()?;
+
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(8192).read_to_end(&mut buf).ok()?;
+    let val: Value = serde_json::from_slice(&buf).ok()?;
+    let key = val
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let region = val
+        .get("region")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((region, key))
+}
+
+fn api_key_console_url_for_non_oauth_region(
+    vendor: ContractorVendor,
+    region: Option<&str>,
+) -> Option<&'static str> {
+    match (vendor, region) {
+        (ContractorVendor::Deepseek, _) => Some("https://platform.deepseek.com/api_keys"),
+        (ContractorVendor::Qwen, Some("cn")) => Some("https://bailian.console.aliyun.com/"),
+        (ContractorVendor::Qwen, Some("us" | "hk")) => {
+            Some("https://modelstudio.console.alibabacloud.com/")
+        }
+        _ => None,
+    }
+}
+
 /// Start a sandboxed vendor login inside `SandboxKind::VendorSignIn` (`D6`, `O13`), capturing any
 /// HTTPS verification URL printed or passed to `open`/`BROWSER` by the CLI and verifying its host
 /// belongs to `recipe.sign_in_hosts`.
@@ -1429,6 +2397,42 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
     extra_roots: &[PathBuf],
     mark: SandboxMark,
 ) -> Result<VendorSignInSessionView, String> {
+    start_sandboxed_vendor_sign_in_with_mark_and_region(
+        policy,
+        contractor_root,
+        along_homes,
+        real_user_home,
+        recipe,
+        binary,
+        extra_roots,
+        None,
+        mark,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_sandboxed_vendor_sign_in_with_mark_and_region(
+    policy: ProcessPolicy,
+    contractor_root: &Path,
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+    recipe: &ContractorRecipe,
+    binary: &Path,
+    extra_roots: &[PathBuf],
+    region: Option<&str>,
+    mark: SandboxMark,
+) -> Result<VendorSignInSessionView, String> {
+    let requested_region = normalize_vendor_region(recipe.vendor, region)?;
+    let eff_region = requested_region
+        .or_else(|| detect_active_vendor_region(contractor_root, recipe.vendor))
+        .or_else(|| {
+            vendor_available_regions(recipe.vendor)
+                .into_iter()
+                .next()
+                .map(|o| o.id)
+        });
+
     let sign_in_dir = vendor_sign_in_dir(contractor_root, recipe.vendor);
     let work_dir = contractor_root
         .join("sign-in-work")
@@ -1436,6 +2440,28 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
     fs::create_dir_all(&sign_in_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(sign_in_dir.join("tmp")).map_err(|e| e.to_string())?;
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+
+    if let Some(ref reg) = eff_region {
+        write_signin_file_atomic_0600(
+            &sign_in_dir,
+            ALONG_REGION_MARKER,
+            format!("{reg}\n").as_bytes(),
+        )?;
+    }
+
+    if let Some(console_url) =
+        api_key_console_url_for_non_oauth_region(recipe.vendor, eff_region.as_deref())
+    {
+        let status = check_vendor_sign_in_status(contractor_root, recipe);
+        return Ok(VendorSignInSessionView {
+            vendor: recipe.vendor.as_str().to_owned(),
+            signed_in: status.signed_in,
+            auth_url: Some(console_url.to_owned()),
+            message: "Paste your Coding Plan / Platform API key in Along to connect this region."
+                .into(),
+            active_region: eff_region,
+        });
+    }
 
     if recipe.vendor == ContractorVendor::Codex {
         let codex_dir = sign_in_dir.join(".codex");
@@ -1450,6 +2476,39 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
             };
             fs::write(&cfg_file, updated).map_err(|e| e.to_string())?;
         }
+    } else if recipe.vendor == ContractorVendor::Kimi {
+        let kimi_reg = if eff_region.as_deref() == Some("global") {
+            "global"
+        } else {
+            "mainland-cn"
+        };
+        write_signin_file_atomic_0600(
+            &sign_in_dir,
+            ".kimi-code/region",
+            format!("{kimi_reg}\n").as_bytes(),
+        )?;
+    } else if recipe.vendor == ContractorVendor::Zcode {
+        ensure_zcode_credential_secret(&sign_in_dir)?;
+    }
+
+    let mut effective_sign_in_args = recipe.sign_in_args.clone();
+    match recipe.vendor {
+        ContractorVendor::Minimax => {
+            let reg = eff_region.as_deref().unwrap_or("cn");
+            if !effective_sign_in_args.iter().any(|a| a == "--region") {
+                effective_sign_in_args.push("--region".into());
+                effective_sign_in_args.push(reg.to_owned());
+            }
+        }
+        ContractorVendor::Zcode => {
+            let provider = if eff_region.as_deref() == Some("global") {
+                "zai"
+            } else {
+                "bigmodel"
+            };
+            effective_sign_in_args = vec!["login".into(), provider.into()];
+        }
+        _ => {}
     }
 
     let (open_shim, capture_file) =
@@ -1538,7 +2597,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
             policy,
             &profile,
             binary,
-            &recipe.sign_in_args,
+            &effective_sign_in_args,
             &env_map,
             &work_dir,
             StdioMode::Piped,
@@ -1673,7 +2732,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
             policy,
             &profile,
             binary,
-            &recipe.sign_in_args,
+            &effective_sign_in_args,
             &env_map,
             &work_dir,
             StdioMode::Null,
@@ -1797,6 +2856,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark(
         } else {
             "Vendor sign-in started inside contractor sandbox.".into()
         },
+        active_region: status.active_region.or(eff_region),
     })
 }
 
@@ -1821,15 +2881,23 @@ fn strip_ansi_escapes(input: &str) -> String {
 }
 
 pub fn extract_verified_https_url(text: &str, allowed_hosts: &[String]) -> Option<String> {
-    let clean_text = strip_ansi_escapes(text);
-    for token in clean_text.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.'
-            )
-        });
-        if let Some(rest) = cleaned.strip_prefix("https://") {
+    let clean_text = strip_ansi_escapes(text).replace("\\/", "/");
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = clean_text[search_from..].find("https://") {
+        let start = search_from + rel_idx;
+        let tail = &clean_text[start..];
+        let end_rel = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | '\\'
+                    )
+            })
+            .unwrap_or(tail.len());
+        let candidate = tail[..end_rel].trim_end_matches([',', '.']);
+        if let Some(rest) = candidate.strip_prefix("https://") {
             let authority = rest.split('/').next().unwrap_or("");
             let host = authority
                 .split(':')
@@ -1842,9 +2910,10 @@ pub fn extract_verified_https_url(text: &str, allowed_hosts: &[String]) -> Optio
                     host == ah_l || host.ends_with(&format!(".{ah_l}"))
                 })
             {
-                return Some(cleaned.to_owned());
+                return Some(candidate.to_owned());
             }
         }
+        search_from = start + "https://".len();
     }
     None
 }

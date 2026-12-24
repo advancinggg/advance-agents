@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use advance_client_api::{map_contractor_error, ClientError, ClientErrorCode, ContractorsProvider};
 use cap_contractors::{
     CommissionRequest, ContractorNetworkMode, ContractorSettingsPatch, ContractorsManager,
-    CONTRACTORS_CAPABILITY,
+    VendorSignInOptions, CONTRACTORS_CAPABILITY,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -275,9 +275,31 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
     }
 
     fn start_vendor_sign_in(&self, vendor: &str) -> Result<Value, ClientError> {
+        self.start_vendor_sign_in_with_body(vendor, &Value::Null)
+    }
+
+    fn start_vendor_sign_in_with_body(
+        &self,
+        vendor: &str,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        let opts: VendorSignInOptions =
+            if body.is_null() || body.as_object().is_some_and(|m| m.is_empty()) {
+                VendorSignInOptions::default()
+            } else {
+                serde_json::from_value(body.clone()).map_err(|_| {
+                    ClientError::new(
+                        ClientErrorCode::InvalidRequest,
+                        "invalid vendor sign-in options",
+                    )
+                })?
+            };
         let mgr = Arc::clone(&self.manager);
         let v = vendor.to_owned();
-        let res = block_on_contractor_future(async move { mgr.vendor_sign_in(&v).await });
+        let res =
+            block_on_contractor_future(
+                async move { mgr.vendor_sign_in_with_options(&v, opts).await },
+            );
         let session = res.map_err(|e| map_contractor_error(&e))?;
         to_value(session)
     }

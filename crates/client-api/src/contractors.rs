@@ -56,6 +56,14 @@ pub trait ContractorsProvider: Send + Sync + 'static {
     fn get_settings(&self) -> Result<Value, ClientError>;
     fn update_settings(&self, body: &Value) -> Result<Value, ClientError>;
     fn start_vendor_sign_in(&self, vendor: &str) -> Result<Value, ClientError>;
+    fn start_vendor_sign_in_with_body(
+        &self,
+        vendor: &str,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        let _ = body;
+        self.start_vendor_sign_in(vendor)
+    }
     fn check_vendor_status(&self, vendor: &str) -> Result<Value, ClientError>;
     fn sign_out_vendor(&self, vendor: &str) -> Result<Value, ClientError>;
     fn list_approvals(&self) -> Result<Value, ClientError>;
@@ -108,7 +116,8 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         "egress_leak_blocked"
         | "input_not_in_approved_roots"
         | "input_symlink_refused"
-        | "target_dir_symlink_refused" => ClientErrorCode::Forbidden,
+        | "target_dir_symlink_refused"
+        | "credential_symlink_refused" => ClientErrorCode::Forbidden,
         "contractors_disabled"
         | "consent_required"
         | "relay_requires_pinned"
@@ -127,6 +136,9 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         | "binary_not_found"
         | "agy_upgrade_required"
         | "unsupported_vendor_install" => ClientErrorCode::ModuleUnavailable,
+        "invalid_region" | "invalid_api_key" | "unsupported_api_key_auth" => {
+            ClientErrorCode::InvalidRequest
+        }
         _ => ClientErrorCode::InvalidRequest,
     };
 
@@ -207,7 +219,7 @@ pub fn register_contractors_family(
             TPL_CONTRACTORS_VENDOR_SIGN_IN,
             HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
                 let vendor = ctx.path_param("vendor")?;
-                p.start_vendor_sign_in(&vendor)
+                p.start_vendor_sign_in_with_body(&vendor, &ctx.body)
             })
             .with_scopes(write_scopes()),
         )?;

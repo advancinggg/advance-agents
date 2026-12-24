@@ -72,6 +72,21 @@ pub fn export_post_exit_session_history(
         ContractorVendor::Grok => {
             sync_grok_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
         }
+        ContractorVendor::Kimi => {
+            sync_kimi_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
+        }
+        ContractorVendor::Minimax => {
+            sync_minimax_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
+        }
+        ContractorVendor::Deepseek => {
+            sync_deepseek_history(job_home, &export_cwd, real_user_home, clean_hint)
+        }
+        ContractorVendor::Qwen => {
+            sync_qwen_history(job_home, &export_cwd, real_user_home, clean_hint)
+        }
+        ContractorVendor::Zcode => {
+            sync_zcode_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
+        }
         ContractorVendor::CustomAcp => Ok(None),
     }
 }
@@ -1351,6 +1366,839 @@ fn insert_grok_search_doc_noclobber(
         params![session_id, cwd_str, now_secs, title, content_excerpt, hash_hex],
     );
     Ok(())
+}
+
+// MARK: - 5. Kimi Code (`~/.kimi-code/sessions/...` + `database/session-index-v5.sqlite` + `session_index.jsonl`)
+
+fn sync_kimi_history(
+    job_home: &Path,
+    export_cwd: &Path,
+    real_user_home: &Path,
+    title: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let kimi_dir = job_home.join(".kimi-code");
+    let sessions_dir = kimi_dir.join("sessions");
+    if !is_real_dir(&kimi_dir) || !is_real_dir(&sessions_dir) {
+        return Ok(None);
+    }
+
+    // Kimi Code stores sessions under `.kimi-code/sessions/<workspace_id>/<session_dir>/*`
+    // or 1-level `.kimi-code/sessions/<session_dir>/*`.
+    let mut candidates: Vec<(Option<String>, String, PathBuf, SystemTime)> = Vec::new();
+    for l1_ent in fs::read_dir(&sessions_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let l1_path = l1_ent.path();
+        let Some(l1_name) = l1_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if l1_name.starts_with('.') || !is_safe_dir_slug(l1_name) || !is_real_dir(&l1_path) {
+            continue;
+        }
+        let mut saw_nested = false;
+        if let Ok(l2_iter) = fs::read_dir(&l1_path) {
+            for l2_ent in l2_iter.flatten() {
+                let l2_path = l2_ent.path();
+                let Some(l2_name) = l2_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !l2_name.starts_with('.') && is_safe_id_token(l2_name) && is_real_dir(&l2_path) {
+                    saw_nested = true;
+                    let mtime = fs::symlink_metadata(&l2_path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    candidates.push((Some(l1_name.to_owned()), l2_name.to_owned(), l2_path, mtime));
+                }
+            }
+        }
+        if !saw_nested && is_safe_id_token(l1_name) {
+            let mtime = fs::symlink_metadata(&l1_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            candidates.push((None, l1_name.to_owned(), l1_path, mtime));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        let a_clean = a.1.strip_prefix("session_").unwrap_or(a.1.as_str());
+        let b_clean = b.1.strip_prefix("session_").unwrap_or(b.1.as_str());
+        let a_hint = hint_session_id.is_some_and(|h| h == a.1 || h == a_clean);
+        let b_hint = hint_session_id.is_some_and(|h| h == b.1 || h == b_clean);
+        b_hint.cmp(&a_hint).then_with(|| b.3.cmp(&a.3))
+    });
+
+    let Some((opt_ws_id, raw_sess_dir_name, src_sess_dir, _)) = candidates.into_iter().next()
+    else {
+        return Ok(None);
+    };
+
+    let rel_dst = match &opt_ws_id {
+        Some(ws_id) => Path::new(".kimi-code/sessions")
+            .join(ws_id)
+            .join(&raw_sess_dir_name),
+        None => Path::new(".kimi-code/sessions").join(&raw_sess_dir_name),
+    };
+    let wrote = copy_sanitized_session_tree_noclobber(real_user_home, &src_sess_dir, &rel_dst, 0)?;
+    if wrote == 0 {
+        return Ok(None);
+    }
+
+    let clean_session_id = raw_sess_dir_name
+        .strip_prefix("session_")
+        .unwrap_or(&raw_sess_dir_name)
+        .to_owned();
+    let export_cwd_str = export_cwd.to_string_lossy().into_owned();
+
+    // Sync into `~/.kimi-code/database/session-index-v5.sqlite` when `Kimi Code.app` DB exists.
+    let dst_idx_db = real_user_home.join(".kimi-code/database/session-index-v5.sqlite");
+    if is_real_regular_file(&dst_idx_db) {
+        let src_idx_db = kimi_dir.join("database/session-index-v5.sqlite");
+        let now_ms = Utc::now().timestamp_millis();
+        let mut copied = false;
+        if src_idx_db.exists() {
+            let mut ov = BTreeMap::new();
+            ov.insert("cwd".into(), SqlValue::Text(export_cwd_str.clone()));
+            ov.insert("title".into(), SqlValue::Text(title.to_owned()));
+            ov.insert("archived".into(), SqlValue::Integer(0));
+            ov.insert("visibility_mask".into(), SqlValue::Integer(0));
+            ov.insert("updated_at".into(), SqlValue::Integer(now_ms));
+            for cand_pk in [&clean_session_id, &raw_sess_dir_name] {
+                if copy_sqlite_row_noclobber(
+                    &src_idx_db,
+                    &dst_idx_db,
+                    "session_summary",
+                    "id",
+                    cand_pk,
+                    &ov,
+                )
+                .unwrap_or(false)
+                {
+                    copied = true;
+                    break;
+                }
+            }
+        }
+        if !copied {
+            if let Ok(conn) = Connection::open(&dst_idx_db) {
+                let _ = conn.busy_timeout(Duration::from_millis(3000));
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO session_summary (id, created_at, updated_at, archived, cwd, title, last_prompt, client_kind, visibility_mask, extra) VALUES (?1, ?2, ?2, 0, ?3, ?4, ?4, 'desktop', 0, '{}')",
+                    params![clean_session_id, now_ms, export_cwd_str, title],
+                );
+            }
+        }
+    }
+
+    // Touch `.kimi-code/sessions/.index-dirty` if safe so `Kimi Code.app` rescans session folders.
+    let host_sessions = real_user_home.join(".kimi-code/sessions");
+    if is_real_dir(&host_sessions) {
+        let dirty = host_sessions.join(".index-dirty");
+        if fs::symlink_metadata(&dirty).is_err() {
+            let _ = write_atomic_noclobber_0600(&host_sessions, ".index-dirty", b"1\n");
+        }
+    }
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&clean_session_id),
+        target_label: "Kimi Code.app & kimi CLI".into(),
+        resume_command: Some(format!(
+            "cd {} && kimi --session {}",
+            shell_single_quote(export_cwd),
+            clean_session_id
+        )),
+    }))
+}
+
+// MARK: - 6. MiniMax Code (`~/.minimax/v2/sessions/...` + `v2/sqlite/runtime-state.sqlite`)
+
+fn sync_minimax_history(
+    job_home: &Path,
+    export_cwd: &Path,
+    real_user_home: &Path,
+    title: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let mm_dir = job_home.join(".minimax");
+    if !is_real_dir(&mm_dir) {
+        return Ok(None);
+    }
+
+    let mut chosen: Option<(&str, String, PathBuf, bool, SystemTime)> = None;
+    for rel_sub in ["v2/sessions", "sessions"] {
+        let s_root = mm_dir.join(rel_sub);
+        if !is_real_dir(&s_root) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&s_root) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            if meta.is_dir() && is_safe_id_token(name) {
+                if hint_session_id == Some(name) {
+                    chosen = Some((rel_sub, name.to_owned(), p, true, mtime));
+                    break;
+                }
+                if chosen.as_ref().is_none_or(|c| mtime >= c.4) {
+                    chosen = Some((rel_sub, name.to_owned(), p, true, mtime));
+                }
+            } else if meta.is_file() && is_safe_dir_slug(name) && is_allowed_grok_data_file(name) {
+                let stem = name
+                    .strip_suffix(".jsonl")
+                    .or_else(|| name.strip_suffix(".json"))
+                    .unwrap_or(name);
+                if !is_safe_id_token(stem) {
+                    continue;
+                }
+                if hint_session_id == Some(stem) {
+                    chosen = Some((rel_sub, stem.to_owned(), p, false, mtime));
+                    break;
+                }
+                if chosen.as_ref().is_none_or(|c| mtime >= c.4) {
+                    chosen = Some((rel_sub, stem.to_owned(), p, false, mtime));
+                }
+            }
+        }
+    }
+
+    let export_cwd_str = export_cwd.to_string_lossy().into_owned();
+    let mut synced_id: Option<String> = None;
+
+    if let Some((rel_sub, sid, src_path, is_dir, _)) = chosen {
+        let base_rel = Path::new(".minimax").join(rel_sub);
+        if is_dir {
+            let rel_dst = base_rel.join(&sid);
+            if copy_sanitized_session_tree_noclobber(real_user_home, &src_path, &rel_dst, 0)? > 0 {
+                synced_id = Some(sid);
+            }
+        } else {
+            let fname = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let bytes = read_regular_nofollow_bounded(&src_path, MAX_HISTORY_FILE_BYTES)?;
+            if validate_text_transcript_file(fname, &bytes) {
+                let dst_dir = ensure_dir_chain_not_symlink(real_user_home, &base_rel)?;
+                if write_atomic_noclobber_0600(&dst_dir, fname, &bytes)?.is_some() {
+                    synced_id = Some(sid);
+                }
+            }
+        }
+    }
+
+    // Also sync `v2/sqlite/runtime-state.sqlite` (`local_runtime_sessions`) when `MiniMax Code.app` DB exists.
+    let src_rt_db = mm_dir.join("v2/sqlite/runtime-state.sqlite");
+    let dst_rt_db = real_user_home.join(".minimax/v2/sqlite/runtime-state.sqlite");
+    if is_real_regular_file(&dst_rt_db) {
+        let now_ms = Utc::now().timestamp_millis();
+        if synced_id.is_none() && src_rt_db.exists() {
+            if let Ok(raw_src) = read_regular_nofollow_bounded(&src_rt_db, MAX_HISTORY_FILE_BYTES) {
+                if raw_src.len() >= 16 && &raw_src[..16] == b"SQLite format 3\0" {
+                    if let Ok(tmp_dir) = TempDir::new() {
+                        let staged = tmp_dir.path().join("mm.sqlite");
+                        if fs::write(&staged, &raw_src).is_ok() {
+                            if let Ok(conn) = Connection::open(&staged) {
+                                if let Ok(found_sid) = conn.query_row(
+                                    "SELECT session_id FROM local_runtime_sessions ORDER BY updated_at_ms DESC LIMIT 1",
+                                    [],
+                                    |r| r.get::<_, String>(0),
+                                ) {
+                                    if is_safe_id_token(&found_sid) {
+                                        synced_id = Some(found_sid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref sid) = synced_id {
+            let mut copied = false;
+            if src_rt_db.exists() {
+                let mut ov = BTreeMap::new();
+                ov.insert("title".into(), SqlValue::Text(title.to_owned()));
+                ov.insert(
+                    "workspace_dir".into(),
+                    SqlValue::Text(export_cwd_str.clone()),
+                );
+                ov.insert(
+                    "project_workspace_dir".into(),
+                    SqlValue::Text(export_cwd_str.clone()),
+                );
+                ov.insert("visibility".into(), SqlValue::Text("visible".into()));
+                ov.insert("archived".into(), SqlValue::Integer(0));
+                ov.insert("updated_at_ms".into(), SqlValue::Integer(now_ms));
+                if copy_sqlite_row_noclobber(
+                    &src_rt_db,
+                    &dst_rt_db,
+                    "local_runtime_sessions",
+                    "session_id",
+                    sid,
+                    &ov,
+                )
+                .unwrap_or(false)
+                {
+                    copied = true;
+                }
+            }
+            if !copied {
+                if let Ok(conn) = Connection::open(&dst_rt_db) {
+                    let _ = conn.busy_timeout(Duration::from_millis(3000));
+                    let rec_json = serde_json::to_string(&json!({
+                        "sessionId": sid,
+                        "title": title,
+                        "workspaceDir": export_cwd_str,
+                        "updatedAtMs": now_ms,
+                    }))
+                    .unwrap_or_else(|_| "{}".into());
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO local_runtime_sessions (session_id, record_json, updated_at_ms, created_at_ms, title, workspace_dir, project_workspace_dir, visibility, archived) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?5, 'visible', 0)",
+                        params![sid, rec_json, now_ms, title, export_cwd_str],
+                    );
+                }
+            }
+        }
+    }
+
+    let Some(session_id) = synced_id else {
+        return Ok(None);
+    };
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&session_id),
+        target_label: "MiniMax Code.app & mcode CLI".into(),
+        resume_command: Some(format!(
+            "cd {} && mcode --resume {}",
+            shell_single_quote(export_cwd),
+            session_id
+        )),
+    }))
+}
+
+// MARK: - 7. DeepSeek (`~/.dsh/sessions/<project-slug>/<session-id>/session.v4.jsonl.zstd`)
+
+fn sync_deepseek_history(
+    job_home: &Path,
+    export_cwd: &Path,
+    real_user_home: &Path,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let dsh_dir = job_home.join(".dsh");
+    let sessions_dir = dsh_dir.join("sessions");
+    if !is_real_dir(&dsh_dir) || !is_real_dir(&sessions_dir) {
+        return Ok(None);
+    }
+
+    let mut chosen: Option<(String, String, PathBuf, SystemTime)> = None;
+    for proj_ent in fs::read_dir(&sessions_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let proj_path = proj_ent.path();
+        let Some(proj_slug) = proj_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_dir_slug(proj_slug) || !is_real_dir(&proj_path) {
+            continue;
+        }
+        let Ok(sess_iter) = fs::read_dir(&proj_path) else {
+            continue;
+        };
+        for s_ent in sess_iter.flatten() {
+            let s_path = s_ent.path();
+            let Some(sid) = s_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_id_token(sid) || !is_real_dir(&s_path) {
+                continue;
+            }
+            let mtime = fs::symlink_metadata(&s_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            if hint_session_id == Some(sid) {
+                chosen = Some((proj_slug.to_owned(), sid.to_owned(), s_path, mtime));
+                break;
+            }
+            if chosen.as_ref().is_none_or(|c| mtime >= c.3) {
+                chosen = Some((proj_slug.to_owned(), sid.to_owned(), s_path, mtime));
+            }
+        }
+    }
+
+    let Some((src_slug, session_id, src_sess_dir, _)) = chosen else {
+        return Ok(None);
+    };
+
+    let mut validated_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for f_ent in fs::read_dir(&src_sess_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let fpath = f_ent.path();
+        let Some(fname) = fpath.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_dir_slug(fname) || fname.ends_with(".lock") || fname.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(bytes) = read_regular_nofollow_bounded(&fpath, MAX_HISTORY_FILE_BYTES) else {
+            continue;
+        };
+        let valid = if fname.ends_with(".jsonl.zstd") || fname.ends_with(".zst") {
+            // Standard RFC 8878 Zstandard frame magic header `0xFD2FB528` (little-endian).
+            bytes.len() >= 8 && bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD]
+        } else {
+            validate_text_transcript_file(fname, &bytes)
+        };
+        if valid {
+            validated_files.push((fname.to_owned(), bytes));
+        }
+    }
+
+    if validated_files.is_empty() {
+        return Ok(None);
+    }
+
+    let mut target_slugs = vec![src_slug];
+    if let Some(exp_slug) = dsh_workspace_slug(export_cwd) {
+        if !target_slugs.contains(&exp_slug) {
+            target_slugs.push(exp_slug);
+        }
+    }
+
+    let mut wrote = false;
+    for slug in &target_slugs {
+        let dst_dir = ensure_dir_chain_not_symlink(
+            real_user_home,
+            Path::new(".dsh/sessions")
+                .join(slug)
+                .join(&session_id)
+                .as_path(),
+        )?;
+        for (fname, bytes) in &validated_files {
+            if write_atomic_noclobber_0600(&dst_dir, fname, bytes)?.is_some() {
+                wrote = true;
+            }
+        }
+    }
+
+    if !wrote {
+        return Ok(None);
+    }
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&session_id),
+        target_label: "DeepSeek Harness.app & dsh CLI".into(),
+        resume_command: Some(format!(
+            "cd {} && dsh tui --resume {}",
+            shell_single_quote(export_cwd),
+            session_id
+        )),
+    }))
+}
+
+fn dsh_workspace_slug(path: &Path) -> Option<String> {
+    let raw = path.to_str()?.trim().trim_matches('/');
+    if raw.is_empty() {
+        return None;
+    }
+    let body: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = format!("--{body}--");
+    is_safe_dir_slug(&slug).then_some(slug)
+}
+
+// MARK: - 8. Qwen Code (`~/.qwen/projects/<project-slug>/chats/<session-id>.jsonl`)
+
+fn sync_qwen_history(
+    job_home: &Path,
+    export_cwd: &Path,
+    real_user_home: &Path,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let qwen_dir = job_home.join(".qwen");
+    let projects_dir = qwen_dir.join("projects");
+    if !is_real_dir(&qwen_dir) || !is_real_dir(&projects_dir) {
+        return Ok(None);
+    }
+
+    let mut chosen: Option<(String, String, String, PathBuf, SystemTime)> = None;
+    for proj_ent in fs::read_dir(&projects_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let proj_path = proj_ent.path();
+        let Some(proj_slug) = proj_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_dir_slug(proj_slug) || !is_real_dir(&proj_path) {
+            continue;
+        }
+        let chats_dir = proj_path.join("chats");
+        let scan_dir = if is_real_dir(&chats_dir) {
+            chats_dir
+        } else {
+            proj_path.clone()
+        };
+        let Ok(files) = fs::read_dir(&scan_dir) else {
+            continue;
+        };
+        for f_ent in files.flatten() {
+            let fpath = f_ent.path();
+            let Some(fname) = fpath.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.ends_with(".runtime.json") || !is_safe_dir_slug(fname) {
+                continue;
+            }
+            let Some(sid) = fname
+                .strip_suffix(".jsonl")
+                .or_else(|| fname.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if !is_safe_id_token(sid) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&fpath) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            if hint_session_id == Some(sid) {
+                chosen = Some((
+                    proj_slug.to_owned(),
+                    sid.to_owned(),
+                    fname.to_owned(),
+                    fpath,
+                    mtime,
+                ));
+                break;
+            }
+            if chosen.as_ref().is_none_or(|c| mtime >= c.4) {
+                chosen = Some((
+                    proj_slug.to_owned(),
+                    sid.to_owned(),
+                    fname.to_owned(),
+                    fpath,
+                    mtime,
+                ));
+            }
+        }
+    }
+
+    let Some((src_slug, session_id, fname, src_file, _)) = chosen else {
+        return Ok(None);
+    };
+
+    let bytes = read_regular_nofollow_bounded(&src_file, MAX_HISTORY_FILE_BYTES)?;
+    if !validate_text_transcript_file(&fname, &bytes) {
+        return Err("qwen_history_invalid_transcript".into());
+    }
+
+    let mut target_slugs = vec![src_slug];
+    if let Some(exp_slug) = claude_project_slug(export_cwd) {
+        if !target_slugs.contains(&exp_slug) {
+            target_slugs.push(exp_slug);
+        }
+    }
+
+    let mut wrote = false;
+    for slug in &target_slugs {
+        let dst_dir = ensure_dir_chain_not_symlink(
+            real_user_home,
+            Path::new(".qwen/projects")
+                .join(slug)
+                .join("chats")
+                .as_path(),
+        )?;
+        if write_atomic_noclobber_0600(&dst_dir, &fname, &bytes)?.is_some() {
+            wrote = true;
+        }
+    }
+
+    if !wrote {
+        return Ok(None);
+    }
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&session_id),
+        target_label: "Qwen Code TUI".into(),
+        resume_command: Some(format!(
+            "cd {} && qwen --resume {}",
+            shell_single_quote(export_cwd),
+            session_id
+        )),
+    }))
+}
+
+// MARK: - 9. GLM / ZCode (`~/.zcode/cli/db/db.sqlite` & `~/.zcode/v2/...`)
+
+fn sync_zcode_history(
+    job_home: &Path,
+    export_cwd: &Path,
+    real_user_home: &Path,
+    title: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
+    let zcode_dir = job_home.join(".zcode");
+    if !is_real_dir(&zcode_dir) {
+        return Ok(None);
+    }
+
+    let src_db = zcode_dir.join("cli/db/db.sqlite");
+    if !src_db.exists() {
+        return Ok(None);
+    }
+    let raw_db = read_regular_nofollow_bounded(&src_db, MAX_HISTORY_FILE_BYTES)?;
+    if raw_db.len() < 16 || &raw_db[..16] != b"SQLite format 3\0" {
+        return Err("zcode_history_invalid_sqlite_header".into());
+    }
+
+    let tmp_dir = TempDir::new().map_err(|e| e.to_string())?;
+    let staged_src = tmp_dir.path().join("zcode_src.sqlite");
+    fs::write(&staged_src, &raw_db).map_err(|e| e.to_string())?;
+    let wal_path = PathBuf::from(format!("{}-wal", src_db.to_string_lossy()));
+    if let Some(raw_wal) = read_optional_wal_nofollow_bounded(&wal_path, MAX_HISTORY_FILE_BYTES)? {
+        fs::write(tmp_dir.path().join("zcode_src.sqlite-wal"), &raw_wal)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let src_conn = Connection::open(&staged_src).map_err(|e| e.to_string())?;
+    let trigger_count: i64 = src_conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if trigger_count != 0 {
+        return Err("zcode_history_refused_sqlite_triggers".into());
+    }
+
+    let tables: Vec<String> = {
+        let mut stmt = src_conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.flatten().collect()
+    };
+
+    let export_cwd_str = export_cwd.to_string_lossy().into_owned();
+    let mut detected_sid: Option<String> = hint_session_id.map(str::to_owned);
+    for sess_tbl in ["sessions", "session", "conversations"] {
+        if tables.iter().any(|t| t == sess_tbl) {
+            let cols = table_column_names(&src_conn, sess_tbl).unwrap_or_default();
+            let id_col = ["id", "session_id"]
+                .into_iter()
+                .find(|c| cols.iter().any(|ec| ec == c));
+            if let Some(idc) = id_col {
+                if detected_sid.is_none() {
+                    let q = format!("SELECT \"{idc}\" FROM \"{sess_tbl}\" LIMIT 1");
+                    if let Ok(found) = src_conn.query_row(&q, [], |r| r.get::<_, String>(0)) {
+                        if is_safe_id_token(&found) {
+                            detected_sid = Some(found);
+                        }
+                    }
+                }
+                if cols.iter().any(|c| c == "title") {
+                    let _ = src_conn.execute(
+                        &format!("UPDATE \"{sess_tbl}\" SET \"title\" = ?1"),
+                        params![title],
+                    );
+                }
+                for cwd_col in ["cwd", "workspace", "working_directory", "project_dir"] {
+                    if cols.iter().any(|c| c == cwd_col) {
+                        let _ = src_conn.execute(
+                            &format!("UPDATE \"{sess_tbl}\" SET \"{cwd_col}\" = ?1"),
+                            params![export_cwd_str],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(session_id) = detected_sid else {
+        return Ok(None);
+    };
+
+    let dst_cli_db_dir = ensure_dir_chain_not_symlink(real_user_home, Path::new(".zcode/cli/db"))?;
+    let dst_cli_db = dst_cli_db_dir.join("db.sqlite");
+    let mut wrote = false;
+
+    if is_real_regular_file(&dst_cli_db) {
+        let dst_conn = Connection::open(&dst_cli_db).map_err(|e| e.to_string())?;
+        let _ = dst_conn.busy_timeout(Duration::from_millis(3000));
+        for tbl in &tables {
+            if copy_all_rows_noclobber(&src_conn, &dst_conn, tbl).unwrap_or(0) > 0 {
+                wrote = true;
+            }
+        }
+    } else if fs::symlink_metadata(&dst_cli_db).is_err() {
+        let clean_dst = tmp_dir.path().join("zcode_clean.sqlite");
+        src_conn
+            .execute(
+                "VACUUM INTO ?1",
+                params![clean_dst.to_string_lossy().as_ref()],
+            )
+            .map_err(|e| e.to_string())?;
+        let clean_bytes = fs::read(&clean_dst).map_err(|e| e.to_string())?;
+        if write_atomic_noclobber_0600(&dst_cli_db_dir, "db.sqlite", &clean_bytes)?.is_some() {
+            wrote = true;
+        }
+    }
+
+    let dst_desktop_db = real_user_home.join(".zcode/v2/db/db.sqlite");
+    if is_real_regular_file(&dst_desktop_db) {
+        if let Ok(dst_conn) = Connection::open(&dst_desktop_db) {
+            let _ = dst_conn.busy_timeout(Duration::from_millis(3000));
+            for tbl in &tables {
+                let _ = copy_all_rows_noclobber(&src_conn, &dst_conn, tbl);
+            }
+        }
+    }
+
+    if !wrote {
+        return Ok(None);
+    }
+
+    Ok(Some(SyncedSessionHistoryView {
+        session_id: escape_untrusted_display_text(&session_id),
+        target_label: "ZCode.app & zcode CLI".into(),
+        resume_command: Some(format!(
+            "cd {} && zcode --resume {}",
+            shell_single_quote(export_cwd),
+            session_id
+        )),
+    }))
+}
+
+fn validate_text_transcript_file(fname: &str, bytes: &[u8]) -> bool {
+    if !is_allowed_grok_data_file(fname) || std::str::from_utf8(bytes).is_err() {
+        return false;
+    }
+    if fname.ends_with(".jsonl") {
+        validate_jsonl_bytes(bytes).is_ok()
+    } else if fname.ends_with(".json") {
+        serde_json::from_slice::<Value>(bytes).is_ok()
+    } else {
+        true
+    }
+}
+
+fn copy_sanitized_session_tree_noclobber(
+    real_user_home: &Path,
+    src_dir: &Path,
+    rel_dst_dir: &Path,
+    depth: usize,
+) -> Result<usize, String> {
+    if depth > 3 || !is_real_dir(src_dir) {
+        return Ok(0);
+    }
+    let dst_dir = ensure_dir_chain_not_symlink(real_user_home, rel_dst_dir)?;
+    let mut wrote = 0usize;
+    for ent in fs::read_dir(src_dir).map_err(|e| e.to_string())?.flatten() {
+        let p = ent.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || !is_safe_dir_slug(name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            wrote += copy_sanitized_session_tree_noclobber(
+                real_user_home,
+                &p,
+                &rel_dst_dir.join(name),
+                depth + 1,
+            )?;
+        } else if meta.is_file() {
+            let Ok(bytes) = read_regular_nofollow_bounded(&p, MAX_HISTORY_FILE_BYTES) else {
+                continue;
+            };
+            if validate_text_transcript_file(name, &bytes)
+                && write_atomic_noclobber_0600(&dst_dir, name, &bytes)?.is_some()
+            {
+                wrote += 1;
+            }
+        }
+    }
+    Ok(wrote)
+}
+
+fn copy_all_rows_noclobber(
+    src_conn: &Connection,
+    dst_conn: &Connection,
+    table: &str,
+) -> Result<usize, String> {
+    let src_cols = table_column_names(src_conn, table)?;
+    let dst_cols: BTreeSet<String> = table_column_names(dst_conn, table)?.into_iter().collect();
+    let shared_cols: Vec<String> = src_cols
+        .into_iter()
+        .filter(|c| dst_cols.contains(c))
+        .collect();
+    if shared_cols.is_empty() {
+        return Ok(0);
+    }
+    let quoted_cols = shared_cols
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let quoted_table = format!("\"{}\"", table.replace('"', "\"\""));
+    let placeholders = (1..=shared_cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let select_sql = format!("SELECT {quoted_cols} FROM {quoted_table} LIMIT 4096");
+    let insert_sql =
+        format!("INSERT OR IGNORE INTO {quoted_table} ({quoted_cols}) VALUES ({placeholders})");
+
+    let mut sel_stmt = src_conn.prepare(&select_sql).map_err(|e| e.to_string())?;
+    let mut rows = sel_stmt.query([]).map_err(|e| e.to_string())?;
+    let mut inserted = 0usize;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let mut values: Vec<SqlValue> = Vec::with_capacity(shared_cols.len());
+        for idx in 0..shared_cols.len() {
+            let v: SqlValue = row.get(idx).map_err(|e| e.to_string())?;
+            values.push(v);
+        }
+        if let Ok(n) = dst_conn.execute(&insert_sql, params_from_iter(values)) {
+            inserted += n;
+        }
+    }
+    Ok(inserted)
 }
 
 // MARK: - Shared SQLite & Filesystem Clean-Room Primitives

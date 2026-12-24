@@ -31,13 +31,14 @@ pub use model::{
     context_holds_contractor_output, escape_untrusted_display_text, wrap_contractor_deliverable,
     ApprovalDecisionView, ApprovalKind, ChannelKind, ContractorJobDetail, ContractorJobState,
     ContractorJobSummary, ContractorNetworkMode, ContractorRecipe, ContractorRecipeView,
-    ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView,
-    ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
+    ContractorRegionOption, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
+    ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
     DeliverableImportReceipt, InputFilePreview, JobEventView, PendingCommissionView,
     PersistedContractorRecord, SkippedDeliverableFile, StagedDeliverableFile,
     StagedDeliverableSliceView, SyncedSessionHistoryView, VendorInstallState,
-    VendorInstallStatusView, VendorPlanOverride, VendorSignInSessionView, VendorSignInStatusView,
-    CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
+    VendorInstallStatusView, VendorPlanOverride, VendorSignInOptions, VendorSignInSessionView,
+    VendorSignInStatusView, CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN,
+    CONTRACTOR_OUTPUT_END,
 };
 pub use proxy::{
     collect_local_interface_ips, host_matches_allowlist, is_forbidden_local_or_special_ip,
@@ -45,6 +46,8 @@ pub use proxy::{
 };
 pub use recipes::{
     build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
-    collect_binary_read_roots, extract_verified_https_url, prepare_job_home_and_symlinks,
-    recipe_status_note, resolve_recipe_binary, start_sandboxed_vendor_sign_in, vendor_sign_in_dir,
+    collect_binary_read_roots, configure_vendor_credential_key, detect_active_vendor_region,
+    extract_verified_https_url, prepare_job_home_and_symlinks, recipe_status_note,
+    resolve_recipe_binary, start_sandboxed_vendor_sign_in, vendor_available_regions,
+    vendor_sign_in_dir,
 };
