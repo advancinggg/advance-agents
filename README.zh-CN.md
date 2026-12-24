@@ -48,7 +48,7 @@
 依赖单一门面 crate [`crates/advance-core`](crates/advance-core)：
 
 ```toml
-advance-core = { git = "https://github.com/advancinggg/advance-agents", tag = "v0.1.99" }
+advance-core = { git = "https://github.com/advancinggg/advance-agents", tag = "v0.1.101" }
 ```
 
 ## 架构一览
