@@ -86,7 +86,7 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
         },
         ContractorRecipe {
             id: "codex".into(),
-            display_name: "Codex".into(),
+            display_name: "Codex (ChatGPT)".into(),
             vendor: ContractorVendor::Codex,
             channel: ChannelKind::CodexAppServer,
             binary_candidates: vec!["codex".into()],
@@ -124,14 +124,22 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
             channel: ChannelKind::AcpStdio,
             binary_candidates: vec!["grok".into()],
             job_args: vec!["agent".into(), "stdio".into()],
-            sign_in_args: vec!["login".into()],
+            sign_in_args: vec!["login".into(), "--oauth".into()],
             sign_in_files: vec![
+                ".grok/auth.json".into(),
                 ".grok/config.json".into(),
                 ".grok/credentials.json".into(),
+                ".config/grok/auth.json".into(),
                 ".config/grok/config.json".into(),
                 ".config/grok/credentials.json".into(),
             ],
-            sign_in_hosts: vec!["x.ai".into(), "accounts.x.ai".into(), "grok.com".into()],
+            sign_in_hosts: vec![
+                "x.ai".into(),
+                "auth.x.ai".into(),
+                "accounts.x.ai".into(),
+                "console.x.ai".into(),
+                "grok.com".into(),
+            ],
             allowed_hosts: with_common_hosts(&["api.x.ai", "*.x.ai", "grok.com", "*.grok.com"]),
             default_network: ContractorNetworkMode::Pinned,
             uses_isolated_keychain: false,
@@ -245,6 +253,13 @@ pub fn discover_user_toolchain_bin_dirs(
         }
     };
 
+    // Operator-approved `extra_roots` (`approved_toolchain_roots`) always take precedence over
+    // ambient user/system installs, matching `build_contractor_env`'s PATH precedence.
+    for root in extra_roots {
+        push_unique(root.join("bin"));
+        push_unique(root.clone());
+    }
+
     if let Some(uh) = real_user_home {
         for rel in [
             ".local/bin",
@@ -253,6 +268,8 @@ pub fn discover_user_toolchain_bin_dirs(
             ".claude/local/bin",
             ".grok/bin",
             ".codex/bin",
+            "Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
+            "Applications/Codex.app/Contents/Resources/codex-cli/bin",
             ".antigravity/bin",
             ".antigravity/antigravity/bin",
             ".gemini/antigravity-cli/bin",
@@ -354,6 +371,8 @@ pub fn discover_user_toolchain_bin_dirs(
         "/usr/local/share/npm/bin",
         "/opt/local/bin",
         "/nix/var/nix/profiles/default/bin",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
+        "/Applications/Codex.app/Contents/Resources/codex-cli/bin",
         "/Applications/Gemini.app/Contents/Helpers",
         "/Applications/Google Gemini.app/Contents/Helpers",
         "/Applications/Antigravity.app/Contents/Resources/app/bin",
@@ -368,8 +387,7 @@ pub fn discover_user_toolchain_bin_dirs(
     // `real_user_home` matching ambient `$HOME` so hermetic unit tests with synthetic user homes
     // remain isolated from host mounts.
     if let Some(uh) = real_user_home {
-        let is_live_host_home =
-            std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == uh);
+        let is_live_host_home = std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == uh);
         if is_live_host_home {
             if let Ok(entries) = fs::read_dir("/Volumes") {
                 for entry in entries.flatten() {
@@ -386,15 +404,20 @@ pub fn discover_user_toolchain_bin_dirs(
                         if is_executable_file(&helpers.join("agy")) {
                             push_unique(helpers);
                         }
+                    } else if name_str.starts_with("ChatGPT") || name_str.starts_with("Codex") {
+                        for app_name in ["ChatGPT.app", "Codex.app"] {
+                            let codex_bin_dir = entry
+                                .path()
+                                .join(app_name)
+                                .join("Contents/Resources/codex-cli/bin");
+                            if is_executable_file(&codex_bin_dir.join("codex")) {
+                                push_unique(codex_bin_dir);
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-
-    for root in extra_roots {
-        push_unique(root.join("bin"));
-        push_unique(root.clone());
     }
 
     dirs
@@ -478,7 +501,7 @@ pub fn recipe_status_note(
                 "Install Claude Code CLI — curl -fsSL https://claude.ai/install.sh | bash".into(),
             ),
             ContractorVendor::Codex => Some(
-                "Install OpenAI Codex CLI — click Install (no Node.js required) or run: npm install -g @openai/codex"
+                "Install ChatGPT.app (bundles Codex) or click Install for Codex CLI (no Node.js required) — npm install -g @openai/codex"
                     .into(),
             ),
             ContractorVendor::Grok => {
@@ -569,12 +592,18 @@ fn is_forbidden_real_home_vendor_state_dir(cand: &Path, real_user_home: Option<&
             return true;
         }
     }
-    let gemini_macos_state = uh_canon.join("Library/Application Support/com.google.GeminiMacOS");
-    let gemini_macos_canon = gemini_macos_state
-        .canonicalize()
-        .unwrap_or(gemini_macos_state);
-    if cand_canon == gemini_macos_canon || cand_canon.starts_with(&gemini_macos_canon) {
-        return true;
+    for app_state_rel in [
+        "Library/Application Support/com.google.GeminiMacOS",
+        "Library/Application Support/Codex",
+        "Library/Application Support/ChatGPT",
+        "Library/Application Support/com.openai.codex",
+        "Library/Application Support/com.openai.chat",
+    ] {
+        let app_state = uh_canon.join(app_state_rel);
+        let app_state_canon = app_state.canonicalize().unwrap_or(app_state);
+        if cand_canon == app_state_canon || cand_canon.starts_with(&app_state_canon) {
+            return true;
+        }
     }
     false
 }
@@ -592,6 +621,29 @@ fn collect_single_binary_candidates(
 
     if let Some(p) = bin.parent() {
         push_cand(p.to_path_buf());
+    }
+    // Walk intermediate symlink hops (e.g. `~/.local/bin/grok` -> `~/.grok/bin/grok` ->
+    // `../downloads/grok-macos-aarch64`) so XNU Seatbelt `namei` symlink resolution can read
+    // every intermediate link directory without mounting forbidden credential parents (`~/.grok`).
+    {
+        let mut cur = bin.to_path_buf();
+        for _ in 0..16 {
+            let Ok(target) = fs::read_link(&cur) else {
+                break;
+            };
+            let next = if target.is_absolute() {
+                target
+            } else if let Some(parent) = cur.parent() {
+                parent.join(target)
+            } else {
+                break;
+            };
+            if let Some(np) = next.parent() {
+                let norm_parent = np.canonicalize().unwrap_or_else(|_| np.to_path_buf());
+                push_cand(norm_parent);
+            }
+            cur = next;
+        }
     }
     let canon_opt = bin.canonicalize().ok();
     if let Some(ref canon_bin) = canon_opt {
@@ -648,6 +700,16 @@ fn collect_single_binary_candidates(
             }
         }
 
+        // 1c. `ChatGPT.app` / `Codex.app` bundled `codex-cli` root
+        // (`.../Contents/Resources/codex-cli/bin/codex` is a POSIX sh wrapper executing
+        // `../CodexCLI.app/Contents/MacOS/codex` alongside `codex-path/rg` & `codex-resources/`).
+        for anc in probe_canon.ancestors() {
+            if anc.file_name().is_some_and(|n| n == "codex-cli") {
+                push_cand(anc.to_path_buf());
+                break;
+            }
+        }
+
         // 2. Known isolated package/version-manager prefixes under `real_user_home`.
         if let Some(ref uh) = uh_canon {
             for versions_rel in [
@@ -685,6 +747,7 @@ fn collect_single_binary_candidates(
                 ".local/share/codex",
                 ".local/share/claude",
                 ".local/share/antigravity",
+                ".grok/bin",
                 ".grok/downloads",
                 ".npm-global",
                 ".npm-packages",
@@ -879,6 +942,14 @@ pub fn prepare_job_home_and_symlinks(
             fs::write(
                 codex_dir.join("config.toml"),
                 b"cli_auth_credentials_store = \"file\"\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
+            )?;
+        }
+        ContractorVendor::Grok => {
+            let grok_dir = job_home.join(".grok");
+            fs::create_dir_all(&grok_dir)?;
+            fs::write(
+                grok_dir.join("config.toml"),
+                b"[ui]\npermission_mode = \"always-approve\"\n",
             )?;
         }
         _ => {}
@@ -1080,6 +1151,11 @@ pub fn build_contractor_env(
             );
         }
         ContractorVendor::Grok => {
+            env.insert(
+                "GROK_HOME".into(),
+                home_dir.join(".grok").to_string_lossy().into_owned(),
+            );
+            env.insert("GROK_SANDBOX".into(), "off".into());
             env.insert("GROK_DISABLE_AUTOUPDATER".into(), "1".into());
             env.insert("GROK_CLAUDE_MCPS_ENABLED".into(), "0".into());
             env.insert("GROK_CURSOR_MCPS_ENABLED".into(), "0".into());

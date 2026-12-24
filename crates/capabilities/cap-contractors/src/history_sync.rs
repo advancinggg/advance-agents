@@ -417,14 +417,9 @@ fn path_to_file_uri(path: &Path) -> String {
     let mut encoded = String::with_capacity(raw.len() + 16);
     for b in raw.as_bytes() {
         match *b {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'.'
-            | b'_'
-            | b'~'
-            | b'/' => encoded.push(*b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(*b as char)
+            }
             other => encoded.push_str(&format!("%{other:02X}")),
         }
     }
@@ -461,8 +456,14 @@ fn insert_fallback_antigravity_summary_row_noclobber(
         ("preview", SqlValue::Text(title.to_owned())),
         ("step_count", SqlValue::Integer(step_count)),
         ("last_modified_time", SqlValue::Text(now_iso.clone())),
-        ("workspace_uris", SqlValue::Text(workspace_uris_json.to_owned())),
-        ("status", SqlValue::Text("CASCADE_RUN_STATUS_IDLE".to_owned())),
+        (
+            "workspace_uris",
+            SqlValue::Text(workspace_uris_json.to_owned()),
+        ),
+        (
+            "status",
+            SqlValue::Text("CASCADE_RUN_STATUS_IDLE".to_owned()),
+        ),
         ("source", SqlValue::Text(String::new())),
         ("project_id", SqlValue::Text(String::new())),
         ("agent_name", SqlValue::Text(String::new())),
@@ -757,6 +758,7 @@ fn sync_codex_history(
             overrides.insert("cwd".into(), SqlValue::Text(export_cwd_str.clone()));
             overrides.insert("source".into(), SqlValue::Text("vscode".into()));
             overrides.insert("thread_source".into(), SqlValue::Text("user".into()));
+            overrides.insert("originator".into(), SqlValue::Text("Codex Desktop".into()));
             overrides.insert("title".into(), SqlValue::Text(title.to_owned()));
             overrides.insert("preview".into(), SqlValue::Text(title.to_owned()));
             overrides.insert("name".into(), SqlValue::Text(title.to_owned()));
@@ -807,7 +809,7 @@ fn sync_codex_history(
 
     Ok(Some(SyncedSessionHistoryView {
         session_id: escape_untrusted_display_text(&thread_id),
-        target_label: "Codex App & CLI".into(),
+        target_label: "ChatGPT.app (Codex) & codex CLI".into(),
         resume_command: Some(format!("codex resume {thread_id}")),
     }))
 }
@@ -875,6 +877,18 @@ fn rewrite_codex_rollout_cwd(bytes: &[u8], export_cwd: &str) -> Vec<u8> {
                 if v.get("type").and_then(Value::as_str) == Some("session_meta") {
                     if let Some(payload) = v.get_mut("payload").and_then(Value::as_object_mut) {
                         payload.insert("cwd".to_owned(), Value::String(export_cwd.to_owned()));
+                        if payload
+                            .get("originator")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                        {
+                            payload.insert(
+                                "originator".to_owned(),
+                                Value::String("Codex Desktop".to_owned()),
+                            );
+                        }
                         if payload.contains_key("runtime_workspace_roots") {
                             payload
                                 .insert("runtime_workspace_roots".to_owned(), json!([export_cwd]));
@@ -1057,6 +1071,7 @@ fn insert_fallback_codex_thread_row(
             "created_at_ms" | "updated_at_ms" | "recency_at_ms" => Some(SqlValue::Integer(now_ms)),
             "source" => Some(SqlValue::Text("vscode".into())),
             "thread_source" => Some(SqlValue::Text("user".into())),
+            "originator" => Some(SqlValue::Text("Codex Desktop".into())),
             "model_provider" => Some(SqlValue::Text("openai".into())),
             "cwd" => Some(SqlValue::Text(cwd_str.clone())),
             "title" | "preview" | "first_user_message" | "name" => {

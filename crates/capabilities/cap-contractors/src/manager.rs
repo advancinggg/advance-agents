@@ -425,10 +425,10 @@ impl ContractorsManager {
                 continue;
             }
             let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
-            let label = if r.id == "antigravity" {
-                "gemini (antigravity)".to_owned()
-            } else {
-                r.id
+            let label = match r.id.as_str() {
+                "antigravity" => "gemini (antigravity)".to_owned(),
+                "codex" => "codex (chatgpt)".to_owned(),
+                _ => r.id,
             };
             if status.signed_in {
                 ready.push(label);

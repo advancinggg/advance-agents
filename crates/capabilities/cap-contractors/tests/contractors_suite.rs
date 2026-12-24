@@ -3112,8 +3112,8 @@ async fn t20_gemini_app_bundled_agy_discovery_alias_routing_and_live_summaries_d
 
     // Populate sensitive host `Gemini.app` auth store & host `~/.gemini` state to prove Seatbelt
     // keeps them 100% closed even while executing `Gemini.app/Contents/Helpers/agy`!
-    let host_gemini_macos_auth = fake_user_home
-        .join("Library/Application Support/com.google.GeminiMacOS/Data/user1/auth");
+    let host_gemini_macos_auth =
+        fake_user_home.join("Library/Application Support/com.google.GeminiMacOS/Data/user1/auth");
     fs::create_dir_all(host_gemini_macos_auth.parent().unwrap()).unwrap();
     fs::write(&host_gemini_macos_auth, "HOST_GEMINI_APP_COOKIE_SECRET").unwrap();
 
@@ -3298,12 +3298,10 @@ for raw in sys.stdin:
     )
     .unwrap();
     assert!(manager.vendor_status("gemini").unwrap().signed_in);
-    assert!(
-        manager
-            .prompt_recipes_summary()
-            .unwrap()
-            .contains("gemini (antigravity)")
-    );
+    assert!(manager
+        .prompt_recipes_summary()
+        .unwrap()
+        .contains("gemini (antigravity)"));
 
     // 2. Commission using `recipe_id: "gemini"` alias!
     let pending = manager
@@ -3362,25 +3360,21 @@ for raw in sys.stdin:
                 "SELECT title, workspace_uris, app_data_dir, raw_summary IS NULL, step_count
                  FROM conversation_summaries WHERE conversation_id = ?1",
                 rusqlite::params![conv_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
         assert_eq!(title, "[Along] Build Gemini Mac widget");
         assert_eq!(app_dir, expected_app_dir);
-        assert!(raw_is_null, "stale sandbox raw_summary protobuf must be cleared");
+        assert!(
+            raw_is_null,
+            "stale sandbox raw_summary protobuf must be cleared"
+        );
         assert_eq!(steps, 2);
         let parsed_uris: Vec<String> = serde_json::from_str(&uris).unwrap();
         assert_eq!(parsed_uris.len(), 1);
         assert!(
-            parsed_uris[0].starts_with("file:///") && parsed_uris[0].ends_with("/Contractors/staging"),
+            parsed_uris[0].starts_with("file:///")
+                && parsed_uris[0].ends_with("/Contractors/staging"),
             "workspace_uris must point to persistent staging URI, got: {uris}"
         );
         assert!(
@@ -3399,7 +3393,8 @@ for raw in sys.stdin:
     fs::create_dir_all(&fb_conv_dir).unwrap();
     let fb_conv_id = "f8881111-2222-4333-8444-555566667799";
     {
-        let conn = rusqlite::Connection::open(fb_conv_dir.join(format!("{fb_conv_id}.db"))).unwrap();
+        let conn =
+            rusqlite::Connection::open(fb_conv_dir.join(format!("{fb_conv_id}.db"))).unwrap();
         conn.execute_batch(&format!(
             "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
              CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
@@ -3420,13 +3415,11 @@ for raw in sys.stdin:
     .unwrap()
     .expect("expected fallback history export");
     assert_eq!(fb_synced.session_id, fb_conv_id);
-    assert!(
-        fb_synced
-            .resume_command
-            .as_deref()
-            .unwrap()
-            .contains(&expected_staging.to_string_lossy().into_owned())
-    );
+    assert!(fb_synced
+        .resume_command
+        .as_deref()
+        .unwrap()
+        .contains(&expected_staging.to_string_lossy().into_owned()));
     {
         let conn = rusqlite::Connection::open(&host_gui_sum_db).unwrap();
         let (title, status, app_dir): (String, String, String) = conn
@@ -3440,4 +3433,416 @@ for raw in sys.stdin:
         assert_eq!(status, "CASCADE_RUN_STATUS_IDLE");
         assert_eq!(app_dir, "antigravity");
     }
+}
+
+#[tokio::test]
+async fn t21_chatgpt_bundled_codex_discovery_originator_sync_and_grok_multihop_symlink_oauth_signin(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let fake_user_home = base.join("fake-user-home");
+    let contractor_root = fake_user_home.join("Library/Application Support/Along/Contractors");
+    fs::create_dir_all(&vault_home).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+    fs::write(vault_home.join("vault-secret.md"), "VAULT_SECRET").unwrap();
+
+    // Sensitive host `ChatGPT.app` (`Codex`) Electron store, host `~/.codex`, and host `~/.grok`
+    // must remain 100% blocked inside Seatbelt!
+    let host_codex_app_data = fake_user_home.join("Library/Application Support/Codex/Cookies");
+    fs::create_dir_all(host_codex_app_data.parent().unwrap()).unwrap();
+    fs::write(&host_codex_app_data, "HOST_CHATGPT_ELECTRON_COOKIES").unwrap();
+
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    let host_codex_auth = fake_user_home.join(".codex/auth.json");
+    fs::write(&host_codex_auth, "HOST_CODEX_AUTH").unwrap();
+
+    fs::create_dir_all(fake_user_home.join(".grok")).unwrap();
+    let host_grok_auth = fake_user_home.join(".grok/auth.json");
+    fs::write(&host_grok_auth, "HOST_GROK_AUTH").unwrap();
+
+    // Pre-create host `~/.codex/state_5.sqlite` with `ChatGPT.app 26.1218` schema (including `originator`,
+    // `creator_account_id`, `projects`, and `project_roots`) to verify post-exit sync!
+    let host_state_db = fake_user_home.join(".codex/state_5.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&host_state_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                metadata TEXT NOT NULL DEFAULT '{}',
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE project_roots (
+                project_id TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                path TEXT NOT NULL,
+                PRIMARY KEY (project_id, path)
+             );
+             CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                recency_at INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                recency_at_ms INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT '',
+                thread_source TEXT NOT NULL DEFAULT '',
+                originator TEXT,
+                creator_account_id TEXT,
+                model_provider TEXT NOT NULL DEFAULT 'openai',
+                cwd TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                name TEXT,
+                first_user_message TEXT NOT NULL DEFAULT '',
+                memory_mode TEXT NOT NULL DEFAULT 'enabled',
+                history_mode TEXT NOT NULL DEFAULT 'legacy',
+                project_id TEXT,
+                archived INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+    }
+
+    let py = find_python3();
+    let py_parent = Path::new(&py).parent().unwrap().canonicalize().unwrap();
+
+    // 1. Mimic `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` (`#!/bin/sh` wrapper
+    //    that execs `../CodexCLI.app/Contents/MacOS/codex` and uses `../codex-path/rg`).
+    let chatgpt_codex_cli =
+        fake_user_home.join("Applications/ChatGPT.app/Contents/Resources/codex-cli");
+    let chatgpt_bin_dir = chatgpt_codex_cli.join("bin");
+    let chatgpt_macos_dir = chatgpt_codex_cli.join("CodexCLI.app/Contents/MacOS");
+    let chatgpt_rg_dir = chatgpt_codex_cli.join("codex-path");
+    fs::create_dir_all(&chatgpt_bin_dir).unwrap();
+    fs::create_dir_all(&chatgpt_macos_dir).unwrap();
+    fs::create_dir_all(&chatgpt_rg_dir).unwrap();
+
+    let rg_bin = chatgpt_rg_dir.join("rg");
+    fs::write(&rg_bin, "#!/bin/sh\necho CHATGPT_BUNDLE_RG_OK\n").unwrap();
+    fs::set_permissions(&rg_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let thread_id = "019a2222-3333-7444-8555-666677778888";
+    let real_codex_exe = chatgpt_macos_dir.join("codex");
+    let codex_exe_body = format!(
+        r##"#!{py} -I
+import json, os, sqlite3, subprocess, sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+rg_path = os.path.normpath(os.path.join(here, "../../../codex-path/rg"))
+rg_out = subprocess.check_output([rg_path], text=True).strip()
+
+for forbidden in [{host_app_cookies:?}, {host_codex_auth:?}, {vault_secret:?}]:
+    blocked = False
+    try:
+        with open(forbidden, "rb") as _f:
+            pass
+    except Exception:
+        blocked = True
+    assert blocked, f"Seatbelt failed to block {{forbidden}}"
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"id": msg["id"], "result": {{"userAgent": "chatgpt-bundled-codex"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "thread/start":
+        sys.stdout.write(json.dumps({{"id": msg["id"], "result": {{"thread": {{"id": "{thread_id}"}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "turn/start":
+        codex_home = os.environ["CODEX_HOME"]
+        sess_dir = os.path.join(codex_home, "sessions/2026/12/24")
+        os.makedirs(sess_dir, exist_ok=True)
+        rollout_file = os.path.join(sess_dir, "rollout-2026-12-24T06-00-00-{thread_id}.jsonl")
+        with open(rollout_file, "w") as rf:
+            rf.write(json.dumps({{
+                "type": "session_meta",
+                "payload": {{
+                    "id": "{thread_id}",
+                    "cwd": os.getcwd(),
+                    "runtime_workspace_roots": [os.getcwd()],
+                    "originator": ""
+                }}
+            }}) + "\n")
+            rf.write(json.dumps({{"type": "user_message", "text": "hello"}}) + "\n")
+        sdb = os.path.join(codex_home, "state_5.sqlite")
+        conn = sqlite3.connect(sdb)
+        conn.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, source TEXT, thread_source TEXT, originator TEXT, creator_account_id TEXT, title TEXT, preview TEXT, name TEXT, first_user_message TEXT, archived INTEGER, memory_mode TEXT, history_mode TEXT, updated_at INTEGER, updated_at_ms INTEGER, recency_at INTEGER, recency_at_ms INTEGER, project_id TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO threads (id, rollout_path, cwd, source, thread_source, originator, creator_account_id, title, preview, name, first_user_message, archived, memory_mode, history_mode, updated_at, updated_at_ms, recency_at, recency_at_ms) VALUES (?, ?, ?, 'exec', 'user', '', 'acct-chatgpt-shared-1', 'raw', 'raw', 'raw', 'raw', 0, 'enabled', 'legacy', 1, 1, 1, 1)",
+            ("{thread_id}", rollout_file, os.getcwd()),
+        )
+        conn.commit()
+        conn.close()
+        os.makedirs("outbox", exist_ok=True)
+        with open("outbox/chatgpt-codex.md", "w") as out:
+            out.write(f"ChatGPT bundled Codex OK ({{rg_out}})\n")
+        sys.stdout.write(json.dumps({{"method": "item/agentMessage/delta", "params": {{"delta": f"CHATGPT_CODEX_OK:{{rg_out}}"}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"method": "turn/completed", "params": {{}}}}) + "\n")
+        sys.stdout.flush()
+        break
+"##,
+        py = py,
+        host_app_cookies = host_codex_app_data.to_string_lossy(),
+        host_codex_auth = host_codex_auth.to_string_lossy(),
+        vault_secret = vault_home.join("vault-secret.md").to_string_lossy(),
+        thread_id = thread_id,
+    );
+    fs::write(&real_codex_exe, codex_exe_body).unwrap();
+    fs::set_permissions(&real_codex_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let codex_wrapper = chatgpt_bin_dir.join("codex");
+    fs::write(
+        &codex_wrapper,
+        "#!/bin/sh\nset -eu\nbin_dir=$(CDPATH= cd -P -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$bin_dir/../CodexCLI.app/Contents/MacOS/codex\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&codex_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. Mimic official Grok 2-hop symlink install:
+    //    `~/.local/bin/grok` -> `~/.grok/bin/grok` -> `../downloads/grok-macos-aarch64`
+    let local_bin_dir = fake_user_home.join(".local/bin");
+    let grok_mid_bin_dir = fake_user_home.join(".grok/bin");
+    let grok_dl_dir = fake_user_home.join(".grok/downloads");
+    fs::create_dir_all(&local_bin_dir).unwrap();
+    fs::create_dir_all(&grok_mid_bin_dir).unwrap();
+    fs::create_dir_all(&grok_dl_dir).unwrap();
+
+    let grok_real_bin = grok_dl_dir.join("grok-macos-aarch64");
+    let grok_body = format!(
+        r##"#!{py} -I
+import json, os, sys
+
+# Verify host `~/.grok/auth.json` and `vault_home` remain 100% blocked inside Seatbelt!
+for forbidden in [{host_grok_auth:?}, {vault_secret:?}]:
+    blocked = False
+    try:
+        with open(forbidden, "rb") as _f:
+            pass
+    except Exception:
+        blocked = True
+    assert blocked, f"Seatbelt failed to block {{forbidden}}"
+
+if len(sys.argv) >= 2 and sys.argv[1] == "login":
+    assert "--oauth" in sys.argv, f"expected --oauth in grok login args: {{sys.argv}}"
+    grok_dir = os.environ.get("GROK_HOME") or os.path.expanduser("~/.grok")
+    os.makedirs(grok_dir, exist_ok=True)
+    with open(os.path.join(grok_dir, "auth.json"), "w") as af:
+        af.write(json.dumps({{"access_token": "grok-sandbox-tok", "plan": "supergrok"}}))
+    sys.stderr.write("Signing in with Grok...\nOpen this URL to sign in:\n  https://auth.x.ai/oauth2/authorize?response_type=code&client_id=test&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback\n")
+    sys.stderr.flush()
+    sys.exit(0)
+
+if len(sys.argv) >= 3 and sys.argv[1] == "agent" and sys.argv[2] == "stdio":
+    assert os.environ.get("GROK_SANDBOX") == "off"
+    grok_dir = os.environ["GROK_HOME"]
+    with open(os.path.join(grok_dir, "auth.json")) as af:
+        tok = json.load(af)["access_token"]
+    with open(os.path.join(grok_dir, "config.toml")) as cf:
+        cfg_txt = cf.read()
+    assert 'permission_mode = "always-approve"' in cfg_txt
+    for raw in sys.stdin:
+        msg = json.loads(raw)
+        m = msg.get("method")
+        if m == "initialize":
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}) + "\n")
+            sys.stdout.flush()
+        elif m == "session/new":
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "grok-sess-1"}}}}) + "\n")
+            sys.stdout.flush()
+        elif m == "session/prompt":
+            os.makedirs("outbox", exist_ok=True)
+            with open("outbox/grok-note.md", "w") as out:
+                out.write(f"Grok ACP OK ({{tok}})\n")
+            sys.stdout.write(json.dumps({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": "grok-sess-1",
+                    "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"GROK_ACP_OK:{{tok}}"}}}}
+                }}
+            }}) + "\n")
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}) + "\n")
+            sys.stdout.flush()
+            break
+"##,
+        py = py,
+        host_grok_auth = host_grok_auth.to_string_lossy(),
+        vault_secret = vault_home.join("vault-secret.md").to_string_lossy(),
+    );
+    fs::write(&grok_real_bin, grok_body).unwrap();
+    fs::set_permissions(&grok_real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let grok_hop1 = grok_mid_bin_dir.join("grok");
+    std::os::unix::fs::symlink("../downloads/grok-macos-aarch64", &grok_hop1).unwrap();
+    let grok_entry = local_bin_dir.join("grok");
+    std::os::unix::fs::symlink(&grok_hop1, &grok_entry).unwrap();
+
+    let manager = ContractorsManager::open(ContractorsManagerConfig {
+        vault_home: vault_home.clone(),
+        along_homes: vec![vault_home.clone()],
+        real_user_home: Some(fake_user_home.clone()),
+        default_contractor_root: contractor_root.clone(),
+        process_policy: ProcessPolicy::Allow,
+        leak_detector: Arc::new(DefaultLeakDetector::new()),
+        events: None,
+        git_queue: None,
+        maintainer: None,
+        relay_override: Some(RelayReport::none()),
+    })
+    .unwrap();
+
+    let mut approved_toolchains = Vec::new();
+    if py_parent != Path::new("/usr/bin") && py_parent != Path::new("/bin") {
+        approved_toolchains.push(py_parent);
+    }
+    manager
+        .update_settings(ContractorSettingsPatch {
+            consent_accepted: Some(true),
+            enabled: Some(true),
+            approved_toolchain_roots: Some(approved_toolchains),
+            job_deadline_secs: Some(25),
+            sync_session_history: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Part A: Verify `ChatGPT.app` bundled `codex` discovery, `"chatgpt"` alias, & `Codex Desktop` originator sync!
+    let recipes = manager.list_recipes();
+    let codex_rec = recipes.iter().find(|r| r.id == "codex").unwrap();
+    assert_eq!(codex_rec.display_name, "Codex (ChatGPT)");
+    assert_eq!(
+        codex_rec.resolved_binary.as_deref(),
+        Some(codex_wrapper.to_string_lossy().as_ref())
+    );
+
+    let codex_signin = vendor_sign_in_dir(&contractor_root, ContractorVendor::Codex);
+    fs::create_dir_all(codex_signin.join(".codex")).unwrap();
+    fs::write(
+        codex_signin.join(".codex/auth.json"),
+        r#"{"token":"chatgpt-codex-ok"}"#,
+    )
+    .unwrap();
+    assert!(manager.vendor_status("chatgpt").unwrap().signed_in);
+    assert!(manager
+        .prompt_recipes_summary()
+        .unwrap()
+        .contains("codex (chatgpt)"));
+
+    let pending_codex = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "chatgpt".into(),
+            brief: "Audit ChatGPT Codex Desktop sync".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    assert_eq!(pending_codex.recipe_id, "codex");
+    manager
+        .decide_approval(
+            &pending_codex.approval_id,
+            true,
+            &pending_codex.brief_sha256,
+        )
+        .unwrap();
+    let done_codex = manager
+        .wait_for_terminal(&pending_codex.job_id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(
+        done_codex.summary.state,
+        ContractorJobState::Finished,
+        "chatgpt bundled codex job failed: {:?} events={:?}",
+        done_codex.summary.error,
+        done_codex.events
+    );
+    assert_eq!(
+        done_codex.final_answer_plain.as_deref(),
+        Some("CHATGPT_CODEX_OK:CHATGPT_BUNDLE_RG_OK")
+    );
+    let synced_codex = done_codex
+        .summary
+        .synced_session
+        .as_ref()
+        .expect("expected synced Codex session");
+    assert_eq!(synced_codex.target_label, "ChatGPT.app (Codex) & codex CLI");
+
+    {
+        let conn = rusqlite::Connection::open(&host_state_db).unwrap();
+        let (orig, acct, src, title): (String, String, String, String) = conn
+            .query_row(
+                "SELECT originator, creator_account_id, source, title FROM threads WHERE id = ?1",
+                rusqlite::params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(orig, "Codex Desktop");
+        assert_eq!(acct, "acct-chatgpt-shared-1");
+        assert_eq!(src, "vscode");
+        assert_eq!(title, "[Along] Audit ChatGPT Codex Desktop sync");
+    }
+
+    // Part B: Verify 2-hop symlinked `grok login --oauth` inside real Seatbelt `VendorSignIn`,
+    // `.grok/auth.json` status + SuperGrok tier detection, and `grok agent stdio` ACP execution!
+    let grok_signin_session = manager.vendor_sign_in("grok").await.unwrap();
+    assert!(
+        grok_signin_session
+            .auth_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("https://auth.x.ai/oauth2/authorize?"),
+        "expected auth.x.ai OAuth URL from 2-hop symlinked grok login --oauth, got: {:?}",
+        grok_signin_session
+    );
+    let grok_status = manager.vendor_status("grok").unwrap();
+    assert!(
+        grok_status.signed_in,
+        "expected grok signed_in via .grok/auth.json"
+    );
+    assert_eq!(
+        grok_status
+            .usage
+            .as_ref()
+            .and_then(|u| u.plan_tier.as_deref()),
+        Some("SuperGrok")
+    );
+
+    let pending_grok = manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "grok".into(),
+            brief: "Run Grok ACP task".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![],
+        })
+        .unwrap();
+    manager
+        .decide_approval(&pending_grok.approval_id, true, &pending_grok.brief_sha256)
+        .unwrap();
+    let done_grok = manager
+        .wait_for_terminal(&pending_grok.job_id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(
+        done_grok.summary.state,
+        ContractorJobState::Finished,
+        "grok ACP job failed: {:?} events={:?}",
+        done_grok.summary.error,
+        done_grok.events
+    );
+    assert_eq!(
+        done_grok.final_answer_plain.as_deref(),
+        Some("GROK_ACP_OK:grok-sandbox-tok")
+    );
 }

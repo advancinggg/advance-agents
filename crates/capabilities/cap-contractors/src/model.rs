@@ -36,7 +36,7 @@ impl ContractorVendor {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-code" => Some(Self::Claude),
-            "codex" | "openai-codex" => Some(Self::Codex),
+            "codex" | "openai-codex" | "chatgpt" | "codex-chatgpt" => Some(Self::Codex),
             "grok" => Some(Self::Grok),
             "antigravity" | "agy" | "gemini" | "gemini-antigravity" => Some(Self::Antigravity),
             "custom-acp" => Some(Self::CustomAcp),

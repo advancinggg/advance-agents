@@ -678,6 +678,8 @@ pub fn map_codex_plan(plan_type: Option<&str>) -> (Option<String>, Option<f64>) 
 
 fn inspect_grok_local_metadata(sign_in_dir: &Path) -> LocalPlanMetadata {
     for rel in [
+        ".grok/auth.json",
+        ".config/grok/auth.json",
         ".grok/config.json",
         ".config/grok/config.json",
         ".grok/credentials.json",
