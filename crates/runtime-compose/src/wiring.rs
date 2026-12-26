@@ -929,6 +929,8 @@ pub struct WiringHandles {
     pub trigger_bus: Arc<advance_scheduler::TriggerBusDispatchImpl>,
     /// Multiplexed webhook router (`/webhooks/{execution_id}`).
     pub webhook_router: Arc<crate::webhook_listener::WebhookRouter>,
+    /// Optional out-of-tree sandboxed external contractors manager (`CONTRACT-253..257`).
+    pub contractors_manager: Option<Arc<cap_contractors::ContractorsManager>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -4055,59 +4057,60 @@ pub(crate) async fn wire_capabilities_inner(
     // sandboxed contractors manager, Layer 3 `contractors__*` callables, and `/client/contractors/*`
     // family. Activated when the home declares `contractors` or runs under CONTRACT-252 loopback
     // secret admission (`along-runtime`), leaving plain `advance start` route tables untouched.
-    let contractors_provider: Option<Arc<dyn advance_client_api::ContractorsProvider>> =
-        if contractors_surface_active {
-            let default_contractor_root =
-                crate::client_api_contractors::platform_contractors_directory(
-                    workspace, state_root,
-                );
-            let real_user_home = if cfg!(feature = "test-support") {
-                None
-            } else {
-                std::env::var_os("HOME").map(PathBuf::from)
-            };
-            let git_dyn = git_queue_owner
-                .as_ref()
-                .map(|q| Arc::clone(q) as Arc<dyn advance_git::GitCommitQueue>);
-            match cap_contractors::ContractorsManager::open(
-                cap_contractors::ContractorsManagerConfig {
-                    vault_home: workspace.to_path_buf(),
-                    along_homes: vec![workspace.to_path_buf()],
-                    real_user_home,
-                    default_contractor_root,
-                    process_policy: processes,
-                    leak_detector: Arc::clone(&public_leak_detector),
-                    events: Some(event_bus_dyn.clone()),
-                    git_queue: git_dyn,
-                    maintainer: meta_maintainer.clone(),
-                    relay_override: None,
-                },
-            ) {
-                Ok(mgr) => {
-                    let _family = cap_contractors::register_contractors_callables(
-                        &*host.callable_registry(),
-                        cap_contractors::ContractorsCallableDeps {
-                            manager: Arc::clone(&mgr),
-                            grant: Arc::clone(&cap_grant.grant_check) as Arc<dyn GrantCheck>,
-                            leak: Arc::clone(&public_leak_detector),
-                            injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
-                        },
-                    );
-                    if let Some(live) = live_contractors.as_ref() {
-                        live.bind_manager(Arc::clone(&mgr));
-                    }
-                    Some(Arc::new(
-                        crate::client_api_contractors::ClientApiContractorsAdapter::with_live_activation(
-                            mgr,
-                            live_contractors.clone(),
-                        ),
-                    ))
-                }
-                Err(_) => None,
-            }
-        } else {
+    let (contractors_manager_handle, contractors_provider): (
+        Option<Arc<cap_contractors::ContractorsManager>>,
+        Option<Arc<dyn advance_client_api::ContractorsProvider>>,
+    ) = if contractors_surface_active {
+        let default_contractor_root =
+            crate::client_api_contractors::platform_contractors_directory(workspace, state_root);
+        let real_user_home = if cfg!(feature = "test-support") {
             None
+        } else {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
         };
+        let git_dyn = git_queue_owner
+            .as_ref()
+            .map(|q| Arc::clone(q) as Arc<dyn advance_git::GitCommitQueue>);
+        match cap_contractors::ContractorsManager::open(cap_contractors::ContractorsManagerConfig {
+            vault_home: workspace.to_path_buf(),
+            along_homes: vec![workspace.to_path_buf()],
+            real_user_home,
+            default_contractor_root,
+            process_policy: processes,
+            leak_detector: Arc::clone(&public_leak_detector),
+            events: Some(event_bus_dyn.clone()),
+            git_queue: git_dyn,
+            maintainer: meta_maintainer.clone(),
+            relay_override: None,
+        }) {
+            Ok(mgr) => {
+                let _family = cap_contractors::register_contractors_callables(
+                    &*host.callable_registry(),
+                    cap_contractors::ContractorsCallableDeps {
+                        manager: Arc::clone(&mgr),
+                        grant: Arc::clone(&cap_grant.grant_check) as Arc<dyn GrantCheck>,
+                        leak: Arc::clone(&public_leak_detector),
+                        injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
+                    },
+                );
+                if let Some(live) = live_contractors.as_ref() {
+                    live.bind_manager(Arc::clone(&mgr));
+                }
+                let adapter: Arc<dyn advance_client_api::ContractorsProvider> = Arc::new(
+                    crate::client_api_contractors::ClientApiContractorsAdapter::with_live_activation(
+                        Arc::clone(&mgr),
+                        live_contractors.clone(),
+                    ),
+                );
+                (Some(mgr), Some(adapter))
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
 
     // MODULE-001 §1.4.7 (a): extension client families — after tools, before
     // bind_runtime and the Client API bind factory.
@@ -4816,6 +4819,7 @@ pub(crate) async fn wire_capabilities_inner(
             extension_holds: std::mem::take(&mut started.extension_holds),
             claimed_preflight: started.claimed_preflight.take(),
             execution_reconciler,
+            contractors_manager: contractors_manager_handle,
             trigger_bus,
             webhook_router,
         },

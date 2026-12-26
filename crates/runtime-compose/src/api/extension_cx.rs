@@ -186,6 +186,7 @@ pub struct StartedCx {
     gateway: Option<GatewayHandle>,
     client_api_base: Option<String>,
     client_api_addr: Option<SocketAddr>,
+    contractors_manager: Option<Weak<cap_contractors::ContractorsManager>>,
 }
 
 impl StartedCx {
@@ -194,12 +195,14 @@ impl StartedCx {
         gateway: Option<GatewayHandle>,
         client_api_base: Option<String>,
         client_api_addr: Option<SocketAddr>,
+        contractors_manager: Option<Weak<cap_contractors::ContractorsManager>>,
     ) -> Self {
         Self {
             cx,
             gateway,
             client_api_base,
             client_api_addr,
+            contractors_manager,
         }
     }
 
@@ -217,6 +220,22 @@ impl StartedCx {
 
     pub fn client_api_addr(&self) -> Option<SocketAddr> {
         self.client_api_addr
+    }
+
+    /// Attach a remote Mesh contractor dispatcher (`CONTRACT-257`) to the runtime's active
+    /// `ContractorsManager`, returning `true` when attached.
+    pub fn set_remote_contractor_dispatcher(
+        &self,
+        dispatcher: Arc<dyn cap_contractors::RemoteContractorDispatcher>,
+    ) -> bool {
+        let Some(weak) = self.contractors_manager.as_ref() else {
+            return false;
+        };
+        let Some(mgr) = weak.upgrade() else {
+            return false;
+        };
+        mgr.set_remote_dispatcher(dispatcher);
+        true
     }
 }
 

@@ -200,6 +200,11 @@ pub async fn compose(
                 client_api_addr: graph
                     .client_api_endpoint()
                     .map(|endpoint| endpoint.socket_addr),
+                contractors_manager: graph
+                    .wiring_handles
+                    .contractors_manager
+                    .as_ref()
+                    .map(Arc::downgrade),
             };
             let root_agent_id = graph.wiring_handles.root_agent_id.clone();
             let agent_loop_done = graph.agent_loop_done();

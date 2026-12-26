@@ -170,6 +170,7 @@ pub struct StartedParts {
     pub gateway: Option<Weak<cap_llm::LlmGateway>>,
     pub client_api_base: Option<String>,
     pub client_api_addr: Option<std::net::SocketAddr>,
+    pub contractors_manager: Option<Weak<cap_contractors::ContractorsManager>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +475,7 @@ impl ExtensionSet {
                     .map(|gateway| GatewayHandle::new(gateway, self.revoked.clone())),
                 parts.client_api_base.clone(),
                 parts.client_api_addr,
+                parts.contractors_manager.clone(),
             );
             let ext = Arc::clone(&entry.ext);
             let id = entry.id;
@@ -1315,6 +1317,7 @@ mod tests {
             gateway: None,
             client_api_base: None,
             client_api_addr: None,
+            contractors_manager: None,
         });
         assert!(matches!(
             set.board().snapshot()[0].state,
