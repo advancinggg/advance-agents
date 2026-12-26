@@ -18,10 +18,12 @@ use advance_shared_types::traits::GrantCheck;
 use cap_contractors::{
     build_vetted_vendor_install_script, check_volume_free_space, context_holds_contractor_output,
     host_matches_allowlist, stage_outbox_deliverables, start_forward_proxy, vendor_sign_in_dir,
-    wrap_contractor_deliverable, ApprovalKind, ChannelKind, CommissionRequest, ContractorJobState,
-    ContractorNetworkMode, ContractorRecipe, ContractorSettingsPatch, ContractorVendor,
-    ContractorsCallableDeps, ContractorsFamily, ContractorsManager, ContractorsManagerConfig,
-    ProxyPolicy, VendorSignInOptions,
+    wrap_contractor_deliverable, ApprovalKind, CasInputEntry, ChannelKind, CommissionRequest,
+    ContractorInputMode, ContractorJobState, ContractorNetworkMode, ContractorRecipe,
+    ContractorSettingsPatch, ContractorVendor, ContractorsCallableDeps, ContractorsFamily,
+    ContractorsManager, ContractorsManagerConfig, ProxyPolicy, RemoteApprovedCommission,
+    RemoteCompletedJob, RemoteContractorDispatcher, StagedDeliverableSliceView,
+    VendorSignInOptions, WorkerApprovedJobRequest,
 };
 use cap_http::{DefaultLeakDetector, DefaultPromptInjectionHelpers};
 use cap_sandbox::{RelayReport, RelaySign};
@@ -271,6 +273,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     h.manager
@@ -318,6 +321,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     h.manager
@@ -359,6 +363,7 @@ async fn t04_relay_detection_forces_pinned_and_pinned_proxy_enforces_host_allowl
                 requested_network: Some(forbidden_mode),
                 extra_allowed_hosts: vec![],
                 input_paths: vec![],
+                ..Default::default()
             })
             .unwrap_err();
         assert!(
@@ -377,6 +382,7 @@ async fn t04_relay_detection_forces_pinned_and_pinned_proxy_enforces_host_allowl
             requested_network: None,
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(pending.network_mode, ContractorNetworkMode::Pinned);
@@ -561,6 +567,7 @@ sys.stdout.flush()
                 requested_network: Some(ContractorNetworkMode::Pinned),
                 extra_allowed_hosts: vec![],
                 input_paths: vec![],
+                ..Default::default()
             })
             .unwrap();
         h.manager
@@ -772,6 +779,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![ext_input],
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(p.input_files.len(), 1);
@@ -970,6 +978,7 @@ for line in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     h.manager
@@ -1240,6 +1249,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     h.manager
@@ -1459,6 +1469,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     manager
@@ -1555,6 +1566,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     h.manager
@@ -1924,6 +1936,7 @@ print('{"type":"result","session_id":"claude-sess-7788","is_error":false,"result
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     manager
@@ -3065,6 +3078,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -3312,6 +3326,7 @@ for raw in sys.stdin:
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(pending.recipe_id, "antigravity");
@@ -3745,6 +3760,7 @@ if len(sys.argv) >= 3 and sys.argv[1] == "agent" and sys.argv[2] == "stdio":
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(pending_codex.recipe_id, "codex");
@@ -3825,6 +3841,7 @@ if len(sys.argv) >= 3 and sys.argv[1] == "agent" and sys.argv[2] == "stdio":
             requested_network: Some(ContractorNetworkMode::Pinned),
             extra_allowed_hosts: vec![],
             input_paths: vec![],
+            ..Default::default()
         })
         .unwrap();
     manager
@@ -4405,6 +4422,7 @@ print(f"ZCODE_OK:{{url}}:{{brief_txt}}", flush=True)
                 requested_network: Some(ContractorNetworkMode::Pinned),
                 extra_allowed_hosts: vec![],
                 input_paths: vec![],
+                ..Default::default()
             })
             .unwrap();
         manager
@@ -4458,4 +4476,466 @@ print(f"ZCODE_OK:{{url}}:{{brief_txt}}", flush=True)
         assert_eq!(title, "[Along] Build MiniMax module");
     }
     assert!(fake_user_home.join(".zcode/cli/db/db.sqlite").is_file());
+}
+
+struct LoopbackMeshDispatcher {
+    worker_id: String,
+    worker_name: String,
+    worker: Arc<ContractorsManager>,
+    cas_upload_count: std::sync::atomic::AtomicUsize,
+    slice_read_paths: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl RemoteContractorDispatcher for LoopbackMeshDispatcher {
+    fn resolve_target_device(
+        &self,
+        selector: &str,
+        _recipe_id: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let s = selector.trim();
+        if s.eq_ignore_ascii_case("primary") || s.eq_ignore_ascii_case("local") {
+            return Ok(None);
+        }
+        if s == self.worker_id || s.eq_ignore_ascii_case(&self.worker_name) {
+            return Ok(Some((self.worker_id.clone(), self.worker_name.clone())));
+        }
+        Err(format!("unknown_target_device: {selector:?}"))
+    }
+
+    async fn dispatch_approved_job(
+        &self,
+        req: RemoteApprovedCommission,
+        on_event: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    ) -> Result<RemoteCompletedJob, String> {
+        use sha2::{Digest, Sha256};
+
+        let mut cas_inputs = Vec::new();
+        let mut remote_local_inputs = Vec::new();
+        match req.input_mode {
+            ContractorInputMode::Staged => {
+                let mut raw_files: Vec<(String, Vec<u8>, String)> = Vec::new();
+                for p in &req.input_paths {
+                    let bytes = fs::read(p).map_err(|e| e.to_string())?;
+                    let sha = hex::encode(Sha256::digest(&bytes));
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap().to_owned();
+                    cas_inputs.push(CasInputEntry {
+                        rel_path: name.clone(),
+                        size_bytes: bytes.len() as u64,
+                        sha256: sha.clone(),
+                    });
+                    raw_files.push((name, bytes, sha));
+                }
+                let check = self.worker.check_cas_manifest(&cas_inputs)?;
+                for (_name, bytes, sha) in &raw_files {
+                    if check.missing_sha256.contains(sha) {
+                        self.cas_upload_count
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        self.worker.put_cas_blob(sha, bytes)?;
+                    }
+                }
+            }
+            ContractorInputMode::RemoteLocal => {
+                for p in &req.input_paths {
+                    remote_local_inputs.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        on_event("dispatched", "dispatched to remote mesh worker");
+        self.worker
+            .execute_worker_approved_job(WorkerApprovedJobRequest {
+                job_id: req.job_id.clone(),
+                commissioning_agent: req.commissioning_agent,
+                recipe_id: req.recipe_id,
+                brief: req.brief,
+                brief_sha256: req.brief_sha256,
+                network_mode: req.network_mode,
+                allowed_hosts: req.allowed_hosts,
+                input_mode: req.input_mode,
+                cas_inputs,
+                remote_local_inputs,
+            })?;
+
+        let detail = self
+            .worker
+            .wait_for_terminal(&req.job_id, Duration::from_secs(20))
+            .await
+            .ok_or_else(|| "worker job vanished".to_owned())?;
+        let (_, raw_ans) = self
+            .worker
+            .get_job_raw_answer(&req.job_id)
+            .unwrap_or((detail.summary.clone(), detail.final_answer_plain.clone()));
+
+        Ok(RemoteCompletedJob {
+            state: detail.summary.state,
+            final_answer: raw_ans,
+            error: detail.summary.error,
+            events: detail.events,
+            staged_files: detail.staged_files,
+            rule_set_sha256: detail.rule_set_sha256,
+            synced_session: detail.summary.synced_session,
+        })
+    }
+
+    fn cancel_remote_job(&self, _target_device_id: &str, job_id: &str) -> Result<(), String> {
+        let _ = self.worker.cancel_job(job_id)?;
+        Ok(())
+    }
+
+    fn read_remote_deliverable_slice(
+        &self,
+        _target_device_id: &str,
+        job_id: &str,
+        rel_path: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<StagedDeliverableSliceView, String> {
+        self.slice_read_paths
+            .lock()
+            .unwrap()
+            .push(rel_path.to_owned());
+        self.worker
+            .read_deliverable_slice(job_id, rel_path, offset, max_bytes)
+    }
+}
+
+#[tokio::test]
+async fn t23_mesh_remote_dispatcher_cas_dedup_lazy_deliverables_and_oauth_callback_relay() {
+    let primary = TestHarness::build(true, Some(RelayReport::none()));
+    let worker = TestHarness::build(false, Some(RelayReport::none()));
+
+    // Register a custom ACP worker recipe on BOTH Primary (catalog metadata) and Worker (executable).
+    let worker_bin = write_executable_python(
+        &worker.toolchain_dir,
+        "mock-cloud-worker-acp",
+        r#"
+import json, os, sys
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"cloud-s1"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        seen_inputs = {}
+        if os.path.isdir("inputs"):
+            for fn in sorted(os.listdir("inputs")):
+                with open(os.path.join("inputs", fn), "r") as f:
+                    seen_inputs[fn] = f.read().strip()
+        os.makedirs("outbox", exist_ok=True)
+        with open("outbox/index.html", "w") as f:
+            f.write("<html><body>CLOUD_OK:" + json.dumps(seen_inputs, sort_keys=True) + "</body></html>")
+        with open("outbox/unselected_demo.mp4", "wb") as f:
+            f.write(b"FAKE_MP4_PAYLOAD_" * 64)
+        ans = "REMOTE_WORKER_DONE:" + json.dumps(seen_inputs, sort_keys=True)
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":ans}}}
+        }) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+    );
+    let shared_recipe = ContractorRecipe {
+        id: "cloud-acp".into(),
+        display_name: "Cloud Worker ACP".into(),
+        vendor: ContractorVendor::CustomAcp,
+        channel: ChannelKind::AcpStdio,
+        binary_candidates: vec![worker_bin.to_string_lossy().into_owned()],
+        job_args: vec![],
+        sign_in_args: vec![],
+        sign_in_files: vec![],
+        sign_in_hosts: vec![],
+        allowed_hosts: vec![],
+        default_network: ContractorNetworkMode::Pinned,
+        uses_isolated_keychain: false,
+        acp_auth_method: None,
+    };
+    primary
+        .manager
+        .register_custom_recipe(shared_recipe.clone())
+        .unwrap();
+    worker
+        .manager
+        .register_custom_recipe(shared_recipe)
+        .unwrap();
+
+    let dispatcher = Arc::new(LoopbackMeshDispatcher {
+        worker_id: "dev-cloud-1".into(),
+        worker_name: "Cloud Linux Worker".into(),
+        worker: Arc::clone(&worker.manager),
+        cas_upload_count: std::sync::atomic::AtomicUsize::new(0),
+        slice_read_paths: std::sync::Mutex::new(Vec::new()),
+    });
+    primary
+        .manager
+        .set_remote_dispatcher(Arc::clone(&dispatcher) as Arc<dyn RemoteContractorDispatcher>);
+
+    // 1. Mode A (`staged` CAS deduplicated input transfer) + Stage 1/2/3 lazy deliverable streaming
+    let p_in1 = primary.input_dir.join("design.md");
+    let p_in2 = primary.input_dir.join("tokens.json");
+    fs::write(&p_in1, b"DESIGN_V1").unwrap();
+    fs::write(&p_in2, br##"{"accent":"#14b8a6"}"##).unwrap();
+
+    let c1 = primary
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "cloud-acp".into(),
+            brief: "Build remote landing page".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![p_in1.clone(), p_in2.clone()],
+            target_device: Some("Cloud Linux Worker".into()),
+            input_mode: ContractorInputMode::Staged,
+        })
+        .unwrap();
+    assert_eq!(c1.target_device_id.as_deref(), Some("dev-cloud-1"));
+    assert_eq!(c1.target_device_name.as_deref(), Some("Cloud Linux Worker"));
+    assert_eq!(c1.input_mode, ContractorInputMode::Staged);
+
+    primary
+        .manager
+        .decide_approval(&c1.approval_id, true, &c1.brief_sha256)
+        .unwrap();
+    let d1 = primary
+        .manager
+        .wait_for_terminal(&c1.job_id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(
+        d1.summary.state,
+        ContractorJobState::Finished,
+        "remote job 1 failed: {:?}",
+        d1.summary.error
+    );
+    assert_eq!(
+        dispatcher
+            .cas_upload_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(d1.staged_files.len(), 2);
+    // Stage 1 invariant: zero deliverable bytes written to Primary's staging dir on completion!
+    assert!(!primary
+        .contractor_root
+        .join("staging")
+        .join(&c1.job_id)
+        .exists());
+
+    // Stage 2 invariant: on-demand slice preview streams over dispatcher & verifies SHA-256!
+    let preview_slice = primary
+        .manager
+        .read_deliverable_slice(&c1.job_id, "index.html", 0, 4096)
+        .unwrap();
+    assert!(preview_slice.eof);
+    assert!(preview_slice.content_type.starts_with("text/html"));
+    assert!(!primary
+        .contractor_root
+        .join("staging")
+        .join(&c1.job_id)
+        .exists());
+
+    // Stage 3 invariant: selective `Import to Vault` pulls ONLY `index.html`, never `unselected_demo.mp4`!
+    dispatcher.slice_read_paths.lock().unwrap().clear();
+    let receipt = primary
+        .manager
+        .import_deliverables(&c1.job_id, Some(vec!["index.html".into()]))
+        .await
+        .unwrap();
+    assert_eq!(receipt.imported_files.len(), 1);
+    assert!(primary
+        .vault_home
+        .join("contractors")
+        .join(&c1.job_id)
+        .join("index.html")
+        .is_file());
+    let pulled_paths = dispatcher.slice_read_paths.lock().unwrap().clone();
+    assert_eq!(pulled_paths, vec!["index.html".to_owned()]);
+    assert!(!primary
+        .contractor_root
+        .join("staging")
+        .join(&c1.job_id)
+        .join("unselected_demo.mp4")
+        .exists());
+
+    // Tamper `unselected_demo.mp4` on Worker staging -> Stage 3 pull MUST fail closed with `import_integrity_mismatch`!
+    let worker_mp4 = worker
+        .contractor_root
+        .join("staging")
+        .join(&c1.job_id)
+        .join("unselected_demo.mp4");
+    let orig_len = fs::metadata(&worker_mp4).unwrap().len() as usize;
+    fs::write(&worker_mp4, vec![b'X'; orig_len]).unwrap();
+    let tamper_err = primary
+        .manager
+        .import_deliverables(&c1.job_id, Some(vec!["unselected_demo.mp4".into()]))
+        .await
+        .unwrap_err();
+    assert!(
+        tamper_err.contains("import_integrity_mismatch"),
+        "expected integrity refusal, got {tamper_err}"
+    );
+
+    // 2. Second Mode A job reusing the exact same 2 input files -> 0 new CAS uploads (100% deduplicated)!
+    let c2 = primary
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "cloud-acp".into(),
+            brief: "Run second build with cached CAS inputs".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![p_in1, p_in2],
+            target_device: Some("dev-cloud-1".into()),
+            input_mode: ContractorInputMode::Staged,
+        })
+        .unwrap();
+    primary
+        .manager
+        .decide_approval(&c2.approval_id, true, &c2.brief_sha256)
+        .unwrap();
+    let d2 = primary
+        .manager
+        .wait_for_terminal(&c2.job_id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(d2.summary.state, ContractorJobState::Finished);
+    assert_eq!(
+        dispatcher
+            .cas_upload_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "CAS cache must skip already-present blobs"
+    );
+
+    // 3. Mode B (`remote_local` zero-WAN-byte mount of Worker's own approved input folder)!
+    let worker_only_file = worker.input_dir.join("server_repo_context.txt");
+    fs::write(&worker_only_file, b"WORKER_RESIDENT_REPO_99").unwrap();
+    let c3 = primary
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "cloud-acp".into(),
+            brief: "Inspect worker-local repo file".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            extra_allowed_hosts: vec![],
+            input_paths: vec![worker_only_file],
+            target_device: Some("dev-cloud-1".into()),
+            input_mode: ContractorInputMode::RemoteLocal,
+        })
+        .unwrap();
+    assert_eq!(c3.input_mode, ContractorInputMode::RemoteLocal);
+    primary
+        .manager
+        .decide_approval(&c3.approval_id, true, &c3.brief_sha256)
+        .unwrap();
+    let d3 = primary
+        .manager
+        .wait_for_terminal(&c3.job_id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(d3.summary.state, ContractorJobState::Finished);
+    assert!(d3
+        .final_answer_plain
+        .as_deref()
+        .unwrap_or("")
+        .contains("WORKER_RESIDENT_REPO_99"));
+
+    // 4. Remote OAuth loopback callback relay (`POST /client/contractors/vendors/{v}:oauth-callback`)
+    // Must refuse when no sign-in session is active for that vendor!
+    let inactive_err = worker
+        .manager
+        .relay_vendor_oauth_callback("grok", "http://127.0.0.1:43123/callback?code=abc")
+        .unwrap_err();
+    assert!(inactive_err.starts_with("invalid_oauth_callback:"));
+
+    // Start a real sandboxed VendorSignIn listener that binds an ephemeral loopback callback port,
+    // prints its HTTPS auth URL, awaits `/callback?code=...`, writes `.grok/credentials.json`, and exits!
+    let oauth_bin = write_executable_python(
+        &worker.toolchain_dir,
+        "mock-grok-oauth",
+        r#"
+import http.server, json, os, sys, urllib.parse
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        code = qs.get("code", [""])[0]
+        if parsed.path == "/oauth/callback" and code == "mesh_tunneled_code":
+            home = os.environ["HOME"]
+            os.makedirs(os.path.join(home, ".grok"), exist_ok=True)
+            with open(os.path.join(home, ".grok", "credentials.json"), "w") as f:
+                json.dump({"access_token": "grok_tok_" + code}, f)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"OK")
+            self.server.done = True
+        else:
+            self.send_response(400)
+            self.end_headers()
+    def log_message(self, fmt, *args):
+        pass
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+srv.done = False
+port = srv.server_port
+sys.stdout.write(f"Open https://accounts.x.ai/oauth/authorize?redirect_uri=http://127.0.0.1:{port}/oauth/callback\n")
+sys.stdout.flush()
+while not srv.done:
+    srv.handle_request()
+"#,
+    );
+    worker
+        .manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "grok".into(),
+            display_name: "Grok OAuth Relay Test".into(),
+            vendor: ContractorVendor::Grok,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec![oauth_bin.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![".grok/credentials.json".into()],
+            sign_in_hosts: vec!["accounts.x.ai".into()],
+            allowed_hosts: vec!["api.x.ai".into()],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    let sin_session = worker.manager.vendor_sign_in("grok").await.unwrap();
+    let auth_url = sin_session.auth_url.expect("expected captured auth_url");
+    let redirect_part = auth_url
+        .split("redirect_uri=")
+        .nth(1)
+        .expect("redirect_uri param");
+
+    // Non-loopback or privileged callback URLs MUST fail closed even while sign-in is active!
+    assert!(worker
+        .manager
+        .relay_vendor_oauth_callback("grok", "https://evil.example/callback?code=1")
+        .unwrap_err()
+        .starts_with("invalid_oauth_callback:"));
+    assert!(worker
+        .manager
+        .relay_vendor_oauth_callback("grok", "http://127.0.0.1:22/callback")
+        .unwrap_err()
+        .starts_with("invalid_oauth_callback:"));
+
+    let relayed = worker
+        .manager
+        .relay_vendor_oauth_callback("grok", &format!("{redirect_part}?code=mesh_tunneled_code"))
+        .unwrap();
+    assert_eq!(relayed.status_code, 200);
+    assert!(relayed.signed_in);
+    assert!(worker.manager.vendor_status("grok").unwrap().signed_in);
 }

@@ -5,24 +5,34 @@
 //! expires, `keeper` invokes `sandbox_check` + `proc_listallpids` via `ctypes` to kill every
 //! process carrying the job's 4-part sandbox mark.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs::File;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use advance_shared_types::process_policy::ProcessPolicy;
+#[cfg(target_os = "windows")]
+use advance_shared_types::process_policy::SpawnSite;
 
+#[cfg(target_os = "windows")]
+use crate::mark::kill_marked_tree;
 use crate::mark::SandboxMark;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::spawn::{spawn_unsandboxed_contractor_helper, StdioMode};
 use crate::SandboxError;
 
 pub struct KeeperHandle {
     pub pid: i32,
     /// Dropping or closing `lifeline` signals EOF to the keeper, triggering an immediate sweep.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     lifeline: Option<File>,
+    #[cfg(target_os = "windows")]
+    disarm_tx: Option<Sender<bool>>,
 }
 
 impl KeeperHandle {
@@ -33,7 +43,14 @@ impl KeeperHandle {
         unsafe {
             let _ = libc::kill(self.pid, libc::SIGTERM);
         }
-        self.lifeline.take();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.lifeline.take();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(tx) = self.disarm_tx.take() {
+            let _ = tx.send(false);
+        }
         #[cfg(unix)]
         unsafe {
             let mut st: libc::c_int = 0;
@@ -45,7 +62,14 @@ impl KeeperHandle {
 impl Drop for KeeperHandle {
     fn drop(&mut self) {
         // Closing `lifeline` wakes the keeper to sweep any remaining marked job processes.
-        self.lifeline.take();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.lifeline.take();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(tx) = self.disarm_tx.take() {
+            let _ = tx.send(true);
+        }
     }
 }
 
@@ -170,7 +194,128 @@ pub fn spawn_keeper(
     mark: &SandboxMark,
     deadline: Duration,
 ) -> Result<KeeperHandle, SandboxError> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let script = r#"
+import os, select, signal, sys, time
+needle = ("ALONG_SANDBOX_MARK=" + sys.argv[1]).encode("utf-8")
+deadline_secs = float(sys.argv[2])
+my_pid = os.getpid()
+my_uid = os.geteuid()
+
+def sweep(sig):
+    found = 0
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1 or pid == my_pid:
+            continue
+        try:
+            st = os.stat("/proc/" + name)
+            if st.st_uid != my_uid:
+                continue
+            with open("/proc/" + name + "/environ", "rb") as f:
+                data = f.read()
+            if needle in data.split(b"\x00"):
+                found += 1
+                os.kill(pid, sig)
+        except OSError:
+            pass
+    return found
+
+end = time.monotonic() + deadline_secs
+while True:
+    rem = end - time.monotonic()
+    if rem <= 0:
+        break
+    r, _, _ = select.select([0], [], [], min(rem, 1.0))
+    if r:
+        if not os.read(0, 64):
+            break
+
+if sweep(signal.SIGTERM) > 0:
+    time.sleep(0.1)
+    for _ in range(10):
+        if sweep(signal.SIGKILL) == 0:
+            break
+        time.sleep(0.02)
+"#;
+        let python = ["/usr/bin/python3", "/bin/python3"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists());
+        if let Some(py) = python {
+            let mut env_map = BTreeMap::new();
+            env_map.insert("PATH".into(), "/usr/bin:/bin".into());
+            let args = vec![
+                "-I".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                mark.allow_name.clone(),
+                format!("{:.3}", deadline.as_secs_f64().max(0.1)),
+            ];
+            let mut child = spawn_unsandboxed_contractor_helper(
+                policy,
+                &py,
+                &args,
+                &env_map,
+                None,
+                StdioMode::Piped,
+                StdioMode::Null,
+                StdioMode::Null,
+            )?;
+            return Ok(KeeperHandle {
+                pid: child.pid,
+                lifeline: child.pipes.stdin.take(),
+            });
+        }
+        // Fallback when python3 is absent on minimal Linux images: POSIX `sh` watchdog.
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".into(), "/usr/bin:/bin".into());
+        let secs = deadline.as_secs().max(1);
+        let sh_cmd = format!(
+            "sleep {secs} & sp=$!; cat >/dev/null; kill $sp 2>/dev/null || true; \
+             for p in /proc/[0-9]*/environ; do \
+               pid=${{p#/proc/}}; pid=${{pid%/environ}}; \
+               if tr '\\0' '\\n' <\"$p\" 2>/dev/null | grep -qx 'ALONG_SANDBOX_MARK={}'; then \
+                 kill -TERM \"$pid\" 2>/dev/null || true; sleep 0.1; kill -KILL \"$pid\" 2>/dev/null || true; \
+               fi; \
+             done",
+            mark.allow_name
+        );
+        let mut child = spawn_unsandboxed_contractor_helper(
+            policy,
+            &PathBuf::from("/bin/sh"),
+            &["-c".to_owned(), sh_cmd],
+            &env_map,
+            None,
+            StdioMode::Piped,
+            StdioMode::Null,
+            StdioMode::Null,
+        )?;
+        Ok(KeeperHandle {
+            pid: child.pid,
+            lifeline: child.pipes.stdin.take(),
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        policy.admit(SpawnSite::Contractor)?;
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let mark_clone = mark.clone();
+        std::thread::spawn(move || match rx.recv_timeout(deadline) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => {
+                let _ = kill_marked_tree(&mark_clone, Duration::from_millis(50));
+            }
+        });
+        Ok(KeeperHandle {
+            pid: 0,
+            disarm_tx: Some(tx),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (policy, mark, deadline);
         Err(SandboxError::UnsupportedPlatform)

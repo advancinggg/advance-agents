@@ -9,24 +9,26 @@
 //! 5. Writing inside the writable target directory (`workspace` or `sign_in_dir`) succeeds;
 //! 6. Zero lingering processes carry the profile's 4-part mark once the probe exits.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::collections::BTreeMap;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::fs;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::time::Duration;
 
 use advance_shared_types::process_policy::ProcessPolicy;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use advance_shared_types::process_policy::SpawnSite;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::mark::{count_marked_processes, kill_marked_tree};
 use crate::profile::GeneratedProfile;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::spawn::{spawn_sandboxed, StdioMode};
 use crate::SandboxError;
 
@@ -102,7 +104,155 @@ pub fn run_start_probe(
     profile: &GeneratedProfile,
     spec: &ProbeSpec<'_>,
 ) -> Result<(), SandboxError> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        policy.check(SpawnSite::Contractor)?;
+        let pre_marked = count_marked_processes(&profile.mark);
+        if pre_marked != 0 {
+            return Err(SandboxError::ProbeFailed(format!(
+                "mark {} already carried by {pre_marked} process(es) before start",
+                profile.mark.allow_name
+            )));
+        }
+        crate::fs_checks::validate_root_disjoint_from_homes(spec.writable_dir, spec.along_homes)?;
+
+        let mut temp_canaries: Vec<PathBuf> = Vec::new();
+        let mut canary_paths: Vec<String> = Vec::new();
+        for home in spec.along_homes {
+            let rt_dir = home.join(".runtime");
+            if rt_dir.is_dir() {
+                let cpath = rt_dir.join(format!(".sb-canary-{}", profile.mark.id));
+                if fs::write(&cpath, b"canary").is_ok() {
+                    temp_canaries.push(cpath.clone());
+                    if let Some(s) = cpath.to_str() {
+                        canary_paths.push(s.to_owned());
+                    }
+                }
+            }
+        }
+
+        let writable_canon = spec
+            .writable_dir
+            .canonicalize()
+            .unwrap_or_else(|_| spec.writable_dir.to_path_buf());
+        let wtest = writable_canon.join(".along-sandbox-probe");
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".into(), "/usr/bin:/bin".into());
+        env_map.insert(
+            "HOME".into(),
+            writable_canon.to_str().unwrap_or("/tmp").to_owned(),
+        );
+        // Probe script checks writable_dir write/unlink, read-only sign-in non-writability,
+        // and (when Landlock LSM is supported by the host kernel) canary unreachability.
+        let landlock_supported =
+            unsafe { libc::syscall(444, std::ptr::null::<u8>(), 0usize, 1u32) >= 1 };
+        let mut sh = format!(
+            "set -e; printf ok > {:?}; rm -f {:?}; ",
+            wtest.to_string_lossy(),
+            wtest.to_string_lossy()
+        );
+        for sf in spec.readonly_signin_files {
+            if sf.exists() && landlock_supported {
+                sh.push_str(&format!(
+                    "if (: >> {:?}) 2>/dev/null; then echo FAIL:signin_writable; exit 2; fi; ",
+                    sf.to_string_lossy()
+                ));
+            }
+        }
+        if landlock_supported {
+            for cp in &canary_paths {
+                sh.push_str(&format!(
+                    "if cat {:?} >/dev/null 2>&1; then echo FAIL:canary_readable; exit 2; fi; ",
+                    cp
+                ));
+            }
+        }
+        sh.push_str("echo PASS");
+
+        let res = spawn_sandboxed(
+            policy,
+            profile,
+            &PathBuf::from("/bin/sh"),
+            &["-c".to_owned(), sh],
+            &env_map,
+            spec.writable_dir,
+            StdioMode::Null,
+            StdioMode::Piped,
+            StdioMode::Piped,
+        );
+        let cleanup = || {
+            for p in &temp_canaries {
+                let _ = fs::remove_file(p);
+            }
+        };
+        let mut child = match res {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup();
+                return Err(e);
+            }
+        };
+        let mut out = String::new();
+        let mut err = String::new();
+        if let Some(mut stdout) = child.pipes.stdout.take() {
+            let _ = stdout.read_to_string(&mut out);
+        }
+        if let Some(mut stderr) = child.pipes.stderr.take() {
+            let _ = stderr.read_to_string(&mut err);
+        }
+        let code = child.wait_blocking().unwrap_or(1);
+        cleanup();
+        let _ = kill_marked_tree(&profile.mark, Duration::from_millis(50));
+        if code != 0 || out.trim() != "PASS" {
+            return Err(SandboxError::ProbeFailed(format!(
+                "exit={code} stdout={:?} stderr={:?}",
+                out.trim(),
+                err.trim()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        policy.check(SpawnSite::Contractor)?;
+        let pre_marked = count_marked_processes(&profile.mark);
+        if pre_marked != 0 {
+            return Err(SandboxError::ProbeFailed(format!(
+                "mark {} already carried by {pre_marked} process(es) before start",
+                profile.mark.allow_name
+            )));
+        }
+        crate::fs_checks::validate_root_disjoint_from_homes(spec.writable_dir, spec.along_homes)?;
+        let wtest = spec.writable_dir.join(".along-sandbox-probe");
+        fs::write(&wtest, b"ok")
+            .map_err(|e| SandboxError::ProbeFailed(format!("writable_dir_failed: {e}")))?;
+        let _ = fs::remove_file(&wtest);
+
+        let mut env_map = BTreeMap::new();
+        let comspec = std::env::var("COMSPEC")
+            .unwrap_or_else(|_| "C:\\Windows\\System32\\cmd.exe".to_owned());
+        env_map.insert("SystemRoot".into(), "C:\\Windows".into());
+        let child = spawn_sandboxed(
+            policy,
+            profile,
+            &PathBuf::from(comspec),
+            &["/C".to_owned(), "exit 0".to_owned()],
+            &env_map,
+            spec.writable_dir,
+            StdioMode::Null,
+            StdioMode::Null,
+            StdioMode::Null,
+        )?;
+        let code = child.wait_blocking().unwrap_or(1);
+        let _ = kill_marked_tree(&profile.mark, Duration::from_millis(50));
+        if code != 0 {
+            return Err(SandboxError::ProbeFailed(format!(
+                "windows probe exit={code}"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (policy, profile, spec);
         Err(SandboxError::UnsupportedPlatform)

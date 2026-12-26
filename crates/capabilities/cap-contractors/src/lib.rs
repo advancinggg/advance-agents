@@ -25,20 +25,22 @@ pub use intake::{
 };
 pub use manager::{
     build_vetted_vendor_install_script, check_volume_free_space, CommissionRequest,
-    ContractorsManager, ContractorsManagerConfig,
+    ContractorsManager, ContractorsManagerConfig, RemoteApprovedCommission, RemoteCompletedJob,
+    RemoteContractorDispatcher,
 };
 pub use model::{
     context_holds_contractor_output, escape_untrusted_display_text, wrap_contractor_deliverable,
-    ApprovalDecisionView, ApprovalKind, ChannelKind, ContractorJobDetail, ContractorJobState,
-    ContractorJobSummary, ContractorNetworkMode, ContractorRecipe, ContractorRecipeView,
-    ContractorRegionOption, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
-    ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
-    DeliverableImportReceipt, InputFilePreview, JobEventView, PendingCommissionView,
-    PersistedContractorRecord, SkippedDeliverableFile, StagedDeliverableFile,
-    StagedDeliverableSliceView, SyncedSessionHistoryView, VendorInstallState,
-    VendorInstallStatusView, VendorPlanOverride, VendorSignInOptions, VendorSignInSessionView,
-    VendorSignInStatusView, CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN,
-    CONTRACTOR_OUTPUT_END,
+    ApprovalDecisionView, ApprovalKind, CasInputEntry, CasManifestCheckView, ChannelKind,
+    ContractorInputMode, ContractorJobDetail, ContractorJobState, ContractorJobSummary,
+    ContractorNetworkMode, ContractorRecipe, ContractorRecipeView, ContractorRegionOption,
+    ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView,
+    ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
+    DeliverableImportReceipt, InputFilePreview, JobEventView, OAuthCallbackRelayView,
+    PendingCommissionView, PersistedContractorRecord, SkippedDeliverableFile,
+    StagedDeliverableFile, StagedDeliverableSliceView, SyncedSessionHistoryView,
+    VendorInstallState, VendorInstallStatusView, VendorPlanOverride, VendorSignInOptions,
+    VendorSignInSessionView, VendorSignInStatusView, WorkerApprovedJobRequest,
+    CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
 };
 pub use proxy::{
     collect_local_interface_ips, host_matches_allowlist, is_forbidden_local_or_special_ip,

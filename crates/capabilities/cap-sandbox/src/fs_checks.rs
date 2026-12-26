@@ -308,11 +308,55 @@ pub fn check_mounts_under_roots(read_roots: &[PathBuf]) -> Result<(), FsCheckErr
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = list_linux_mount_points();
+        let canonical_roots: Vec<PathBuf> = read_roots
+            .iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .collect();
+        for mp in mounts {
+            if mp == Path::new("/")
+                || mp.starts_with("/proc")
+                || mp.starts_with("/sys")
+                || mp.starts_with("/dev")
+            {
+                continue;
+            }
+            for root in &canonical_roots {
+                if mp != *root && mp.starts_with(root) {
+                    return Err(FsCheckError::ForeignMountInReadRoot {
+                        mount_point: mp,
+                        root: root.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = read_roots;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux_mount_points() -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let _mount_id = cols.next()?;
+            let _parent_id = cols.next()?;
+            let _major_minor = cols.next()?;
+            let _root = cols.next()?;
+            let mount_point = cols.next()?;
+            Some(PathBuf::from(mount_point.replace("\\040", " ")))
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]

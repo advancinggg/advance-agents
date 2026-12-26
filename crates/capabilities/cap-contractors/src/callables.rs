@@ -128,7 +128,9 @@ fn verb_specs() -> Vec<VerbDef> {
                     "brief": { "type": "string", "description": "Plain-text task brief shown verbatim to the operator for approval." },
                     "network": { "type": "string", "enum": ["direct", "proxied", "pinned"], "description": "Optional network mode; forced to `pinned` when a local proxy/TUN/Fake-IP relay is active." },
                     "allowed_hosts": { "type": "array", "items": { "type": "string" }, "description": "Optional extra outbound hostnames allowed under `pinned`." },
-                    "inputs": { "type": "array", "items": { "type": "string" }, "description": "Optional external file/folder paths under approved input folders." },
+                    "inputs": { "type": "array", "items": { "type": "string" }, "description": "Optional external file/folder paths under approved input folders (or under the target Mesh device's approved folders when `input_mode` is `remote_local`)." },
+                    "device": { "type": "string", "description": "Optional Mesh target device ID or display name (e.g. a secondary Mac, BYO Linux/Windows dev server, or Official Cloud Worker). Omit to run on Primary or auto-select an online signed-in device." },
+                    "input_mode": { "type": "string", "enum": ["staged", "remote_local"], "description": "Optional input delivery mode for remote Mesh devices: `staged` (default, SHA-256 deduplicated streaming push from Primary) or `remote_local` (zero-byte mount of paths already resident on the target device)." },
                     "wait_secs": { "type": "integer", "minimum": 0, "maximum": 120, "description": "Optional seconds to wait for operator approval and completion before returning pending status." }
                 },
                 "required": ["recipe", "brief"],
@@ -285,6 +287,20 @@ async fn handle_commission(
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    let target_device = args
+        .get("device")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let input_mode = match args.get("input_mode").and_then(Value::as_str) {
+        Some(raw) => crate::model::ContractorInputMode::parse(raw).ok_or_else(|| {
+            CallableError::InvalidArguments(format!(
+                "invalid input_mode {raw:?} (expected `staged` or `remote_local`)"
+            ))
+        })?,
+        None => crate::model::ContractorInputMode::Staged,
+    };
     let wait_secs = args
         .get("wait_secs")
         .and_then(Value::as_u64)
@@ -298,6 +314,8 @@ async fn handle_commission(
         requested_network,
         extra_allowed_hosts,
         input_paths,
+        target_device,
+        input_mode,
     }) {
         Ok(p) => p,
         Err(err) => {
@@ -326,6 +344,9 @@ async fn handle_commission(
             "approval_id": pending.approval_id,
             "job_id": pending.job_id,
             "recipe": pending.recipe_id,
+            "target_device_id": pending.target_device_id,
+            "target_device_name": pending.target_device_name,
+            "input_mode": pending.input_mode,
             "network_mode": pending.network_mode,
             "brief_sha256": pending.brief_sha256,
             "note": "Mandatory human review required: execution awaits operator confirmation in Along."

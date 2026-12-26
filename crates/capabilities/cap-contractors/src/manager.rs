@@ -5,15 +5,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use advance_shared_types::event::Event;
 use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
 use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult};
 use advance_shared_types::traits::EventBusEmit;
+use base64::Engine as _;
 use cap_sandbox::{
     check_mounts_under_roots, count_marked_processes, detect_local_relay, generate_profile,
     kill_marked_tree, run_start_probe, scan_homes_for_multi_hardlinks, spawn_keeper,
@@ -32,16 +34,18 @@ use crate::history_sync::export_post_exit_session_history;
 use crate::intake::{
     classify_vault_deliverable_eligibility, copy_inputs_into_workspace,
     import_staged_deliverables_with_options, read_staged_deliverable_slice,
-    stage_outbox_deliverables, validate_and_scan_inputs,
+    stage_outbox_deliverables, validate_and_scan_inputs, validate_deliverable_filename,
 };
 use crate::model::{
-    escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, ContractorJobDetail,
-    ContractorJobState, ContractorJobSummary, ContractorNetworkMode, ContractorRecipe,
-    ContractorRecipeView, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
-    ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
-    DeliverableImportReceipt, JobEventView, PendingCommissionView, StagedDeliverableSliceView,
-    VendorInstallState, VendorInstallStatusView, VendorSignInOptions, VendorSignInSessionView,
-    VendorSignInStatusView,
+    escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, CasInputEntry,
+    CasManifestCheckView, ContractorInputMode, ContractorJobDetail, ContractorJobState,
+    ContractorJobSummary, ContractorNetworkMode, ContractorRecipe, ContractorRecipeView,
+    ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView,
+    ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
+    DeliverableImportReceipt, InputFilePreview, JobEventView, OAuthCallbackRelayView,
+    PendingCommissionView, StagedDeliverableFile, StagedDeliverableSliceView,
+    SyncedSessionHistoryView, VendorInstallState, VendorInstallStatusView, VendorSignInOptions,
+    VendorSignInSessionView, VendorSignInStatusView, WorkerApprovedJobRequest,
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
@@ -76,7 +80,7 @@ pub struct ContractorsManagerConfig {
     pub relay_override: Option<RelayReport>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CommissionRequest {
     pub commissioning_agent: String,
     pub recipe_id: String,
@@ -84,6 +88,77 @@ pub struct CommissionRequest {
     pub requested_network: Option<ContractorNetworkMode>,
     pub extra_allowed_hosts: Vec<String>,
     pub input_paths: Vec<PathBuf>,
+    pub target_device: Option<String>,
+    pub input_mode: ContractorInputMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteApprovedCommission {
+    pub job_id: String,
+    pub commissioning_agent: String,
+    pub target_device_id: String,
+    pub target_device_name: String,
+    pub recipe_id: String,
+    pub brief: String,
+    pub brief_sha256: String,
+    pub network_mode: ContractorNetworkMode,
+    pub allowed_hosts: Vec<String>,
+    pub input_mode: ContractorInputMode,
+    pub input_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteCompletedJob {
+    pub state: ContractorJobState,
+    pub final_answer: Option<String>,
+    pub error: Option<String>,
+    pub events: Vec<JobEventView>,
+    pub staged_files: Vec<StagedDeliverableFile>,
+    pub rule_set_sha256: Option<String>,
+    pub synced_session: Option<SyncedSessionHistoryView>,
+}
+
+/// Optional transport-agnostic remote Mesh contractor dispatcher (`CONTRACT-257`).
+/// Keeps `cap-contractors` 100% open-core clean while allowing product/mesh extensions to
+/// schedule human-approved commissions onto secondary Macs, Windows PCs, BYO Linux servers,
+/// or Official Cloud Workers over an authenticated E2EE peer tunnel.
+#[async_trait::async_trait]
+pub trait RemoteContractorDispatcher: Send + Sync + 'static {
+    /// Resolve `selector` (`device_id` or `display_name`) to `Some((device_id, display_name))` for
+    /// a remote Mesh compute node, or `Ok(None)` when `selector` refers to the local Primary node.
+    fn resolve_target_device(
+        &self,
+        selector: &str,
+        recipe_id: &str,
+    ) -> Result<Option<(String, String)>, String>;
+
+    /// Optionally auto-select an online remote Mesh compute node that has `recipe_id` installed
+    /// and signed in when `device` was omitted and local Primary is not ready for `recipe_id`.
+    fn auto_select_remote_device(&self, recipe_id: &str) -> Option<(String, String)> {
+        let _ = recipe_id;
+        None
+    }
+
+    /// Execute an operator-approved commission on `req.target_device_id`, streaming incremental
+    /// `(kind, text)` events into `on_event` and returning Stage-1 metadata + plain-text summary.
+    async fn dispatch_approved_job(
+        &self,
+        req: RemoteApprovedCommission,
+        on_event: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    ) -> Result<RemoteCompletedJob, String>;
+
+    /// Cancel a running job on `target_device_id`.
+    fn cancel_remote_job(&self, target_device_id: &str, job_id: &str) -> Result<(), String>;
+
+    /// Read a Stage-2 / Stage-3 deliverable byte slice lazily from `target_device_id`.
+    fn read_remote_deliverable_slice(
+        &self,
+        target_device_id: &str,
+        job_id: &str,
+        rel_path: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<StagedDeliverableSliceView, String>;
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +200,7 @@ pub struct ContractorsManager {
     state: Mutex<ManagerState>,
     notify: Notify,
     rt_handle: Option<tokio::runtime::Handle>,
+    remote_dispatcher: OnceLock<Arc<dyn RemoteContractorDispatcher>>,
 }
 
 impl ContractorsManager {
@@ -168,8 +244,60 @@ impl ContractorsManager {
             }),
             notify: Notify::new(),
             rt_handle: tokio::runtime::Handle::try_current().ok(),
+            remote_dispatcher: OnceLock::new(),
         });
         Ok(mgr)
+    }
+
+    pub fn set_remote_dispatcher(&self, dispatcher: Arc<dyn RemoteContractorDispatcher>) {
+        let _ = self.remote_dispatcher.set(dispatcher);
+    }
+
+    pub fn default_contractor_root(real_user_home: Option<&Path>, vault_home: &Path) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            return Self::default_macos_contractor_root(real_user_home, vault_home);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+                if !local_appdata.is_empty() {
+                    return PathBuf::from(local_appdata)
+                        .join("Along")
+                        .join("Contractors");
+                }
+            }
+            if let Some(uh) = real_user_home {
+                return uh
+                    .join("AppData")
+                    .join("Local")
+                    .join("Along")
+                    .join("Contractors");
+            }
+            return vault_home
+                .parent()
+                .unwrap_or_else(|| Path::new("C:\\Temp"))
+                .join(".along-contractors");
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+                if !xdg.is_empty() {
+                    return PathBuf::from(xdg).join("along").join("contractors");
+                }
+            }
+            if let Some(uh) = real_user_home {
+                return uh
+                    .join(".local")
+                    .join("share")
+                    .join("along")
+                    .join("contractors");
+            }
+            vault_home
+                .parent()
+                .unwrap_or_else(|| Path::new("/tmp"))
+                .join(".along-contractors")
+        }
     }
 
     pub fn default_macos_contractor_root(
@@ -812,9 +940,26 @@ impl ContractorsManager {
             );
             return;
         }
-        let mut cmd = Command::new("/bin/zsh");
-        cmd.args(["-c", &script])
-            .current_dir(&real_home)
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let shell = if Path::new("/bin/zsh").exists() {
+                "/bin/zsh"
+            } else if Path::new("/bin/bash").exists() {
+                "/bin/bash"
+            } else {
+                "/bin/sh"
+            };
+            let mut c = Command::new(shell);
+            c.args(["-c", &script]);
+            c
+        };
+        cmd.current_dir(&real_home)
             .env("HOME", &real_home)
             .env("PATH", &enriched_path)
             .env("TERM", "dumb")
@@ -1181,13 +1326,53 @@ impl ContractorsManager {
             }
         };
 
-        let input_previews = validate_and_scan_inputs(
-            &req.input_paths,
-            &guard.settings.approved_input_roots,
-            &self.cfg.along_homes,
+        let local_ready = resolve_recipe_binary(
+            &recipe,
             self.cfg.real_user_home.as_deref(),
-            &*self.cfg.leak_detector,
-        )?;
+            &guard.settings.approved_toolchain_roots,
+        )
+        .is_some()
+            && check_vendor_sign_in_status(&guard.settings.contractor_root, &recipe).signed_in;
+
+        let resolved_remote_target: Option<(String, String)> = match req
+            .target_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(selector) => {
+                if let Some(disp) = self.remote_dispatcher.get() {
+                    disp.resolve_target_device(selector, &recipe.id)?
+                } else {
+                    return Err(format!(
+                        "unknown_target_device: mesh contractor dispatcher is not attached for device {selector:?}"
+                    ));
+                }
+            }
+            None => {
+                if !local_ready {
+                    self.remote_dispatcher
+                        .get()
+                        .and_then(|disp| disp.auto_select_remote_device(&recipe.id))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let input_previews = if resolved_remote_target.is_some()
+            && req.input_mode == ContractorInputMode::RemoteLocal
+        {
+            validate_remote_local_input_hints(&req.input_paths, &*self.cfg.leak_detector)?
+        } else {
+            validate_and_scan_inputs(
+                &req.input_paths,
+                &guard.settings.approved_input_roots,
+                &self.cfg.along_homes,
+                self.cfg.real_user_home.as_deref(),
+                &*self.cfg.leak_detector,
+            )?
+        };
 
         let mut allowed_hosts = recipe.allowed_hosts.clone();
         for h in &req.extra_allowed_hosts {
@@ -1196,6 +1381,16 @@ impl ContractorsManager {
                 allowed_hosts.push(norm);
             }
         }
+
+        let (target_device_id, target_device_name) = match resolved_remote_target {
+            Some((id, name)) => (Some(id), Some(name)),
+            None => (None, None),
+        };
+        let effective_input_mode = if target_device_id.is_some() {
+            req.input_mode
+        } else {
+            ContractorInputMode::Staged
+        };
 
         let job_id = format!("job_{}", &Uuid::new_v4().simple().to_string()[..16]);
         let approval_id = format!("appr_{}", &Uuid::new_v4().simple().to_string()[..16]);
@@ -1215,6 +1410,9 @@ impl ContractorsManager {
             allowed_hosts: allowed_hosts.clone(),
             input_files: input_previews,
             created_at_ms,
+            target_device_id: target_device_id.clone(),
+            target_device_name: target_device_name.clone(),
+            input_mode: effective_input_mode,
         };
 
         let summary = ContractorJobSummary {
@@ -1229,6 +1427,9 @@ impl ContractorsManager {
             staged_file_count: 0,
             error: None,
             synced_session: None,
+            target_device_id,
+            target_device_name,
+            input_mode: effective_input_mode,
         };
         let record = StoredJobRecord {
             detail: ContractorJobDetail {
@@ -1300,7 +1501,7 @@ impl ContractorsManager {
             );
         }
 
-        let (recipe_id, network_mode, allowed_hosts) = {
+        let (recipe_id, network_mode, allowed_hosts, target_device) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prior = guard
                 .jobs
@@ -1310,6 +1511,7 @@ impl ContractorsManager {
                 prior.detail.summary.recipe_id.clone(),
                 prior.detail.summary.network_mode,
                 prior.detail.allowed_hosts.clone(),
+                prior.detail.summary.target_device_id.clone(),
             )
         };
 
@@ -1320,6 +1522,8 @@ impl ContractorsManager {
             requested_network: Some(network_mode),
             extra_allowed_hosts: allowed_hosts,
             input_paths: Vec::new(),
+            target_device,
+            input_mode: ContractorInputMode::Staged,
         })?;
         view.kind = ApprovalKind::FollowUp;
 
@@ -1428,12 +1632,17 @@ impl ContractorsManager {
         self.notify.notify_waiters();
 
         let this = Arc::clone(self);
+        let is_remote = entry.view.target_device_id.is_some();
         if let Some(handle) = tokio::runtime::Handle::try_current()
             .ok()
             .or_else(|| self.rt_handle.clone())
         {
             handle.spawn(async move {
-                this.run_approved_job(entry).await;
+                if is_remote {
+                    this.run_remote_approved_job(entry).await;
+                } else {
+                    this.run_approved_job(entry).await;
+                }
             });
         } else {
             std::thread::spawn(move || {
@@ -1441,7 +1650,11 @@ impl ContractorsManager {
                     .enable_all()
                     .build()
                 {
-                    rt.block_on(this.run_approved_job(entry));
+                    if is_remote {
+                        rt.block_on(this.run_remote_approved_job(entry));
+                    } else {
+                        rt.block_on(this.run_approved_job(entry));
+                    }
                 }
             });
         }
@@ -1511,7 +1724,7 @@ impl ContractorsManager {
     }
 
     pub fn cancel_job(&self, job_id: &str) -> Result<ContractorJobSummary, String> {
-        let (summary, mark_opt) = {
+        let (summary, mark_opt, remote_target_opt) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.approvals.retain(|_, v| v.view.job_id != job_id);
             let root = guard.settings.contractor_root.clone();
@@ -1520,6 +1733,7 @@ impl ContractorsManager {
                 .get_mut(job_id)
                 .ok_or_else(|| format!("job_not_found: {job_id}"))?;
             let mark_opt = rec.mark_id.clone();
+            let remote_target = rec.detail.summary.target_device_id.clone();
             if matches!(
                 rec.detail.summary.state,
                 ContractorJobState::PendingApproval | ContractorJobState::Running
@@ -1530,11 +1744,14 @@ impl ContractorsManager {
                 push_job_event(&mut rec.detail, "cancelled", "job cancelled");
                 let _ = persist_job_record(&root, rec);
             }
-            (rec.detail.summary.clone(), mark_opt)
+            (rec.detail.summary.clone(), mark_opt, remote_target)
         };
         if let Some(mark_id) = mark_opt {
             let mark = SandboxMark::from_id(&mark_id);
             let _ = kill_marked_tree(&mark, Duration::from_millis(120));
+        }
+        if let (Some(dev_id), Some(disp)) = (remote_target_opt, self.remote_dispatcher.get()) {
+            let _ = disp.cancel_remote_job(&dev_id, job_id);
         }
         self.notify.notify_waiters();
         Ok(summary)
@@ -1547,31 +1764,75 @@ impl ContractorsManager {
         offset: u64,
         max_bytes: usize,
     ) -> Result<StagedDeliverableSliceView, String> {
-        let (contractor_root, expected_staging_id, expected_files) = {
+        let (contractor_root, staging_opt, remote_target_opt, expected_files) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let rec = guard
                 .jobs
                 .get(job_id)
                 .ok_or_else(|| format!("job_not_found: {job_id}"))?;
-            let staging_id = rec
-                .staging_dev_ino
-                .ok_or_else(|| "import_no_staging: job has no staged deliverables".to_owned())?;
             (
                 guard.settings.contractor_root.clone(),
-                staging_id,
+                rec.staging_dev_ino,
+                rec.detail.summary.target_device_id.clone(),
                 rec.detail.staged_files.clone(),
             )
         };
         let staging_dir = contractor_root.join("staging").join(job_id);
-        read_staged_deliverable_slice(
-            &staging_dir,
-            expected_staging_id,
-            &expected_files,
-            job_id,
-            rel_path,
-            offset,
-            max_bytes,
-        )
+        if let Some(expected_staging_id) = staging_opt {
+            if remote_target_opt.is_none() || staging_dir.join(rel_path).exists() {
+                return read_staged_deliverable_slice(
+                    &staging_dir,
+                    expected_staging_id,
+                    &expected_files,
+                    job_id,
+                    rel_path,
+                    offset,
+                    max_bytes,
+                );
+            }
+        }
+        if let Some(dev_id) = remote_target_opt {
+            let expected = expected_files
+                .iter()
+                .find(|f| f.name == rel_path)
+                .ok_or_else(|| {
+                    format!("deliverable_not_found: {rel_path:?} not in staged manifest")
+                })?;
+            validate_deliverable_filename(&expected.name)?;
+            let disp = self.remote_dispatcher.get().ok_or_else(|| {
+                "remote_dispatcher_unavailable: mesh contractor dispatcher is not attached"
+                    .to_owned()
+            })?;
+            let slice =
+                disp.read_remote_deliverable_slice(&dev_id, job_id, rel_path, offset, max_bytes)?;
+            if slice.total_bytes != expected.size_bytes
+                || !slice.sha256.eq_ignore_ascii_case(&expected.sha256)
+            {
+                return Err(format!(
+                    "import_integrity_mismatch: remote deliverable {rel_path:?} metadata diverged from Stage-1 manifest"
+                ));
+            }
+            if slice.offset == 0 && slice.eof {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(slice.base64.trim())
+                    .map_err(|_| {
+                        "import_integrity_mismatch: invalid remote base64 slice".to_owned()
+                    })?;
+                if decoded.len() as u64 != expected.size_bytes {
+                    return Err(format!(
+                        "import_integrity_mismatch: remote deliverable {rel_path:?} byte length mismatch"
+                    ));
+                }
+                let actual_sha = hex::encode(Sha256::digest(&decoded));
+                if !actual_sha.eq_ignore_ascii_case(&expected.sha256) {
+                    return Err(format!(
+                        "import_integrity_mismatch: remote deliverable {rel_path:?} SHA-256 mismatch"
+                    ));
+                }
+            }
+            return Ok(slice);
+        }
+        Err("import_no_staging: job has no staged deliverables".to_owned())
     }
 
     pub async fn import_deliverables(
@@ -1596,7 +1857,7 @@ impl ContractorsManager {
         job_id: &str,
         options: DeliverableImportOptions,
     ) -> Result<DeliverableImportReceipt, String> {
-        let (contractor_root, recipe_id, expected_staging_id, expected_files) = {
+        let (contractor_root, recipe_id, staging_opt, remote_target_opt, expected_files) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let rec = guard
                 .jobs
@@ -1608,15 +1869,36 @@ impl ContractorsManager {
                     rec.detail.summary.state
                 ));
             }
-            let staging_id = rec
-                .staging_dev_ino
-                .ok_or_else(|| "import_no_staging: job has no staged deliverables".to_owned())?;
             (
                 guard.settings.contractor_root.clone(),
                 rec.detail.summary.recipe_id.clone(),
-                staging_id,
+                rec.staging_dev_ino,
+                rec.detail.summary.target_device_id.clone(),
                 rec.detail.staged_files.clone(),
             )
+        };
+
+        let expected_staging_id = if let Some(ref dev_id) = remote_target_opt {
+            let sid = self.ensure_remote_selected_deliverables_staged(
+                job_id,
+                dev_id,
+                &contractor_root,
+                staging_opt,
+                &expected_files,
+                options.selected_names.as_deref(),
+            )?;
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let root = guard.settings.contractor_root.clone();
+                if let Some(rec) = guard.jobs.get_mut(job_id) {
+                    rec.staging_dev_ino = Some(sid);
+                    let _ = persist_job_record(&root, rec);
+                }
+            }
+            sid
+        } else {
+            staging_opt
+                .ok_or_else(|| "import_no_staging: job has no staged deliverables".to_owned())?
         };
 
         let staging_dir = contractor_root.join("staging").join(job_id);
@@ -1684,6 +1966,591 @@ impl ContractorsManager {
         }
         self.notify.notify_waiters();
         Ok(receipt)
+    }
+
+    /// Forward a captured `http://127.0.0.1:<port>/...` or `http://localhost:<port>/...` OAuth
+    /// redirect from a remote operator controller (macOS or iOS/iPadOS) to an active sandboxed
+    /// `VendorSignIn` loopback callback listener on this Worker node (`CONTRACT-257`).
+    pub fn relay_vendor_oauth_callback(
+        &self,
+        vendor_or_recipe: &str,
+        callback_url: &str,
+    ) -> Result<OAuthCallbackRelayView, String> {
+        let (recipe, has_active_sign_in) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
+            let active = guard.active_sign_ins.contains_key(&r.vendor);
+            (r, active)
+        };
+        if !has_active_sign_in {
+            return Err(
+                "invalid_oauth_callback: no active vendor sign-in session is awaiting an OAuth callback"
+                    .into(),
+            );
+        }
+        let (port, path_and_query) = parse_loopback_oauth_callback_url(callback_url)?;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| format!("invalid_oauth_callback: loopback listener unreachable: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let req_bytes = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(req_bytes.as_bytes())
+            .map_err(|e| format!("invalid_oauth_callback: loopback write failed: {e}"))?;
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let status_code = parse_http_response_status(&buf[..n]).unwrap_or(200);
+
+        // Give the sandboxed CLI up to 1.5s to exchange the auth code and flush credential files.
+        let mut signed_in = false;
+        for _ in 0..10 {
+            if let Ok(st) = self.vendor_status(&recipe.id) {
+                if st.signed_in {
+                    signed_in = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        Ok(OAuthCallbackRelayView {
+            vendor: recipe.vendor.as_str().to_owned(),
+            status_code,
+            signed_in,
+        })
+    }
+
+    /// Check which SHA-256 blobs in `entries` are missing from `<contractor_root>/cas/` (`Mode A`).
+    pub fn check_cas_manifest(
+        &self,
+        entries: &[CasInputEntry],
+    ) -> Result<CasManifestCheckView, String> {
+        if entries.len() > 256 {
+            return Err("input_limit_exceeded: CAS manifest exceeds 256 files".into());
+        }
+        let cas_dir = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settings.contractor_root.join("cas")
+        };
+        fs::create_dir_all(&cas_dir).map_err(|e| e.to_string())?;
+        set_mode_0700(&cas_dir);
+
+        let mut missing_set = BTreeSet::new();
+        let mut present_count = 0usize;
+        for entry in entries {
+            validate_deliverable_filename(&entry.rel_path)?;
+            let sha = normalize_sha256_hex(&entry.sha256)?;
+            let blob_path = cas_dir.join(&sha);
+            let is_present = match fs::symlink_metadata(&blob_path) {
+                Ok(meta) => {
+                    !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && meta.len() == entry.size_bytes
+                }
+                Err(_) => false,
+            };
+            if is_present {
+                present_count += 1;
+            } else {
+                missing_set.insert(sha);
+            }
+        }
+        Ok(CasManifestCheckView {
+            missing_sha256: missing_set.into_iter().collect(),
+            present_count,
+        })
+    }
+
+    /// Store and SHA-256-verify a single CAS input blob under `<contractor_root>/cas/<sha256>`.
+    pub fn put_cas_blob(&self, expected_sha256: &str, bytes: &[u8]) -> Result<(), String> {
+        const MAX_CAS_BLOB_BYTES: usize = 64 * 1024 * 1024;
+        if bytes.len() > MAX_CAS_BLOB_BYTES {
+            return Err(format!(
+                "input_limit_exceeded: CAS blob ({} bytes) exceeds 64 MiB limit",
+                bytes.len()
+            ));
+        }
+        let sha = normalize_sha256_hex(expected_sha256)?;
+        let actual_sha = hex::encode(Sha256::digest(bytes));
+        if !constant_time_eq(actual_sha.as_bytes(), sha.as_bytes()) {
+            return Err(format!(
+                "cas_integrity_mismatch: expected {sha}, computed {actual_sha}"
+            ));
+        }
+        let cas_dir = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settings.contractor_root.join("cas")
+        };
+        fs::create_dir_all(&cas_dir).map_err(|e| e.to_string())?;
+        set_mode_0700(&cas_dir);
+        check_volume_free_space(&cas_dir, DEFAULT_FREE_SPACE_FLOOR_BYTES)?;
+
+        let final_path = cas_dir.join(&sha);
+        if let Ok(meta) = fs::symlink_metadata(&final_path) {
+            if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == bytes.len() as u64
+            {
+                return Ok(());
+            }
+        }
+        let tmp_path = cas_dir.join(format!("{sha}.tmp.{}", Uuid::new_v4().simple()));
+        write_atomic_cas_blob(&tmp_path, &final_path, bytes)
+    }
+
+    /// Launch an operator-approved commission received over the authenticated Mesh tunnel on this
+    /// Worker node (`POST /client/contractors/jobs:execute-worker`, `CONTRACT-257`).
+    pub fn execute_worker_approved_job(
+        self: &Arc<Self>,
+        req: WorkerApprovedJobRequest,
+    ) -> Result<ContractorJobSummary, String> {
+        validate_worker_job_id(&req.job_id)?;
+        if req.brief.trim().is_empty() {
+            return Err("invalid_brief: brief must not be empty".into());
+        }
+        let computed_brief_sha = hex::encode(Sha256::digest(req.brief.as_bytes()));
+        if !constant_time_eq(
+            computed_brief_sha.as_bytes(),
+            req.brief_sha256.trim().to_ascii_lowercase().as_bytes(),
+        ) {
+            return Err(
+                "brief_hash_mismatch: worker job brief SHA-256 does not match approved brief"
+                    .into(),
+            );
+        }
+        if matches!(
+            self.cfg
+                .leak_detector
+                .scan(&req.brief, ScanContext::HttpOutbound),
+            ScanResult::Blocked { .. } | ScanResult::Redacted { .. }
+        ) {
+            return Err(
+                "egress_leak_blocked: commission brief contains secret or credential material"
+                    .into(),
+            );
+        }
+
+        let relay = self.current_relay_report(true);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.settings.enabled || !guard.settings.consent_accepted {
+            return Err(
+                "contractors_disabled: contractors feature is turned off on target worker device"
+                    .into(),
+            );
+        }
+        if let Some(existing) = guard.jobs.get(&req.job_id) {
+            return Ok(existing.detail.summary.clone());
+        }
+
+        let recipe = find_recipe(&guard.settings, &req.recipe_id)?;
+        let effective_network = if relay.detected
+            && req.network_mode != ContractorNetworkMode::Pinned
+        {
+            return Err(
+                "relay_requires_pinned: local relay detected on worker device; non-pinned network refused"
+                    .into(),
+            );
+        } else {
+            req.network_mode
+        };
+
+        let remote_local_paths: Vec<PathBuf> =
+            req.remote_local_inputs.iter().map(PathBuf::from).collect();
+        match req.input_mode {
+            ContractorInputMode::Staged => {
+                validate_cas_inputs_present_and_clean(
+                    &guard.settings.contractor_root,
+                    &req.cas_inputs,
+                    &*self.cfg.leak_detector,
+                )?;
+            }
+            ContractorInputMode::RemoteLocal => {
+                validate_and_scan_inputs(
+                    &remote_local_paths,
+                    &guard.settings.approved_input_roots,
+                    &self.cfg.along_homes,
+                    self.cfg.real_user_home.as_deref(),
+                    &*self.cfg.leak_detector,
+                )?;
+            }
+        }
+
+        let today = today_utc_key();
+        let daily_limit = guard.settings.daily_limit_per_vendor;
+        let count = guard
+            .daily_counts
+            .entry((today, recipe.vendor))
+            .or_insert(0);
+        if *count >= daily_limit {
+            return Err(format!(
+                "daily_limit_reached: vendor {:?} reached daily cap on worker",
+                recipe.vendor.as_str()
+            ));
+        }
+        *count += 1;
+
+        let mut allowed_hosts = recipe.allowed_hosts.clone();
+        for h in &req.allowed_hosts {
+            let norm = normalize_host(h);
+            if !norm.is_empty() && !allowed_hosts.contains(&norm) {
+                allowed_hosts.push(norm);
+            }
+        }
+
+        let created_at_ms = now_ms();
+        let display_brief = escape_untrusted_display_text(&req.brief);
+        let summary = ContractorJobSummary {
+            job_id: req.job_id.clone(),
+            recipe_id: recipe.id.clone(),
+            commissioning_agent: req.commissioning_agent.clone(),
+            state: ContractorJobState::Running,
+            network_mode: effective_network,
+            brief_sha256: computed_brief_sha.clone(),
+            created_at_ms,
+            finished_at_ms: None,
+            staged_file_count: 0,
+            error: None,
+            synced_session: None,
+            target_device_id: None,
+            target_device_name: None,
+            input_mode: req.input_mode,
+        };
+        let record = StoredJobRecord {
+            detail: ContractorJobDetail {
+                summary: summary.clone(),
+                display_brief: display_brief.clone(),
+                allowed_hosts: allowed_hosts.clone(),
+                events: vec![JobEventView {
+                    seq: 1,
+                    timestamp_ms: created_at_ms,
+                    kind: "approved".into(),
+                    text: "approved on primary vault and dispatched to mesh worker".into(),
+                }],
+                final_answer_plain: None,
+                staged_files: Vec::new(),
+                rule_set_sha256: None,
+            },
+            raw_final_answer: None,
+            mark_id: None,
+            staging_dev_ino: None,
+        };
+        persist_job_record(&guard.settings.contractor_root, &record)?;
+        guard.jobs.insert(req.job_id.clone(), record);
+        drop(guard);
+
+        self.notify.notify_waiters();
+
+        let entry = PendingApprovalEntry {
+            view: PendingCommissionView {
+                approval_id: format!("worker_{}", req.job_id),
+                job_id: req.job_id.clone(),
+                kind: ApprovalKind::Commission,
+                commissioning_agent: req.commissioning_agent,
+                recipe_id: recipe.id,
+                display_brief,
+                brief_sha256: computed_brief_sha,
+                network_mode: effective_network,
+                allowed_hosts,
+                input_files: Vec::new(),
+                created_at_ms,
+                target_device_id: None,
+                target_device_name: None,
+                input_mode: req.input_mode,
+            },
+            raw_brief: req.brief,
+            input_paths: remote_local_paths,
+        };
+        let cas_inputs = req.cas_inputs;
+        let this = Arc::clone(self);
+        if let Some(handle) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.rt_handle.clone())
+        {
+            handle.spawn(async move {
+                this.run_worker_job(entry, cas_inputs).await;
+            });
+        } else {
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(this.run_worker_job(entry, cas_inputs));
+                }
+            });
+        }
+
+        Ok(summary)
+    }
+
+    async fn run_remote_approved_job(self: Arc<Self>, entry: PendingApprovalEntry) {
+        let job_id = entry.view.job_id.clone();
+        let target_device_id = entry.view.target_device_id.clone().unwrap_or_default();
+        let target_device_name = entry
+            .view
+            .target_device_name
+            .clone()
+            .unwrap_or_else(|| target_device_id.clone());
+
+        let Some(dispatcher) = self.remote_dispatcher.get().cloned() else {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = guard.settings.contractor_root.clone();
+            if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                rec.detail.summary.state = ContractorJobState::Failed;
+                rec.detail.summary.finished_at_ms = Some(now_ms());
+                rec.detail.summary.error =
+                    Some("remote_dispatcher_unavailable: mesh dispatcher not attached".into());
+                push_job_event(
+                    &mut rec.detail,
+                    "failed",
+                    "remote_dispatcher_unavailable: mesh dispatcher not attached",
+                );
+                let _ = persist_job_record(&root, rec);
+            }
+            self.notify.notify_waiters();
+            return;
+        };
+
+        let req = RemoteApprovedCommission {
+            job_id: job_id.clone(),
+            commissioning_agent: entry.view.commissioning_agent.clone(),
+            target_device_id,
+            target_device_name,
+            recipe_id: entry.view.recipe_id.clone(),
+            brief: entry.raw_brief.clone(),
+            brief_sha256: entry.view.brief_sha256.clone(),
+            network_mode: entry.view.network_mode,
+            allowed_hosts: entry.view.allowed_hosts.clone(),
+            input_mode: entry.view.input_mode,
+            input_paths: entry.input_paths.clone(),
+        };
+
+        let mgr_for_ev = Arc::clone(&self);
+        let jid_for_ev = job_id.clone();
+        let on_event: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |kind, text| {
+            let mut guard = mgr_for_ev.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = guard.jobs.get_mut(&jid_for_ev) {
+                push_job_event(&mut rec.detail, kind, text);
+            }
+            mgr_for_ev.notify.notify_waiters();
+        });
+
+        let res = dispatcher.dispatch_approved_job(req, on_event).await;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = guard.settings.contractor_root.clone();
+            if let Some(rec) = guard.jobs.get_mut(&job_id) {
+                if rec.detail.summary.state != ContractorJobState::Cancelled {
+                    match res {
+                        Ok(done) => {
+                            let mut normalized_staged = done.staged_files;
+                            for f in &mut normalized_staged {
+                                let (ok, reason) = classify_vault_deliverable_eligibility(&f.name);
+                                f.vault_importable = ok;
+                                f.vault_skip_reason = reason;
+                                f.imported = false;
+                            }
+                            rec.detail.summary.state = done.state;
+                            rec.detail.summary.finished_at_ms = Some(now_ms());
+                            rec.detail.summary.staged_file_count = normalized_staged.len();
+                            rec.detail.summary.error =
+                                done.error.as_deref().map(escape_untrusted_display_text);
+                            rec.detail.summary.synced_session = done.synced_session;
+                            rec.detail.final_answer_plain = done
+                                .final_answer
+                                .as_deref()
+                                .map(escape_untrusted_display_text);
+                            rec.raw_final_answer = done.final_answer;
+                            rec.detail.staged_files = normalized_staged;
+                            rec.detail.rule_set_sha256 = done.rule_set_sha256;
+                            for ev in done.events {
+                                if !rec
+                                    .detail
+                                    .events
+                                    .iter()
+                                    .any(|e| e.kind == ev.kind && e.text == ev.text)
+                                {
+                                    push_job_event(&mut rec.detail, &ev.kind, &ev.text);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            rec.detail.summary.state = ContractorJobState::Failed;
+                            rec.detail.summary.finished_at_ms = Some(now_ms());
+                            rec.detail.summary.error = Some(escape_untrusted_display_text(&err));
+                            push_job_event(&mut rec.detail, "failed", &err);
+                        }
+                    }
+                    let _ = persist_job_record(&root, rec);
+                }
+            }
+        }
+        self.emit_event(
+            "contractors.job_completed",
+            &entry.view.commissioning_agent,
+            json!({ "job_id": job_id }),
+        );
+        self.notify.notify_waiters();
+    }
+
+    fn ensure_remote_selected_deliverables_staged(
+        &self,
+        job_id: &str,
+        target_device_id: &str,
+        contractor_root: &Path,
+        existing_staging_id: Option<(u64, u64)>,
+        expected_files: &[StagedDeliverableFile],
+        selected_names: Option<&[String]>,
+    ) -> Result<(u64, u64), String> {
+        let disp = self.remote_dispatcher.get().ok_or_else(|| {
+            "remote_dispatcher_unavailable: mesh contractor dispatcher is not attached".to_owned()
+        })?;
+        let staging_dir = contractor_root.join("staging").join(job_id);
+        fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
+        set_mode_0700(&staging_dir);
+        let live_id = staging_dir_dev_ino(&staging_dir)?;
+        if let Some(prev_id) = existing_staging_id {
+            if prev_id != live_id {
+                return Err(
+                    "import_staging_folder_swapped: staging directory identity mismatch".into(),
+                );
+            }
+        }
+
+        let matched: Vec<&StagedDeliverableFile> = match selected_names {
+            Some(patterns) => {
+                let mut picked = Vec::new();
+                let mut seen = BTreeSet::new();
+                for raw_pat in patterns {
+                    let pat = raw_pat.trim().trim_matches('/');
+                    if pat.is_empty() {
+                        continue;
+                    }
+                    let folder_pfx = format!("{pat}/");
+                    for f in expected_files {
+                        if (f.name == pat || f.name.starts_with(&folder_pfx))
+                            && seen.insert(f.name.clone())
+                        {
+                            picked.push(f);
+                        }
+                    }
+                }
+                picked
+            }
+            None => expected_files.iter().collect(),
+        };
+
+        const REMOTE_PULL_CHUNK_BYTES: usize = 256 * 1024;
+        for item in matched {
+            if !item.vault_importable {
+                continue;
+            }
+            validate_deliverable_filename(&item.name)?;
+            let dst_path = staging_dir.join(&item.name);
+            if let Ok(meta) = fs::symlink_metadata(&dst_path) {
+                if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == item.size_bytes
+                {
+                    continue;
+                }
+            }
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let tmp_path = staging_dir.join(format!(".pull-{}.tmp", Uuid::new_v4().simple()));
+            let mut tmp_file = create_nofollow_0600(&tmp_path)?;
+            let mut hasher = Sha256::new();
+            let mut offset = 0u64;
+            while offset < item.size_bytes || (item.size_bytes == 0 && offset == 0) {
+                let slice = disp.read_remote_deliverable_slice(
+                    target_device_id,
+                    job_id,
+                    &item.name,
+                    offset,
+                    REMOTE_PULL_CHUNK_BYTES,
+                )?;
+                let chunk = base64::engine::general_purpose::STANDARD
+                    .decode(slice.base64.trim())
+                    .map_err(|_| {
+                        let _ = fs::remove_file(&tmp_path);
+                        format!(
+                            "import_integrity_mismatch: invalid base64 for {:?}",
+                            item.name
+                        )
+                    })?;
+                hasher.update(&chunk);
+                if !chunk.is_empty() {
+                    tmp_file.write_all(&chunk).map_err(|e| {
+                        let _ = fs::remove_file(&tmp_path);
+                        e.to_string()
+                    })?;
+                }
+                offset = offset.saturating_add(chunk.len() as u64);
+                if slice.eof || item.size_bytes == 0 || chunk.is_empty() {
+                    break;
+                }
+            }
+            tmp_file.flush().map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+            drop(tmp_file);
+
+            if offset != item.size_bytes {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "import_integrity_mismatch: remote deliverable {:?} pulled {offset} bytes, expected {}",
+                    item.name, item.size_bytes
+                ));
+            }
+            let actual_sha = hex::encode(hasher.finalize());
+            if !actual_sha.eq_ignore_ascii_case(&item.sha256) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "import_integrity_mismatch: remote deliverable {:?} SHA-256 mismatch (expected {}, got {actual_sha})",
+                    item.name, item.sha256
+                ));
+            }
+            fs::rename(&tmp_path, &dst_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+        }
+
+        Ok(live_id)
+    }
+
+    async fn run_worker_job(
+        self: Arc<Self>,
+        entry: PendingApprovalEntry,
+        cas_inputs: Vec<CasInputEntry>,
+    ) {
+        if entry.view.input_mode == ContractorInputMode::Staged && !cas_inputs.is_empty() {
+            let contractor_root = {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.settings.contractor_root.clone()
+            };
+            let workspace = contractor_root
+                .join("jobs")
+                .join(&entry.view.job_id)
+                .join("workspace");
+            if let Err(err) =
+                materialize_cas_inputs_into_workspace(&contractor_root, &cas_inputs, &workspace)
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let root = guard.settings.contractor_root.clone();
+                if let Some(rec) = guard.jobs.get_mut(&entry.view.job_id) {
+                    rec.detail.summary.state = ContractorJobState::Failed;
+                    rec.detail.summary.finished_at_ms = Some(now_ms());
+                    rec.detail.summary.error = Some(escape_untrusted_display_text(&err));
+                    push_job_event(&mut rec.detail, "failed", &err);
+                    let _ = persist_job_record(&root, rec);
+                }
+                self.notify.notify_waiters();
+                return;
+            }
+        }
+        self.run_approved_job(entry).await;
     }
 
     async fn run_approved_job(self: Arc<Self>, entry: PendingApprovalEntry) {
@@ -2215,7 +3082,7 @@ fn prepare_contractor_root_dirs(
         .map_err(|e| format!("create contractor_root {}: {e}", root.display()))?;
     validate_root_disjoint_from_homes("contractor_root", root, along_homes, real_user_home)
         .map_err(|e| e.to_string())?;
-    for sub in ["jobs", "staging", "records", "sign-ins"] {
+    for sub in ["jobs", "staging", "records", "sign-ins", "cas"] {
         let dir = root.join(sub);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         set_mode_0700(&dir);
@@ -2406,6 +3273,257 @@ fn push_job_event(detail: &mut ContractorJobDetail, kind: &str, text: &str) {
     });
 }
 
+fn validate_remote_local_input_hints(
+    paths: &[PathBuf],
+    leak: &dyn LeakDetector,
+) -> Result<Vec<InputFilePreview>, String> {
+    if paths.len() > 256 {
+        return Err("input_limit_exceeded: too many remote_local input paths".into());
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let s = p.to_str().ok_or_else(|| {
+            "invalid_remote_input: remote_local input path must be valid UTF-8".to_owned()
+        })?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(|c| c.is_control()) {
+            return Err("invalid_remote_input: empty or control-bearing path".into());
+        }
+        if matches!(
+            leak.scan(trimmed, ScanContext::HttpOutbound),
+            ScanResult::Blocked { .. } | ScanResult::Redacted { .. }
+        ) {
+            return Err("egress_leak_blocked: remote_local input path contains secret".into());
+        }
+        out.push(InputFilePreview {
+            path: trimmed.to_owned(),
+            size_bytes: 0,
+            scanned_as_text: false,
+        });
+    }
+    Ok(out)
+}
+
+fn normalize_sha256_hex(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.len() != 64 || !norm.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "cas_integrity_mismatch: invalid SHA-256 digest {raw:?}"
+        ));
+    }
+    Ok(norm)
+}
+
+fn validate_worker_job_id(job_id: &str) -> Result<(), String> {
+    if job_id.len() < 4
+        || job_id.len() > 64
+        || !job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!("invalid_job_id: {job_id:?}"));
+    }
+    Ok(())
+}
+
+fn create_nofollow_0600(path: &Path) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+fn write_atomic_cas_blob(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut f = create_nofollow_0600(tmp_path)?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!("write CAS blob {}: {e}", tmp_path.display()));
+    }
+    drop(f);
+    fs::rename(tmp_path, final_path).map_err(|e| {
+        let _ = fs::remove_file(tmp_path);
+        format!("commit CAS blob {}: {e}", final_path.display())
+    })
+}
+
+fn validate_cas_inputs_present_and_clean(
+    contractor_root: &Path,
+    cas_inputs: &[CasInputEntry],
+    leak: &dyn LeakDetector,
+) -> Result<(), String> {
+    if cas_inputs.len() > 256 {
+        return Err("input_limit_exceeded: CAS input manifest exceeds 256 files".into());
+    }
+    let cas_dir = contractor_root.join("cas");
+    for entry in cas_inputs {
+        validate_deliverable_filename(&entry.rel_path)?;
+        let sha = normalize_sha256_hex(&entry.sha256)?;
+        let blob_path = cas_dir.join(&sha);
+        let meta = fs::symlink_metadata(&blob_path)
+            .map_err(|_| format!("cas_blob_missing: blob {sha} is not present in worker CAS"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "cas_blob_missing: blob {sha} is not a regular file"
+            ));
+        }
+        if meta.len() != entry.size_bytes {
+            return Err(format!(
+                "cas_integrity_mismatch: blob {sha} size {} != expected {}",
+                meta.len(),
+                entry.size_bytes
+            ));
+        }
+        if entry.size_bytes <= 512 * 1024 {
+            if let Ok(bytes) = fs::read(&blob_path) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if matches!(
+                        leak.scan(text, ScanContext::HttpOutbound),
+                        ScanResult::Blocked { .. } | ScanResult::Redacted { .. }
+                    ) {
+                        return Err(format!(
+                            "egress_leak_blocked: CAS input {:?} contains secret material",
+                            entry.rel_path
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn materialize_cas_inputs_into_workspace(
+    contractor_root: &Path,
+    cas_inputs: &[CasInputEntry],
+    workspace: &Path,
+) -> Result<(), String> {
+    let cas_dir = contractor_root.join("cas");
+    let inputs_root = workspace.join("inputs");
+    fs::create_dir_all(&inputs_root).map_err(|e| e.to_string())?;
+    for entry in cas_inputs {
+        validate_deliverable_filename(&entry.rel_path)?;
+        let sha = normalize_sha256_hex(&entry.sha256)?;
+        let blob_path = cas_dir.join(&sha);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut src = opts.open(&blob_path).map_err(|_| {
+            format!("cas_blob_missing: blob {sha} missing during workspace staging")
+        })?;
+        let dst_path = inputs_root.join(&entry.rel_path);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut dst_opts = fs::OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o644);
+            dst_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut dst = dst_opts
+            .open(&dst_path)
+            .map_err(|e| format!("create workspace input {}: {e}", dst_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            copied += n as u64;
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+        dst.flush().map_err(|e| e.to_string())?;
+        let actual_sha = hex::encode(hasher.finalize());
+        if copied != entry.size_bytes || !constant_time_eq(actual_sha.as_bytes(), sha.as_bytes()) {
+            let _ = fs::remove_file(&dst_path);
+            return Err(format!(
+                "cas_integrity_mismatch: CAS blob {sha} failed SHA-256 verification during staging"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn staging_dir_dev_ino(dir: &Path) -> Result<(u64, u64), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{} is not a real directory", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, 0))
+    }
+}
+
+fn parse_loopback_oauth_callback_url(raw: &str) -> Result<(u16, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid_oauth_callback: malformed callback URL".into());
+    }
+    let rest = trimmed
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| trimmed.strip_prefix("http://localhost:"))
+        .ok_or_else(|| {
+            "invalid_oauth_callback: callback URL must target http://127.0.0.1:<port> or http://localhost:<port>"
+                .to_owned()
+        })?;
+    let (port_str, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => match rest.find('?') {
+            Some(q_idx) => (&rest[..q_idx], &rest[q_idx..]),
+            None => (rest, "/"),
+        },
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "invalid_oauth_callback: invalid loopback port".to_owned())?;
+    if port < 1024 {
+        return Err(
+            "invalid_oauth_callback: privileged loopback ports (< 1024) are forbidden".into(),
+        );
+    }
+    let normalized_path = if path_part.starts_with('/') {
+        path_part.to_owned()
+    } else {
+        format!("/{path_part}")
+    };
+    Ok((port, normalized_path))
+}
+
+fn parse_http_response_status(bytes: &[u8]) -> Option<u16> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/1.") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
 fn allocate_ephemeral_port_pair() -> Option<std::ops::RangeInclusive<u16>> {
     use std::sync::atomic::{AtomicU16, Ordering};
     // Allocate outside macOS's ephemeral `49152..=65535` range (`MODULE-028 §2.7`) so the job's
@@ -2507,18 +3625,21 @@ fn build_portable_node_npm_install_script(
         "    export PATH=\"$node_root/bin:$PATH\"",
         "    return 0",
         "  fi",
-        "  local arch plat_suffix dist_base shasums_txt line expected_sha tarball_name actual_sha stage_dir extracted",
-        "  arch=\"$(/usr/bin/uname -m)\"",
-        "  if [ \"$arch\" = \"x86_64\" ] && [ \"$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)\" = \"1\" ]; then",
+        "  local os_name arch plat_suffix dist_base shasums_txt line expected_sha tarball_name actual_sha stage_dir extracted",
+        "  os_name=\"$(uname -s)\"",
+        "  arch=\"$(uname -m)\"",
+        "  if [ \"$os_name\" = \"Darwin\" ] && [ \"$arch\" = \"x86_64\" ] && [ \"$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)\" = \"1\" ]; then",
         "    arch=\"arm64\"",
         "  fi",
-        "  case \"$arch\" in",
-        "    arm64|aarch64) plat_suffix=\"darwin-arm64\" ;;",
-        "    x86_64)        plat_suffix=\"darwin-x64\" ;;",
-        "    *) echo \"Unsupported macOS CPU architecture: $arch\" >&2; return 1 ;;",
+        "  case \"${os_name}:${arch}\" in",
+        "    Darwin:arm64|Darwin:aarch64) plat_suffix=\"darwin-arm64\" ;;",
+        "    Darwin:x86_64)               plat_suffix=\"darwin-x64\" ;;",
+        "    Linux:aarch64|Linux:arm64)   plat_suffix=\"linux-arm64\" ;;",
+        "    Linux:x86_64)                plat_suffix=\"linux-x64\" ;;",
+        "    *) echo \"Unsupported OS/CPU architecture: ${os_name}/${arch}\" >&2; return 1 ;;",
         "  esac",
         "  dist_base=\"${ALONG_NODEJS_DIST_BASE_URL:-https://nodejs.org/dist/latest-v22.x}\"",
-        "  echo \"Node.js not found on this Mac — bootstrapping isolated portable Node.js 22 LTS ($plat_suffix)…\"",
+        "  echo \"Node.js not found — bootstrapping isolated portable Node.js 22 LTS ($plat_suffix)…\"",
         "  shasums_txt=\"$(/usr/bin/curl -fsSL \"${dist_base}/SHASUMS256.txt\")\"",
         "  line=\"$(printf '%s\\n' \"$shasums_txt\" | /usr/bin/grep -E \"node-v22\\.[0-9.]+-${plat_suffix}\\.tar\\.gz$\" | /usr/bin/head -n 1)\"",
         "  expected_sha=\"$(printf '%s' \"$line\" | /usr/bin/awk '{print $1}')\"",
@@ -2607,26 +3728,35 @@ pub fn build_vetted_vendor_install_script(vendor: ContractorVendor) -> String {
             "trap '[ -n \"$CODEX_INSTALL_TMP\" ] && /bin/rm -rf \"$CODEX_INSTALL_TMP\"' EXIT",
             "",
             "install_codex_standalone() {",
-            "  local arch plat_suffix triple registry gh_base latest_json ver opt_key opt_spec",
+            "  local os_name arch plat_suffix triple registry gh_base latest_json ver opt_key opt_spec",
             "  local npm_rest aliased_pkg aliased_ver pkg_meta_url pkg_json tarball_url",
             "  local expected_shasum actual_shasum expected_integrity actual_b64",
             "  local install_base stage_dir dest_dir bin_target",
             "",
-            "  arch=\"$(/usr/bin/uname -m)\"",
-            "  if [ \"$arch\" = \"x86_64\" ] && [ \"$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)\" = \"1\" ]; then",
+            "  os_name=\"$(uname -s)\"",
+            "  arch=\"$(uname -m)\"",
+            "  if [ \"$os_name\" = \"Darwin\" ] && [ \"$arch\" = \"x86_64\" ] && [ \"$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || echo 0)\" = \"1\" ]; then",
             "    arch=\"arm64\"",
             "  fi",
-            "  case \"$arch\" in",
-            "    arm64|aarch64)",
+            "  case \"${os_name}:${arch}\" in",
+            "    Darwin:arm64|Darwin:aarch64)",
             "      plat_suffix=\"darwin-arm64\"",
             "      triple=\"aarch64-apple-darwin\"",
             "      ;;",
-            "    x86_64)",
+            "    Darwin:x86_64)",
             "      plat_suffix=\"darwin-x64\"",
             "      triple=\"x86_64-apple-darwin\"",
             "      ;;",
+            "    Linux:aarch64|Linux:arm64)",
+            "      plat_suffix=\"linux-arm64\"",
+            "      triple=\"aarch64-unknown-linux-musl\"",
+            "      ;;",
+            "    Linux:x86_64)",
+            "      plat_suffix=\"linux-x64\"",
+            "      triple=\"x86_64-unknown-linux-musl\"",
+            "      ;;",
             "    *)",
-            "      echo \"Unsupported macOS CPU architecture: $arch\" >&2",
+            "      echo \"Unsupported OS/CPU architecture: ${os_name}/${arch}\" >&2",
             "      return 1",
             "      ;;",
             "  esac",

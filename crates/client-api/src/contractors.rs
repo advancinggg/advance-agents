@@ -38,6 +38,11 @@ pub const TPL_CONTRACTORS_VENDOR_SIGN_OUT: &str = "/client/contractors/vendors/{
 pub const TPL_CONTRACTORS_VENDOR_INSTALL: &str = "/client/contractors/vendors/{vendor}:install";
 pub const TPL_CONTRACTORS_VENDOR_INSTALL_STATUS: &str =
     "/client/contractors/vendors/{vendor}/install";
+pub const TPL_CONTRACTORS_VENDOR_OAUTH_CALLBACK: &str =
+    "/client/contractors/vendors/{vendor}:oauth-callback";
+pub const PATH_CONTRACTORS_CAS_CHECK: &str = "/client/contractors/cas:check";
+pub const PATH_CONTRACTORS_CAS_PUT: &str = "/client/contractors/cas:put";
+pub const PATH_CONTRACTORS_JOBS_EXECUTE_WORKER: &str = "/client/contractors/jobs:execute-worker";
 pub const PATH_CONTRACTORS_APPROVALS: &str = "/client/contractors/approvals";
 pub const TPL_CONTRACTORS_APPROVAL_DECIDE: &str =
     "/client/contractors/approvals/{approval_id}:decide";
@@ -95,6 +100,38 @@ pub trait ContractorsProvider: Send + Sync + 'static {
             "vendor CLI installer unavailable",
         ))
     }
+    fn relay_vendor_oauth_callback(
+        &self,
+        vendor: &str,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        let _ = (vendor, body);
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "vendor OAuth callback relay unavailable",
+        ))
+    }
+    fn check_cas_manifest(&self, body: &Value) -> Result<Value, ClientError> {
+        let _ = body;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor CAS manifest check unavailable",
+        ))
+    }
+    fn put_cas_blob(&self, body: &Value) -> Result<Value, ClientError> {
+        let _ = body;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor CAS blob put unavailable",
+        ))
+    }
+    fn execute_worker_job(&self, body: &Value) -> Result<Value, ClientError> {
+        let _ = body;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor worker execution unavailable",
+        ))
+    }
 }
 
 /// Map a typed `cap-contractors` error string (`"<token>: <reason>"`) onto a safe [`ClientError`]
@@ -112,6 +149,8 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         | "approval_not_found"
         | "unknown_vendor_or_recipe"
         | "unknown_recipe"
+        | "unknown_target_device"
+        | "cas_blob_missing"
         | "deliverable_not_found" => ClientErrorCode::NotFound,
         "egress_leak_blocked"
         | "input_not_in_approved_roots"
@@ -136,9 +175,11 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         | "binary_not_found"
         | "agy_upgrade_required"
         | "unsupported_vendor_install" => ClientErrorCode::ModuleUnavailable,
-        "invalid_region" | "invalid_api_key" | "unsupported_api_key_auth" => {
-            ClientErrorCode::InvalidRequest
-        }
+        "invalid_region"
+        | "invalid_api_key"
+        | "unsupported_api_key_auth"
+        | "invalid_oauth_callback"
+        | "cas_integrity_mismatch" => ClientErrorCode::InvalidRequest,
         _ => ClientErrorCode::InvalidRequest,
     };
 
@@ -388,6 +429,53 @@ pub fn register_contractors_family(
                 p.read_deliverable(&job_id, &ctx.body)
             })
             .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_VENDOR_OAUTH_CALLBACK,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let vendor = ctx.path_param("vendor")?;
+                p.relay_vendor_oauth_callback(&vendor, &ctx.body)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Post,
+            PATH_CONTRACTORS_CAS_CHECK,
+            HandlerSpec::post_read(true, move |ctx: &HandlerCtx| {
+                p.check_cas_manifest(&ctx.body)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Post,
+            PATH_CONTRACTORS_CAS_PUT,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| p.put_cas_blob(&ctx.body))
+                .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Post,
+            PATH_CONTRACTORS_JOBS_EXECUTE_WORKER,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                p.execute_worker_job(&ctx.body)
+            })
+            .with_scopes(write_scopes()),
         )?;
     }
 

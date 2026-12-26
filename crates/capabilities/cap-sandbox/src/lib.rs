@@ -14,7 +14,9 @@ pub use fs_checks::{
     validate_root_disjoint_from_homes, FsCheckError, HardlinkHit,
 };
 pub use keeper::{spawn_keeper, KeeperHandle};
-pub use mark::{count_marked_processes, kill_marked_tree, list_marked_pids, SandboxMark};
+pub use mark::{
+    count_marked_processes, kill_marked_tree, list_marked_pids, SandboxMark, ALONG_SANDBOX_MARK_ENV,
+};
 pub use probe::{run_start_probe, ProbeSpec};
 pub use profile::{
     generate_profile, GeneratedProfile, SandboxKind, SandboxNetworkRule, CREDENTIAL_DENY_NAMES,
@@ -27,7 +29,7 @@ pub use spawn::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    #[error("unsupported_platform: kernel sandbox wall requires macOS")]
+    #[error("unsupported_platform: kernel sandbox wall requires macOS, Linux, or Windows")]
     UnsupportedPlatform,
     #[error("{0}")]
     ProcessForbidden(#[from] advance_shared_types::process_policy::ProcessForbidden),

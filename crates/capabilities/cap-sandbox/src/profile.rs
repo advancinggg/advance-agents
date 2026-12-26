@@ -93,6 +93,11 @@ pub struct GeneratedProfile {
     pub params: BTreeMap<String, String>,
     pub mark: SandboxMark,
     pub sha256: String,
+    /// Structured cross-OS sandbox specification consumed by Linux (`Landlock` LSM) and Windows
+    /// (`Job Object` + restricted environment/ACL wall) backends (`CONTRACT-251`, `ADR 2026-12-26`).
+    pub kind: SandboxKind,
+    /// Registered Along Vault/Home roots unconditionally denied inside the wall on every OS.
+    pub along_homes: Vec<PathBuf>,
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
@@ -596,6 +601,8 @@ pub fn generate_profile(
         params,
         mark,
         sha256,
+        kind: kind.clone(),
+        along_homes: along_homes.to_vec(),
     })
 }
 

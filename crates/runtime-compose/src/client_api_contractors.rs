@@ -129,6 +129,7 @@ impl LiveContractorsActivation {
                 return false;
             }
             self.ensure_root_grant();
+            let _ = ensure_yaml_declares_capability(&self.workspace, CONTRACTORS_CAPABILITY);
             true
         } else {
             self.has_active_grant(bare)
@@ -221,8 +222,10 @@ pub fn platform_contractors_directory(workspace: &Path, state_root: Option<&Path
             .join("advance-agents-contractors-platform")
             .join(ws_key);
     }
-    let real_home = std::env::var_os("HOME").map(PathBuf::from);
-    ContractorsManager::default_macos_contractor_root(real_home.as_deref(), workspace)
+    let real_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    ContractorsManager::default_contractor_root(real_home.as_deref(), workspace)
 }
 
 fn to_value<T: Serialize>(item: T) -> Result<Value, ClientError> {
@@ -404,6 +407,22 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             .into_iter()
             .map(PathBuf::from)
             .collect();
+        let target_device = body
+            .get("target_device_id")
+            .or_else(|| body.get("device"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let input_mode = match body.get("input_mode").and_then(Value::as_str) {
+            Some(s) => cap_contractors::ContractorInputMode::parse(s).ok_or_else(|| {
+                ClientError::new(
+                    ClientErrorCode::InvalidRequest,
+                    "`input_mode` must be `staged` or `remote_local`",
+                )
+            })?,
+            None => cap_contractors::ContractorInputMode::Staged,
+        };
 
         let pending = self
             .manager
@@ -414,6 +433,8 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
                 requested_network,
                 extra_allowed_hosts,
                 input_paths,
+                target_device,
+                input_mode,
             })
             .map_err(|e| map_contractor_error(&e))?;
         to_value(pending)
@@ -521,6 +542,71 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             .read_deliverable_slice(job_id, rel_path, offset, max_bytes)
             .map_err(|e| map_contractor_error(&e))?;
         to_value(slice)
+    }
+
+    fn relay_vendor_oauth_callback(
+        &self,
+        vendor: &str,
+        body: &Value,
+    ) -> Result<Value, ClientError> {
+        let callback_url = body
+            .get("callback_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ClientError::new(ClientErrorCode::InvalidRequest, "missing `callback_url`")
+            })?;
+        let view = self
+            .manager
+            .relay_vendor_oauth_callback(vendor, callback_url)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(view)
+    }
+
+    fn check_cas_manifest(&self, body: &Value) -> Result<Value, ClientError> {
+        let entries_val = body.get("entries").cloned().unwrap_or(Value::Array(vec![]));
+        let entries: Vec<cap_contractors::CasInputEntry> = serde_json::from_value(entries_val)
+            .map_err(|_| {
+                ClientError::new(ClientErrorCode::InvalidRequest, "invalid `entries` array")
+            })?;
+        let view = self
+            .manager
+            .check_cas_manifest(&entries)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(view)
+    }
+
+    fn put_cas_blob(&self, body: &Value) -> Result<Value, ClientError> {
+        let sha = body
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::new(ClientErrorCode::InvalidRequest, "missing `sha256`"))?;
+        let b64 = body
+            .get("base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::new(ClientErrorCode::InvalidRequest, "missing `base64`"))?;
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|_| ClientError::new(ClientErrorCode::InvalidRequest, "invalid `base64`"))?;
+        self.manager
+            .put_cas_blob(sha, &bytes)
+            .map_err(|e| map_contractor_error(&e))?;
+        Ok(serde_json::json!({ "stored": true, "sha256": sha }))
+    }
+
+    fn execute_worker_job(&self, body: &Value) -> Result<Value, ClientError> {
+        let req: cap_contractors::WorkerApprovedJobRequest = serde_json::from_value(body.clone())
+            .map_err(|_| {
+            ClientError::new(
+                ClientErrorCode::InvalidRequest,
+                "invalid worker job execution payload",
+            )
+        })?;
+        let summary = self
+            .manager
+            .execute_worker_approved_job(req)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(summary)
     }
 }
 

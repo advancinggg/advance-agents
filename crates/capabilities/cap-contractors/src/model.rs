@@ -358,6 +358,69 @@ pub struct VendorInstallStatusView {
     pub finished_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractorInputMode {
+    #[default]
+    Staged,
+    RemoteLocal,
+}
+
+impl ContractorInputMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "staged" | "push" | "cross-device" => Some(Self::Staged),
+            "remote_local" | "remote-local" | "local" | "worker_local" => Some(Self::RemoteLocal),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::RemoteLocal => "remote_local",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CasInputEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CasManifestCheckView {
+    pub missing_sha256: Vec<String>,
+    pub present_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthCallbackRelayView {
+    pub vendor: String,
+    pub status_code: u16,
+    pub signed_in: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerApprovedJobRequest {
+    pub job_id: String,
+    pub commissioning_agent: String,
+    pub recipe_id: String,
+    pub brief: String,
+    pub brief_sha256: String,
+    pub network_mode: ContractorNetworkMode,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub input_mode: ContractorInputMode,
+    #[serde(default)]
+    pub cas_inputs: Vec<CasInputEntry>,
+    #[serde(default)]
+    pub remote_local_inputs: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalKind {
@@ -386,6 +449,12 @@ pub struct PendingCommissionView {
     pub allowed_hosts: Vec<String>,
     pub input_files: Vec<InputFilePreview>,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_name: Option<String>,
+    #[serde(default)]
+    pub input_mode: ContractorInputMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -490,6 +559,12 @@ pub struct ContractorJobSummary {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_session: Option<SyncedSessionHistoryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device_name: Option<String>,
+    #[serde(default)]
+    pub input_mode: ContractorInputMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Environment mark injected into Linux and Windows sandboxed process trees (`CONTRACT-251`).
+pub const ALONG_SANDBOX_MARK_ENV: &str = "ALONG_SANDBOX_MARK";
+
 /// Unique Mach-lookup pair stamped onto one sandboxed process tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxMark {
@@ -259,7 +262,15 @@ pub fn list_marked_pids(mark: &SandboxMark) -> Vec<i32> {
     {
         imp::list_marked(mark)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_imp::list_marked(mark)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_imp::list_marked(mark)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = mark;
         Vec::new()
@@ -277,9 +288,236 @@ pub fn kill_marked_tree(mark: &SandboxMark, grace: std::time::Duration) -> usize
     {
         imp::kill_marked(mark, grace)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_imp::kill_marked(mark, grace)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = grace;
+        windows_imp::kill_marked(mark)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (mark, grace);
         0
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn register_windows_job_object(allow_name: &str, pid: u32, job_handle: usize) {
+    windows_imp::register_job(allow_name, pid, job_handle);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn terminate_windows_pid(pid: u32) {
+    windows_imp::terminate_by_pid(pid);
+}
+
+#[cfg(target_os = "linux")]
+mod linux_imp {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
+
+    use super::{SandboxMark, ALONG_SANDBOX_MARK_ENV};
+
+    pub(super) fn list_marked(mark: &SandboxMark) -> Vec<i32> {
+        let needle = format!("{ALONG_SANDBOX_MARK_ENV}={}", mark.allow_name);
+        let needle_bytes = needle.as_bytes();
+        let my_pid = unsafe { libc::getpid() };
+        let my_uid = unsafe { libc::geteuid() };
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let Ok(pid) = s.parse::<i32>() else { continue };
+            if pid <= 1 || pid == my_pid {
+                continue;
+            }
+            let proc_dir = entry.path();
+            let Ok(meta) = fs::metadata(&proc_dir) else {
+                continue;
+            };
+            if meta.uid() != my_uid {
+                continue;
+            }
+            let Ok(env_bytes) = fs::read(proc_dir.join("environ")) else {
+                continue;
+            };
+            if env_bytes.split(|b| *b == 0).any(|kv| kv == needle_bytes) {
+                out.push(pid);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    pub(super) fn kill_marked(mark: &SandboxMark, grace: Duration) -> usize {
+        let mut signalled = 0usize;
+        let sweep_once = |sig: libc::c_int, count: &mut usize| -> usize {
+            let pids = list_marked(mark);
+            for pid in &pids {
+                unsafe {
+                    let _ = libc::kill(-*pid, sig);
+                    if libc::kill(*pid, sig) == 0 {
+                        *count += 1;
+                    }
+                }
+            }
+            pids.len()
+        };
+        if sweep_once(libc::SIGTERM, &mut signalled) == 0 {
+            return 0;
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if list_marked(mark).is_empty() {
+                return signalled;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for _ in 0..15 {
+            if sweep_once(libc::SIGKILL, &mut signalled) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        signalled
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_imp {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::SandboxMark;
+
+    type Handle = *mut core::ffi::c_void;
+
+    #[repr(C)]
+    struct JobObjectBasicProcessIdList {
+        number_of_assigned_processes: u32,
+        number_of_process_ids_in_list: u32,
+        process_id_list: [usize; 64],
+    }
+
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS: i32 = 3;
+
+    extern "system" {
+        fn QueryInformationJobObject(
+            h_job: Handle,
+            info_class: i32,
+            info: *mut core::ffi::c_void,
+            info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn TerminateJobObject(h_job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(h_obj: Handle) -> i32;
+    }
+
+    struct WinJobRegistry {
+        by_mark: BTreeMap<String, usize>,
+        by_pid: BTreeMap<u32, String>,
+    }
+
+    fn registry() -> &'static Mutex<WinJobRegistry> {
+        static REG: OnceLock<Mutex<WinJobRegistry>> = OnceLock::new();
+        REG.get_or_init(|| {
+            Mutex::new(WinJobRegistry {
+                by_mark: BTreeMap::new(),
+                by_pid: BTreeMap::new(),
+            })
+        })
+    }
+
+    pub(super) fn register_job(allow_name: &str, pid: u32, job_handle: usize) {
+        let mut g = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = g.by_mark.insert(allow_name.to_owned(), job_handle) {
+            if prev != 0 && prev != job_handle {
+                unsafe {
+                    let _ = CloseHandle(prev as Handle);
+                }
+            }
+        }
+        g.by_pid.insert(pid, allow_name.to_owned());
+    }
+
+    pub(super) fn list_marked(mark: &SandboxMark) -> Vec<i32> {
+        let handle_val = {
+            let g = registry().lock().unwrap_or_else(|e| e.into_inner());
+            g.by_mark.get(&mark.allow_name).copied().unwrap_or(0)
+        };
+        if handle_val == 0 {
+            return Vec::new();
+        }
+        let mut list = JobObjectBasicProcessIdList {
+            number_of_assigned_processes: 0,
+            number_of_process_ids_in_list: 0,
+            process_id_list: [0; 64],
+        };
+        let mut ret_len = 0u32;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                handle_val as Handle,
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS,
+                (&mut list as *mut JobObjectBasicProcessIdList).cast(),
+                core::mem::size_of::<JobObjectBasicProcessIdList>() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        let count = (list.number_of_process_ids_in_list as usize).min(64);
+        let mut out: Vec<i32> = list.process_id_list[..count]
+            .iter()
+            .filter_map(|p| (*p > 0).then_some(*p as i32))
+            .collect();
+        out.sort_unstable();
+        if out.is_empty() {
+            let mut g = registry().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = g.by_mark.remove(&mark.allow_name) {
+                unsafe {
+                    let _ = CloseHandle(h as Handle);
+                }
+            }
+            g.by_pid.retain(|_, v| v != &mark.allow_name);
+        }
+        out
+    }
+
+    pub(super) fn kill_marked(mark: &SandboxMark) -> usize {
+        let pids = list_marked(mark);
+        let handle_val = {
+            let mut g = registry().lock().unwrap_or_else(|e| e.into_inner());
+            g.by_pid.retain(|_, v| v != &mark.allow_name);
+            g.by_mark.remove(&mark.allow_name).unwrap_or(0)
+        };
+        if handle_val == 0 {
+            return 0;
+        }
+        unsafe {
+            let _ = TerminateJobObject(handle_val as Handle, 137);
+            let _ = CloseHandle(handle_val as Handle);
+        }
+        pids.len().max(1)
+    }
+
+    pub(super) fn terminate_by_pid(pid: u32) {
+        let mark_opt = {
+            let g = registry().lock().unwrap_or_else(|e| e.into_inner());
+            g.by_pid.get(&pid).cloned()
+        };
+        if let Some(allow_name) = mark_opt {
+            let suffix = allow_name
+                .strip_prefix("com.along.contractor.job.")
+                .unwrap_or(&allow_name);
+            let _ = kill_marked(&SandboxMark::from_id(suffix));
+        }
     }
 }

@@ -57,11 +57,15 @@ impl SpawnedChild {
                 return Ok(1);
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        {
+            windows::wait_pid_blocking(self.pid as u32)
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
         {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "unix required",
+                "unix or windows required",
             ))
         }
     }
@@ -82,7 +86,37 @@ pub fn spawn_sandboxed(
     stderr_mode: StdioMode,
 ) -> Result<SpawnedChild, SandboxError> {
     policy.check(SpawnSite::Contractor)?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        return linux::spawn_sandboxed_linux(
+            SpawnSite::Contractor,
+            policy,
+            profile,
+            program,
+            args,
+            env_map,
+            cwd,
+            stdin_mode,
+            stdout_mode,
+            stderr_mode,
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows::spawn_sandboxed_windows(
+            SpawnSite::Contractor,
+            policy,
+            profile,
+            program,
+            args,
+            env_map,
+            cwd,
+            stdin_mode,
+            stdout_mode,
+            stderr_mode,
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (
             profile,
@@ -159,7 +193,37 @@ pub fn spawn_program_sandboxed(
     stderr_mode: StdioMode,
 ) -> Result<SpawnedChild, SandboxError> {
     policy.check(SpawnSite::OsSandboxProgram)?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        return linux::spawn_sandboxed_linux(
+            SpawnSite::OsSandboxProgram,
+            policy,
+            profile,
+            program,
+            args,
+            env_map,
+            cwd,
+            stdin_mode,
+            stdout_mode,
+            stderr_mode,
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows::spawn_sandboxed_windows(
+            SpawnSite::OsSandboxProgram,
+            policy,
+            profile,
+            program,
+            args,
+            env_map,
+            cwd,
+            stdin_mode,
+            stdout_mode,
+            stderr_mode,
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (
             profile,
@@ -232,7 +296,12 @@ pub fn signal_spawned_process_group(pid: i32, sig: i32) {
             let _ = libc::kill(pid, sig);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    if pid > 0 {
+        let _ = sig;
+        crate::mark::terminate_windows_pid(pid as u32);
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     let _ = (pid, sig);
 }
 
@@ -262,12 +331,16 @@ pub fn try_wait_nonblocking(pid: i32) -> std::io::Result<Option<i32>> {
         }
         Ok(Some(1))
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::try_wait_pid_nonblocking(pid as u32)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = pid;
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "unix required",
+            "unix or windows required",
         ))
     }
 }
@@ -331,7 +404,20 @@ pub fn spawn_unsandboxed_contractor_helper(
             stderr_mode,
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::spawn_unsandboxed_helper(
+            policy,
+            program,
+            args,
+            env_map,
+            cwd,
+            stdin_mode,
+            stdout_mode,
+            stderr_mode,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (
             policy,
@@ -344,6 +430,668 @@ pub fn spawn_unsandboxed_contractor_helper(
             stderr_mode,
         );
         Err(SandboxError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::BTreeMap;
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
+
+    use super::{SpawnedChild, SpawnedPipes, StdioMode};
+    use crate::fs_checks::validate_root_disjoint_from_homes;
+    use crate::mark::ALONG_SANDBOX_MARK_ENV;
+    use crate::profile::{GeneratedProfile, SandboxKind};
+    use crate::SandboxError;
+
+    // Linux Landlock LSM syscall numbers (`x86_64` and `aarch64` share 444/445/446).
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+    const LL_FS_EXECUTE: u64 = 1 << 0;
+    const LL_FS_WRITE_FILE: u64 = 1 << 1;
+    const LL_FS_READ_FILE: u64 = 1 << 2;
+    const LL_FS_READ_DIR: u64 = 1 << 3;
+    const LL_FS_REMOVE_DIR: u64 = 1 << 4;
+    const LL_FS_REMOVE_FILE: u64 = 1 << 5;
+    const LL_FS_MAKE_CHAR: u64 = 1 << 6;
+    const LL_FS_MAKE_DIR: u64 = 1 << 7;
+    const LL_FS_MAKE_REG: u64 = 1 << 8;
+    const LL_FS_MAKE_SOCK: u64 = 1 << 9;
+    const LL_FS_MAKE_FIFO: u64 = 1 << 10;
+    const LL_FS_MAKE_BLOCK: u64 = 1 << 11;
+    const LL_FS_MAKE_SYM: u64 = 1 << 12;
+    const LL_FS_REFER: u64 = 1 << 13;
+    const LL_FS_TRUNCATE: u64 = 1 << 14;
+
+    #[repr(C)]
+    struct LandlockRulesetAttr {
+        handled_access_fs: u64,
+    }
+
+    #[repr(C, packed)]
+    struct LandlockPathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    fn collect_linux_paths(
+        profile: &GeneratedProfile,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), SandboxError> {
+        let mut ro: Vec<PathBuf> = [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/ssl",
+            "/etc/pki",
+            "/etc/ca-certificates",
+            "/etc/alternatives",
+            "/etc/ld.so.cache",
+            "/etc/ld.so.conf",
+            "/etc/ld.so.conf.d",
+            "/etc/localtime",
+            "/usr/share/zoneinfo",
+            "/proc",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/fd",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+        let mut rw: Vec<PathBuf> = ["/dev/null", "/dev/zero"]
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect();
+
+        match &profile.kind {
+            SandboxKind::Job {
+                workspace,
+                job_home,
+                read_only_roots,
+                sign_in_files,
+                ..
+            } => {
+                validate_root_disjoint_from_homes(workspace, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(job_home, &profile.along_homes)?;
+                rw.push(workspace.clone());
+                rw.push(job_home.clone());
+                for r in read_only_roots {
+                    validate_root_disjoint_from_homes(r, &profile.along_homes)?;
+                    ro.push(r.clone());
+                }
+                for sf in sign_in_files {
+                    validate_root_disjoint_from_homes(sf, &profile.along_homes)?;
+                    ro.push(sf.clone());
+                }
+            }
+            SandboxKind::VendorSignIn {
+                sign_in_dir,
+                work_dir,
+                read_only_roots,
+                ..
+            } => {
+                validate_root_disjoint_from_homes(sign_in_dir, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(work_dir, &profile.along_homes)?;
+                rw.push(sign_in_dir.clone());
+                rw.push(work_dir.clone());
+                for r in read_only_roots {
+                    validate_root_disjoint_from_homes(r, &profile.along_homes)?;
+                    ro.push(r.clone());
+                }
+            }
+            SandboxKind::BrokerFileWorker {
+                job_dir,
+                staging_dir,
+                input_sources,
+            } => {
+                rw.push(job_dir.clone());
+                rw.push(staging_dir.clone());
+                ro.extend(input_sources.iter().cloned());
+            }
+            SandboxKind::BrokerChannelOnly { scratch_dir }
+            | SandboxKind::BrokerProxy { scratch_dir, .. } => {
+                rw.push(scratch_dir.clone());
+            }
+            SandboxKind::AgentProgram {
+                workspace,
+                output_dir,
+                read_only_roots,
+                ..
+            } => {
+                rw.push(workspace.clone());
+                if let Some(out) = output_dir {
+                    rw.push(out.clone());
+                }
+                ro.extend(read_only_roots.iter().cloned());
+            }
+        }
+        Ok((ro, rw))
+    }
+
+    unsafe fn apply_landlock_if_available(ro_cstrs: &[CString], rw_cstrs: &[CString]) {
+        let abi = libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<LandlockRulesetAttr>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        );
+        if abi < 1 {
+            return;
+        }
+        let mut handled = LL_FS_EXECUTE
+            | LL_FS_WRITE_FILE
+            | LL_FS_READ_FILE
+            | LL_FS_READ_DIR
+            | LL_FS_REMOVE_DIR
+            | LL_FS_REMOVE_FILE
+            | LL_FS_MAKE_CHAR
+            | LL_FS_MAKE_DIR
+            | LL_FS_MAKE_REG
+            | LL_FS_MAKE_SOCK
+            | LL_FS_MAKE_FIFO
+            | LL_FS_MAKE_BLOCK
+            | LL_FS_MAKE_SYM;
+        if abi >= 2 {
+            handled |= LL_FS_REFER;
+        }
+        if abi >= 3 {
+            handled |= LL_FS_TRUNCATE;
+        }
+
+        let attr = LandlockRulesetAttr {
+            handled_access_fs: handled,
+        };
+        let ruleset_fd = libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const LandlockRulesetAttr,
+            std::mem::size_of::<LandlockRulesetAttr>(),
+            0u32,
+        ) as RawFd;
+        if ruleset_fd < 0 {
+            return;
+        }
+
+        let ro_access = (LL_FS_EXECUTE | LL_FS_READ_FILE | LL_FS_READ_DIR) & handled;
+        let rw_access = handled;
+
+        let add_path = |cpath: &CString, access: u64| {
+            let fd = libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+            if fd < 0 {
+                return;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            let mut eff = access;
+            if libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                eff &= LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_TRUNCATE;
+            }
+            if eff != 0 {
+                let pb = LandlockPathBeneathAttr {
+                    allowed_access: eff,
+                    parent_fd: fd,
+                };
+                let _ = libc::syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    &pb as *const LandlockPathBeneathAttr,
+                    0u32,
+                );
+            }
+            let _ = libc::close(fd);
+        };
+
+        for p in ro_cstrs {
+            add_path(p, ro_access);
+        }
+        for p in rw_cstrs {
+            add_path(p, rw_access);
+        }
+        let _ = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32);
+        let _ = libc::close(ruleset_fd);
+    }
+
+    fn stdio_for(mode: StdioMode) -> Stdio {
+        match mode {
+            StdioMode::Null => Stdio::null(),
+            StdioMode::Piped => Stdio::piped(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_sandboxed_linux(
+        site: SpawnSite,
+        policy: ProcessPolicy,
+        profile: &GeneratedProfile,
+        program: &Path,
+        args: &[String],
+        env_map: &BTreeMap<String, String>,
+        cwd: &Path,
+        stdin_mode: StdioMode,
+        stdout_mode: StdioMode,
+        stderr_mode: StdioMode,
+    ) -> Result<SpawnedChild, SandboxError> {
+        policy.admit(site)?;
+        let (ro_paths, rw_paths) = collect_linux_paths(profile)?;
+        let ro_cstrs: Vec<CString> = ro_paths
+            .into_iter()
+            .filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok())
+            .collect();
+        let rw_cstrs: Vec<CString> = rw_paths
+            .into_iter()
+            .filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok())
+            .collect();
+
+        let mut clean_env = env_map.clone();
+        clean_env.insert(
+            ALONG_SANDBOX_MARK_ENV.to_owned(),
+            profile.mark.allow_name.clone(),
+        );
+
+        let canonical_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(&canonical_cwd)
+            .env_clear()
+            .envs(&clean_env)
+            .stdin(stdio_for(stdin_mode))
+            .stdout(stdio_for(stdout_mode))
+            .stderr(stdio_for(stderr_mode));
+
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = libc::setsid();
+                for fd in 3..512 {
+                    let _ = libc::close(fd);
+                }
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                apply_landlock_if_available(&ro_cstrs, &rw_cstrs);
+                Ok(())
+            });
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| SandboxError::SpawnFailed(e.to_string()))?;
+        let pid = child.id() as i32;
+        let pipes = SpawnedPipes {
+            stdin: child
+                .stdin
+                .take()
+                .map(|s| unsafe { File::from_raw_fd(s.into_raw_fd()) }),
+            stdout: child
+                .stdout
+                .take()
+                .map(|s| unsafe { File::from_raw_fd(s.into_raw_fd()) }),
+            stderr: child
+                .stderr
+                .take()
+                .map(|s| unsafe { File::from_raw_fd(s.into_raw_fd()) }),
+        };
+        std::mem::forget(child);
+        Ok(SpawnedChild {
+            pid,
+            pipes,
+            profile_temp: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_unsandboxed_helper(
+        policy: ProcessPolicy,
+        program: &Path,
+        args: &[String],
+        env_map: &BTreeMap<String, String>,
+        cwd: Option<&Path>,
+        stdin_mode: StdioMode,
+        stdout_mode: StdioMode,
+        stderr_mode: StdioMode,
+    ) -> Result<SpawnedChild, SandboxError> {
+        policy.admit(SpawnSite::Contractor)?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .envs(env_map)
+            .stdin(stdio_for(stdin_mode))
+            .stdout(stdio_for(stdout_mode))
+            .stderr(stdio_for(stderr_mode));
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| SandboxError::SpawnFailed(e.to_string()))?;
+        let pid = child.id() as i32;
+        let pipes = SpawnedPipes {
+            stdin: child
+                .stdin
+                .take()
+                .map(|s| unsafe { File::from_raw_fd(s.into_raw_fd()) }),
+            stdout: child
+                .stdout
+                .take()
+                .map(|s| unsafe { File::from_raw_fd(s.into_raw_fd()) }),
+            stderr: child
+                .stderr
+                .take()
+                .map(|s| unsafe { File::from_raw_fd(s.into_raw_fd()) }),
+        };
+        std::mem::forget(child);
+        Ok(SpawnedChild {
+            pid,
+            pipes,
+            profile_temp: None,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
+
+    use super::{SpawnedChild, SpawnedPipes, StdioMode};
+    use crate::fs_checks::validate_root_disjoint_from_homes;
+    use crate::mark::{register_windows_job_object, ALONG_SANDBOX_MARK_ENV};
+    use crate::profile::{GeneratedProfile, SandboxKind};
+    use crate::SandboxError;
+
+    type Handle = *mut core::ffi::c_void;
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0000_0400;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut core::ffi::c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            info_class: i32,
+            info: *const core::ffi::c_void,
+            info_len: u32,
+        ) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: Handle, exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    fn stdio_for(mode: StdioMode) -> Stdio {
+        match mode {
+            StdioMode::Null => Stdio::null(),
+            StdioMode::Piped => Stdio::piped(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_sandboxed_windows(
+        site: SpawnSite,
+        policy: ProcessPolicy,
+        profile: &GeneratedProfile,
+        program: &Path,
+        args: &[String],
+        env_map: &BTreeMap<String, String>,
+        cwd: &Path,
+        stdin_mode: StdioMode,
+        stdout_mode: StdioMode,
+        stderr_mode: StdioMode,
+    ) -> Result<SpawnedChild, SandboxError> {
+        policy.admit(site)?;
+        let isolated_home = match &profile.kind {
+            SandboxKind::Job {
+                workspace,
+                job_home,
+                ..
+            } => {
+                validate_root_disjoint_from_homes(workspace, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(job_home, &profile.along_homes)?;
+                job_home.clone()
+            }
+            SandboxKind::VendorSignIn {
+                sign_in_dir,
+                work_dir,
+                ..
+            } => {
+                validate_root_disjoint_from_homes(sign_in_dir, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(work_dir, &profile.along_homes)?;
+                work_dir.clone()
+            }
+            SandboxKind::BrokerFileWorker { staging_dir, .. } => staging_dir.clone(),
+            SandboxKind::BrokerChannelOnly { scratch_dir }
+            | SandboxKind::BrokerProxy { scratch_dir, .. } => scratch_dir.clone(),
+            SandboxKind::AgentProgram { workspace, .. } => workspace.clone(),
+        };
+
+        let mut clean_env = env_map.clone();
+        let home_str = isolated_home.to_string_lossy().into_owned();
+        let tmp_str = isolated_home.join("tmp").to_string_lossy().into_owned();
+        let _ = std::fs::create_dir_all(&tmp_str);
+        clean_env.insert("USERPROFILE".into(), home_str.clone());
+        clean_env.insert("HOME".into(), home_str.clone());
+        clean_env.insert(
+            "APPDATA".into(),
+            isolated_home
+                .join("AppData\\Roaming")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        clean_env.insert(
+            "LOCALAPPDATA".into(),
+            isolated_home
+                .join("AppData\\Local")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        clean_env.insert("TEMP".into(), tmp_str.clone());
+        clean_env.insert("TMP".into(), tmp_str);
+        clean_env.insert(
+            ALONG_SANDBOX_MARK_ENV.to_owned(),
+            profile.mark.allow_name.clone(),
+        );
+
+        let job = unsafe { CreateJobObjectW(core::ptr::null_mut(), core::ptr::null()) };
+        if job.is_null() {
+            return Err(SandboxError::SpawnFailed(
+                "CreateJobObjectW failed".to_owned(),
+            ));
+        }
+        let mut ext = JobObjectExtendedLimitInformation::default();
+        ext.basic_limit_information.limit_flags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&ext as *const JobObjectExtendedLimitInformation).cast(),
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if set_ok == 0 {
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return Err(SandboxError::SpawnFailed(
+                "SetInformationJobObject failed".to_owned(),
+            ));
+        }
+
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(&clean_env)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .stdin(stdio_for(stdin_mode))
+            .stdout(stdio_for(stdout_mode))
+            .stderr(stdio_for(stderr_mode));
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(job);
+                }
+                return Err(SandboxError::SpawnFailed(e.to_string()));
+            }
+        };
+        let pid = child.id();
+        let h_proc = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        if !h_proc.is_null() {
+            unsafe {
+                let _ = AssignProcessToJobObject(job, h_proc);
+                let _ = CloseHandle(h_proc);
+            }
+        }
+        register_windows_job_object(&profile.mark.allow_name, pid, job as usize);
+
+        let pipes = SpawnedPipes {
+            stdin: child
+                .stdin
+                .take()
+                .map(|s| unsafe { File::from_raw_handle(s.into_raw_handle()) }),
+            stdout: child
+                .stdout
+                .take()
+                .map(|s| unsafe { File::from_raw_handle(s.into_raw_handle()) }),
+            stderr: child
+                .stderr
+                .take()
+                .map(|s| unsafe { File::from_raw_handle(s.into_raw_handle()) }),
+        };
+        std::mem::forget(child);
+        Ok(SpawnedChild {
+            pid: pid as i32,
+            pipes,
+            profile_temp: None,
+        })
+    }
+
+    pub(super) fn wait_pid_blocking(pid: u32) -> std::io::Result<i32> {
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if h.is_null() {
+            return Ok(0);
+        }
+        unsafe {
+            let _ = WaitForSingleObject(h, INFINITE);
+            let mut code = 0u32;
+            let _ = GetExitCodeProcess(h, &mut code);
+            let _ = CloseHandle(h);
+            Ok(code as i32)
+        }
+    }
+
+    pub(super) fn try_wait_pid_nonblocking(pid: u32) -> std::io::Result<Option<i32>> {
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if h.is_null() {
+            return Ok(Some(0));
+        }
+        unsafe {
+            let res = WaitForSingleObject(h, 0);
+            if res == WAIT_TIMEOUT {
+                let _ = CloseHandle(h);
+                return Ok(None);
+            }
+            if res == WAIT_OBJECT_0 {
+                let mut code = 0u32;
+                let _ = GetExitCodeProcess(h, &mut code);
+                let _ = CloseHandle(h);
+                return Ok(Some(code as i32));
+            }
+            let _ = CloseHandle(h);
+            Ok(Some(1))
+        }
     }
 }
 
