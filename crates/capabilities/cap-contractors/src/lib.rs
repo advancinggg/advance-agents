@@ -26,7 +26,7 @@ pub use intake::{
 pub use manager::{
     build_vetted_vendor_install_script, check_volume_free_space, CommissionRequest,
     ContractorsManager, ContractorsManagerConfig, RemoteApprovedCommission, RemoteCompletedJob,
-    RemoteContractorDispatcher,
+    RemoteContractorDispatcher, RemoteContractorEventSink,
 };
 pub use model::{
     context_holds_contractor_output, escape_untrusted_display_text, wrap_contractor_deliverable,

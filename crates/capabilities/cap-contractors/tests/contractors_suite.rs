@@ -4506,7 +4506,7 @@ impl RemoteContractorDispatcher for LoopbackMeshDispatcher {
     async fn dispatch_approved_job(
         &self,
         req: RemoteApprovedCommission,
-        on_event: Arc<dyn Fn(&str, &str) + Send + Sync>,
+        on_event: cap_contractors::RemoteContractorEventSink,
     ) -> Result<RemoteCompletedJob, String> {
         use sha2::{Digest, Sha256};
 

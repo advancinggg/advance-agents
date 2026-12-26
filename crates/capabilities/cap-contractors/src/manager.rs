@@ -118,6 +118,8 @@ pub struct RemoteCompletedJob {
     pub synced_session: Option<SyncedSessionHistoryView>,
 }
 
+pub type RemoteContractorEventSink = Arc<dyn for<'a, 'b> Fn(&'a str, &'b str) + Send + Sync>;
+
 /// Optional transport-agnostic remote Mesh contractor dispatcher (`CONTRACT-257`).
 /// Keeps `cap-contractors` 100% open-core clean while allowing product/mesh extensions to
 /// schedule human-approved commissions onto secondary Macs, Windows PCs, BYO Linux servers,
@@ -144,7 +146,7 @@ pub trait RemoteContractorDispatcher: Send + Sync + 'static {
     async fn dispatch_approved_job(
         &self,
         req: RemoteApprovedCommission,
-        on_event: Arc<dyn Fn(&str, &str) + Send + Sync>,
+        on_event: RemoteContractorEventSink,
     ) -> Result<RemoteCompletedJob, String>;
 
     /// Cancel a running job on `target_device_id`.
