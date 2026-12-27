@@ -347,6 +347,10 @@ pub struct ClientEntityQueryRequest {
     pub filter: Option<ClientEntityFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Optional IANA timezone of the querying client device (e.g. `"America/Los_Angeles"`).
+    /// When omitted, uses the Home Vault's primary timezone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
 }
 
 /// `POST /client/entities:create` body: a new inline item under the file at `parent`, or a new

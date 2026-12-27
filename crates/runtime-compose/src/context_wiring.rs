@@ -1022,14 +1022,14 @@ impl RuntimeInfoReader for StaticRuntimeInfo {
     }
 }
 
-/// Stable runtime timezone identifier for Tier 1b `# Runtime State` (reads `TZ` when set
-/// and non-empty, defaulting to `UTC`; never emits a per-second clock).
+/// Stable runtime timezone identifier for Tier 1b `# Runtime State` (resolves `TZ` when set
+/// and valid, else host OS IANA timezone, defaulting to `UTC`; never emits a per-second clock).
 pub fn runtime_timezone() -> Option<String> {
-    std::env::var("TZ")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| Some("UTC".to_string()))
+    Some(
+        crate::timezone::resolve_home_timezone(None)
+            .name()
+            .to_string(),
+    )
 }
 
 /// Format configured run-budget safety limits for Tier 1b `# Runtime State` when at least
@@ -1073,6 +1073,7 @@ fn live_message_targets(tree: &dyn AgentTreeSnapshot, agent_id: &str) -> Vec<Str
 
 pub type LiveCapabilitiesSource = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 pub type LiveContractorsStatusSource = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type LiveTimezoneSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 struct DynamicRuntimeInfo {
     view: RuntimeInfoView,
@@ -1081,6 +1082,7 @@ struct DynamicRuntimeInfo {
     write_agent_id: String,
     live_capabilities: Option<LiveCapabilitiesSource>,
     contractors_status: Option<LiveContractorsStatusSource>,
+    live_timezone: Option<LiveTimezoneSource>,
 }
 
 #[async_trait]
@@ -1089,6 +1091,11 @@ impl RuntimeInfoReader for DynamicRuntimeInfo {
         let mut view = self.view.clone();
         if let Some(source) = &self.embedding_model {
             view.embedding_enabled = source().is_some();
+        }
+        if let Some(tz_source) = &self.live_timezone {
+            if let Some(tz) = tz_source() {
+                view.timezone = Some(tz);
+            }
         }
         if let Some(caps_source) = &self.live_capabilities {
             for cap in caps_source(&self.write_agent_id) {
@@ -3503,6 +3510,8 @@ pub fn build_context_assembler_for_agent_with_pack_skills(
         context_loading: None,
         live_capabilities: None,
         contractors_status: None,
+        live_timezone: None,
+        turn_time: None,
     })
 }
 
@@ -3568,6 +3577,11 @@ pub struct ProductionAssemblerParts<'a> {
     pub live_capabilities: Option<LiveCapabilitiesSource>,
     /// Optional per-turn sandboxed contractors readiness summary for `# Runtime State`.
     pub contractors_status: Option<LiveContractorsStatusSource>,
+    /// Optional per-turn Home Vault primary timezone refresh (`<home>/.advance/timezone.json`
+    /// hot-reload without restarting the daemon).
+    pub live_timezone: Option<LiveTimezoneSource>,
+    /// Optional per-turn Tier 3 `# Current Time` reader (active device vs Home Vault timezone).
+    pub turn_time: Option<Arc<dyn advance_context_engine::TurnTimeContextReader>>,
 }
 
 /// The production agent-level builder the daemon calls (every frozen
@@ -3600,6 +3614,8 @@ pub fn build_context_assembler_for_agent_production(
         context_loading,
         live_capabilities,
         contractors_status,
+        live_timezone,
+        turn_time,
     } = parts;
     let tree_for_info = Arc::clone(&agent_tree);
     let info_agent_id = write_agent_id.to_string();
@@ -3792,7 +3808,12 @@ pub fn build_context_assembler_for_agent_production(
             write_agent_id: info_agent_id,
             live_capabilities,
             contractors_status,
+            live_timezone,
         })),
+        None => assembler,
+    };
+    let assembler = match turn_time {
+        Some(reader) => assembler.with_turn_time_context(reader),
         None => assembler,
     };
     let assembler = match report_sink {

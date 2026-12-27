@@ -302,10 +302,18 @@ impl EntityProvider for WiredEntityProvider {
                 QueryRequest::ad_hoc(eq)
             }
         };
+        let tz_override = match request.timezone.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => Some(crate::timezone::parse_iana_timezone(raw).ok_or_else(|| {
+                ProviderError::InvalidRequest(format!("invalid IANA timezone: {raw}"))
+            })?),
+        };
         let store = Arc::clone(&self.store);
         let agent = request.agent_id.clone();
-        let rows =
-            Self::block_on(async move { store.query(&agent, req).await })?.map_err(map_err)?;
+        let rows = Self::block_on(async move {
+            store.query_with_timezone(&agent, req, tz_override).await
+        })?
+        .map_err(map_err)?;
         Ok(ClientEntityPage {
             rows: rows.into_iter().take(limit).map(row_dto).collect(),
             next_cursor: None,

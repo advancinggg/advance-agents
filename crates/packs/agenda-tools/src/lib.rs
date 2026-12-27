@@ -16,7 +16,8 @@ wit_bindgen::generate!({
     world: "agenda-tools",
 });
 
-use chrono::{DateTime, Duration, FixedOffset, SecondsFormat};
+use chrono::{DateTime, Duration, FixedOffset, LocalResult, Offset, SecondsFormat, TimeZone};
+use chrono_tz::Tz;
 use exports::advance::runtime::tool_exports::{Guest, MethodInfo, ToolDescription};
 use serde_json::{json, Map, Value};
 
@@ -177,6 +178,34 @@ fn detach_occurrence(input: &Value) -> Value {
     ] })
 }
 
+fn shift_dt(dt: DateTime<FixedOffset>, by: Duration, by_text: &str, tz: Option<Tz>) -> DateTime<FixedOffset> {
+    let trimmed = by_text.trim().trim_start_matches('-');
+    let is_day_or_week = trimmed.ends_with('d') || trimmed.ends_with('w');
+    if let (true, Some(zone)) = (is_day_or_week, tz) {
+        let local = dt.with_timezone(&zone);
+        let target_naive = local.naive_local() + Duration::days(by.num_days());
+        let resolved = match zone.from_local_datetime(&target_naive) {
+            LocalResult::Single(d) => Some(d),
+            LocalResult::Ambiguous(earliest, _) => Some(earliest),
+            LocalResult::None => {
+                // Spring-forward gap (e.g. 02:30 -> 03:00): step forward to first valid local minute.
+                (1..=180).find_map(|mins| {
+                    match zone.from_local_datetime(&(target_naive + Duration::minutes(mins))) {
+                        LocalResult::Single(d) => Some(d),
+                        LocalResult::Ambiguous(earliest, _) => Some(earliest),
+                        LocalResult::None => None,
+                    }
+                })
+            }
+        };
+        if let Some(zoned) = resolved {
+            let fixed = zoned.offset().fix();
+            return zoned.with_timezone(&fixed);
+        }
+    }
+    dt + by
+}
+
 fn shift_series(input: &Value) -> Value {
     let this = match field(input, "self") {
         Some(v) if v.is_object() => v,
@@ -194,15 +223,19 @@ fn shift_series(input: &Value) -> Value {
     let Some(starts) = str_field(this, "starts").and_then(parse_dt) else {
         return error("self has no starts");
     };
-    let mut effects = vec![json!({ "set": { "target": target, "field": "starts", "value": fmt_dt(starts + by) } })];
+    let series_tz: Option<Tz> = str_field(this, "tz")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<Tz>().ok());
+    let mut effects = vec![json!({ "set": { "target": target, "field": "starts", "value": fmt_dt(shift_dt(starts, by, by_text, series_tz)) } })];
     if let Some(ends) = str_field(this, "ends").and_then(parse_dt) {
-        effects.push(json!({ "set": { "target": target, "field": "ends", "value": fmt_dt(ends + by) } }));
+        effects.push(json!({ "set": { "target": target, "field": "ends", "value": fmt_dt(shift_dt(ends, by, by_text, series_tz)) } }));
     }
     if let Some(ex) = field(this, "exdates").and_then(Value::as_array) {
         let shifted: Vec<Value> = ex
             .iter()
             .filter_map(|v| v.as_str().and_then(parse_dt))
-            .map(|d| Value::String(fmt_dt(d + by)))
+            .map(|d| Value::String(fmt_dt(shift_dt(d, by, by_text, series_tz))))
             .collect();
         effects.push(json!({ "set": { "target": target, "field": "exdates", "value": shifted } }));
     }

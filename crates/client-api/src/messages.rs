@@ -50,6 +50,11 @@ pub struct ClientSendMessageRequest {
     /// Optional quote-reply binding (`CONTRACT-263`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ClientMessageReplyInput>,
+    /// Optional IANA timezone of the active operator device sending this message
+    /// (e.g. `"America/Los_Angeles"`), scoped to Tier 3 `# Current Time` and tool calls of this
+    /// turn without mutating the Home Vault's primary timezone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_timezone: Option<String>,
 }
 
 /// The acknowledgement returned by `POST /client/messages`.

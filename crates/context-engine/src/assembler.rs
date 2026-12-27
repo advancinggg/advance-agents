@@ -78,10 +78,10 @@ use crate::ports::{
     AssemblyReportSink, AssemblySection, CheckedTurn, DecompositionReader, EmbeddingPort,
     EpochSummary, GitBlobReader, KnowledgeMapReader, L2DigestReader, L3EpochReader,
     L4TaskSummaryReader, L5SynthesisReader, L6ConsolidationReader, LightLlmFallbackPort,
-    MultiLevelContextDigest, NoRecentTurns, NoReplyReferent, PortError, RecentTurn,
-    RecentTurnsReader, ReplyReferent, ReplyReferentReader, RuntimeInfoReader, RuntimeInfoView,
-    SkillSummaryReader, TaskIndexPort, TurnHit, TurnView, UnifiedSearchPort, UnifiedSearchResult,
-    VectorIndexReader,
+    MultiLevelContextDigest, NoRecentTurns, NoReplyReferent, NoTurnTimeContext, PortError,
+    RecentTurn, RecentTurnsReader, ReplyReferent, ReplyReferentReader, RuntimeInfoReader,
+    RuntimeInfoView, SkillSummaryReader, TaskIndexPort, TurnHit, TurnTimeContext,
+    TurnTimeContextReader, TurnView, UnifiedSearchPort, UnifiedSearchResult, VectorIndexReader,
 };
 use crate::processing_pipeline::{coordinate_processing, MultiLevelReaders};
 use crate::recall_section::{
@@ -200,6 +200,7 @@ pub struct ContextAssemblerImpl {
     // found stale).
     recent_turns: Arc<dyn RecentTurnsReader>,
     reply_referent: Arc<dyn ReplyReferentReader>,
+    turn_time: Arc<dyn TurnTimeContextReader>,
     git_blobs: Option<Arc<dyn GitBlobReader>>,
     // Internally constructed (NOT injected) — Slice-A inject_tier3_warning
     // buffer.
@@ -330,6 +331,7 @@ impl ContextAssemblerImpl {
             chat_model: None,
             recent_turns: Arc::new(NoRecentTurns),
             reply_referent: Arc::new(NoReplyReferent),
+            turn_time: Arc::new(NoTurnTimeContext),
             git_blobs: None,
             warnings: Arc::new(WarningQueue::new()),
             context_loading: Arc::new(ContextLoadingConfig::default()),
@@ -411,6 +413,13 @@ impl ContextAssemblerImpl {
     /// Set the reader resolving quote-reply referents (`MessageContext.in_reply_to`, CONTRACT-263).
     pub fn with_reply_referent(mut self, reader: Arc<dyn ReplyReferentReader>) -> Self {
         self.reply_referent = reader;
+        self
+    }
+
+    /// Set the reader resolving per-turn Tier 3 `# Current Time` (active device vs Home Vault
+    /// timezone without invalidating Tier 1 / Tier 2 prompt caches).
+    pub fn with_turn_time_context(mut self, reader: Arc<dyn TurnTimeContextReader>) -> Self {
+        self.turn_time = reader;
         self
     }
 
@@ -1268,6 +1277,20 @@ impl ContextAssembler for ContextAssemblerImpl {
         let warnings_tokens: u32 = drained_warnings.iter().fold(0u32, |acc, w| {
             acc.saturating_add(approx_tokens_str("system", w))
         });
+        let turn_time_section: Option<String> = self
+            .turn_time
+            .resolve_turn_time(
+                &ctx.agent_id,
+                &ctx.message.id,
+                ctx.message
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.execution_id.as_deref()),
+            )
+            .map(|tc| format_turn_time_section(&tc));
+        let turn_time_tokens: u32 = turn_time_section
+            .as_deref()
+            .map_or(0, |s| approx_tokens_str("system", s));
         // The prompt is appended to Tier 3 ONLY when non-empty; the `used`
         // estimate mirrors that exactly (an empty prompt bills 0, not its
         // role bytes).
@@ -1318,6 +1341,7 @@ impl ContextAssembler for ContextAssemblerImpl {
             .saturating_add(breakpoint_2_tokens)
             .saturating_add(prompt_tokens)
             .saturating_add(warnings_tokens)
+            .saturating_add(turn_time_tokens)
             .saturating_add(digest_tokens);
         let mut used: u32 = used_but_tier2.saturating_add(approx_tokens(&tier2));
 
@@ -1556,6 +1580,9 @@ impl ContextAssembler for ContextAssemblerImpl {
             for w in &drained_warnings {
                 tier3.push(system(w.clone()));
             }
+            if let Some(time_sec) = turn_time_section {
+                tier3.push(system(time_sec));
+            }
             if !effective_prompt.is_empty() {
                 tier3.push(LlmMessage {
                     role: "user".into(),
@@ -1721,6 +1748,30 @@ fn system(content: String) -> LlmMessage {
     LlmMessage {
         role: "system".into(),
         content,
+    }
+}
+
+/// Format Tier 3 `# Current Time` from a resolved [`TurnTimeContext`].
+///
+/// When the active operator device is in the same IANA timezone as the Home Vault (or when the
+/// turn is a local/background run), renders a single crisp line. When roaming across timezones,
+/// renders both `active device` and `home vault` times and directs relative date/time expressions
+/// to resolve in the active device timezone unless the user specifies otherwise.
+pub fn format_turn_time_section(tc: &TurnTimeContext) -> String {
+    let active_tz = sanitize_description(tc.active_timezone.trim());
+    let home_tz = sanitize_description(tc.home_timezone.trim());
+    let active_now = sanitize_description(tc.active_now_display.trim());
+    let home_now = sanitize_description(tc.home_now_display.trim());
+    if active_tz.is_empty() || active_tz == home_tz {
+        format!("# Current Time\n\n- now: {active_now}\n")
+    } else {
+        format!(
+            "# Current Time\n\n\
+             - active device: {active_now}\n\
+             - home vault: {home_now}\n\
+             - rule: interpret relative dates and times (\"today\", \"tomorrow\", \"3pm\") in the \
+             active device timezone unless the user explicitly refers to the home vault timezone.\n"
+        )
     }
 }
 
@@ -2719,5 +2770,30 @@ mod epoch_load_tests {
         );
         assert!(block.contains("- Turn 21: Priced vendor A."), "{section}");
         assert!(!section.contains("ctx-cache-breakpoint:2->3"), "{section}");
+    }
+
+    #[test]
+    fn turn_time_section_formats_same_zone_and_roaming_device_cleanly() {
+        let same = super::format_turn_time_section(&crate::ports::TurnTimeContext {
+            active_timezone: "Asia/Shanghai".into(),
+            active_now_display: "2026-12-27 (Sunday) 22:30 Asia/Shanghai (UTC+08:00)".into(),
+            home_timezone: "Asia/Shanghai".into(),
+            home_now_display: "2026-12-27 (Sunday) 22:30 Asia/Shanghai (UTC+08:00)".into(),
+        });
+        assert_eq!(
+            same,
+            "# Current Time\n\n- now: 2026-12-27 (Sunday) 22:30 Asia/Shanghai (UTC+08:00)\n"
+        );
+
+        let roaming = super::format_turn_time_section(&crate::ports::TurnTimeContext {
+            active_timezone: "America/Los_Angeles".into(),
+            active_now_display: "2026-12-27 (Sunday) 06:30 America/Los_Angeles (UTC-08:00)".into(),
+            home_timezone: "Asia/Shanghai".into(),
+            home_now_display: "2026-12-27 (Sunday) 22:30 Asia/Shanghai (UTC+08:00)".into(),
+        });
+        assert!(roaming.starts_with("# Current Time\n\n"));
+        assert!(roaming.contains("- active device: 2026-12-27 (Sunday) 06:30 America/Los_Angeles"));
+        assert!(roaming.contains("- home vault: 2026-12-27 (Sunday) 22:30 Asia/Shanghai"));
+        assert!(roaming.contains("active device timezone"));
     }
 }

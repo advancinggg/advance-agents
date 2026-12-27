@@ -29,6 +29,7 @@ to-do with care. Never collect to-dos into one catch-all file such as `agenda.md
   a write that sets them without one gets `status: todo`.
 - `starts` (with `ends`, `all_day`, `repeat` as an RRULE, `exdates`, `tz`) makes an event; an
   event needs no status.
+- **Time zones & relative dates**: resolve relative expressions ("today", "tomorrow", "next Monday", "3pm") in the active user timezone shown under `# Current Time` (falling back to `# Runtime State` `timezone`, or `data.describe`'s `now`). Use pure `YYYY-MM-DD` for date-only `due` deadlines or `all_day: true` events; for timed events, write RFC 3339 with the local UTC offset (e.g. `2026-12-28T15:00:00-08:00`) and set `tz` to the IANA zone (e.g. `America/Los_Angeles`, `Asia/Shanghai`) so repeating series stay pinned to local wall-clock time across daylight saving changes.
 - Transitions: todo → doing / done / cancelled, doing → todo / done / cancelled,
   done → todo, cancelled → todo. `completed_at` is filled when status becomes done; never set it.
 - A target is a workspace-relative path with its extension (`notes/plan.md`), or

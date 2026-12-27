@@ -563,6 +563,36 @@ struct StoredSettlement {
 }
 
 #[derive(Default)]
+struct BoundedMessageTimezones {
+    by_message: HashMap<String, chrono_tz::Tz>,
+    order: VecDeque<String>,
+}
+
+impl BoundedMessageTimezones {
+    fn insert(&mut self, message_id: &str, tz: chrono_tz::Tz) {
+        if !self.by_message.contains_key(message_id) {
+            while self.order.len() >= crate::client_api_adapters::MAX_TRACKED_CLIENT_MESSAGES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.by_message.remove(&oldest);
+                }
+            }
+            self.order.push_back(message_id.to_string());
+        }
+        self.by_message.insert(message_id.to_string(), tz);
+    }
+
+    fn get(&self, message_id: &str) -> Option<chrono_tz::Tz> {
+        self.by_message.get(message_id).copied()
+    }
+
+    fn remove(&mut self, message_id: &str) {
+        if self.by_message.remove(message_id).is_some() {
+            self.order.retain(|id| id != message_id);
+        }
+    }
+}
+
+#[derive(Default)]
 struct BoundedSettlements {
     by_message: HashMap<String, StoredSettlement>,
     order: VecDeque<String>,
@@ -638,6 +668,12 @@ pub struct ReplyRegistry {
     delta_sink: Mutex<Option<Arc<dyn LlmDeltaSink>>>,
     /// Per-message quote-reply metadata and settled LLM token/cost usage for Step 0/Step 7.
     settlements: Mutex<BoundedSettlements>,
+    /// Bounded `message_id -> client_timezone` map for interactive Client API messages.
+    client_tz_by_message: Mutex<BoundedMessageTimezones>,
+    /// Active turn's client timezone keyed by `pending_slot(agent_id)`, populated on
+    /// `note_turn_start` and cleared on `note_turn_end` so background turns never inherit a
+    /// stale device timezone while delegated child turns can inherit an in-flight parent's.
+    active_turn_tz: Mutex<HashMap<String, chrono_tz::Tz>>,
 }
 
 impl ReplyRegistry {
@@ -656,6 +692,8 @@ impl ReplyRegistry {
             message_streams: Mutex::new(MessageStreams::default()),
             delta_sink: Mutex::new(None),
             settlements: Mutex::new(BoundedSettlements::default()),
+            client_tz_by_message: Mutex::new(BoundedMessageTimezones::default()),
+            active_turn_tz: Mutex::new(HashMap::new()),
         }
     }
 
@@ -776,6 +814,67 @@ impl ReplyRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take(message_id);
+        self.client_tz_by_message
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(message_id);
+    }
+
+    /// Record the sending client device's validated IANA timezone for `message_id` before its
+    /// turn runs so Tier 3 `# Current Time` and `cap-data` tool calls during that turn honor
+    /// the operator's active device timezone without mutating the Home Vault's timezone.
+    pub fn note_message_client_timezone(&self, message_id: &str, tz: chrono_tz::Tz) {
+        self.client_tz_by_message
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(message_id, tz);
+    }
+
+    /// Resolve the active operator device's timezone for `agent_id` executing `message_id`:
+    /// 1. Direct lookup on `message_id` (when initiated via `POST /client/messages`);
+    /// 2. Active turn slot for `agent_id` or an in-flight ancestor in the agent tree (child
+    ///    delegation during a roaming operator's turn).
+    pub fn client_timezone_for_turn(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Option<chrono_tz::Tz> {
+        if !message_id.is_empty() {
+            if let Some(tz) = self
+                .client_tz_by_message
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(message_id)
+            {
+                return Some(tz);
+            }
+        }
+        self.active_turn_timezone(agent_id)
+    }
+
+    /// Active turn's client timezone for `agent_id` (walking up at most 8 parent hops in the
+    /// agent tree so delegated child sub-turns inherit an in-flight parent turn's device zone).
+    pub fn active_turn_timezone(&self, agent_id: &str) -> Option<chrono_tz::Tz> {
+        let active = self
+            .active_turn_tz
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cursor = agent_id.to_string();
+        for _ in 0..8 {
+            let slot = self.pending_slot(&cursor);
+            if let Some(tz) = active.get(&slot).copied() {
+                return Some(tz);
+            }
+            let bare = cursor.strip_prefix("agent:").unwrap_or(&cursor);
+            let Some(parent) = self.tree.as_ref().and_then(|t| t.parent_of(bare)) else {
+                break;
+            };
+            if parent.is_empty() || parent == cursor || parent == bare {
+                break;
+            }
+            cursor = parent;
+        }
+        None
     }
 
     /// Attach quote-reply metadata to a Client API message before its turn executes so
@@ -873,6 +972,25 @@ impl ReplyRegistry {
     /// end never reported) ends here, `Reaped` when no call opened it.
     pub fn note_turn_start(&self, agent_id: &str, message_id: &str) {
         let slot = self.pending_slot(agent_id);
+        let msg_tz = self
+            .client_tz_by_message
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(message_id);
+        {
+            let mut active_tz = self
+                .active_turn_tz
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match msg_tz {
+                Some(tz) => {
+                    active_tz.insert(slot.clone(), tz);
+                }
+                None => {
+                    active_tz.remove(&slot);
+                }
+            }
+        }
         let queued = self.take_pending(&slot, message_id);
         let mut streams = self
             .message_streams
@@ -1004,6 +1122,10 @@ impl ReplyRegistry {
     /// empty batch), record nothing.
     pub fn note_turn_end(&self, agent_id: &str, message_id: &str, outcome: TurnOutcome) {
         let slot = self.pending_slot(agent_id);
+        self.active_turn_tz
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&slot);
         let pending = self
             .pending_model_failure
             .lock()

@@ -131,10 +131,10 @@ pub use ports::{
 };
 // D5 — the model the agent chats on and its window.
 pub use ports::{ChatModelSource, ChatModelWindow, WindowSource};
-// ⑯ — the recent turns of the task + quote-reply referent reader.
+// ⑯ — the recent turns of the task + quote-reply referent reader + per-turn time context.
 pub use ports::{
-    NoRecentTurns, NoReplyReferent, RecentTurn, RecentTurnsReader, ReplyReferent,
-    ReplyReferentReader,
+    NoRecentTurns, NoReplyReferent, NoTurnTimeContext, RecentTurn, RecentTurnsReader,
+    ReplyReferent, ReplyReferentReader, TurnTimeContext, TurnTimeContextReader,
 };
 pub use tier3::family_context_window;
 // Slice D — new ports + carriers (AC-06 / AC-08 / AC-17).

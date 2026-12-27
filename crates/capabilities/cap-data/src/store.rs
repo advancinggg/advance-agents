@@ -23,7 +23,8 @@ use cap_fs::schema_v2::{
     eval_expr, format_datetime, parse_datetime, promoted_column_type, yaml_to_json,
 };
 use cap_tools::DeterministicCtx;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use serde_yml::{Mapping, Value as Yaml};
@@ -418,6 +419,21 @@ fn default_inline_items_key() -> String {
     "items".to_string()
 }
 
+/// Per-agent live timezone oracle for `DataStore` queries (`overdue`, `day`, `upcoming`) and
+/// `describe` time snapshots. Defaults to [`Tz::UTC`] when omitted.
+pub type TimezoneSource = Arc<dyn Fn(&str) -> Tz + Send + Sync>;
+
+/// Live wall-clock snapshot included in `data.describe` (`SchemaDescription.now`) when a
+/// [`TimezoneSource`] is wired so agents can read exact local time without busting Tier 1/2
+/// prompt caches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaTimeSnapshot {
+    pub utc: String,
+    pub local: String,
+    pub today: String,
+    pub timezone: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaDescription {
     pub hash: String,
@@ -425,6 +441,8 @@ pub struct SchemaDescription {
     /// Markdown file (`data.create` with `parent`).
     #[serde(default = "default_inline_items_key")]
     pub inline_items_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<SchemaTimeSnapshot>,
     pub aspects: Vec<AspectDescription>,
 }
 
@@ -513,6 +531,7 @@ pub struct DataStore {
     clock: Arc<dyn Clock>,
     events: Option<Arc<dyn EventBusEmit>>,
     reducer: Option<Arc<dyn PureReducer>>,
+    timezone_source: Option<TimezoneSource>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     idempotency: Mutex<Vec<(String, IdemEntry)>>,
 }
@@ -533,6 +552,7 @@ impl DataStore {
             clock,
             events: None,
             reducer: None,
+            timezone_source: None,
             locks: Mutex::new(HashMap::new()),
             idempotency: Mutex::new(Vec::new()),
         }
@@ -546,6 +566,18 @@ impl DataStore {
     pub fn with_reducer(mut self, reducer: Arc<dyn PureReducer>) -> Self {
         self.reducer = Some(reducer);
         self
+    }
+
+    pub fn with_timezone_source(mut self, source: TimezoneSource) -> Self {
+        self.timezone_source = Some(source);
+        self
+    }
+
+    fn effective_timezone(&self, agent: &str) -> Tz {
+        self.timezone_source
+            .as_ref()
+            .map(|src| src(agent))
+            .unwrap_or(Tz::UTC)
     }
 
     pub fn schema_loader(&self) -> Arc<MetaSchemaLoader> {
@@ -858,13 +890,25 @@ impl DataStore {
         SchemaDescription {
             hash: schema.schema_hash(),
             inline_items_key: default_inline_items_key(),
+            now: None,
             aspects,
         }
     }
 
     /// `describe` that consults the wired reducer for operation availability.
-    pub async fn describe_async(&self, _agent: &str) -> SchemaDescription {
+    pub async fn describe_async(&self, agent: &str) -> SchemaDescription {
         let mut d = self.describe_with(|_| false);
+        if self.timezone_source.is_some() {
+            let tz = self.effective_timezone(agent);
+            let now_utc = self.clock.now();
+            let now_local = now_utc.with_timezone(&tz);
+            d.now = Some(SchemaTimeSnapshot {
+                utc: now_utc.to_rfc3339_opts(SecondsFormat::Secs, true),
+                local: now_local.to_rfc3339_opts(SecondsFormat::Secs, false),
+                today: now_local.format("%Y-%m-%d").to_string(),
+                timezone: tz.name().to_string(),
+            });
+        }
         for a in &mut d.aspects {
             for o in &mut a.operations {
                 o.available = match &self.reducer {
@@ -963,6 +1007,16 @@ impl DataStore {
     }
 
     pub async fn query(&self, agent: &str, req: QueryRequest) -> Result<Vec<EntityRow>, DataError> {
+        self.query_with_timezone(agent, req, None).await
+    }
+
+    pub async fn query_with_timezone(
+        &self,
+        agent: &str,
+        req: QueryRequest,
+        tz_override: Option<Tz>,
+    ) -> Result<Vec<EntityRow>, DataError> {
+        let tz = tz_override.unwrap_or_else(|| self.effective_timezone(agent));
         let (index_agent, prefix) = self.fs.resolve_index_territory(agent)?;
         let (mut q, post) = match req {
             QueryRequest::AdHoc(mut q) => {
@@ -972,9 +1026,14 @@ impl DataStore {
                     ));
                 }
                 q.agent_id = index_agent.clone();
+                if q.timezone.is_none() {
+                    q.timezone = Some(tz.name().to_string());
+                }
                 (q, Vec::new())
             }
-            QueryRequest::Named { name, args } => self.compile_query(&index_agent, &name, &args)?,
+            QueryRequest::Named { name, args } => {
+                self.compile_query(&index_agent, &name, &args, tz)?
+            }
         };
         let requested_limit = q.limit;
         if requested_limit == 0 || requested_limit > MAX_ENTITY_QUERY_LIMIT {
@@ -1004,7 +1063,7 @@ impl DataStore {
         Ok(scoped_iter
             .filter(|r| {
                 post.iter()
-                    .all(|(field, clause)| where_holds(r, field, clause))
+                    .all(|(field, clause)| where_holds(r, field, clause, tz))
             })
             .take(requested_limit)
             .collect())
@@ -1017,6 +1076,7 @@ impl DataStore {
         agent: &str,
         name: &str,
         args: &Value,
+        tz: Tz,
     ) -> Result<(EntityQuery, Vec<(String, ResolvedClause)>), DataError> {
         let schema = self.schema();
         let (aspect_name, spec): (&str, &QuerySpec) = schema
@@ -1053,22 +1113,17 @@ impl DataStore {
             match w {
                 None => Ok(None),
                 Some((a, b)) => {
-                    let a = eval(a)?;
-                    let b = eval(b)?;
-                    let a = a
-                        .as_str()
-                        .and_then(parse_datetime)
-                        .ok_or_else(|| DataError::Invalid(format!("query {name}: window start is not a datetime")))?;
-                    let b = b
-                        .as_str()
-                        .and_then(parse_datetime)
-                        .ok_or_else(|| DataError::Invalid(format!("query {name}: window end is not a datetime")))?;
+                    let a = eval_window_bound_in_tz(a, now, &empty, &args_map, tz)
+                        .map_err(|m| DataError::Invalid(format!("query {name}: {m}")))?;
+                    let b = eval_window_bound_in_tz(b, now, &empty, &args_map, tz)
+                        .map_err(|m| DataError::Invalid(format!("query {name}: {m}")))?;
                     Ok(Some((a, b)))
                 }
             }
         };
         let mut q = EntityQuery::for_agent(agent);
         q.aspect = Some(aspect_name.to_string());
+        q.timezone = Some(tz.name().to_string());
         q.due_between = window(&spec.due_between)?;
         q.occurs_between = window(&spec.occurs_between)?;
         q.any_between = window(&spec.any_between)?;
@@ -2039,7 +2094,81 @@ pub enum ResolvedClause {
     Cmp(cap_fs::meta_schema::Cmp, Value),
 }
 
-fn where_holds(row: &EntityRow, field: &str, clause: &ResolvedClause) -> bool {
+fn local_midnight_utc(date: NaiveDate, tz: Tz) -> DateTime<Utc> {
+    let naive = date.and_time(NaiveTime::MIN);
+    match tz.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => dt.with_timezone(&Utc),
+        LocalResult::Ambiguous(earliest, _) => earliest.with_timezone(&Utc),
+        LocalResult::None => {
+            // Midnight DST spring-forward gap (e.g. `00:00 -> 01:00` local): step forward
+            // minute-by-minute to the first valid instant of that calendar day.
+            for mins in 1..=180 {
+                let candidate = naive + Duration::minutes(mins);
+                match tz.from_local_datetime(&candidate) {
+                    LocalResult::Single(dt) => return dt.with_timezone(&Utc),
+                    LocalResult::Ambiguous(earliest, _) => return earliest.with_timezone(&Utc),
+                    LocalResult::None => continue,
+                }
+            }
+            naive.and_utc()
+        }
+    }
+}
+
+fn parse_pure_ymd(s: &str) -> Option<NaiveDate> {
+    let trimmed = s.trim();
+    if trimmed.len() != 10 {
+        return None;
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()
+}
+
+fn eval_window_bound_in_tz(
+    expr: &ValueExpr,
+    now: DateTime<Utc>,
+    record: &Mapping,
+    args: &BTreeMap<String, Yaml>,
+    tz: Tz,
+) -> Result<DateTime<Utc>, String> {
+    if let ValueExpr::Arg { name, offset } = expr {
+        if let Some(raw_str) = args.get(name).and_then(Yaml::as_str) {
+            if let Some(date) = parse_pure_ymd(raw_str) {
+                return Ok(match offset {
+                    None => local_midnight_utc(date, tz),
+                    Some(dur) if dur.num_seconds() % 86_400 == 0 => {
+                        local_midnight_utc(date + Duration::days(dur.num_days()), tz)
+                    }
+                    Some(dur) => local_midnight_utc(date, tz) + *dur,
+                });
+            }
+        }
+    }
+    let val = eval_expr(expr, now, record, args)?;
+    let raw = val
+        .as_str()
+        .ok_or_else(|| "window bound is not a datetime".to_string())?;
+    if let Some(date) = parse_pure_ymd(raw) {
+        return Ok(local_midnight_utc(date, tz));
+    }
+    parse_datetime(raw).ok_or_else(|| "window bound is not a datetime".to_string())
+}
+
+fn parse_field_instant_in_tz(raw: &str, field: &str, tz: Tz) -> Option<DateTime<Utc>> {
+    if let Some(date) = parse_pure_ymd(raw) {
+        if field == "due" {
+            // A date-only deadline (`due: YYYY-MM-DD`) remains valid through the end of that
+            // calendar day in `tz` (`23:59:59.999999999` local) and becomes overdue only once
+            // the clock enters the next local calendar day (`00:00:00`).
+            return Some(
+                local_midnight_utc(date + Duration::days(1), tz) - Duration::nanoseconds(1),
+            );
+        }
+        return Some(local_midnight_utc(date, tz));
+    }
+    parse_datetime(raw)
+}
+
+fn where_holds(row: &EntityRow, field: &str, clause: &ResolvedClause, tz: Tz) -> bool {
     let value = match field {
         "title" => row.title.clone().map(Value::String),
         "type" => Some(Value::String(row.r#type.clone())),
@@ -2053,8 +2182,10 @@ fn where_holds(row: &EntityRow, field: &str, clause: &ResolvedClause) -> bool {
                 value
                     .as_ref()
                     .and_then(|v| v.as_str())
-                    .and_then(parse_datetime),
-                bound.as_str().and_then(parse_datetime),
+                    .and_then(|s| parse_field_instant_in_tz(s, field, tz)),
+                bound
+                    .as_str()
+                    .and_then(|s| parse_field_instant_in_tz(s, "", tz)),
             ) else {
                 return match (value.as_ref().and_then(Value::as_i64), bound.as_i64()) {
                     (Some(a), Some(b)) => op.holds(&a, &b),

@@ -34,7 +34,8 @@ pub use store::{
     ApplyResult, AspectDescription, Clock, DataError, DataStore, EntityIds, FieldDescription,
     FieldDisplayDescription, FileVersion, IdempotencyKey, OperationDescription, PatchOp,
     PureReducer, QueryDescription, QueryRequest, ReceiptKind, Record, RecordVersion,
-    SchemaDescription, SystemClock, Target, Tier, UlidEntityIds, ValueDisplayDescription,
+    SchemaDescription, SchemaTimeSnapshot, SystemClock, Target, Tier, TimezoneSource,
+    UlidEntityIds, ValueDisplayDescription,
     ViewDescription, WorkspaceFs, WriteReceipt, IDS_PER_APPLY, MAX_IDEMPOTENCY_ENTRIES,
 };
 pub use tool::DataTool;

@@ -769,6 +769,48 @@ impl ReplyReferentReader for NoReplyReferent {
     }
 }
 
+/// Per-turn dynamic time context rendered into Tier 3 (`# Current Time`, strictly AFTER the
+/// `2->3` prompt-cache breakpoint so Tier 1 / Tier 2 prefix caches never invalidate across
+/// roaming client devices or clock ticks).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTimeContext {
+    /// Effective IANA timezone for this turn (the active operator device's timezone when the
+    /// turn was initiated from a client device, else the execution's or Home Vault's timezone).
+    pub active_timezone: String,
+    /// Formatted wall-clock display in `active_timezone`
+    /// (e.g. `"2026-12-27 (Sunday) 06:30 America/Los_Angeles (UTC-08:00)"`).
+    pub active_now_display: String,
+    /// The Home Vault's primary IANA timezone (`<home>/.advance/timezone.json` or host OS zone).
+    pub home_timezone: String,
+    /// Formatted wall-clock display in `home_timezone`
+    /// (e.g. `"2026-12-27 (Sunday) 22:30 Asia/Shanghai (UTC+08:00)"`).
+    pub home_now_display: String,
+}
+
+/// Port resolving per-turn [`TurnTimeContext`] for Tier 3 `# Current Time`.
+pub trait TurnTimeContextReader: Send + Sync {
+    fn resolve_turn_time(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        execution_id: Option<&str>,
+    ) -> Option<TurnTimeContext>;
+}
+
+/// Default no-op [`TurnTimeContextReader`] for hermetic unit tests (omits `# Current Time`).
+pub struct NoTurnTimeContext;
+
+impl TurnTimeContextReader for NoTurnTimeContext {
+    fn resolve_turn_time(
+        &self,
+        _agent_id: &str,
+        _message_id: &str,
+        _execution_id: Option<&str>,
+    ) -> Option<TurnTimeContext> {
+        None
+    }
+}
+
 /// AC-08 — current git blob id by path. **B1: no upstream §6.1 CONTRACT.**
 /// `Ok(None)` means the path no longer exists in the current working tree
 /// (genuine staleness); `Err` is an I/O / lookup failure that the staleness

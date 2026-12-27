@@ -18,6 +18,7 @@ cap-fs = { path = "../cap-fs" }
 cap-tools = { path = "../cap-tools" }
 async-trait = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
+chrono-tz = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yml = { workspace = true }

@@ -275,6 +275,8 @@ impl Rig {
             workspace_root: None,
             live_capabilities: None,
             contractors_status: None,
+            live_timezone: None,
+            turn_time: None,
         })
     }
 

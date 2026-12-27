@@ -249,8 +249,47 @@ impl EntityIndex for MemoryEntityIndex {
         if q.limit == 0 || q.limit > advance_shared_types::entity::MAX_ENTITY_QUERY_LIMIT {
             return Err(EntityIndexError::InvalidQuery(format!("limit {}", q.limit)));
         }
-        let in_window = |t: Option<DateTime<Utc>>, w: (DateTime<Utc>, DateTime<Utc>)| {
-            t.map(|t| t >= w.0 && t < w.1).unwrap_or(false)
+        let query_tz = q
+            .timezone
+            .as_deref()
+            .and_then(|s| s.trim().parse::<chrono_tz::Tz>().ok())
+            .unwrap_or(chrono_tz::Tz::UTC);
+        let floating_bounds = |w: (DateTime<Utc>, DateTime<Utc>)| {
+            let a_local = w.0.with_timezone(&query_tz);
+            let b_local = w.1.with_timezone(&query_tz);
+            let fa_date = a_local.date_naive();
+            let fb_date = if w.1 <= w.0 {
+                fa_date
+            } else if b_local.time() == chrono::NaiveTime::MIN {
+                b_local.date_naive()
+            } else {
+                b_local.date_naive() + chrono::Duration::days(1)
+            };
+            let fa = fa_date
+                .and_hms_opt(0, 0, 0)
+                .expect("00:00:00 is valid")
+                .and_utc();
+            let fb = fb_date
+                .max(fa_date)
+                .and_hms_opt(0, 0, 0)
+                .expect("00:00:00 is valid")
+                .and_utc();
+            (fa, fb)
+        };
+        let in_window_for_field = |r: &EntityRow,
+                                   field: &str,
+                                   t: Option<DateTime<Utc>>,
+                                   w: (DateTime<Utc>, DateTime<Utc>),
+                                   _tz_raw: Option<&str>| {
+            let is_floating = r
+                .fields
+                .get(field)
+                .and_then(Value::as_str)
+                .map(|s| s.trim().len() == 10)
+                .unwrap_or(false);
+            let effective_w = if is_floating { floating_bounds(w) } else { w };
+            t.map(|t| t >= effective_w.0 && t < effective_w.1)
+                .unwrap_or(false)
         };
         let mut out: Vec<EntityRow> = self
             .rows
@@ -279,17 +318,28 @@ impl EntityIndex for MemoryEntityIndex {
             })
             .filter(|r| {
                 q.due_between
-                    .map(|w| in_window(r.due_at, w))
+                    .map(|w| in_window_for_field(r, "due", r.due_at, w, q.timezone.as_deref()))
                     .unwrap_or(true)
             })
             .filter(|r| {
                 q.occurs_between
-                    .map(|w| in_window(r.starts_at, w))
+                    .map(|w| {
+                        in_window_for_field(r, "starts", r.starts_at, w, q.timezone.as_deref())
+                    })
                     .unwrap_or(true)
             })
             .filter(|r| {
                 q.any_between
-                    .map(|w| in_window(r.due_at, w) || in_window(r.starts_at, w))
+                    .map(|w| {
+                        in_window_for_field(r, "due", r.due_at, w, q.timezone.as_deref())
+                            || in_window_for_field(
+                                r,
+                                "starts",
+                                r.starts_at,
+                                w,
+                                q.timezone.as_deref(),
+                            )
+                    })
                     .unwrap_or(true)
             })
             .cloned()

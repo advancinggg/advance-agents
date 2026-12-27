@@ -75,6 +75,7 @@ pub mod effective_capabilities;
 // cap-llm gateway, cached by file mtime.
 pub mod agent_llm_policy;
 pub mod agent_loop;
+pub mod timezone;
 pub mod turn_context;
 // await-leg B-2 (2026-06-22) — production composition glue for the await-replies ↔
 // M008 Run suspend/resume lifecycle: the RunManagerSuspendSink adapter +

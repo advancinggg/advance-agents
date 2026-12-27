@@ -357,6 +357,7 @@ pub(crate) async fn compose_graph(
             run_budget: host.config().run_budget.clone(),
             secret_dependencies: host.config().secrets.dependencies.clone(),
             reply_registry: Some(wiring_handles.reply_registry.clone()),
+            home_root: Some(workspace.clone()),
             log: log.clone(),
         }));
     }
@@ -1337,7 +1338,11 @@ async fn try_spawn_agent_loop(
                 &host.config().run_budget,
             ),
             message_targets: Vec::new(),
-            timezone: crate::context_wiring::runtime_timezone(),
+            timezone: Some(
+                crate::timezone::resolve_home_timezone(Some(workspace))
+                    .name()
+                    .to_string(),
+            ),
             secret_placeholders: host
                 .config()
                 .secrets
@@ -1380,6 +1385,20 @@ async fn try_spawn_agent_loop(
             Arc::new(move |id: &str| disp.contractors_status_for(id))
                 as crate::context_wiring::LiveContractorsStatusSource
         });
+        let home_tz_source = Arc::new(crate::timezone::HomeTimezoneResolver::new(Some(
+            workspace.to_path_buf(),
+        )))
+        .into_source();
+        let live_timezone: crate::context_wiring::LiveTimezoneSource = {
+            let home_tz = Arc::clone(&home_tz_source);
+            Arc::new(move || Some(home_tz().name().to_string()))
+        };
+        let turn_time: Arc<dyn advance_context_engine::TurnTimeContextReader> = Arc::new(
+            crate::timezone::ProductionTurnTimeReader::new(
+                home_tz_source,
+                Some(reply_registry.clone()),
+            ),
+        );
         let inner = crate::context_wiring::build_context_assembler_for_agent_production(
             crate::context_wiring::ProductionAssemblerParts {
                 event_bus: assembler_bus,
@@ -1424,6 +1443,8 @@ async fn try_spawn_agent_loop(
                 context_loading: Some(host.config().context_loading.clone()),
                 live_capabilities,
                 contractors_status,
+                live_timezone: Some(live_timezone),
+                turn_time: Some(turn_time),
             },
         );
         // Wave-12 (SYS-AC-122): LATE-BIND THIS per-agent assembler into the
@@ -1831,6 +1852,7 @@ pub async fn spawn_test_agent_loop(
             run_budget: host.config().run_budget.clone(),
             secret_dependencies: host.config().secrets.dependencies.clone(),
             reply_registry: Some(handles.reply_registry.clone()),
+            home_root: Some(workspace.to_path_buf()),
             log: LogHandle::null(),
         }));
     }

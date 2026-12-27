@@ -755,6 +755,7 @@ impl ServeLoopMessagingProvider {
         payload: &[u8],
         task_id: Option<&str>,
         reply_to: Option<&advance_client_api::ClientMessageReplyInput>,
+        client_timezone: Option<&str>,
     ) -> Result<ClientMessageAck, ProviderError> {
         let target = self.resolve_target(raw_to)?;
         let seq = self.counter.fetch_add(1, Ordering::SeqCst);
@@ -807,6 +808,9 @@ impl ServeLoopMessagingProvider {
                         .unwrap_or_default(),
                 },
             );
+        }
+        if let Some(tz) = client_timezone.and_then(crate::timezone::parse_iana_timezone) {
+            self.replies.note_message_client_timezone(&message_id, tz);
         }
         // Tracked and in flight before it is published: the serve loop may run the
         // turn — and observe its model failure or its end — before this call returns.
@@ -865,7 +869,7 @@ pub fn install_serve_loop_messaging_with_tree(
 
 impl MessagingProvider for ServeLoopMessagingProvider {
     fn send(&self, to: &str, payload: &[u8]) -> Result<ClientMessageAck, ProviderError> {
-        self.deliver_internal(to, payload, None, None)
+        self.deliver_internal(to, payload, None, None, None)
     }
 
     fn send_message(
@@ -877,6 +881,7 @@ impl MessagingProvider for ServeLoopMessagingProvider {
             request.payload.as_bytes(),
             request.task_id.as_deref(),
             request.reply_to.as_ref(),
+            request.client_timezone.as_deref(),
         )
     }
 

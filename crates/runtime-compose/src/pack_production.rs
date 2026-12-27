@@ -366,6 +366,8 @@ pub struct SchedulerWorkflowExecutor {
     mcp_sink: Arc<dyn McpEntrySink>,
     /// Server ids whose last register created a file (compensation).
     mcp_created: Mutex<HashSet<String>>,
+    /// Home Vault primary IANA timezone source for `WorkflowTrigger::Schedule` Cron triggers.
+    timezone_source: Option<crate::timezone::HomeTimezoneSource>,
 }
 
 /// Deterministic colon/slash-free `ExecutionId` derived from a Pack component FQ ref
@@ -414,7 +416,19 @@ impl SchedulerWorkflowExecutor {
             _secrets: secrets,
             mcp_sink,
             mcp_created: Mutex::new(HashSet::new()),
+            timezone_source: None,
         }
+    }
+
+    /// Bind the Home Vault primary timezone source so pack-declared scheduled components
+    /// (`WorkflowTrigger::Schedule`) fire in the Vault's configured IANA timezone rather than
+    /// hardcoded UTC.
+    pub fn with_timezone_source(
+        mut self,
+        source: crate::timezone::HomeTimezoneSource,
+    ) -> Self {
+        self.timezone_source = Some(source);
+        self
     }
 
     /// Install the production terminate cascade for [`WorkflowExecutor::terminate_child`]
@@ -570,7 +584,11 @@ impl WorkflowExecutor for SchedulerWorkflowExecutor {
         let trigger = match trigger {
             WorkflowTrigger::Schedule(s) => Trigger::Time(TimeTrigger::Cron {
                 expr: s.clone(),
-                timezone: "UTC".to_owned(),
+                timezone: self
+                    .timezone_source
+                    .as_ref()
+                    .map(|src| src().name().to_string())
+                    .unwrap_or_else(|| "UTC".to_owned()),
                 misfire: Default::default(),
                 jitter_ratio: Some(0.1),
             }),

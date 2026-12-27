@@ -137,6 +137,10 @@ pub struct EntityQuery {
     /// ≤ [`MAX_ENTITY_QUERY_LIMIT`].
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Optional IANA timezone identifier (e.g. `"America/Los_Angeles"`) used to align floating
+    /// `YYYY-MM-DD` calendar dates against half-open UTC query windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -157,6 +161,7 @@ impl EntityQuery {
             any_between: None,
             order: Vec::new(),
             limit: DEFAULT_ENTITY_QUERY_LIMIT,
+            timezone: None,
         }
     }
 }

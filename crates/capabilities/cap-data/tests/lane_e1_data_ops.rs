@@ -395,6 +395,103 @@ async fn e1_named_and_ad_hoc_queries() {
 }
 
 #[tokio::test]
+async fn e1_timezone_aware_due_end_of_day_overdue_and_western_day_window() {
+    // Freeze clock at 2026-12-27T04:00:00Z:
+    // - In America/Los_Angeles (UTC-8), local time is still 2026-12-26 20:00 PST!
+    // - In Asia/Shanghai (UTC+8), local time is already 2026-12-27 12:00 CST!
+    let ws = tempfile::TempDir::new().unwrap();
+    std::fs::write(ws.path().join("launch.md"), PROJECT).unwrap();
+    let tz_cell = Arc::new(std::sync::Mutex::new(chrono_tz::Tz::America__Los_Angeles));
+    let tz_for_store = Arc::clone(&tz_cell);
+    let s = DataStore::new(
+        Arc::new(DirWorkspaceFs::new(ws.path().to_path_buf())),
+        Arc::new(MemoryEntityIndex::default()),
+        agenda_schema(),
+        Arc::new(SequentialIds::default()),
+        Arc::new(FixedClock::at("2026-12-27T04:00:00Z")),
+    )
+    .with_timezone_source(Arc::new(move |_| *tz_for_store.lock().unwrap()));
+
+    s.create(
+        "alice",
+        launch(),
+        Record::from_json(json!({ "title": "due-dec-26", "status": "todo", "due": "2026-12-26" })),
+    )
+    .await
+    .unwrap();
+    s.create(
+        "alice",
+        launch(),
+        Record::from_json(json!({ "title": "due-dec-27", "status": "todo", "due": "2026-12-27" })),
+    )
+    .await
+    .unwrap();
+    s.create(
+        "alice",
+        launch(),
+        Record::from_json(json!({
+            "title": "la-dinner",
+            "starts": "2026-12-26T19:00:00-08:00",
+            "tz": "America/Los_Angeles"
+        })),
+    )
+    .await
+    .unwrap();
+
+    // 1. In Los Angeles (2026-12-26 20:00 PST): "due-dec-26" is still within Dec 26 (NOT overdue!),
+    //    and both "due-dec-26" and "la-dinner" appear in `day: "2026-12-26"`.
+    let desc_la = s.describe("alice").await;
+    assert_eq!(desc_la.now.as_ref().unwrap().today, "2026-12-26");
+    assert_eq!(
+        desc_la.now.as_ref().unwrap().timezone,
+        "America/Los_Angeles"
+    );
+    let overdue_la = s
+        .query("alice", QueryRequest::named("overdue", json!({})))
+        .await
+        .unwrap();
+    assert!(
+        overdue_la.is_empty(),
+        "due-dec-26 must stay active until 23:59:59 PST: {overdue_la:?}"
+    );
+    let day_26_la: Vec<_> = s
+        .query(
+            "alice",
+            QueryRequest::named("day", json!({ "day": "2026-12-26" })),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.title.unwrap())
+        .collect();
+    assert_eq!(day_26_la, vec!["la-dinner", "due-dec-26"]);
+
+    let day_27_la: Vec<_> = s
+        .query(
+            "alice",
+            QueryRequest::named("day", json!({ "day": "2026-12-27" })),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.title.unwrap())
+        .collect();
+    assert_eq!(day_27_la, vec!["due-dec-27"]);
+
+    // 2. Switch active device timezone to Asia/Shanghai (2026-12-27 12:00 CST):
+    //    "due-dec-26" is now overdue, while "due-dec-27" is today's active task (NOT overdue).
+    *tz_cell.lock().unwrap() = chrono_tz::Tz::Asia__Shanghai;
+    let overdue_sh: Vec<_> = s
+        .query("alice", QueryRequest::named("overdue", json!({})))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.title.unwrap())
+        .collect();
+    assert_eq!(overdue_sh, vec!["due-dec-26"]);
+}
+
+#[tokio::test]
 async fn e1_history_walks_the_record_not_the_file() {
     let ws = tempfile::TempDir::new().unwrap();
     let (s, _) = store(&ws);

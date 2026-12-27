@@ -19,8 +19,8 @@ use advance_shared_types::entity::{EntityIndex, EntityProjector, DATA_TOOL_ID};
 use advance_shared_types::traits::{EventBusEmit, GrantCheck};
 use async_trait::async_trait;
 use cap_data::{
-    Clock, DataError, DataStore, DataTool, FileVersion, PureReducer, SystemClock, UlidEntityIds,
-    WorkspaceFs, WriteReceipt,
+    Clock, DataError, DataStore, DataTool, FileVersion, PureReducer, SystemClock, TimezoneSource,
+    UlidEntityIds, WorkspaceFs, WriteReceipt,
 };
 use cap_fs::{
     AtomicWriter, FileHistoryProvider, FsError, GitSync, GitSyncError, GitSyncOp, MetaMaintainer,
@@ -458,11 +458,22 @@ pub(crate) async fn build_data_store_with(
     reducer: Arc<dyn PureReducer>,
     seed_agent_id: &str,
 ) -> Arc<DataStore> {
+    build_data_store_with_timezone(parts, index, events, reducer, seed_agent_id, None).await
+}
+
+pub(crate) async fn build_data_store_with_timezone(
+    parts: DataFsParts,
+    index: Arc<dyn EntityIndex>,
+    events: Arc<dyn EventBusEmit>,
+    reducer: Arc<dyn PureReducer>,
+    seed_agent_id: &str,
+    timezone_source: Option<TimezoneSource>,
+) -> Arc<DataStore> {
     let schema = Arc::clone(&parts.schema);
     let workspace_root = parts.workspace_root.clone();
     let maintainer = Arc::clone(&parts.maintainer);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let store = DataStore::new(
+    let mut store = DataStore::new(
         Arc::new(ChainedWorkspaceFs::with_index_agent(parts, seed_agent_id)),
         Arc::clone(&index),
         Arc::clone(&schema),
@@ -471,6 +482,9 @@ pub(crate) async fn build_data_store_with(
     )
     .with_events(events)
     .with_reducer(reducer);
+    if let Some(tz_source) = timezone_source {
+        store = store.with_timezone_source(tz_source);
+    }
     let projector = SchemaEntityProjector::new(schema).with_workspace_root(workspace_root.clone());
     seed_entity_index(&workspace_root, seed_agent_id, &projector, index.as_ref()).await;
     let store = Arc::new(store);

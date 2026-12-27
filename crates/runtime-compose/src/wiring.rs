@@ -3822,12 +3822,23 @@ pub(crate) async fn wire_capabilities_inner(
             // The reducer must not keep the registry alive: the registry holds the `data`
             // tool, which holds the store, which holds the reducer.
             let reducer = crate::data_wiring::registry_bound_reducer(&tools_concrete);
-            let store = crate::data_wiring::build_data_store_with(
+            let home_tz_for_data = Arc::new(crate::timezone::HomeTimezoneResolver::new(Some(
+                workspace.to_path_buf(),
+            )))
+            .into_source();
+            let replies_for_data = Arc::clone(&reply_registry);
+            let data_tz_source: cap_data::TimezoneSource = Arc::new(move |agent_id: &str| {
+                replies_for_data
+                    .active_turn_timezone(agent_id)
+                    .unwrap_or_else(|| home_tz_for_data())
+            });
+            let store = crate::data_wiring::build_data_store_with_timezone(
                 parts,
                 Arc::clone(&entity_index),
                 event_bus_dyn.clone(),
                 reducer,
                 root_uid.as_str(),
+                Some(data_tz_source),
             )
             .await;
             // A later schema change (pack install / uninstall) re-projects the workspace's
@@ -4293,8 +4304,12 @@ pub(crate) async fn wire_capabilities_inner(
                 // 4-axis `ExecutionReconciler` and install the lifecycle terminate cascade so
                 // workflow compensations tear down spawned children cleanly.
                 if declares_lifecycle {
-                    let executor =
-                        Arc::new(crate::pack_production::SchedulerWorkflowExecutor::new(
+                    let home_tz_for_packs = Arc::new(crate::timezone::HomeTimezoneResolver::new(
+                        Some(workspace.to_path_buf()),
+                    ))
+                    .into_source();
+                    let executor = Arc::new(
+                        crate::pack_production::SchedulerWorkflowExecutor::new(
                             Arc::clone(spawner),
                             Arc::clone(tree),
                             AgentId(root_uid.clone()),
@@ -4305,7 +4320,9 @@ pub(crate) async fn wire_capabilities_inner(
                             pack_wiring.secret_store.clone()
                                 as Arc<dyn advance_pack_manager::SecretStore>,
                             Arc::clone(&mcp_sink) as Arc<dyn crate::pack_bridges::McpEntrySink>,
-                        ));
+                        )
+                        .with_timezone_source(home_tz_for_packs),
+                    );
                     let _ = executor.set_terminate_controller(Arc::clone(&terminator));
                     let _ = pack_wiring
                         .workflow_executor

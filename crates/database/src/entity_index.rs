@@ -119,21 +119,62 @@ pub fn expand_occurrences(row: &EntityRow) -> (Vec<(DateTime<Utc>, Option<DateTi
                 .collect()
         })
         .unwrap_or_default();
-    let ical_ts = |t: DateTime<Utc>| t.format("%Y%m%dT%H%M%SZ").to_string();
-    let mut text = format!("DTSTART:{}\nRRULE:{}\n", ical_ts(starts), rule);
-    for ex in &exdates {
-        text.push_str(&format!("EXDATE:{}\n", ical_ts(*ex)));
-    }
-    let set: rrule::RRuleSet = match text.parse() {
-        Ok(s) => s,
-        // An unparsable rule is indexed as a single occurrence so the entity stays findable.
-        Err(_) => return (vec![(starts, row.ends_at)], false),
+    let is_floating_date_starts = row
+        .fields
+        .get("starts")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().len() == 10)
+        .unwrap_or(false);
+    let event_tz: Option<rrule::Tz> = if is_floating_date_starts {
+        None
+    } else {
+        row.fields
+            .get("tz")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<chrono_tz::Tz>().ok())
+            .map(rrule::Tz::Tz)
     };
     let horizon = starts + Duration::days(OCCURRENCE_HORIZON_DAYS);
-    let result = set
-        .after(starts.with_timezone(&rrule::Tz::UTC))
-        .before(horizon.with_timezone(&rrule::Tz::UTC))
-        .all(MAX_OCCURRENCES_PER_ENTITY as u16);
+    let result = if let Some(tz) = event_tz {
+        let local_start = starts.with_timezone(&tz);
+        let mut text = format!(
+            "DTSTART;TZID={}:{}\nRRULE:{}\n",
+            tz.name(),
+            local_start.format("%Y%m%dT%H%M%S"),
+            rule
+        );
+        for ex in &exdates {
+            let local_ex = ex.with_timezone(&tz);
+            text.push_str(&format!(
+                "EXDATE;TZID={}:{}\n",
+                tz.name(),
+                local_ex.format("%Y%m%dT%H%M%S")
+            ));
+        }
+        let set: rrule::RRuleSet = match text.parse() {
+            Ok(s) => s,
+            Err(_) => return (vec![(starts, row.ends_at)], false),
+        };
+        set.after(local_start)
+            .before(horizon.with_timezone(&tz))
+            .all(MAX_OCCURRENCES_PER_ENTITY as u16)
+    } else {
+        let ical_ts = |t: DateTime<Utc>| t.format("%Y%m%dT%H%M%SZ").to_string();
+        let mut text = format!("DTSTART:{}\nRRULE:{}\n", ical_ts(starts), rule);
+        for ex in &exdates {
+            text.push_str(&format!("EXDATE:{}\n", ical_ts(*ex)));
+        }
+        let set: rrule::RRuleSet = match text.parse() {
+            Ok(s) => s,
+            // An unparsable rule is indexed as a single occurrence so the entity stays findable.
+            Err(_) => return (vec![(starts, row.ends_at)], false),
+        };
+        set.after(starts.with_timezone(&rrule::Tz::UTC))
+            .before(horizon.with_timezone(&rrule::Tz::UTC))
+            .all(MAX_OCCURRENCES_PER_ENTITY as u16)
+    };
     let dates: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)> = result
         .dates
         .into_iter()
@@ -153,6 +194,35 @@ fn parse_ts_lenient(s: &str) -> Option<DateTime<Utc>> {
         .ok()
         .and_then(|d| d.and_hms_opt(0, 0, 0))
         .map(|n| n.and_utc())
+}
+
+/// Map a half-open UTC instant window `[a, b)` in `tz` to the corresponding `[fa, fb)` UTC
+/// midnight window that floating `YYYY-MM-DD` dates (`00:00:00Z` in `entity_index`) fall into.
+fn floating_date_window(
+    a: DateTime<Utc>,
+    b: DateTime<Utc>,
+    tz: rrule::Tz,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let a_local = a.with_timezone(&tz);
+    let b_local = b.with_timezone(&tz);
+    let fa_date = a_local.date_naive();
+    let fb_date = if b <= a {
+        fa_date
+    } else if b_local.time() == chrono::NaiveTime::MIN {
+        b_local.date_naive()
+    } else {
+        b_local.date_naive() + Duration::days(1)
+    };
+    let fa = fa_date
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is valid")
+        .and_utc();
+    let fb = fb_date
+        .max(fa_date)
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is valid")
+        .and_utc();
+    (fa, fb)
 }
 
 // ── SQL ─────────────────────────────────────────────────────────────────────────────────────
@@ -417,22 +487,70 @@ impl EntityIndex for SqliteEntityIndex {
                     }
                 }
             }
+            let query_tz = q
+                .timezone
+                .as_deref()
+                .and_then(|s| s.trim().parse::<chrono_tz::Tz>().ok())
+                .map(rrule::Tz::Tz)
+                .unwrap_or(rrule::Tz::UTC);
             if let Some((a, b)) = q.due_between {
-                sql.push_str(" AND due_at >= ? AND due_at < ?");
-                args.push(ts(a).into());
-                args.push(ts(b).into());
+                let (fa, fb) = floating_date_window(a, b, query_tz);
+                if (fa, fb) == (a, b) {
+                    sql.push_str(" AND due_at >= ? AND due_at < ?");
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                } else {
+                    sql.push_str(
+                        " AND ((length(trim(coalesce(json_extract(entity_index.fields_json, '$.due'), ''))) = 10 AND due_at >= ? AND due_at < ?) \
+                         OR (length(trim(coalesce(json_extract(entity_index.fields_json, '$.due'), ''))) != 10 AND due_at >= ? AND due_at < ?))",
+                    );
+                    args.push(ts(fa).into());
+                    args.push(ts(fb).into());
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                }
             }
             if let Some((a, b)) = q.occurs_between {
-                sql.push_str(" AND EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?)");
-                args.push(ts(a).into());
-                args.push(ts(b).into());
+                let (fa, fb) = floating_date_window(a, b, query_tz);
+                if (fa, fb) == (a, b) {
+                    sql.push_str(" AND EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?)");
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                } else {
+                    sql.push_str(
+                        " AND ((length(trim(coalesce(json_extract(entity_index.fields_json, '$.starts'), ''))) = 10 AND EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?)) \
+                         OR (length(trim(coalesce(json_extract(entity_index.fields_json, '$.starts'), ''))) != 10 AND EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?)))",
+                    );
+                    args.push(ts(fa).into());
+                    args.push(ts(fb).into());
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                }
             }
             if let Some((a, b)) = q.any_between {
-                sql.push_str(" AND ((due_at >= ? AND due_at < ?) OR EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?))");
-                args.push(ts(a).into());
-                args.push(ts(b).into());
-                args.push(ts(a).into());
-                args.push(ts(b).into());
+                let (fa, fb) = floating_date_window(a, b, query_tz);
+                if (fa, fb) == (a, b) {
+                    sql.push_str(" AND ((due_at >= ? AND due_at < ?) OR EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?))");
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                } else {
+                    sql.push_str(
+                        " AND (((length(trim(coalesce(json_extract(entity_index.fields_json, '$.due'), ''))) = 10 AND due_at >= ? AND due_at < ?) \
+                             OR (length(trim(coalesce(json_extract(entity_index.fields_json, '$.due'), ''))) != 10 AND due_at >= ? AND due_at < ?)) \
+                         OR ((length(trim(coalesce(json_extract(entity_index.fields_json, '$.starts'), ''))) = 10 AND EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?)) \
+                             OR (length(trim(coalesce(json_extract(entity_index.fields_json, '$.starts'), ''))) != 10 AND EXISTS (SELECT 1 FROM entity_occurrence eo WHERE eo.entity_rowid = entity_index.rowid AND eo.starts_at >= ? AND eo.starts_at < ?))))",
+                    );
+                    args.push(ts(fa).into());
+                    args.push(ts(fb).into());
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                    args.push(ts(fa).into());
+                    args.push(ts(fb).into());
+                    args.push(ts(a).into());
+                    args.push(ts(b).into());
+                }
             }
             sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
             args.push((q.limit as i64).into());
@@ -586,5 +704,78 @@ mod tests {
         }])
         .is_err());
         assert_eq!(order_sql(&[]).unwrap(), "updated_at DESC, rowid ASC");
+    }
+
+    #[test]
+    fn rrule_with_iana_tz_preserves_local_wall_clock_across_dst() {
+        // US Eastern springs forward on Sunday 2026-03-08 (EST -05:00 -> EDT -04:00).
+        // A Monday 09:00 America/New_York series starting 2026-03-02T09:00:00-05:00 (14:00Z)
+        // must fire at 2026-03-09T13:00:00Z (09:00 EDT), not 14:00Z (10:00 EDT).
+        let mut r = row(
+            "2026-03-02T09:00:00-05:00",
+            Some("2026-03-02T10:00:00-05:00"),
+            Some("FREQ=WEEKLY;BYDAY=MO"),
+            &["2026-03-16T09:00:00-04:00"],
+        );
+        r.fields
+            .as_object_mut()
+            .unwrap()
+            .insert("tz".into(), serde_json::json!("America/New_York"));
+        let (occ, trunc) = expand_occurrences(&r);
+        assert!(!trunc);
+        assert_eq!(occ[0].0, parse_ts("2026-03-02T14:00:00Z").unwrap());
+        assert_eq!(occ[0].1, parse_ts("2026-03-02T15:00:00Z"));
+        assert_eq!(occ[1].0, parse_ts("2026-03-09T13:00:00Z").unwrap());
+        assert_eq!(occ[1].1, parse_ts("2026-03-09T14:00:00Z"));
+        // 2026-03-16 exdate (in EDT) is skipped, next occurrence is 2026-03-23 09:00 EDT (13:00Z).
+        assert_eq!(occ[2].0, parse_ts("2026-03-23T13:00:00Z").unwrap());
+    }
+
+    #[tokio::test]
+    async fn sqlite_index_floating_date_window_matches_western_hemisphere_day() {
+        let db = Arc::new(crate::R2d2SqliteIndexHandle::new_in_memory().unwrap());
+        let idx = SqliteEntityIndex::new(db);
+
+        let mut floating_due = row("2026-12-27T00:00:00Z", None, None, &[]);
+        floating_due.id = advance_shared_types::entity::EntityId("e-1".into());
+        floating_due.starts_at = None;
+        floating_due.due_at = parse_ts("2026-12-27T00:00:00Z");
+        floating_due.fields = serde_json::json!({ "status": "todo", "due": "2026-12-27" });
+        floating_due.aspects = vec!["agenda".into()];
+
+        let mut prev_due = floating_due.clone();
+        prev_due.id = advance_shared_types::entity::EntityId("e-prev".into());
+        prev_due.path = "prev.md".into();
+        prev_due.due_at = parse_ts("2026-12-26T00:00:00Z");
+        prev_due.fields = serde_json::json!({ "status": "todo", "due": "2026-12-26" });
+
+        let mut timed_la_evening = row("2026-12-27T18:00:00-08:00", None, None, &[]);
+        timed_la_evening.id = advance_shared_types::entity::EntityId("e-2".into());
+        timed_la_evening.path = "evening.md".into();
+        timed_la_evening.fields =
+            serde_json::json!({ "starts": "2026-12-27T18:00:00-08:00", "tz": "America/Los_Angeles" });
+        timed_la_evening.aspects = vec!["agenda".into()];
+
+        idx.replace_path("alice", "a.md", vec![floating_due])
+            .await
+            .unwrap();
+        idx.replace_path("alice", "prev.md", vec![prev_due])
+            .await
+            .unwrap();
+        idx.replace_path("alice", "evening.md", vec![timed_la_evening])
+            .await
+            .unwrap();
+
+        // Dec 27 in America/Los_Angeles is [2026-12-27T08:00:00Z, 2026-12-28T08:00:00Z).
+        let mut q = EntityQuery::for_agent("alice");
+        q.timezone = Some("America/Los_Angeles".into());
+        q.any_between = Some((
+            parse_ts("2026-12-27T08:00:00Z").unwrap(),
+            parse_ts("2026-12-28T08:00:00Z").unwrap(),
+        ));
+        let hits = idx.query(&q).await.unwrap();
+        let mut ids: Vec<String> = hits.into_iter().map(|r| r.id.0).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["e-1", "e-2"]);
     }
 }

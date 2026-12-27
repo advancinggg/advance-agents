@@ -68,6 +68,8 @@ pub struct ChildContextDeps {
     pub run_budget: advance_runtime::config::RunBudgetConfig,
     pub secret_dependencies: std::collections::HashMap<String, Vec<String>>,
     pub reply_registry: Option<Arc<crate::reply::ReplyRegistry>>,
+    /// Root Home Vault workspace directory (`<home>`, holding `.advance/timezone.json`).
+    pub home_root: Option<std::path::PathBuf>,
     pub log: LogHandle,
 }
 
@@ -190,7 +192,11 @@ pub fn attach_child_context(
         execution_mode: Some("normal".to_string()),
         auto_safety_limits: crate::context_wiring::format_run_safety_limits(&deps.run_budget),
         message_targets: Vec::new(),
-        timezone: crate::context_wiring::runtime_timezone(),
+        timezone: Some(
+            crate::timezone::resolve_home_timezone(deps.home_root.as_deref().or(Some(workspace)))
+                .name()
+                .to_string(),
+        ),
         secret_placeholders: deps
             .secret_dependencies
             .get(cap_agent_id)
@@ -224,6 +230,20 @@ pub fn attach_child_context(
         Arc::new(move |id: &str| disp.contractors_status_for(id))
             as crate::context_wiring::LiveContractorsStatusSource
     });
+    let home_tz_source = Arc::new(crate::timezone::HomeTimezoneResolver::new(
+        deps.home_root.clone().or_else(|| Some(workspace.to_path_buf())),
+    ))
+    .into_source();
+    let live_timezone: crate::context_wiring::LiveTimezoneSource = {
+        let home_tz = Arc::clone(&home_tz_source);
+        Arc::new(move || Some(home_tz().name().to_string()))
+    };
+    let turn_time: Arc<dyn advance_context_engine::TurnTimeContextReader> = Arc::new(
+        crate::timezone::ProductionTurnTimeReader::new(
+            home_tz_source,
+            deps.reply_registry.clone(),
+        ),
+    );
     let inner = crate::context_wiring::build_context_assembler_for_agent_production(
         crate::context_wiring::ProductionAssemblerParts {
             event_bus: deps.event_bus.clone(),
@@ -262,6 +282,8 @@ pub fn attach_child_context(
             context_loading: Some(deps.context_loading.clone()),
             live_capabilities,
             contractors_status,
+            live_timezone: Some(live_timezone),
+            turn_time: Some(turn_time),
         },
     );
 
