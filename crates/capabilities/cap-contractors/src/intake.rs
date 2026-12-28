@@ -305,6 +305,166 @@ pub fn stage_outbox_deliverables(
     Ok((ctx.staged, staging_id))
 }
 
+/// Stage explicit `<workspace>/outbox/` deliverables if non-empty, or else stage only the
+/// regular files listed in `changed_rel_paths` (`CONTRACT-258` project-task changed deliverables)
+/// so large repositories only stage files added or modified by the task rather than untouched
+/// baseline repository files.
+pub fn stage_project_task_deliverables(
+    workspace: &Path,
+    changed_rel_paths: &[String],
+    staging_dir: &Path,
+) -> Result<(Vec<StagedDeliverableFile>, (u64, u64)), String> {
+    if staging_dir.exists() {
+        fs::remove_dir_all(staging_dir).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(staging_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staging_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let staging_id = dir_dev_ino(staging_dir)?;
+
+    let mut ctx = OutboxStageWalk {
+        staged: Vec::new(),
+        seen_folded_files: BTreeSet::new(),
+        seen_folded_dirs: BTreeSet::new(),
+        total_bytes: 0,
+    };
+
+    let outbox = workspace.join("outbox");
+    if let Ok(ob_meta) = fs::symlink_metadata(&outbox) {
+        if !ob_meta.file_type().is_symlink() && ob_meta.is_dir() {
+            stage_outbox_dir_recursive(&outbox, staging_dir, "", 1, false, &mut ctx)?;
+        }
+    }
+
+    if ctx.staged.is_empty() {
+        for rel in changed_rel_paths {
+            if ctx.staged.len() >= MAX_OUTBOX_FILES {
+                break;
+            }
+            let clean = rel.trim().trim_start_matches('/');
+            if clean.is_empty() || validate_deliverable_filename(clean).is_err() {
+                continue;
+            }
+            let parts: Vec<&str> = clean.split('/').collect();
+            if parts.len() > MAX_OUTBOX_DEPTH
+                || parts
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, seg)| is_workspace_fallback_excluded_entry(seg, idx + 1))
+            {
+                continue;
+            }
+            // Verify no intermediate segment in `workspace` is a symlink.
+            let mut cur_src = workspace.to_path_buf();
+            let mut symlink_found = false;
+            for seg in &parts[..parts.len() - 1] {
+                cur_src.push(seg);
+                match fs::symlink_metadata(&cur_src) {
+                    Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+                    _ => {
+                        symlink_found = true;
+                        break;
+                    }
+                }
+            }
+            if symlink_found {
+                continue;
+            }
+            let src_path = cur_src.join(parts[parts.len() - 1]);
+            let Ok(smeta) = fs::symlink_metadata(&src_path) else {
+                continue;
+            };
+            if smeta.file_type().is_symlink() || !smeta.is_file() {
+                continue;
+            }
+            let folded = fold_filename(clean);
+            if ctx.seen_folded_dirs.contains(&folded) || !ctx.seen_folded_files.insert(folded) {
+                continue;
+            }
+            let Ok(mut src_file) = open_regular_nofollow_ro(&src_path) else {
+                continue;
+            };
+            let Ok(meta) = src_file.metadata() else {
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    continue;
+                }
+            }
+            let size = meta.len();
+            if size > MAX_SINGLE_OUTBOX_BYTES
+                || ctx.total_bytes.saturating_add(size) > MAX_TOTAL_OUTBOX_BYTES
+            {
+                continue;
+            }
+
+            let mut cur_dst = staging_dir.to_path_buf();
+            for seg in &parts[..parts.len() - 1] {
+                cur_dst.push(seg);
+                ensure_real_dir_nofollow_mode(&cur_dst, 0o700)?;
+                let dir_rel = cur_dst
+                    .strip_prefix(staging_dir)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("");
+                if !dir_rel.is_empty() {
+                    ctx.seen_folded_dirs.insert(fold_filename(dir_rel));
+                }
+            }
+            let dst_path = cur_dst.join(parts[parts.len() - 1]);
+            let Ok(mut dst_file) = create_regular_nofollow_0644(&dst_path, 0o600) else {
+                continue;
+            };
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 32 * 1024];
+            let mut copied = 0u64;
+            let mut copy_ok = true;
+            loop {
+                match src_file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        copied += n as u64;
+                        if copied > size || dst_file.write_all(&buf[..n]).is_err() {
+                            copy_ok = false;
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Err(_) => {
+                        copy_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !copy_ok || dst_file.flush().is_err() {
+                let _ = fs::remove_file(&dst_path);
+                continue;
+            }
+            ctx.total_bytes = ctx.total_bytes.saturating_add(copied);
+            let (vault_importable, vault_skip_reason) =
+                classify_vault_deliverable_eligibility(clean);
+            ctx.staged.push(StagedDeliverableFile {
+                name: clean.to_owned(),
+                size_bytes: copied,
+                sha256: hex::encode(hasher.finalize()),
+                imported: false,
+                vault_importable,
+                vault_skip_reason,
+            });
+        }
+    }
+
+    ctx.staged.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((ctx.staged, staging_id))
+}
+
 struct OutboxStageWalk {
     staged: Vec<StagedDeliverableFile>,
     seen_folded_files: BTreeSet<String>,

@@ -34,18 +34,30 @@ use crate::history_sync::export_post_exit_session_history;
 use crate::intake::{
     classify_vault_deliverable_eligibility, copy_inputs_into_workspace,
     import_staged_deliverables_with_options, read_staged_deliverable_slice,
-    stage_outbox_deliverables, validate_and_scan_inputs, validate_deliverable_filename,
+    stage_outbox_deliverables, stage_project_task_deliverables, validate_and_scan_inputs,
+    validate_deliverable_filename,
 };
 use crate::model::{
     escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, CasInputEntry,
-    CasManifestCheckView, ContractorInputMode, ContractorJobDetail, ContractorJobState,
-    ContractorJobSummary, ContractorNetworkMode, ContractorRecipe, ContractorRecipeView,
-    ContractorSettings, ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView,
-    ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
-    DeliverableImportReceipt, InputFilePreview, JobEventView, OAuthCallbackRelayView,
-    PendingCommissionView, StagedDeliverableFile, StagedDeliverableSliceView,
-    SyncedSessionHistoryView, VendorInstallState, VendorInstallStatusView, VendorSignInOptions,
-    VendorSignInSessionView, VendorSignInStatusView, WorkerApprovedJobRequest,
+    CasManifestCheckView, ContractorInputMode, ContractorJobDetail, ContractorJobDiffView,
+    ContractorJobState, ContractorJobSummary, ContractorNetworkMode,
+    ContractorProjectCreateRequest, ContractorProjectTaskState, ContractorProjectView,
+    ContractorRecipe, ContractorRecipeView, ContractorSettings, ContractorSettingsPatch,
+    ContractorSettingsView, ContractorUsageView, ContractorVendor, DeliverableConflictPolicy,
+    DeliverableImportOptions, DeliverableImportReceipt, InputFilePreview, JobEventView,
+    OAuthCallbackRelayView, PendingCommissionView, ProjectChangedFileView, ProjectFileChangeKind,
+    ProjectTaskDiscardReceipt, ProjectTaskMergeReceipt, StagedDeliverableFile,
+    StagedDeliverableSliceView, SyncedSessionHistoryView, VendorInstallState,
+    VendorInstallStatusView, VendorSignInOptions, VendorSignInSessionView, VendorSignInStatusView,
+    WorkerApprovedJobRequest,
+};
+use crate::projects::{
+    build_project_view, copy_prior_ephemeral_workspace, create_project_mirror,
+    discard_task_and_cleanup, ensure_task_workspace_ready, finalize_task_round_after_exit,
+    is_host_repo_dirty, load_persisted_job_diff, load_stored_projects,
+    merge_task_to_main_and_cleanup, project_base_git_dir, project_dir, save_stored_projects,
+    sync_project_base_from_host, validate_project_id, validate_task_id, StoredProjectRecord,
+    StoredProjectTaskRecord,
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
@@ -90,6 +102,9 @@ pub struct CommissionRequest {
     pub input_paths: Vec<PathBuf>,
     pub target_device: Option<String>,
     pub input_mode: ContractorInputMode,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub prior_job_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +120,9 @@ pub struct RemoteApprovedCommission {
     pub allowed_hosts: Vec<String>,
     pub input_mode: ContractorInputMode,
     pub input_paths: Vec<PathBuf>,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub prior_job_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +134,11 @@ pub struct RemoteCompletedJob {
     pub staged_files: Vec<StagedDeliverableFile>,
     pub rule_set_sha256: Option<String>,
     pub synced_session: Option<SyncedSessionHistoryView>,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub task_state: Option<ContractorProjectTaskState>,
+    pub host_dirty_warning: bool,
+    pub changed_files: Vec<ProjectChangedFileView>,
 }
 
 pub type RemoteContractorEventSink = Arc<dyn for<'a, 'b> Fn(&'a str, &'b str) + Send + Sync>;
@@ -174,6 +197,35 @@ pub trait RemoteContractorDispatcher: Send + Sync + 'static {
         offset: u64,
         max_bytes: usize,
     ) -> Result<StagedDeliverableSliceView, String>;
+
+    /// List sandbox-mirrored persistent projects on `target_device_id` (`CONTRACT-258`).
+    fn list_remote_projects(
+        &self,
+        target_device_id: &str,
+    ) -> Result<Vec<ContractorProjectView>, String> {
+        let _ = target_device_id;
+        Err("remote_projects_unsupported: mesh dispatcher does not implement remote projects".into())
+    }
+
+    /// Create a persistent project on `target_device_id` (`CONTRACT-258`).
+    fn create_remote_project(
+        &self,
+        target_device_id: &str,
+        req: ContractorProjectCreateRequest,
+    ) -> Result<ContractorProjectView, String> {
+        let _ = (target_device_id, req);
+        Err("remote_projects_unsupported: mesh dispatcher does not implement remote projects".into())
+    }
+
+    /// Fetch cumulative Git diff for a remote project-backed job on `target_device_id`.
+    fn read_remote_job_diff(
+        &self,
+        target_device_id: &str,
+        job_id: &str,
+    ) -> Result<ContractorJobDiffView, String> {
+        let _ = (target_device_id, job_id);
+        Err("remote_projects_unsupported: mesh dispatcher does not implement remote job diff".into())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +233,7 @@ struct PendingApprovalEntry {
     view: PendingCommissionView,
     raw_brief: String,
     input_paths: Vec<PathBuf>,
+    prior_job_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,6 +248,7 @@ struct ManagerState {
     settings: ContractorSettings,
     approvals: BTreeMap<String, PendingApprovalEntry>,
     jobs: BTreeMap<String, StoredJobRecord>,
+    projects: BTreeMap<String, StoredProjectRecord>,
     /// `(utc_ymd, vendor)` -> count of approved commissions today.
     daily_counts: BTreeMap<(String, ContractorVendor), u32>,
     /// Active background `VendorSignIn` sandbox marks per vendor so re-starting sign-in or
@@ -243,6 +297,7 @@ impl ContractorsManager {
         let mut jobs = load_stored_jobs(&settings.contractor_root);
         sweep_orphans_on_boot(&settings.contractor_root, &mut jobs);
         let usage_cache = load_usage_cache(&settings.contractor_root);
+        let projects = load_stored_projects(&settings.contractor_root);
 
         let mgr = Arc::new(Self {
             cfg,
@@ -250,6 +305,7 @@ impl ContractorsManager {
                 settings,
                 approvals: BTreeMap::new(),
                 jobs,
+                projects,
                 daily_counts: BTreeMap::new(),
                 active_sign_ins: BTreeMap::new(),
                 usage_cache,
@@ -481,7 +537,11 @@ impl ContractorsManager {
         }
 
         save_settings(&next.contractor_root, &next)?;
+        let root_changed = guard.settings.contractor_root != next.contractor_root;
         guard.settings = next;
+        if root_changed {
+            guard.projects = load_stored_projects(&guard.settings.contractor_root);
+        }
         Ok(build_settings_view(&guard.settings, &relay))
     }
 
@@ -705,7 +765,340 @@ impl ContractorsManager {
                 rendered.join(", ")
             ));
         }
+        let proj_labels: Vec<String> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .projects
+                .values()
+                .map(|p| {
+                    let kind = if p.host_repo_path.is_some() {
+                        "linked-git"
+                    } else {
+                        "sandbox-git"
+                    };
+                    let active = p
+                        .tasks
+                        .values()
+                        .filter(|t| t.state == ContractorProjectTaskState::Active)
+                        .count();
+                    format!(
+                        "{} [branch={}, {}, active_tasks={}]",
+                        p.project_id, p.default_branch, kind, active
+                    )
+                })
+                .collect()
+        };
+        if !proj_labels.is_empty() {
+            summary.push_str(&format!("; sandbox projects: {}", proj_labels.join(", ")));
+        }
         Some(summary)
+    }
+
+    /// List all registered sandbox-mirrored projects on this node (`CONTRACT-258`).
+    pub fn list_projects(&self) -> Vec<ContractorProjectView> {
+        let (root, records) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.settings.contractor_root.clone(),
+                guard.projects.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let mut out: Vec<ContractorProjectView> = records
+            .iter()
+            .map(|r| build_project_view(&root, r))
+            .collect();
+        out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        out
+    }
+
+    /// List projects on a remote Mesh device via [`RemoteContractorDispatcher`] (`CONTRACT-258`).
+    pub fn list_projects_on_device(
+        &self,
+        device_selector: Option<&str>,
+    ) -> Result<(Option<(String, String)>, Vec<ContractorProjectView>), String> {
+        if let Some(sel) = device_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(disp) = self.remote_dispatcher.get() {
+                if let Some((dev_id, dev_name)) = disp.resolve_target_device(sel, "")? {
+                    let projects = disp.list_remote_projects(&dev_id)?;
+                    return Ok((Some((dev_id, dev_name)), projects));
+                }
+            } else {
+                return Err(format!(
+                    "unknown_target_device: mesh contractor dispatcher is not attached for device {sel:?}"
+                ));
+            }
+        }
+        Ok((None, self.list_projects()))
+    }
+
+    /// Create a standalone sandbox-managed project or mirror an approved host Git repository
+    /// (`--bare --no-hardlinks`, hooks/credentials stripped) into `<contractor_root>/projects/<id>/base.git`.
+    pub fn create_project(
+        &self,
+        req: ContractorProjectCreateRequest,
+    ) -> Result<ContractorProjectView, String> {
+        scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        check_volume_free_space(
+            &guard.settings.contractor_root,
+            DEFAULT_FREE_SPACE_FLOOR_BYTES,
+        )?;
+        let record = create_project_mirror(
+            &guard.settings.contractor_root,
+            &guard.projects,
+            &req,
+            &guard.settings.approved_input_roots,
+            &self.cfg.along_homes,
+            self.cfg.real_user_home.as_deref(),
+            &*self.cfg.leak_detector,
+        )?;
+        let view = build_project_view(&guard.settings.contractor_root, &record);
+        guard
+            .projects
+            .insert(record.project_id.clone(), record);
+        save_stored_projects(&guard.settings.contractor_root, &guard.projects)?;
+        drop(guard);
+        self.notify.notify_waiters();
+        Ok(view)
+    }
+
+    /// Create a project on either the local node or a paired Mesh compute node (`CONTRACT-258`).
+    pub fn create_project_on_device(
+        &self,
+        device_selector: Option<&str>,
+        req: ContractorProjectCreateRequest,
+    ) -> Result<(Option<(String, String)>, ContractorProjectView), String> {
+        if let Some(sel) = device_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(disp) = self.remote_dispatcher.get() {
+                if let Some((dev_id, dev_name)) = disp.resolve_target_device(sel, "")? {
+                    let view = disp.create_remote_project(&dev_id, req)?;
+                    return Ok((Some((dev_id, dev_name)), view));
+                }
+            } else {
+                return Err(format!(
+                    "unknown_target_device: mesh contractor dispatcher is not attached for device {sel:?}"
+                ));
+            }
+        }
+        let view = self.create_project(req)?;
+        Ok((None, view))
+    }
+
+    /// Incrementally fetch committed `HEAD` from a host-linked Git project into `base.git` (`Option 1`).
+    pub fn sync_project(&self, project_id: &str) -> Result<ContractorProjectView, String> {
+        let pid = validate_project_id(project_id)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let root = guard.settings.contractor_root.clone();
+        let approved_inputs = guard.settings.approved_input_roots.clone();
+        let rec = guard
+            .projects
+            .get_mut(&pid)
+            .ok_or_else(|| format!("project_not_found: {pid}"))?;
+        let _ = sync_project_base_from_host(
+            &root,
+            rec,
+            &approved_inputs,
+            &self.cfg.along_homes,
+            self.cfg.real_user_home.as_deref(),
+            &*self.cfg.leak_detector,
+        )?;
+        let view = build_project_view(&root, rec);
+        save_stored_projects(&root, &guard.projects)?;
+        Ok(view)
+    }
+
+    /// Delete a registered project mirror (`base.git` + all non-running task directories).
+    pub fn delete_project(&self, project_id: &str) -> Result<(), String> {
+        let pid = validate_project_id(project_id)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.projects.contains_key(&pid) {
+            return Err(format!("project_not_found: {pid}"));
+        }
+        let has_busy_job = guard.jobs.values().any(|j| {
+            j.detail.summary.project_id.as_deref() == Some(pid.as_str())
+                && matches!(
+                    j.detail.summary.state,
+                    ContractorJobState::PendingApproval | ContractorJobState::Running
+                )
+        });
+        if has_busy_job {
+            return Err(format!(
+                "project_has_running_job: cancel or finish pending/running jobs on project {pid:?} before deleting it"
+            ));
+        }
+        let pdir = project_dir(&guard.settings.contractor_root, &pid);
+        if pdir.exists() {
+            fs::remove_dir_all(&pdir).map_err(|e| e.to_string())?;
+        }
+        guard.projects.remove(&pid);
+        save_stored_projects(&guard.settings.contractor_root, &guard.projects)?;
+        drop(guard);
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
+    /// Merge an active project task into `main` (`host_repo_path` + `base.git`, object-only, hooks
+    /// disabled) and automatically delete `projects/<project_id>/tasks/<task_id>/` (`Plan A`).
+    pub fn merge_project_task(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<ProjectTaskMergeReceipt, String> {
+        let pid = validate_project_id(project_id)?;
+        let tid = validate_task_id(task_id)?;
+        scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let has_busy_job = guard.jobs.values().any(|j| {
+            j.detail.summary.project_id.as_deref() == Some(pid.as_str())
+                && j.detail.summary.task_id.as_deref() == Some(tid.as_str())
+                && matches!(
+                    j.detail.summary.state,
+                    ContractorJobState::PendingApproval | ContractorJobState::Running
+                )
+        });
+        if has_busy_job {
+            return Err(format!(
+                "project_task_running: task {tid:?} still has a pending or running job"
+            ));
+        }
+        let root = guard.settings.contractor_root.clone();
+        let approved_inputs = guard.settings.approved_input_roots.clone();
+        let proj = guard
+            .projects
+            .get_mut(&pid)
+            .ok_or_else(|| format!("project_not_found: {pid}"))?;
+        let job_ids_for_task = proj
+            .tasks
+            .get(&tid)
+            .map(|t| t.job_ids.clone())
+            .unwrap_or_default();
+        let receipt = merge_task_to_main_and_cleanup(
+            &root,
+            proj,
+            &tid,
+            &approved_inputs,
+            &self.cfg.along_homes,
+            self.cfg.real_user_home.as_deref(),
+            &*self.cfg.leak_detector,
+        )?;
+        save_stored_projects(&root, &guard.projects)?;
+        for jid in job_ids_for_task {
+            if let Some(rec) = guard.jobs.get_mut(&jid) {
+                rec.detail.summary.task_state = Some(ContractorProjectTaskState::Merged);
+                push_job_event(
+                    &mut rec.detail,
+                    "project_merged",
+                    &format!(
+                        "merged task {} into {} ({}) and cleaned sandbox task workspace",
+                        tid,
+                        receipt.target_branch,
+                        &receipt.merged_commit_oid[..receipt.merged_commit_oid.len().min(8)]
+                    ),
+                );
+                let _ = persist_job_record(&root, rec);
+            }
+        }
+        drop(guard);
+        self.emit_event(
+            "contractors.project_task_merged",
+            "operator",
+            json!({
+                "project_id": pid,
+                "task_id": tid,
+                "merged_commit_oid": receipt.merged_commit_oid,
+            }),
+        );
+        self.notify.notify_waiters();
+        Ok(receipt)
+    }
+
+    /// Discard an active project task without modifying `main` and automatically delete
+    /// `projects/<project_id>/tasks/<task_id>/` (`Plan A`).
+    pub fn discard_project_task(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<ProjectTaskDiscardReceipt, String> {
+        let pid = validate_project_id(project_id)?;
+        let tid = validate_task_id(task_id)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let has_busy_job = guard.jobs.values().any(|j| {
+            j.detail.summary.project_id.as_deref() == Some(pid.as_str())
+                && j.detail.summary.task_id.as_deref() == Some(tid.as_str())
+                && matches!(
+                    j.detail.summary.state,
+                    ContractorJobState::PendingApproval | ContractorJobState::Running
+                )
+        });
+        if has_busy_job {
+            return Err(format!(
+                "project_task_running: task {tid:?} still has a pending or running job"
+            ));
+        }
+        let root = guard.settings.contractor_root.clone();
+        let proj = guard
+            .projects
+            .get_mut(&pid)
+            .ok_or_else(|| format!("project_not_found: {pid}"))?;
+        let job_ids_for_task = proj
+            .tasks
+            .get(&tid)
+            .map(|t| t.job_ids.clone())
+            .unwrap_or_default();
+        let receipt = discard_task_and_cleanup(&root, proj, &tid)?;
+        save_stored_projects(&root, &guard.projects)?;
+        for jid in job_ids_for_task {
+            if let Some(rec) = guard.jobs.get_mut(&jid) {
+                rec.detail.summary.task_state = Some(ContractorProjectTaskState::Discarded);
+                push_job_event(
+                    &mut rec.detail,
+                    "project_discarded",
+                    &format!("discarded task {tid} and cleaned sandbox task workspace"),
+                );
+                let _ = persist_job_record(&root, rec);
+            }
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+        Ok(receipt)
+    }
+
+    /// Return the cumulative changed-file list and bounded unified Git diff for `job_id`
+    /// (`GET /client/contractors/jobs/{job_id}/diff`, `CONTRACT-258`).
+    pub fn get_job_diff(&self, job_id: &str) -> Result<ContractorJobDiffView, String> {
+        let (root, summary, changed) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = guard
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| format!("job_not_found: {job_id}"))?;
+            (
+                guard.settings.contractor_root.clone(),
+                rec.detail.summary.clone(),
+                rec.detail.changed_files.clone(),
+            )
+        };
+        if let Some(ref remote_dev) = summary.target_device_id {
+            if let Some(disp) = self.remote_dispatcher.get() {
+                if let Ok(remote_diff) = disp.read_remote_job_diff(remote_dev, job_id) {
+                    return Ok(remote_diff);
+                }
+            }
+        }
+        if let Some(saved) = load_persisted_job_diff(&root, job_id) {
+            return Ok(saved);
+        }
+        Ok(ContractorJobDiffView {
+            job_id: job_id.to_owned(),
+            project_id: summary.project_id,
+            task_id: summary.task_id,
+            base_commit_oid: None,
+            head_commit_oid: None,
+            changed_files: changed,
+            unified_diff: String::new(),
+            truncated: false,
+        })
     }
 
     pub async fn vendor_sign_in(
@@ -1516,6 +1909,116 @@ impl ContractorsManager {
         let display_brief = escape_untrusted_display_text(&req.brief);
         let created_at_ms = now_ms();
 
+        let (resolved_project_id, resolved_task_id, host_dirty_warning) = match req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_pid) => {
+                let pid = validate_project_id(raw_pid)?;
+                let explicit_tid = match req
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(t) => Some(validate_task_id(t)?),
+                    None => None,
+                };
+                if target_device_id.is_some() {
+                    // Remote Worker will provision or reuse `<worker_root>/projects/<pid>/tasks/<tid>`.
+                    let tid = explicit_tid.unwrap_or_else(|| {
+                        format!("task_{}", &Uuid::new_v4().simple().to_string()[..12])
+                    });
+                    (Some(pid), Some(tid), false)
+                } else {
+                    let root = guard.settings.contractor_root.clone();
+                    let approved_inputs = guard.settings.approved_input_roots.clone();
+                    if !guard.projects.contains_key(&pid) {
+                        let known: Vec<String> = guard.projects.keys().cloned().collect();
+                        let hint = if known.is_empty() {
+                            "none registered yet — call contractors__projects with action=\"create\" or register a project in Settings › External Contractors".to_owned()
+                        } else {
+                            format!("available projects: {}", known.join(", "))
+                        };
+                        return Err(format!("project_not_found: project {pid:?} not found ({hint})"));
+                    }
+                    let proj = guard.projects.get_mut(&pid).expect("checked above");
+                    if let Some(tid) = explicit_tid {
+                        let existing_task = proj.tasks.get_mut(&tid).ok_or_else(|| {
+                            format!("task_not_found: task {tid:?} not found in project {pid:?}")
+                        })?;
+                        if existing_task.state != ContractorProjectTaskState::Active {
+                            return Err(format!(
+                                "task_not_active: task {tid:?} is already {} — start a new commission without task_id to open a fresh task from main",
+                                existing_task.state.as_str()
+                            ));
+                        }
+                        existing_task.job_ids.push(job_id.clone());
+                        existing_task.updated_at_ms = created_at_ms;
+                        let dirty = proj
+                            .host_repo_path
+                            .as_deref()
+                            .is_some_and(|hp| is_host_repo_dirty(&root, hp));
+                        save_stored_projects(&root, &guard.projects)?;
+                        (Some(pid), Some(tid), dirty)
+                    } else {
+                        let dirty = sync_project_base_from_host(
+                            &root,
+                            proj,
+                            &approved_inputs,
+                            &self.cfg.along_homes,
+                            self.cfg.real_user_home.as_deref(),
+                            &*self.cfg.leak_detector,
+                        )?;
+                        let base_git = project_base_git_dir(&root, &pid);
+                        let branch_ref = format!("refs/heads/{}", proj.default_branch);
+                        let base_oid = build_project_view(&root, proj)
+                            .base_head_oid
+                            .ok_or_else(|| {
+                                format!(
+                                    "project_branch_missing: could not resolve {branch_ref} in {}",
+                                    base_git.display()
+                                )
+                            })?;
+                        let tid = format!("task_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                        let title: String = display_brief
+                            .lines()
+                            .next()
+                            .unwrap_or("Project task")
+                            .chars()
+                            .take(72)
+                            .collect();
+                        proj.tasks.insert(
+                            tid.clone(),
+                            StoredProjectTaskRecord {
+                                task_id: tid.clone(),
+                                project_id: pid.clone(),
+                                title,
+                                state: ContractorProjectTaskState::Active,
+                                base_commit_oid: base_oid,
+                                head_commit_oid: None,
+                                merged_commit_oid: None,
+                                job_ids: vec![job_id.clone()],
+                                changed_file_count: 0,
+                                created_at_ms,
+                                updated_at_ms: created_at_ms,
+                            },
+                        );
+                        proj.updated_at_ms = created_at_ms;
+                        save_stored_projects(&root, &guard.projects)?;
+                        (Some(pid), Some(tid), dirty)
+                    }
+                }
+            }
+            None => (None, None, false),
+        };
+
+        let task_state = resolved_task_id
+            .as_ref()
+            .map(|_| ContractorProjectTaskState::Active);
+
         let view = PendingCommissionView {
             approval_id: approval_id.clone(),
             job_id: job_id.clone(),
@@ -1531,6 +2034,9 @@ impl ContractorsManager {
             target_device_id: target_device_id.clone(),
             target_device_name: target_device_name.clone(),
             input_mode: effective_input_mode,
+            project_id: resolved_project_id.clone(),
+            task_id: resolved_task_id.clone(),
+            host_dirty_warning,
         };
 
         let summary = ContractorJobSummary {
@@ -1548,6 +2054,10 @@ impl ContractorsManager {
             target_device_id,
             target_device_name,
             input_mode: effective_input_mode,
+            project_id: resolved_project_id,
+            task_id: resolved_task_id,
+            task_state,
+            host_dirty_warning,
         };
         let record = StoredJobRecord {
             detail: ContractorJobDetail {
@@ -1563,6 +2073,7 @@ impl ContractorsManager {
                 final_answer_plain: None,
                 staged_files: Vec::new(),
                 rule_set_sha256: None,
+                changed_files: Vec::new(),
             },
             raw_final_answer: None,
             mark_id: None,
@@ -1577,6 +2088,7 @@ impl ContractorsManager {
                 view: view.clone(),
                 raw_brief: req.brief,
                 input_paths: req.input_paths,
+                prior_job_id: req.prior_job_id,
             },
         );
         drop(guard);
@@ -1619,7 +2131,7 @@ impl ContractorsManager {
             );
         }
 
-        let (recipe_id, network_mode, allowed_hosts, target_device) = {
+        let (recipe_id, network_mode, allowed_hosts, target_device, project_id, task_id) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prior = guard
                 .jobs
@@ -1630,6 +2142,8 @@ impl ContractorsManager {
                 prior.detail.summary.network_mode,
                 prior.detail.allowed_hosts.clone(),
                 prior.detail.summary.target_device_id.clone(),
+                prior.detail.summary.project_id.clone(),
+                prior.detail.summary.task_id.clone(),
             )
         };
 
@@ -1642,6 +2156,9 @@ impl ContractorsManager {
             input_paths: Vec::new(),
             target_device,
             input_mode: ContractorInputMode::Staged,
+            project_id,
+            task_id,
+            prior_job_id: Some(prior_job_id.to_owned()),
         })?;
         view.kind = ApprovalKind::FollowUp;
 
@@ -2328,6 +2845,133 @@ impl ContractorsManager {
 
         let created_at_ms = now_ms();
         let display_brief = escape_untrusted_display_text(&req.brief);
+
+        let (resolved_project_id, resolved_task_id, host_dirty_warning) = match req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_pid) => {
+                let pid = validate_project_id(raw_pid)?;
+                let root = guard.settings.contractor_root.clone();
+                let approved_inputs = guard.settings.approved_input_roots.clone();
+                let proj = guard
+                    .projects
+                    .get_mut(&pid)
+                    .ok_or_else(|| format!("project_not_found: project {pid:?} not found on worker"))?;
+                let requested_tid = match req
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(t) => Some(validate_task_id(t)?),
+                    None => None,
+                };
+                if let Some(ref tid) = requested_tid {
+                    if let Some(existing) = proj.tasks.get_mut(tid) {
+                        if existing.state != ContractorProjectTaskState::Active {
+                            return Err(format!(
+                                "task_not_active: task {tid:?} is already {} on worker",
+                                existing.state.as_str()
+                            ));
+                        }
+                        existing.job_ids.push(req.job_id.clone());
+                        existing.updated_at_ms = created_at_ms;
+                        let dirty = proj
+                            .host_repo_path
+                            .as_deref()
+                            .is_some_and(|hp| is_host_repo_dirty(&root, hp));
+                        save_stored_projects(&root, &guard.projects)?;
+                        (Some(pid), Some(tid.clone()), dirty)
+                    } else {
+                        // First execution of Primary-minted `task_id` on this Worker!
+                        let dirty = sync_project_base_from_host(
+                            &root,
+                            proj,
+                            &approved_inputs,
+                            &self.cfg.along_homes,
+                            self.cfg.real_user_home.as_deref(),
+                            &*self.cfg.leak_detector,
+                        )?;
+                        let base_oid = build_project_view(&root, proj)
+                            .base_head_oid
+                            .ok_or_else(|| format!("project_branch_missing: {pid}"))?;
+                        let title: String = display_brief
+                            .lines()
+                            .next()
+                            .unwrap_or("Project task")
+                            .chars()
+                            .take(72)
+                            .collect();
+                        proj.tasks.insert(
+                            tid.clone(),
+                            StoredProjectTaskRecord {
+                                task_id: tid.clone(),
+                                project_id: pid.clone(),
+                                title,
+                                state: ContractorProjectTaskState::Active,
+                                base_commit_oid: base_oid,
+                                head_commit_oid: None,
+                                merged_commit_oid: None,
+                                job_ids: vec![req.job_id.clone()],
+                                changed_file_count: 0,
+                                created_at_ms,
+                                updated_at_ms: created_at_ms,
+                            },
+                        );
+                        proj.updated_at_ms = created_at_ms;
+                        save_stored_projects(&root, &guard.projects)?;
+                        (Some(pid), Some(tid.clone()), dirty)
+                    }
+                } else {
+                    let dirty = sync_project_base_from_host(
+                        &root,
+                        proj,
+                        &approved_inputs,
+                        &self.cfg.along_homes,
+                        self.cfg.real_user_home.as_deref(),
+                        &*self.cfg.leak_detector,
+                    )?;
+                    let base_oid = build_project_view(&root, proj)
+                        .base_head_oid
+                        .ok_or_else(|| format!("project_branch_missing: {pid}"))?;
+                    let tid = format!("task_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    let title: String = display_brief
+                        .lines()
+                        .next()
+                        .unwrap_or("Project task")
+                        .chars()
+                        .take(72)
+                        .collect();
+                    proj.tasks.insert(
+                        tid.clone(),
+                        StoredProjectTaskRecord {
+                            task_id: tid.clone(),
+                            project_id: pid.clone(),
+                            title,
+                            state: ContractorProjectTaskState::Active,
+                            base_commit_oid: base_oid,
+                            head_commit_oid: None,
+                            merged_commit_oid: None,
+                            job_ids: vec![req.job_id.clone()],
+                            changed_file_count: 0,
+                            created_at_ms,
+                            updated_at_ms: created_at_ms,
+                        },
+                    );
+                    proj.updated_at_ms = created_at_ms;
+                    save_stored_projects(&root, &guard.projects)?;
+                    (Some(pid), Some(tid), dirty)
+                }
+            }
+            None => (None, None, false),
+        };
+        let task_state = resolved_task_id
+            .as_ref()
+            .map(|_| ContractorProjectTaskState::Active);
+
         let summary = ContractorJobSummary {
             job_id: req.job_id.clone(),
             recipe_id: recipe.id.clone(),
@@ -2343,6 +2987,10 @@ impl ContractorsManager {
             target_device_id: None,
             target_device_name: None,
             input_mode: req.input_mode,
+            project_id: resolved_project_id.clone(),
+            task_id: resolved_task_id.clone(),
+            task_state,
+            host_dirty_warning,
         };
         let record = StoredJobRecord {
             detail: ContractorJobDetail {
@@ -2358,6 +3006,7 @@ impl ContractorsManager {
                 final_answer_plain: None,
                 staged_files: Vec::new(),
                 rule_set_sha256: None,
+                changed_files: Vec::new(),
             },
             raw_final_answer: None,
             mark_id: None,
@@ -2385,9 +3034,13 @@ impl ContractorsManager {
                 target_device_id: None,
                 target_device_name: None,
                 input_mode: req.input_mode,
+                project_id: resolved_project_id,
+                task_id: resolved_task_id,
+                host_dirty_warning,
             },
             raw_brief: req.brief,
             input_paths: remote_local_paths,
+            prior_job_id: req.prior_job_id,
         };
         let cas_inputs = req.cas_inputs;
         let this = Arc::clone(self);
@@ -2452,6 +3105,9 @@ impl ContractorsManager {
             allowed_hosts: entry.view.allowed_hosts.clone(),
             input_mode: entry.view.input_mode,
             input_paths: entry.input_paths.clone(),
+            project_id: entry.view.project_id.clone(),
+            task_id: entry.view.task_id.clone(),
+            prior_job_id: entry.prior_job_id.clone(),
         };
 
         let mgr_for_ev = Arc::clone(&self);
@@ -2485,6 +3141,19 @@ impl ContractorsManager {
                             rec.detail.summary.error =
                                 done.error.as_deref().map(escape_untrusted_display_text);
                             rec.detail.summary.synced_session = done.synced_session;
+                            if done.project_id.is_some() {
+                                rec.detail.summary.project_id = done.project_id;
+                            }
+                            if done.task_id.is_some() {
+                                rec.detail.summary.task_id = done.task_id;
+                            }
+                            if done.task_state.is_some() {
+                                rec.detail.summary.task_state = done.task_state;
+                            }
+                            if done.host_dirty_warning {
+                                rec.detail.summary.host_dirty_warning = true;
+                            }
+                            rec.detail.changed_files = done.changed_files;
                             rec.detail.final_answer_plain = done
                                 .final_answer
                                 .as_deref()
@@ -2654,14 +3323,29 @@ impl ContractorsManager {
         cas_inputs: Vec<CasInputEntry>,
     ) {
         if entry.view.input_mode == ContractorInputMode::Staged && !cas_inputs.is_empty() {
-            let contractor_root = {
+            let (contractor_root, proj_opt) = {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.settings.contractor_root.clone()
+                let p = entry
+                    .view
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| guard.projects.get(pid).cloned());
+                (guard.settings.contractor_root.clone(), p)
             };
-            let workspace = contractor_root
-                .join("jobs")
-                .join(&entry.view.job_id)
-                .join("workspace");
+            let workspace = match (&proj_opt, entry.view.task_id.as_deref()) {
+                (Some(p), Some(tid)) => ensure_task_workspace_ready(&contractor_root, p, tid)
+                    .map(|(ws, _)| ws)
+                    .unwrap_or_else(|_| {
+                        contractor_root
+                            .join("jobs")
+                            .join(&entry.view.job_id)
+                            .join("workspace")
+                    }),
+                _ => contractor_root
+                    .join("jobs")
+                    .join(&entry.view.job_id)
+                    .join("workspace"),
+            };
             if let Err(err) =
                 materialize_cas_inputs_into_workspace(&contractor_root, &cas_inputs, &workspace)
             {
@@ -2692,19 +3376,33 @@ impl ContractorsManager {
         // flush & checkpoint SQLite session history cleanly before any SIGKILL fallback.
         let _ = kill_marked_tree(&mark, Duration::from_millis(650));
 
-        let (contractor_root, sync_history_enabled, recipe_vendor) = {
+        let (contractor_root, sync_history_enabled, recipe_vendor, project_base_opt) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let vendor = find_recipe(&guard.settings, &entry.view.recipe_id)
                 .map(|r| r.vendor)
                 .unwrap_or(ContractorVendor::CustomAcp);
+            let pbase = match (&entry.view.project_id, &entry.view.task_id) {
+                (Some(pid), Some(tid)) => guard
+                    .projects
+                    .get(pid)
+                    .and_then(|p| p.tasks.get(tid))
+                    .map(|t| (pid.clone(), tid.clone(), t.base_commit_oid.clone())),
+                _ => None,
+            };
             (
                 guard.settings.contractor_root.clone(),
                 guard.settings.sync_session_history,
                 vendor,
+                pbase,
             )
         };
         let job_dir = contractor_root.join("jobs").join(&job_id);
-        let workspace = job_dir.join("workspace");
+        let workspace = match &project_base_opt {
+            Some((pid, tid, _)) => {
+                crate::projects::project_task_workspace_dir(&contractor_root, pid, tid)
+            }
+            None => job_dir.join("workspace"),
+        };
         let job_home = job_dir.join("home");
         let staging_dir = contractor_root.join("staging").join(&job_id);
         let zero_lingering = count_marked_processes(&mark) == 0;
@@ -2752,14 +3450,53 @@ impl ContractorsManager {
 
         match outcome {
             Ok((final_answer, _)) => {
-                let staged_res = if zero_lingering {
-                    stage_outbox_deliverables(&workspace, &staging_dir)
-                } else {
+                let mut round_changed_files: Vec<ProjectChangedFileView> = Vec::new();
+                let mut round_head_oid: Option<String> = None;
+
+                let staged_res = if !zero_lingering {
                     Err("lingering_marked_process: refused post-exit outbox intake".into())
+                } else if let Some((ref pid, ref tid, ref base_oid)) = project_base_opt {
+                    match finalize_task_round_after_exit(
+                        &contractor_root,
+                        pid,
+                        tid,
+                        base_oid,
+                        &job_id,
+                        &entry.view.recipe_id,
+                        &*self.cfg.leak_detector,
+                    ) {
+                        Ok(fin) => {
+                            let changed_rel: Vec<String> = fin
+                                .changed_files
+                                .iter()
+                                .filter(|cf| cf.kind != ProjectFileChangeKind::Deleted)
+                                .map(|cf| cf.path.clone())
+                                .collect();
+                            round_head_oid = Some(fin.head_commit_oid);
+                            round_changed_files = fin.changed_files;
+                            stage_project_task_deliverables(&workspace, &changed_rel, &staging_dir)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    stage_outbox_deliverables(&workspace, &staging_dir)
                 };
 
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let root = guard.settings.contractor_root.clone();
+                if let (Some((ref pid, ref tid, _)), Some(ref h_oid)) =
+                    (&project_base_opt, &round_head_oid)
+                {
+                    if let Some(proj) = guard.projects.get_mut(pid) {
+                        if let Some(task) = proj.tasks.get_mut(tid) {
+                            task.head_commit_oid = Some(h_oid.clone());
+                            task.changed_file_count = round_changed_files.len();
+                            task.updated_at_ms = now_ms();
+                        }
+                        proj.updated_at_ms = now_ms();
+                        let _ = save_stored_projects(&root, &guard.projects);
+                    }
+                }
                 if let Some(rec) = guard.jobs.get_mut(&job_id) {
                     if let Some(synced) = synced_history {
                         push_job_event(
@@ -2785,6 +3522,7 @@ impl ContractorsManager {
                                 rec.detail.final_answer_plain =
                                     Some(escape_untrusted_display_text(&final_answer));
                                 rec.detail.staged_files = staged_files;
+                                rec.detail.changed_files = round_changed_files;
                                 rec.raw_final_answer = Some(final_answer);
                                 rec.staging_dev_ino = Some(staging_id);
                             }
@@ -2857,14 +3595,26 @@ impl ContractorsManager {
 
         scan_homes_for_multi_hardlinks(&self.cfg.along_homes).map_err(|e| e.to_string())?;
 
-        let (recipe, contractor_root, toolchains, deadline_secs) = {
+        let (recipe, contractor_root, toolchains, deadline_secs, project_snapshot) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let r = find_recipe(&guard.settings, &entry.view.recipe_id)?;
+            let psnap = match (&entry.view.project_id, &entry.view.task_id) {
+                (Some(pid), Some(tid)) => {
+                    let p = guard
+                        .projects
+                        .get(pid)
+                        .cloned()
+                        .ok_or_else(|| format!("project_not_found: {pid}"))?;
+                    Some((p, tid.clone()))
+                }
+                _ => None,
+            };
             (
                 r,
                 guard.settings.contractor_root.clone(),
                 guard.settings.approved_toolchain_roots.clone(),
                 guard.settings.job_deadline_secs,
+                psnap,
             )
         };
 
@@ -2892,7 +3642,18 @@ impl ContractorsManager {
                 })?;
 
         let job_dir = contractor_root.join("jobs").join(job_id);
-        let workspace = job_dir.join("workspace");
+        let workspace = if let Some((ref proj, ref tid)) = project_snapshot {
+            let (ws, _) = ensure_task_workspace_ready(&contractor_root, proj, tid)?;
+            ws
+        } else {
+            let ws = job_dir.join("workspace");
+            fs::create_dir_all(ws.join("outbox")).map_err(|e| e.to_string())?;
+            if let Some(ref prev_id) = entry.prior_job_id {
+                let prev_ws = contractor_root.join("jobs").join(prev_id).join("workspace");
+                let _ = copy_prior_ephemeral_workspace(&prev_ws, &ws);
+            }
+            ws
+        };
         let job_home = job_dir.join("home");
         fs::create_dir_all(workspace.join("outbox")).map_err(|e| e.to_string())?;
         fs::create_dir_all(&job_home).map_err(|e| e.to_string())?;

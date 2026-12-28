@@ -7,6 +7,7 @@ pub mod history_sync;
 pub mod intake;
 pub mod manager;
 pub mod model;
+pub mod projects;
 pub mod proxy;
 pub mod recipes;
 pub mod usage;
@@ -21,7 +22,7 @@ pub use intake::{
     classify_vault_deliverable_eligibility, copy_inputs_into_workspace,
     import_staged_deliverables_to_vault, import_staged_deliverables_with_options,
     infer_deliverable_content_type, read_staged_deliverable_slice, stage_outbox_deliverables,
-    validate_and_scan_inputs, validate_deliverable_filename,
+    stage_project_task_deliverables, validate_and_scan_inputs, validate_deliverable_filename,
 };
 pub use manager::{
     build_vetted_vendor_install_script, check_volume_free_space, CommissionRequest,
@@ -32,16 +33,18 @@ pub use model::{
     canonical_prompt_recipe_label, context_holds_contractor_output, escape_untrusted_display_text,
     wrap_contractor_deliverable, ApprovalDecisionView, ApprovalKind, CasInputEntry,
     CasManifestCheckView, ChannelKind, ContractorComputeNodeView, ContractorInputMode,
-    ContractorJobDetail, ContractorJobState, ContractorJobSummary, ContractorNetworkMode,
-    ContractorRecipe, ContractorRecipeView, ContractorRegionOption, ContractorSettings,
-    ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView, ContractorVendor,
-    DeliverableConflictPolicy, DeliverableImportOptions, DeliverableImportReceipt,
-    InputFilePreview, JobEventView, OAuthCallbackRelayView, PendingCommissionView,
-    PersistedContractorRecord, SkippedDeliverableFile, StagedDeliverableFile,
-    StagedDeliverableSliceView, SyncedSessionHistoryView, VendorInstallState,
-    VendorInstallStatusView, VendorPlanOverride, VendorSignInOptions, VendorSignInSessionView,
-    VendorSignInStatusView, WorkerApprovedJobRequest, CONTRACTORS_CAPABILITY, CONTRACTORS_NS,
-    CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
+    ContractorJobDetail, ContractorJobDiffView, ContractorJobState, ContractorJobSummary,
+    ContractorNetworkMode, ContractorProjectCreateRequest, ContractorProjectTaskState,
+    ContractorProjectTaskView, ContractorProjectView, ContractorRecipe, ContractorRecipeView,
+    ContractorRegionOption, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
+    ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
+    DeliverableImportReceipt, InputFilePreview, JobEventView, OAuthCallbackRelayView,
+    PendingCommissionView, PersistedContractorRecord, ProjectChangedFileView,
+    ProjectFileChangeKind, ProjectTaskDiscardReceipt, ProjectTaskMergeReceipt,
+    SkippedDeliverableFile, StagedDeliverableFile, StagedDeliverableSliceView,
+    SyncedSessionHistoryView, VendorInstallState, VendorInstallStatusView, VendorPlanOverride,
+    VendorSignInOptions, VendorSignInSessionView, VendorSignInStatusView, WorkerApprovedJobRequest,
+    CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
 };
 pub use proxy::{
     collect_local_interface_ips, host_matches_allowlist, is_forbidden_local_or_special_ip,

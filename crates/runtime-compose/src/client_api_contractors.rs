@@ -423,6 +423,19 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             })?,
             None => cap_contractors::ContractorInputMode::Staged,
         };
+        let project_id = body
+            .get("project_id")
+            .or_else(|| body.get("project"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let task_id = body
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         let pending = self
             .manager
@@ -435,6 +448,9 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
                 input_paths,
                 target_device,
                 input_mode,
+                project_id,
+                task_id,
+                prior_job_id: None,
             })
             .map_err(|e| map_contractor_error(&e))?;
         to_value(pending)
@@ -607,6 +623,64 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             .execute_worker_approved_job(req)
             .map_err(|e| map_contractor_error(&e))?;
         to_value(summary)
+    }
+
+    fn list_projects(&self) -> Result<Value, ClientError> {
+        to_value(self.manager.list_projects())
+    }
+
+    fn create_project(&self, body: &Value) -> Result<Value, ClientError> {
+        let req: cap_contractors::ContractorProjectCreateRequest =
+            serde_json::from_value(body.clone()).map_err(|_| {
+                ClientError::new(
+                    ClientErrorCode::InvalidRequest,
+                    "invalid project creation request",
+                )
+            })?;
+        let view = self
+            .manager
+            .create_project(req)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(view)
+    }
+
+    fn sync_project(&self, project_id: &str) -> Result<Value, ClientError> {
+        let view = self
+            .manager
+            .sync_project(project_id)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(view)
+    }
+
+    fn delete_project(&self, project_id: &str) -> Result<Value, ClientError> {
+        self.manager
+            .delete_project(project_id)
+            .map_err(|e| map_contractor_error(&e))?;
+        Ok(serde_json::json!({ "deleted": true, "project_id": project_id }))
+    }
+
+    fn merge_project_task(&self, project_id: &str, task_id: &str) -> Result<Value, ClientError> {
+        let receipt = self
+            .manager
+            .merge_project_task(project_id, task_id)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(receipt)
+    }
+
+    fn discard_project_task(&self, project_id: &str, task_id: &str) -> Result<Value, ClientError> {
+        let receipt = self
+            .manager
+            .discard_project_task(project_id, task_id)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(receipt)
+    }
+
+    fn get_job_diff(&self, job_id: &str) -> Result<Value, ClientError> {
+        let diff = self
+            .manager
+            .get_job_diff(job_id)
+            .map_err(|e| map_contractor_error(&e))?;
+        to_value(diff)
     }
 }
 

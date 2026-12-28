@@ -116,10 +116,12 @@ pub fn format_runtime_architecture_section(info: &RuntimeInfoView) -> Option<Str
              `grok` / Grok, `antigravity` / Google Antigravity, `kimi`, `minimax`, `deepseek`, \
              `qwen`, `zcode`) run outside the workspace inside an isolated OS kernel sandbox on \
              this host or any paired non-mobile Mesh compute node (secondary Mac, Windows PC, \
-             Linux server, or Cloud Worker); inspect paired Mesh devices and per-device ready \
-             recipes via `contractors__nodes`, and commission jobs via `contractors__commission` \
-             (optional `device` parameter; distinct from in-workspace child agents in \
-             `# Available Children`), which queues a mandatory human approval before launch\n",
+             Linux server, or Cloud Worker); inspect paired Mesh devices via `contractors__nodes`, \
+             list or create persistent sandbox Git projects via `contractors__projects`, and \
+             commission jobs via `contractors__commission` (optional `device`, `project`, and \
+             `task_id` for multi-round development in one isolated project workspace before \
+             merging to `main`; distinct from in-workspace child agents in `# Available Children`), \
+             which queues a mandatory human approval before launch\n",
         );
     }
     if info

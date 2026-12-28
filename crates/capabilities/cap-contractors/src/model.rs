@@ -419,6 +419,12 @@ pub struct WorkerApprovedJobRequest {
     pub cas_inputs: Vec<CasInputEntry>,
     #[serde(default)]
     pub remote_local_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_job_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +461,12 @@ pub struct PendingCommissionView {
     pub target_device_name: Option<String>,
     #[serde(default)]
     pub input_mode: ContractorInputMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub host_dirty_warning: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -565,6 +577,14 @@ pub struct ContractorJobSummary {
     pub target_device_name: Option<String>,
     #[serde(default)]
     pub input_mode: ContractorInputMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_state: Option<ContractorProjectTaskState>,
+    #[serde(default)]
+    pub host_dirty_warning: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -576,6 +596,138 @@ pub struct ContractorJobDetail {
     pub final_answer_plain: Option<String>,
     pub staged_files: Vec<StagedDeliverableFile>,
     pub rule_set_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<ProjectChangedFileView>,
+}
+
+/// Request payload to create a standalone sandbox-managed project or register a host-linked Git
+/// project mirror under `<contractor_root>/projects/<project_id>/base.git` (`CONTRACT-258`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractorProjectCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_repo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractorProjectTaskState {
+    #[default]
+    Active,
+    Merged,
+    Discarded,
+}
+
+impl ContractorProjectTaskState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Merged => "merged",
+            Self::Discarded => "discarded",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractorProjectTaskView {
+    pub task_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub state: ContractorProjectTaskState,
+    pub base_commit_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_commit_oid: Option<String>,
+    #[serde(default)]
+    pub job_ids: Vec<String>,
+    #[serde(default)]
+    pub changed_file_count: usize,
+    pub workspace_present: bool,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractorProjectView {
+    pub project_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_repo_path: Option<String>,
+    pub default_branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_head_oid: Option<String>,
+    #[serde(default)]
+    pub host_dirty_working_tree: bool,
+    pub active_task_count: usize,
+    #[serde(default)]
+    pub tasks: Vec<ContractorProjectTaskView>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProjectFileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectChangedFileView {
+    pub path: String,
+    pub kind: ProjectFileChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractorJobDiffView {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit_oid: Option<String>,
+    #[serde(default)]
+    pub changed_files: Vec<ProjectChangedFileView>,
+    #[serde(default)]
+    pub unified_diff: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectTaskMergeReceipt {
+    pub project_id: String,
+    pub task_id: String,
+    pub target_branch: String,
+    pub merged_commit_oid: String,
+    pub host_repo_updated: bool,
+    pub task_workspace_cleaned: bool,
+    #[serde(default)]
+    pub changed_files: Vec<ProjectChangedFileView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectTaskDiscardReceipt {
+    pub project_id: String,
+    pub task_id: String,
+    pub task_workspace_cleaned: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

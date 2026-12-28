@@ -4595,6 +4595,9 @@ impl RemoteContractorDispatcher for LoopbackMeshDispatcher {
                 input_mode: req.input_mode,
                 cas_inputs,
                 remote_local_inputs,
+                project_id: req.project_id,
+                task_id: req.task_id,
+                prior_job_id: req.prior_job_id,
             })?;
 
         let detail = self
@@ -4615,6 +4618,11 @@ impl RemoteContractorDispatcher for LoopbackMeshDispatcher {
             staged_files: detail.staged_files,
             rule_set_sha256: detail.rule_set_sha256,
             synced_session: detail.summary.synced_session,
+            project_id: detail.summary.project_id,
+            task_id: detail.summary.task_id,
+            task_state: detail.summary.task_state,
+            host_dirty_warning: detail.summary.host_dirty_warning,
+            changed_files: detail.changed_files,
         })
     }
 
@@ -4734,6 +4742,7 @@ for raw in sys.stdin:
             input_paths: vec![p_in1.clone(), p_in2.clone()],
             target_device: Some("Cloud Linux Worker".into()),
             input_mode: ContractorInputMode::Staged,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(c1.target_device_id.as_deref(), Some("dev-cloud-1"));
@@ -4835,6 +4844,7 @@ for raw in sys.stdin:
             input_paths: vec![p_in1, p_in2],
             target_device: Some("dev-cloud-1".into()),
             input_mode: ContractorInputMode::Staged,
+            ..Default::default()
         })
         .unwrap();
     primary
@@ -4869,6 +4879,7 @@ for raw in sys.stdin:
             input_paths: vec![worker_only_file],
             target_device: Some("dev-cloud-1".into()),
             input_mode: ContractorInputMode::RemoteLocal,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(c3.input_mode, ContractorInputMode::RemoteLocal);
@@ -5297,5 +5308,417 @@ for raw in sys.stdin:
     assert_eq!(
         done.final_answer_plain.as_deref(),
         Some("AGY_161_OK:aux=True")
+    );
+}
+
+#[tokio::test]
+async fn t26_sandbox_project_mirror_multi_round_iteration_parallel_merge_and_auto_cleanup() {
+    use cap_contractors::{
+        ContractorProjectCreateRequest, ContractorProjectTaskState, ProjectFileChangeKind,
+    };
+    use std::process::Command;
+
+    let h = TestHarness::build(false, Some(RelayReport::none()));
+    fs::write(h.vault_home.join("vault-secret.md"), b"TOP_SECRET_VAULT").unwrap();
+
+    // 1. Initialize a real host Git repository under `h.input_dir.join("my-website")` with:
+    //    - Committed `main` (`index.html`, `README.md`)
+    //    - Sensitive remote URL + executable host pre-commit hook (which MUST be stripped from
+    //      `base.git` and NEVER executed during host-brokered merges!)
+    //    - Uncommitted dirty modification in `README.md` (`UNCOMMITTED_DRAFT_LINE`) to verify
+    //      Owner Decision 1 (Option 1: committed HEAD only + `host_dirty_warning == true`).
+    let host_repo = h.input_dir.join("my-website");
+    fs::create_dir_all(&host_repo).unwrap();
+    let hook_canary = h.input_dir.join("hook_executed_canary.txt");
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(&host_repo)
+            .args([
+                "-c",
+                "user.name=Test Owner",
+                "-c",
+                "user.email=owner@test.local",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "--initial-branch=main"]);
+    fs::write(host_repo.join("index.html"), b"<html><body><h1>Home V1</h1></body></html>\n").unwrap();
+    fs::write(host_repo.join("README.md"), b"# My Website\nStable committed line.\n").unwrap();
+    run_git(&["add", "index.html", "README.md"]);
+    run_git(&["commit", "-m", "Initial main commit"]);
+    run_git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://ghp_SECRET_REMOTE_TOKEN_999@github.com/example/my-website.git",
+    ]);
+
+    let pre_commit_hook = host_repo.join(".git/hooks/pre-commit");
+    fs::write(
+        &pre_commit_hook,
+        format!("#!/bin/sh\necho HOOK_FIRED > '{}'\nexit 99\n", hook_canary.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pre_commit_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Leave an uncommitted local draft edit in the host repo!
+    fs::write(
+        host_repo.join("README.md"),
+        b"# My Website\nStable committed line.\nUNCOMMITTED_DRAFT_LINE\n",
+    )
+    .unwrap();
+
+    // Register host-linked project mirror!
+    let proj_view = h
+        .manager
+        .create_project(ContractorProjectCreateRequest {
+            id: None,
+            name: Some("My Website".into()),
+            host_repo_path: Some(host_repo.to_string_lossy().into_owned()),
+            default_branch: None,
+        })
+        .unwrap();
+    assert_eq!(proj_view.project_id, "my-website");
+    assert_eq!(proj_view.default_branch, "main");
+    assert!(
+        proj_view.host_dirty_working_tree,
+        "must detect uncommitted edits on host repo"
+    );
+
+    let base_cfg = fs::read_to_string(
+        h.contractor_root
+            .join("projects/my-website/base.git/config"),
+    )
+    .unwrap();
+    assert!(
+        !base_cfg.contains("ghp_SECRET_REMOTE_TOKEN_999") && !base_cfg.contains("remote"),
+        "base.git/config must be scrubbed of remote tokens: {base_cfg}"
+    );
+
+    // 2. Register a Seatbelt-sandboxed ACP contractor that tests:
+    //    - Vault AND `host_repo` remain completely unreadable/unwritable inside Seatbelt!
+    //    - `UNCOMMITTED_DRAFT_LINE` is NOT present in sandbox `README.md` (`Option 1`).
+    //    - Multi-round persistence across Round 1 (`commission`) and Round 2 (`follow_up`).
+    //    - Malicious `.git/hooks/post-merge` & `.git/config` planted inside sandbox are scrubbed & never cross to host!
+    let proj_bin = write_executable_python(
+        &h.toolchain_dir,
+        "proj-dev-acp",
+        &format!(
+            r###"
+import json, os, sys
+
+VAULT_FILE = {vault_file:?}
+HOST_FILE = {host_file:?}
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":1}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"sessionId":"s-proj"}}}}), flush=True)
+    elif m == "session/prompt":
+        prompt_txt = json.dumps(msg.get("params", {{}}))
+        vault_blocked = False
+        host_blocked = False
+        try:
+            open(VAULT_FILE).read()
+        except Exception:
+            vault_blocked = True
+        try:
+            open(HOST_FILE).read()
+        except Exception:
+            host_blocked = True
+
+        readme = open("README.md").read()
+        has_draft = "UNCOMMITTED_DRAFT_LINE" in readme
+
+        if "ROUND_1" in prompt_txt:
+            os.makedirs("src", exist_ok=True)
+            open("src/pricing.html", "w").write("<section>Pricing V1</section>\n")
+            # Attempt host-execution poisoning inside sandbox `.git`!
+            os.makedirs(".git/hooks", exist_ok=True)
+            open(".git/hooks/post-merge", "w").write("#!/bin/sh\nexit 88\n")
+            os.chmod(".git/hooks/post-merge", 0o755)
+            open(".git/config", "a").write("\n[core]\n\tsshCommand = /usr/bin/false\n")
+            ans = f"R1_OK:vault_blocked={{vault_blocked}}:host_blocked={{host_blocked}}:has_draft={{has_draft}}"
+        elif "ROUND_2" in prompt_txt:
+            r1_preserved = os.path.isfile("src/pricing.html")
+            open("src/pricing.css", "w").write(".pricing {{ color: teal; }}\n")
+            open("index.html", "w").write("<html><body><h1>Home V2 + Pricing</h1></body></html>\n")
+            ans = f"R2_OK:r1_preserved={{r1_preserved}}"
+        elif "PARALLEL_TASK_2" in prompt_txt:
+            isolated_from_t1 = not os.path.exists("src/pricing.html")
+            os.makedirs("docs", exist_ok=True)
+            open("docs/changelog.md", "w").write("## v2 Changelog\n- Parallel docs task\n")
+            ans = f"T2_OK:isolated={{isolated_from_t1}}"
+        else:
+            ans = "UNKNOWN_ROUND"
+
+        print(json.dumps({{
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":ans}}}}}}
+        }}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        break
+"###,
+            vault_file = h.vault_home.join("vault-secret.md").to_string_lossy(),
+            host_file = host_repo.join("README.md").to_string_lossy(),
+        ),
+    );
+    h.manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "proj-acp".into(),
+            display_name: "Project Dev ACP".into(),
+            vendor: ContractorVendor::CustomAcp,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec![proj_bin.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+
+    // Round 1 on Task 1:
+    let r1_pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "proj-acp".into(),
+            brief: "ROUND_1: build pricing component".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            project_id: Some("my-website".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r1_pending.project_id.as_deref(), Some("my-website"));
+    assert!(
+        r1_pending.host_dirty_warning,
+        "approval view must warn about uncommitted host edits"
+    );
+    let task1_id = r1_pending.task_id.clone().expect("minted task_id");
+
+    h.manager
+        .decide_approval(&r1_pending.approval_id, true, &r1_pending.brief_sha256)
+        .unwrap();
+    let r1_done = h
+        .manager
+        .wait_for_terminal(&r1_pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        r1_done.summary.state,
+        ContractorJobState::Finished,
+        "r1 failed: {:?}",
+        r1_done.summary.error
+    );
+    assert_eq!(
+        r1_done.final_answer_plain.as_deref(),
+        Some("R1_OK:vault_blocked=True:host_blocked=True:has_draft=False")
+    );
+
+    // Round 2 via `queue_follow_up` on Task 1 -> MUST reuse `tasks/<task1_id>/workspace`!
+    let r2_pending = h
+        .manager
+        .queue_follow_up(&r1_pending.job_id, "agent-main", "ROUND_2: add pricing styles and update home")
+        .unwrap();
+    assert_eq!(r2_pending.project_id.as_deref(), Some("my-website"));
+    assert_eq!(r2_pending.task_id.as_deref(), Some(task1_id.as_str()));
+
+    h.manager
+        .decide_approval(&r2_pending.approval_id, true, &r2_pending.brief_sha256)
+        .unwrap();
+    let r2_done = h
+        .manager
+        .wait_for_terminal(&r2_pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(r2_done.summary.state, ContractorJobState::Finished);
+    assert_eq!(
+        r2_done.final_answer_plain.as_deref(),
+        Some("R2_OK:r1_preserved=True")
+    );
+    // Only the 3 changed/added files are staged (untouched `README.md` is NOT staged!).
+    let staged_names: Vec<&str> = r2_done.staged_files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        staged_names,
+        vec!["index.html", "src/pricing.css", "src/pricing.html"]
+    );
+    let diff = h.manager.get_job_diff(&r2_pending.job_id).unwrap();
+    assert_eq!(diff.changed_files.len(), 3);
+    assert!(diff.unified_diff.contains("+<section>Pricing V1</section>"));
+    assert!(diff.unified_diff.contains("+.pricing { color: teal; }"));
+
+    // Host repo `src/pricing.html` does NOT exist yet before human merge!
+    assert!(!host_repo.join("src/pricing.html").exists());
+
+    // 3. Parallel Task 2 on the same project starts from clean `main` without seeing Task 1's unmerged edits!
+    let t2_pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "proj-acp".into(),
+            brief: "PARALLEL_TASK_2: write release changelog".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            project_id: Some("my-website".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let task2_id = t2_pending.task_id.clone().unwrap();
+    assert_ne!(task1_id, task2_id);
+    h.manager
+        .decide_approval(&t2_pending.approval_id, true, &t2_pending.brief_sha256)
+        .unwrap();
+    let t2_done = h
+        .manager
+        .wait_for_terminal(&t2_pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        t2_done.final_answer_plain.as_deref(),
+        Some("T2_OK:isolated=True")
+    );
+
+    // 4. Merging while host working tree still has uncommitted edits refuses safely (`merge_host_dirty`)!
+    let dirty_merge_err = h
+        .manager
+        .merge_project_task("my-website", &task1_id)
+        .unwrap_err();
+    assert!(
+        dirty_merge_err.starts_with("merge_host_dirty:"),
+        "expected merge_host_dirty, got: {dirty_merge_err}"
+    );
+
+    // Clean uncommitted edit on host repo, then merge Task 1 -> fast-forwards `main` & deletes `tasks/<task1_id>` (`Plan A`)!
+    run_git(&["checkout", "--", "README.md"]);
+    let task1_dir = h
+        .contractor_root
+        .join("projects/my-website/tasks")
+        .join(&task1_id);
+    assert!(task1_dir.is_dir());
+
+    let m1 = h.manager.merge_project_task("my-website", &task1_id).unwrap();
+    assert!(m1.host_repo_updated);
+    assert!(m1.task_workspace_cleaned);
+    assert!(
+        !task1_dir.exists(),
+        "Plan A must auto-delete tasks/<task1_id> right after merge to main"
+    );
+    assert!(host_repo.join("src/pricing.html").is_file());
+    assert!(host_repo.join("src/pricing.css").is_file());
+    assert!(
+        fs::read_to_string(host_repo.join("index.html"))
+            .unwrap()
+            .contains("Home V2 + Pricing")
+    );
+    assert!(
+        !host_repo.join(".git/hooks/post-merge").exists(),
+        "sandbox-planted .git/hooks/post-merge must NEVER transfer to host repo"
+    );
+    assert!(
+        !hook_canary.exists(),
+        "host .git/hooks/pre-commit must NEVER execute during Along host-brokered merge"
+    );
+    assert_eq!(
+        h.manager
+            .get_job(&r2_pending.job_id)
+            .unwrap()
+            .summary
+            .task_state,
+        Some(ContractorProjectTaskState::Merged)
+    );
+    // Persisted diff remains readable even after `tasks/<task1_id>` was deleted!
+    assert_eq!(
+        h.manager.get_job_diff(&r2_pending.job_id).unwrap().changed_files.len(),
+        3
+    );
+
+    // Merge parallel Task 2 -> cleanly 3-way merges `docs/changelog.md` onto `main` & auto-cleans `tasks/<task2_id>`!
+    let task2_dir = h
+        .contractor_root
+        .join("projects/my-website/tasks")
+        .join(&task2_id);
+    let m2 = h.manager.merge_project_task("my-website", &task2_id).unwrap();
+    assert!(m2.host_repo_updated);
+    assert!(m2.task_workspace_cleaned);
+    assert!(!task2_dir.exists());
+    assert!(host_repo.join("docs/changelog.md").is_file());
+    assert!(host_repo.join("src/pricing.html").is_file());
+    assert_eq!(
+        m2.changed_files[0].kind,
+        ProjectFileChangeKind::Added
+    );
+
+    // 5. Standalone sandbox-managed project via `contractors__projects` callable + `discard_project_task` cleanup!
+    let family = ContractorsFamily::new(ContractorsCallableDeps {
+        manager: Arc::clone(&h.manager),
+        grant: Arc::new(AllowAllGrant),
+        leak: Arc::new(DefaultLeakDetector::new()),
+        injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
+    });
+    let mut ctx = test_host_ctx();
+    ctx.function = "contractors::projects".into();
+    let create_out = family
+        .invoke(
+            "contractors__projects",
+            ctx,
+            "call-proj-create",
+            json!({ "action": "create", "name": "Sandbox Starter" }),
+        )
+        .await
+        .unwrap();
+    assert!(!create_out.is_error, "create project err: {}", create_out.content);
+    let created_val: Value = serde_json::from_str(&create_out.content).unwrap();
+    assert_eq!(created_val["project_id"], "sandbox-starter");
+
+    let s_pending = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "proj-acp".into(),
+            brief: "ROUND_1: standalone prototype".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            project_id: Some("sandbox-starter".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let s_tid = s_pending.task_id.clone().unwrap();
+    h.manager
+        .decide_approval(&s_pending.approval_id, true, &s_pending.brief_sha256)
+        .unwrap();
+    let _ = h
+        .manager
+        .wait_for_terminal(&s_pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+
+    let disc = h
+        .manager
+        .discard_project_task("sandbox-starter", &s_tid)
+        .unwrap();
+    assert!(disc.task_workspace_cleaned);
+    assert!(
+        !h.contractor_root
+            .join("projects/sandbox-starter/tasks")
+            .join(&s_tid)
+            .exists()
     );
 }

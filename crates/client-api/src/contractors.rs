@@ -54,6 +54,14 @@ pub const TPL_CONTRACTORS_JOB_CANCEL: &str = "/client/contractors/jobs/{job_id}:
 pub const TPL_CONTRACTORS_JOB_IMPORT: &str = "/client/contractors/jobs/{job_id}:import";
 pub const TPL_CONTRACTORS_JOB_READ_DELIVERABLE: &str =
     "/client/contractors/jobs/{job_id}:read-deliverable";
+pub const TPL_CONTRACTORS_JOB_DIFF: &str = "/client/contractors/jobs/{job_id}/diff";
+pub const PATH_CONTRACTORS_PROJECTS: &str = "/client/contractors/projects";
+pub const TPL_CONTRACTORS_PROJECT_SYNC: &str = "/client/contractors/projects/{project_id}:sync";
+pub const TPL_CONTRACTORS_PROJECT_DELETE: &str = "/client/contractors/projects/{project_id}:delete";
+pub const TPL_CONTRACTORS_PROJECT_TASK_MERGE: &str =
+    "/client/contractors/projects/{project_id}/tasks/{task_id}:merge";
+pub const TPL_CONTRACTORS_PROJECT_TASK_DISCARD: &str =
+    "/client/contractors/projects/{project_id}/tasks/{task_id}:discard";
 
 /// Sync client-api port over the host's `ContractorsManager` (`CONTRACT-255`).
 pub trait ContractorsProvider: Send + Sync + 'static {
@@ -132,6 +140,54 @@ pub trait ContractorsProvider: Send + Sync + 'static {
             "contractor worker execution unavailable",
         ))
     }
+    fn list_projects(&self) -> Result<Value, ClientError> {
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor projects unavailable",
+        ))
+    }
+    fn create_project(&self, body: &Value) -> Result<Value, ClientError> {
+        let _ = body;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor projects unavailable",
+        ))
+    }
+    fn sync_project(&self, project_id: &str) -> Result<Value, ClientError> {
+        let _ = project_id;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor projects unavailable",
+        ))
+    }
+    fn delete_project(&self, project_id: &str) -> Result<Value, ClientError> {
+        let _ = project_id;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor projects unavailable",
+        ))
+    }
+    fn merge_project_task(&self, project_id: &str, task_id: &str) -> Result<Value, ClientError> {
+        let _ = (project_id, task_id);
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor projects unavailable",
+        ))
+    }
+    fn discard_project_task(&self, project_id: &str, task_id: &str) -> Result<Value, ClientError> {
+        let _ = (project_id, task_id);
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor projects unavailable",
+        ))
+    }
+    fn get_job_diff(&self, job_id: &str) -> Result<Value, ClientError> {
+        let _ = job_id;
+        Err(ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "contractor job diff unavailable",
+        ))
+    }
 }
 
 /// Map a typed `cap-contractors` error string (`"<token>: <reason>"`) onto a safe [`ClientError`]
@@ -150,18 +206,35 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         | "unknown_vendor_or_recipe"
         | "unknown_recipe"
         | "unknown_target_device"
+        | "project_not_found"
+        | "task_not_found"
         | "cas_blob_missing"
         | "deliverable_not_found" => ClientErrorCode::NotFound,
         "egress_leak_blocked"
         | "input_not_in_approved_roots"
         | "input_symlink_refused"
         | "target_dir_symlink_refused"
+        | "git_dir_symlink_refused"
+        | "task_workspace_symlink_refused"
         | "credential_symlink_refused" => ClientErrorCode::Forbidden,
         "contractors_disabled"
         | "consent_required"
         | "relay_requires_pinned"
         | "daily_limit_reached"
         | "brief_hash_mismatch"
+        | "vendor_auth_required"
+        | "project_already_exists"
+        | "project_repo_empty_commits"
+        | "project_branch_missing"
+        | "project_has_running_job"
+        | "project_task_running"
+        | "task_not_active"
+        | "task_workspace_missing"
+        | "merge_nothing_to_merge"
+        | "merge_branch_mismatch"
+        | "merge_host_dirty"
+        | "merge_untracked_collision"
+        | "merge_conflict"
         | "import_invalid_state"
         | "import_no_staging"
         | "import_integrity_mismatch"
@@ -474,6 +547,96 @@ pub fn register_contractors_family(
             PATH_CONTRACTORS_JOBS_EXECUTE_WORKER,
             HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
                 p.execute_worker_job(&ctx.body)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Get,
+            TPL_CONTRACTORS_JOB_DIFF,
+            HandlerSpec::read(true, move |ctx: &HandlerCtx| {
+                let job_id = ctx.path_param("job_id")?;
+                p.get_job_diff(&job_id)
+            })
+            .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Get,
+            PATH_CONTRACTORS_PROJECTS,
+            HandlerSpec::read(true, move |_ctx| {
+                let projects = p.list_projects()?;
+                Ok(json!({ "projects": projects }))
+            })
+            .with_scopes(read_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route(
+            Method::Post,
+            PATH_CONTRACTORS_PROJECTS,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| p.create_project(&ctx.body))
+                .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_PROJECT_SYNC,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let project_id = ctx.path_param("project_id")?;
+                p.sync_project(&project_id)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_PROJECT_DELETE,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let project_id = ctx.path_param("project_id")?;
+                p.delete_project(&project_id)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_PROJECT_TASK_MERGE,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let project_id = ctx.path_param("project_id")?;
+                let task_id = ctx.path_param("task_id")?;
+                p.merge_project_task(&project_id, &task_id)
+            })
+            .with_scopes(write_scopes()),
+        )?;
+    }
+
+    {
+        let p = Arc::clone(&provider);
+        reg.route_templated(
+            Method::Post,
+            TPL_CONTRACTORS_PROJECT_TASK_DISCARD,
+            HandlerSpec::mutation(true, move |ctx: &HandlerCtx| {
+                let project_id = ctx.path_param("project_id")?;
+                let task_id = ctx.path_param("task_id")?;
+                p.discard_project_task(&project_id, &task_id)
             })
             .with_scopes(write_scopes()),
         )?;
