@@ -934,7 +934,7 @@ mod windows {
             } => {
                 validate_root_disjoint_from_homes(sign_in_dir, &profile.along_homes)?;
                 validate_root_disjoint_from_homes(work_dir, &profile.along_homes)?;
-                work_dir.clone()
+                sign_in_dir.clone()
             }
             SandboxKind::BrokerFileWorker { staging_dir, .. } => staging_dir.clone(),
             SandboxKind::BrokerChannelOnly { scratch_dir }

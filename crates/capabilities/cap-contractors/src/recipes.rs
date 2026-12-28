@@ -156,18 +156,12 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
             channel: ChannelKind::AcpStdio,
             binary_candidates: vec!["agy".into()],
             job_args: vec!["acp".into(), "--dangerously-skip-permissions".into()],
-            sign_in_args: vec!["acp".into()],
+            sign_in_args: vec!["login".into()],
             sign_in_files: vec![
                 ISOLATED_KEYCHAIN_MARKER.into(),
                 ".config/antigravity/credentials.json".into(),
                 ".gemini/antigravity/credentials.json".into(),
                 ".gemini/antigravity-cli/cache/acp-auth-state.json".into(),
-                ".gemini/antigravity-cli/cache/onboarding.json".into(),
-                ".gemini/antigravity-cli/jetski_state.pbtxt".into(),
-                ".gemini/antigravity-cli/installation_id".into(),
-                ".gemini/antigravity-cli/settings.json".into(),
-                ".gemini/config/.migrated".into(),
-                ".gemini/config/config.json".into(),
             ],
             sign_in_hosts: vec![
                 "accounts.google.com".into(),
@@ -183,7 +177,7 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
             ]),
             default_network: ContractorNetworkMode::Pinned,
             uses_isolated_keychain: true,
-            acp_auth_method: Some("oauth-personal".into()),
+            acp_auth_method: None,
         },
         ContractorRecipe {
             id: "kimi".into(),
@@ -1813,6 +1807,12 @@ pub fn prepare_job_home_and_symlinks(
             ".kimi-code/region",
             ".minimax/config.yaml",
             ZCODE_SECRET_REL_PATH,
+            ".gemini/antigravity-cli/cache/onboarding.json",
+            ".gemini/antigravity-cli/jetski_state.pbtxt",
+            ".gemini/antigravity-cli/installation_id",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/config/.migrated",
+            ".gemini/config/config.json",
         ] {
             if !rel_targets.iter().any(|r| r == aux) {
                 rel_targets.push(aux.to_owned());
@@ -2562,6 +2562,7 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark_and_region(
     }
     if recipe.uses_isolated_keychain {
         ensure_isolated_keychain_initialized(policy, &profile, &sign_in_dir, &env_map, &work_dir)?;
+        unlock_isolated_keychain(policy, &profile, &sign_in_dir, &env_map, &work_dir);
     }
 
     let (url_tx, url_rx) = tokio::sync::oneshot::channel::<Option<String>>();
@@ -2646,6 +2647,8 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark_and_region(
         });
 
         let sign_in_dir_bg = sign_in_dir.clone();
+        let vendor_bg = recipe.vendor;
+        let acp_method_bg = acp_method.clone();
         let tx_out = Arc::clone(&url_tx_shared);
         std::thread::spawn(move || {
             let init_req = json!({
@@ -2704,14 +2707,17 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark_and_region(
                             }
                         } else if sent_auth && msg.get("id") == Some(&json!(2)) {
                             if msg.get("error").is_none() && msg.get("result").is_some() {
-                                let marker = sign_in_dir_bg.join(ISOLATED_KEYCHAIN_MARKER);
-                                let _ = fs::write(&marker, b"ok\n");
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    let _ = fs::set_permissions(
-                                        &marker,
-                                        fs::Permissions::from_mode(0o600),
+                                let _ = write_signin_file_atomic_0600(
+                                    &sign_in_dir_bg,
+                                    ISOLATED_KEYCHAIN_MARKER,
+                                    b"ok\n",
+                                );
+                                if vendor_bg == ContractorVendor::Antigravity {
+                                    let _ = write_signin_file_atomic_0600(
+                                        &sign_in_dir_bg,
+                                        ".gemini/antigravity-cli/cache/acp-auth-state.json",
+                                        &serde_json::to_vec(&json!({ "methodId": acp_method_bg }))
+                                            .unwrap_or_default(),
                                     );
                                 }
                             }
@@ -2787,6 +2793,9 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark_and_region(
         }
         drop(chunk_tx);
 
+        let sign_in_dir_bg = sign_in_dir.clone();
+        let vendor_bg = recipe.vendor;
+        let uses_kc_bg = recipe.uses_isolated_keychain;
         std::thread::spawn(move || {
             let mut combined = String::new();
             let start = Instant::now();
@@ -2820,17 +2829,37 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark_and_region(
             }
             // Wait bounded 180s for browser callback to finish, keeping chunk_rx alive so pipes don't SIGPIPE.
             let deadline = Instant::now() + Duration::from_secs(180);
+            let mut exited_zero = false;
             while Instant::now() < deadline {
                 while chunk_rx.try_recv().is_ok() {}
                 #[cfg(unix)]
                 {
                     let mut st: libc::c_int = 0;
                     let r = unsafe { libc::waitpid(child.pid, &mut st, libc::WNOHANG) };
-                    if r != 0 {
+                    if r > 0 {
+                        exited_zero = libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+                        break;
+                    } else if r < 0 {
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if exited_zero {
+                if uses_kc_bg {
+                    let _ = write_signin_file_atomic_0600(
+                        &sign_in_dir_bg,
+                        ISOLATED_KEYCHAIN_MARKER,
+                        b"ok\n",
+                    );
+                }
+                if vendor_bg == ContractorVendor::Antigravity {
+                    let _ = write_signin_file_atomic_0600(
+                        &sign_in_dir_bg,
+                        ".gemini/antigravity-cli/cache/acp-auth-state.json",
+                        br#"{"methodId":"oauth-personal"}"#,
+                    );
+                }
             }
             let _ = kill_marked_tree(&mark, Duration::from_millis(100));
             drop(child);

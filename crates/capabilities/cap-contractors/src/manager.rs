@@ -268,7 +268,7 @@ impl ContractorsManager {
     pub fn default_contractor_root(real_user_home: Option<&Path>, vault_home: &Path) -> PathBuf {
         #[cfg(target_os = "macos")]
         {
-            return Self::default_macos_contractor_root(real_user_home, vault_home);
+            Self::default_macos_contractor_root(real_user_home, vault_home)
         }
         #[cfg(target_os = "windows")]
         {
@@ -286,10 +286,10 @@ impl ContractorsManager {
                     .join("Along")
                     .join("Contractors");
             }
-            return vault_home
+            vault_home
                 .parent()
                 .unwrap_or_else(|| Path::new("C:\\Temp"))
-                .join(".along-contractors");
+                .join(".along-contractors")
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -2105,8 +2105,10 @@ impl ContractorsManager {
             );
         }
         let (port, path_and_query) = parse_loopback_oauth_callback_url(callback_url)?;
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        let addr_v4 = SocketAddr::from(([127, 0, 0, 1], port));
+        let addr_v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr_v4, Duration::from_secs(2))
+            .or_else(|_| TcpStream::connect_timeout(&addr_v6, Duration::from_secs(2)))
             .map_err(|e| format!("invalid_oauth_callback: loopback listener unreachable: {e}"))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
@@ -2120,16 +2122,16 @@ impl ContractorsManager {
         let n = stream.read(&mut buf).unwrap_or(0);
         let status_code = parse_http_response_status(&buf[..n]).unwrap_or(200);
 
-        // Give the sandboxed CLI up to 1.5s to exchange the auth code and flush credential files.
+        // Give the sandboxed CLI up to 3.5s to exchange the auth code, update keychain, and flush markers.
         let mut signed_in = false;
-        for _ in 0..10 {
+        for _ in 0..35 {
             if let Ok(st) = self.vendor_status(&recipe.id) {
                 if st.signed_in {
                     signed_in = true;
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(100));
         }
 
         Ok(OAuthCallbackRelayView {
@@ -2260,6 +2262,14 @@ impl ContractorsManager {
         }
 
         let recipe = find_recipe(&guard.settings, &req.recipe_id)?;
+        if recipe.uses_isolated_keychain
+            && !check_vendor_sign_in_status(&guard.settings.contractor_root, &recipe).signed_in
+        {
+            return Err(format!(
+                "vendor_auth_required: {} is not signed in inside this worker device's contractor sandbox — open Settings › External Contractors and click Sign in for this device",
+                recipe.display_name
+            ));
+        }
         let effective_network = if relay.detected
             && req.network_mode != ContractorNetworkMode::Pinned
         {
@@ -2856,6 +2866,15 @@ impl ContractorsManager {
             )
         };
 
+        if recipe.uses_isolated_keychain
+            && !check_vendor_sign_in_status(&contractor_root, &recipe).signed_in
+        {
+            return Err(format!(
+                "vendor_auth_required: {} is not signed in inside this device's contractor sandbox — open Settings › External Contractors and click Sign in",
+                recipe.display_name
+            ));
+        }
+
         let mut roots_to_check = vec![contractor_root.clone()];
         roots_to_check.extend(toolchains.iter().cloned());
         check_mounts_under_roots(&roots_to_check).map_err(|e| e.to_string())?;
@@ -3075,7 +3094,16 @@ impl ContractorsManager {
 
         match turn_res {
             Ok(Ok(turn)) => Ok((turn.final_answer, turn.vendor_session_id)),
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => {
+                if e.contains("Authentication required") || e.contains("\"code\":-32000") {
+                    Err(format!(
+                        "vendor_auth_required: {} is not signed in inside this device's contractor sandbox — open Settings › External Contractors and click Sign in ({e})",
+                        recipe.display_name
+                    ))
+                } else {
+                    Err(e)
+                }
+            }
             Err(_) => Err(format!(
                 "job_timeout: exceeded {deadline_secs}s wall-clock deadline"
             )),

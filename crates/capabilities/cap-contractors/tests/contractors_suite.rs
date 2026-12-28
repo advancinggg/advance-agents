@@ -1164,6 +1164,10 @@ import json, os, socket, subprocess, sys
 if "--version" in sys.argv:
     print("agy version 1.5.31", flush=True)
     sys.exit(0)
+if "login" in sys.argv:
+    kc = os.path.expanduser("~/Library/Keychains/login.keychain-db")
+    subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "agy-refresh-test", "-a", "oauth", "-w", "INITIAL_TOK", kc], check=True)
+    sys.exit(0)
 
 for raw in sys.stdin:
     msg = json.loads(raw)
@@ -5073,4 +5077,211 @@ async fn t24_contractors_nodes_callable_and_multidevice_prompt_summary() {
         .as_array()
         .unwrap()
         .contains(&json!("gemini (antigravity)")));
+}
+
+#[tokio::test]
+async fn t25_antigravity_login_oauth_relay_and_no_false_positive_signin_status() {
+    let worker = TestHarness::build(false, Some(RelayReport::none()));
+
+    // 1. Simulate cold-boot non-auth Antigravity scaffolding files (`jetski_state.pbtxt`,
+    //    `installation_id`, `onboarding.json`, `config.json`) + an empty pre-created isolated
+    //    keychain file WITHOUT `.along-signed-in` or `acp-auth-state.json`.
+    let agy_signin =
+        cap_contractors::vendor_sign_in_dir(&worker.contractor_root, ContractorVendor::Antigravity);
+    fs::create_dir_all(agy_signin.join(".gemini/antigravity-cli/cache")).unwrap();
+    fs::create_dir_all(agy_signin.join(".gemini/config")).unwrap();
+    fs::create_dir_all(agy_signin.join("Library/Keychains")).unwrap();
+    fs::write(
+        agy_signin.join(".gemini/antigravity-cli/jetski_state.pbtxt"),
+        b"cold_boot: true\n",
+    )
+    .unwrap();
+    fs::write(
+        agy_signin.join(".gemini/antigravity-cli/installation_id"),
+        b"inst-12345\n",
+    )
+    .unwrap();
+    fs::write(
+        agy_signin.join(".gemini/antigravity-cli/cache/onboarding.json"),
+        br#"{"seen":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        agy_signin.join(".gemini/config/config.json"),
+        br#"{"theme":"dark"}"#,
+    )
+    .unwrap();
+    fs::write(
+        agy_signin.join("Library/Keychains/login.keychain-db"),
+        b"empty-precreated-keychain-header",
+    )
+    .unwrap();
+
+    // Must NOT falsely report `signed_in == true`!
+    let initial_st = worker.manager.vendor_status("antigravity").unwrap();
+    assert!(
+        !initial_st.signed_in,
+        "cold-boot files without .along-signed-in / acp-auth-state.json must NOT count as signed in: {:?}",
+        initial_st.credential_files_present
+    );
+
+    // 2. Install mock `agy 1.6.1` supporting `agy login` (direct Google OAuth URL + loopback callback)
+    //    while `agy acp` requires `.along-signed-in` / keychain token and refuses unauthenticated `session/new`.
+    write_executable_python(
+        &worker.toolchain_dir.join("bin"),
+        "agy",
+        r#"
+import http.server, json, os, subprocess, sys, urllib.parse
+
+if "--version" in sys.argv:
+    print("1.6.1", flush=True)
+    sys.exit(0)
+
+if "login" in sys.argv:
+    received = {"ok": False}
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if "/auth/callback" in self.path and "code=" in self.path:
+                received["ok"] = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body>Signed in</body></html>")
+            else:
+                self.send_response(400)
+                self.end_headers()
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    redir = urllib.parse.quote(f"http://localhost:{port}/auth/callback", safe="")
+    url = f"https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri={redir}&response_type=code"
+    print(f"Opening your browser to sign in with Google...\n  {url}", flush=True)
+    subprocess.run(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    srv.timeout = 15
+    srv.handle_request()
+    srv.server_close()
+    if received["ok"]:
+        sys.exit(0)
+    sys.exit(1)
+
+# `agy acp` mode: require `.gemini/antigravity-cli/cache/acp-auth-state.json` staged from sign-in!
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        st_path = os.path.expanduser("~/.gemini/antigravity-cli/cache/acp-auth-state.json")
+        if not os.path.isfile(st_path):
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
+            break
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s_agy_161"}}), flush=True)
+    elif method == "session/prompt":
+        jb = os.path.expanduser("~/.gemini/antigravity-cli/jetski_state.pbtxt")
+        has_aux = os.path.isfile(jb)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s_agy_161", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"AGY_161_OK:aux={has_aux}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+        break
+"#,
+    );
+
+    // 3. Unsigned-in execution attempt fails fast with `vendor_auth_required:` before spawning `agy`!
+    let unsigned_pending = worker
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "antigravity".into(),
+            brief: "test unsigned preflight".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            ..Default::default()
+        })
+        .unwrap();
+    worker
+        .manager
+        .decide_approval(
+            &unsigned_pending.approval_id,
+            true,
+            &unsigned_pending.brief_sha256,
+        )
+        .unwrap();
+    let unsigned_done = worker
+        .manager
+        .wait_for_terminal(&unsigned_pending.job_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(unsigned_done.summary.state, ContractorJobState::Failed);
+    let unsigned_err = unsigned_done.summary.error.unwrap_or_default();
+    assert!(
+        unsigned_err.starts_with("vendor_auth_required:"),
+        "expected vendor_auth_required preflight error, got: {unsigned_err}"
+    );
+
+    // 4. `vendor_sign_in("antigravity")` launches `agy login`, captures `https://accounts.google.com/...`,
+    //    accepts `relay_vendor_oauth_callback`, writes `.along-signed-in` + `acp-auth-state.json`, and marks `signed_in = true`!
+    let session = worker.manager.vendor_sign_in("antigravity").await.unwrap();
+    let auth_url = session
+        .auth_url
+        .expect("expected Google OAuth URL from `agy login`");
+    assert!(
+        auth_url.starts_with("https://accounts.google.com/o/oauth2/auth?"),
+        "unexpected auth_url: {auth_url}"
+    );
+    let encoded_redir = auth_url
+        .split("redirect_uri=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let decoded_redir = encoded_redir
+        .replace("%3A", ":")
+        .replace("%2F", "/")
+        .replace("%3a", ":")
+        .replace("%2f", "/");
+
+    let relayed = worker
+        .manager
+        .relay_vendor_oauth_callback("antigravity", &format!("{decoded_redir}?code=google_code_ok"))
+        .unwrap();
+    assert_eq!(relayed.status_code, 200);
+    assert!(relayed.signed_in, "expected signed_in == true after OAuth callback relay");
+    assert!(worker.manager.vendor_status("antigravity").unwrap().signed_in);
+
+    // 5. Subsequent `antigravity` ACP job succeeds and receives staged cold-boot aux files!
+    let pending = worker
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "antigravity".into(),
+            brief: "run agy 1.6.1 job".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            ..Default::default()
+        })
+        .unwrap();
+    worker
+        .manager
+        .decide_approval(&pending.approval_id, true, &pending.brief_sha256)
+        .unwrap();
+    let done = worker
+        .manager
+        .wait_for_terminal(&pending.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.summary.state,
+        ContractorJobState::Finished,
+        "agy 1.6.1 job failed: {:?} events={:?}",
+        done.summary.error,
+        done.events
+    );
+    assert_eq!(
+        done.final_answer_plain.as_deref(),
+        Some("AGY_161_OK:aux=True")
+    );
 }
