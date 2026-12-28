@@ -141,6 +141,16 @@ pub trait RemoteContractorDispatcher: Send + Sync + 'static {
         None
     }
 
+    /// List paired Mesh compute nodes (`CONTRACT-257`) for `contractors__nodes` (`probe_live = true`)
+    /// and `# Runtime State` prompt injection (`probe_live = false`, which MUST return immediately
+    /// from in-memory roster + cached readiness without blocking on network I/O).
+    /// May optionally include an `is_local == true` entry carrying the local host's Mesh
+    /// `device_id` and `display_name`, which `ContractorsManager` merges with local readiness.
+    fn list_remote_compute_nodes(&self, probe_live: bool) -> Vec<crate::model::ContractorComputeNodeView> {
+        let _ = probe_live;
+        Vec::new()
+    }
+
     /// Execute an operator-approved commission on `req.target_device_id`, streaming incremental
     /// `(kind, text)` events into `on_event` and returning Stage-1 metadata + plain-text summary.
     async fn dispatch_approved_job(
@@ -540,55 +550,159 @@ impl ContractorsManager {
             .collect()
     }
 
-    /// Fast, zero-subprocess summary of contractor recipe readiness for per-turn prompt
-    /// assembly (`# Runtime State`). Performs only filesystem existence checks and omits all
-    /// host paths so prompt privacy invariants are preserved.
+    /// Enumerate all available contractor execution nodes (local Primary/Host + paired non-mobile
+    /// Mesh compute nodes when a [`RemoteContractorDispatcher`] is attached).
+    pub fn list_compute_nodes(
+        &self,
+        probe_remote_live: bool,
+    ) -> Vec<crate::model::ContractorComputeNodeView> {
+        let (local_enabled, ready, sign_in_needed, installed) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let all = combined_recipes(&guard.settings);
+            let mut ready = Vec::new();
+            let mut sign_in_needed = Vec::new();
+            let mut installed = Vec::new();
+            for r in all {
+                let is_installed = resolve_recipe_binary(
+                    &r,
+                    self.cfg.real_user_home.as_deref(),
+                    &guard.settings.approved_toolchain_roots,
+                )
+                .is_some();
+                if !is_installed {
+                    continue;
+                }
+                let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
+                installed.push(r.id.clone());
+                let label = crate::model::canonical_prompt_recipe_label(&r.id);
+                if status.signed_in {
+                    ready.push(label);
+                } else {
+                    sign_in_needed.push(label);
+                }
+            }
+            (guard.settings.enabled, ready, sign_in_needed, installed)
+        };
+
+        let dispatcher_nodes = self
+            .remote_dispatcher
+            .get()
+            .map(|d| d.list_remote_compute_nodes(probe_remote_live))
+            .unwrap_or_default();
+
+        let default_platform = if cfg!(target_os = "macos") {
+            "mac"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+
+        let mut local_node = crate::model::ContractorComputeNodeView {
+            device_id: "local".into(),
+            display_name: "Primary Host (This Device)".into(),
+            platform: default_platform.into(),
+            runtime_role: "primary".into(),
+            is_local: true,
+            is_primary: true,
+            is_online: true,
+            path_kind: Some("local".into()),
+            rtt_ms: Some(0),
+            contractors_enabled: local_enabled,
+            ready_recipes: ready,
+            sign_in_needed_recipes: sign_in_needed,
+            installed_recipes: installed,
+            note: None,
+        };
+
+        let mut remote_nodes = Vec::new();
+        for n in dispatcher_nodes {
+            if n.is_local {
+                if !n.device_id.trim().is_empty() {
+                    local_node.device_id = n.device_id;
+                }
+                if !n.display_name.trim().is_empty() {
+                    local_node.display_name = n.display_name;
+                }
+                if !n.platform.trim().is_empty() {
+                    local_node.platform = n.platform;
+                }
+                if !n.runtime_role.trim().is_empty() {
+                    local_node.runtime_role = n.runtime_role;
+                }
+            } else {
+                remote_nodes.push(n);
+            }
+        }
+
+        let mut out = Vec::with_capacity(1 + remote_nodes.len());
+        out.push(local_node);
+        out.extend(remote_nodes);
+        out
+    }
+
+    /// Fast, zero-subprocess summary of contractor recipe readiness across local Primary and
+    /// paired Mesh compute nodes for per-turn prompt assembly (`# Runtime State`). Performs only
+    /// filesystem existence checks + non-blocking in-memory Mesh roster lookup and omits all host
+    /// paths so prompt privacy invariants are preserved.
     pub fn prompt_recipes_summary(&self) -> Option<String> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.settings.enabled {
+        let enabled = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settings.enabled
+        };
+        if !enabled {
             return None;
         }
-        let all = combined_recipes(&guard.settings);
-        let mut ready = Vec::new();
-        let mut sign_in_needed = Vec::new();
-        for r in all {
-            let installed = resolve_recipe_binary(
-                &r,
-                self.cfg.real_user_home.as_deref(),
-                &guard.settings.approved_toolchain_roots,
-            )
-            .is_some();
-            if !installed {
-                continue;
-            }
-            let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
-            let label = match r.id.as_str() {
-                "antigravity" => "gemini (antigravity)".to_owned(),
-                "codex" => "codex (chatgpt)".to_owned(),
-                "minimax" => "minimax (mcode)".to_owned(),
-                "deepseek" => "deepseek (dsh)".to_owned(),
-                "zcode" => "glm (zcode)".to_owned(),
-                _ => r.id,
-            };
-            if status.signed_in {
-                ready.push(label);
-            } else {
-                sign_in_needed.push(label);
-            }
-        }
-        let summary = match (!ready.is_empty(), !sign_in_needed.is_empty()) {
+        let nodes = self.list_compute_nodes(false);
+        let local = nodes.first()?;
+        let mut summary = match (
+            !local.ready_recipes.is_empty(),
+            !local.sign_in_needed_recipes.is_empty(),
+        ) {
             (true, true) => format!(
                 "enabled; ready: {}; sign-in needed in Settings > Contractors: {}",
-                ready.join(" / "),
-                sign_in_needed.join(" / ")
+                local.ready_recipes.join(" / "),
+                local.sign_in_needed_recipes.join(" / ")
             ),
-            (true, false) => format!("enabled; ready: {}", ready.join(" / ")),
+            (true, false) => format!("enabled; ready: {}", local.ready_recipes.join(" / ")),
             (false, true) => format!(
                 "enabled; sign-in needed in Settings > Contractors: {}",
-                sign_in_needed.join(" / ")
+                local.sign_in_needed_recipes.join(" / ")
             ),
             (false, false) => "enabled; no contractor CLI detected on this Mac yet".to_string(),
         };
+
+        let remote: Vec<&crate::model::ContractorComputeNodeView> =
+            nodes.iter().skip(1).collect();
+        if !remote.is_empty() {
+            let rendered: Vec<String> = remote
+                .into_iter()
+                .map(|n| {
+                    let state_str = if n.is_online { "online" } else { "offline" };
+                    let readiness = if !n.is_online {
+                        String::new()
+                    } else if !n.ready_recipes.is_empty() {
+                        format!(", ready: {}", n.ready_recipes.join(" / "))
+                    } else if !n.sign_in_needed_recipes.is_empty() {
+                        format!(", sign-in needed: {}", n.sign_in_needed_recipes.join(" / "))
+                    } else if let Some(note) = n.note.as_deref().filter(|s| !s.trim().is_empty()) {
+                        format!(", {note}")
+                    } else {
+                        ", call contractors__nodes to inspect installed agents".to_string()
+                    };
+                    format!(
+                        "\"{}\" [id={}, {}, {}{}]",
+                        n.display_name, n.device_id, n.platform, state_str, readiness
+                    )
+                })
+                .collect();
+            summary.push_str(&format!(
+                "; local host: \"{}\" [id={}]; mesh compute nodes: {}",
+                local.display_name,
+                local.device_id,
+                rendered.join(", ")
+            ));
+        }
         Some(summary)
     }
 

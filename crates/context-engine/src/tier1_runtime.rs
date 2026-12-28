@@ -113,10 +113,13 @@ pub fn format_runtime_architecture_section(info: &RuntimeInfoView) -> Option<Str
     if info.capabilities.iter().any(|c| c == "contractors") || info.contractors_status.is_some() {
         s.push_str(
             "- contractors: external coding agents (`claude` / Claude Code, `codex` / Codex, \
-             `grok` / Grok, `antigravity` / Google Antigravity) run outside the workspace inside \
-             an isolated macOS kernel sandbox; commission them via `contractors__commission` \
-             (distinct from in-workspace child agents in `# Available Children`), which queues a \
-             mandatory human approval before launch\n",
+             `grok` / Grok, `antigravity` / Google Antigravity, `kimi`, `minimax`, `deepseek`, \
+             `qwen`, `zcode`) run outside the workspace inside an isolated OS kernel sandbox on \
+             this host or any paired non-mobile Mesh compute node (secondary Mac, Windows PC, \
+             Linux server, or Cloud Worker); inspect paired Mesh devices and per-device ready \
+             recipes via `contractors__nodes`, and commission jobs via `contractors__commission` \
+             (optional `device` parameter; distinct from in-workspace child agents in \
+             `# Available Children`), which queues a mandatory human approval before launch\n",
         );
     }
     if info
@@ -246,7 +249,7 @@ pub fn format_runtime_state_section(
     }
     if let Some(cs) = &info.contractors_status {
         if !cs.trim().is_empty() {
-            let cleaned = sanitize_description(&truncate_to(cs, 256));
+            let cleaned = sanitize_description(&truncate_to(cs, 1200));
             s.push_str(&format!("- contractors: {cleaned}\n"));
         }
     }
@@ -393,6 +396,7 @@ mod tests {
         );
         let arch = format_runtime_architecture_section(&i).unwrap();
         assert!(arch.contains("`antigravity` / Google Antigravity"));
+        assert!(arch.contains("`contractors__nodes`"));
         assert!(arch.contains("`contractors__commission`"));
 
         let state = format_runtime_state_section(&i, 128_000, 108_800).unwrap();
@@ -400,5 +404,16 @@ mod tests {
         assert!(state.contains(
             "- contractors: enabled; ready: antigravity; sign-in needed in Settings > Contractors: claude\n"
         ));
+
+        let mut multi = info();
+        multi.capabilities.push("contractors".into());
+        let long_mesh_summary = format!(
+            "enabled; ready: gemini (antigravity); local host: \"Advance’s Mac Studio\" [id=dev_5de62ccb70664332f4b2e87760b24c84]; mesh compute nodes: \"Advance的Mac mini\" [id=dev_a5ca6050f1f15de30c40288b77752671, mac, online, ready: gemini (antigravity)], \"F.F’s MacBook Air (2)\" [id=dev_95d47e970e495318036b003d8aa8abc2, mac, online, sign-in needed: claude / codex (chatgpt)]"
+        );
+        assert!(long_mesh_summary.len() > 256);
+        multi.contractors_status = Some(long_mesh_summary);
+        let multi_state = format_runtime_state_section(&multi, 128_000, 108_800).unwrap();
+        assert!(multi_state.contains("\"Advance的Mac mini\""));
+        assert!(multi_state.contains("dev_95d47e970e495318036b003d8aa8abc2"));
     }
 }

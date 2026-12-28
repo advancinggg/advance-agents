@@ -4503,6 +4503,42 @@ impl RemoteContractorDispatcher for LoopbackMeshDispatcher {
         Err(format!("unknown_target_device: {selector:?}"))
     }
 
+    fn list_remote_compute_nodes(
+        &self,
+        _probe_live: bool,
+    ) -> Vec<cap_contractors::ContractorComputeNodeView> {
+        let worker_nodes = self.worker.list_compute_nodes(false);
+        let worker_local = worker_nodes.into_iter().next().unwrap_or_default();
+        vec![
+            cap_contractors::ContractorComputeNodeView {
+                device_id: "dev_primary_mac_studio".into(),
+                display_name: "Advance’s Mac Studio".into(),
+                platform: "mac".into(),
+                runtime_role: "primary".into(),
+                is_local: true,
+                is_primary: true,
+                is_online: true,
+                ..Default::default()
+            },
+            cap_contractors::ContractorComputeNodeView {
+                device_id: self.worker_id.clone(),
+                display_name: self.worker_name.clone(),
+                platform: "linux".into(),
+                runtime_role: "runtime_host".into(),
+                is_local: false,
+                is_primary: false,
+                is_online: true,
+                path_kind: Some("wan_p2p".into()),
+                rtt_ms: Some(12),
+                contractors_enabled: worker_local.contractors_enabled,
+                ready_recipes: worker_local.ready_recipes,
+                sign_in_needed_recipes: worker_local.sign_in_needed_recipes,
+                installed_recipes: worker_local.installed_recipes,
+                note: None,
+            },
+        ]
+    }
+
     async fn dispatch_approved_job(
         &self,
         req: RemoteApprovedCommission,
@@ -4938,4 +4974,103 @@ while not srv.done:
     assert_eq!(relayed.status_code, 200);
     assert!(relayed.signed_in);
     assert!(worker.manager.vendor_status("grok").unwrap().signed_in);
+}
+
+#[tokio::test]
+async fn t24_contractors_nodes_callable_and_multidevice_prompt_summary() {
+    let primary = TestHarness::build(true, Some(RelayReport::none()));
+    let worker = TestHarness::build(false, Some(RelayReport::none()));
+
+    let worker_bin = write_executable_python(
+        &worker.toolchain_dir,
+        "agy",
+        "import sys\nsys.exit(0)\n",
+    );
+    worker
+        .manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "antigravity".into(),
+            display_name: "Antigravity (Gemini)".into(),
+            vendor: ContractorVendor::Antigravity,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec![worker_bin.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![".config/antigravity/credentials.json".into()],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec!["generativelanguage.googleapis.com".into()],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+    let worker_signin = cap_contractors::vendor_sign_in_dir(
+        &worker.contractor_root,
+        ContractorVendor::Antigravity,
+    );
+    fs::create_dir_all(worker_signin.join(".config/antigravity")).unwrap();
+    fs::write(
+        worker_signin.join(".config/antigravity/credentials.json"),
+        r#"{"oauth":true}"#,
+    )
+    .unwrap();
+
+    let dispatcher = Arc::new(LoopbackMeshDispatcher {
+        worker_id: "dev_a5ca6050f1f15de30c40288b77752671".into(),
+        worker_name: "Advance的Mac mini".into(),
+        worker: Arc::clone(&worker.manager),
+        cas_upload_count: std::sync::atomic::AtomicUsize::new(0),
+        slice_read_paths: std::sync::Mutex::new(Vec::new()),
+    });
+    primary.manager.set_remote_dispatcher(dispatcher);
+
+    // 1. Prompt summary injects BOTH local host identity AND remote Mesh compute nodes without host paths!
+    let summary = primary.manager.prompt_recipes_summary().unwrap();
+    assert!(
+        summary.contains("local host: \"Advance’s Mac Studio\" [id=dev_primary_mac_studio]"),
+        "missing local host identity in summary: {summary}"
+    );
+    assert!(
+        summary.contains("mesh compute nodes: \"Advance的Mac mini\" [id=dev_a5ca6050f1f15de30c40288b77752671"),
+        "missing remote mesh node in summary: {summary}"
+    );
+    assert!(
+        summary.contains("ready: gemini (antigravity)"),
+        "missing remote ready recipe in summary: {summary}"
+    );
+    assert!(
+        !summary.contains(&worker.toolchain_dir.to_string_lossy().to_string()),
+        "prompt summary must never leak filesystem binary paths: {summary}"
+    );
+
+    // 2. `contractors__nodes` callable returns structured Primary + remote Mesh nodes!
+    let family = ContractorsFamily::new(ContractorsCallableDeps {
+        manager: Arc::clone(&primary.manager),
+        grant: Arc::new(AllowAllGrant),
+        leak: Arc::new(DefaultLeakDetector::new()),
+        injection: Some(Arc::new(DefaultPromptInjectionHelpers::new())),
+    });
+    assert!(family.names().contains(&"contractors__nodes".to_string()));
+
+    let mut ctx = test_host_ctx();
+    ctx.function = "contractors::nodes".into();
+    let out = family
+        .invoke("contractors__nodes", ctx, "call-nodes-1", json!({ "refresh": true }))
+        .await
+        .unwrap();
+    assert!(!out.is_error, "nodes error: {}", out.content);
+    let parsed: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(parsed["contractors_enabled"], true);
+    assert_eq!(parsed["node_count"], 2);
+    assert_eq!(parsed["nodes"][0]["device_id"], "dev_primary_mac_studio");
+    assert_eq!(parsed["nodes"][0]["is_local"], true);
+    assert_eq!(
+        parsed["nodes"][1]["device_id"],
+        "dev_a5ca6050f1f15de30c40288b77752671"
+    );
+    assert_eq!(parsed["nodes"][1]["display_name"], "Advance的Mac mini");
+    assert!(parsed["nodes"][1]["ready_recipes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("gemini (antigravity)")));
 }

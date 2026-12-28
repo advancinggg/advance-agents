@@ -590,6 +590,45 @@ pub struct DeliverableImportReceipt {
     pub overwritten_files: Vec<String>,
 }
 
+/// Summary of a local Primary or remote Mesh compute node capable of hosting sandboxed CLI
+/// contractors (`CONTRACT-257`). Omits raw host filesystem paths so prompt privacy invariants hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractorComputeNodeView {
+    pub device_id: String,
+    pub display_name: String,
+    pub platform: String,
+    pub runtime_role: String,
+    pub is_local: bool,
+    pub is_primary: bool,
+    pub is_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub contractors_enabled: bool,
+    #[serde(default)]
+    pub ready_recipes: Vec<String>,
+    #[serde(default)]
+    pub sign_in_needed_recipes: Vec<String>,
+    #[serde(default)]
+    pub installed_recipes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Canonical model-facing recipe label including major aliases (`antigravity` -> `gemini (antigravity)`, etc.).
+pub fn canonical_prompt_recipe_label(id: &str) -> String {
+    match id {
+        "antigravity" => "gemini (antigravity)".to_owned(),
+        "codex" => "codex (chatgpt)".to_owned(),
+        "minimax" => "minimax (mcode)".to_owned(),
+        "deepseek" => "deepseek (dsh)".to_owned(),
+        "zcode" => "glm (zcode)".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PersistedContractorRecord {
     pub summary: Option<ContractorJobSummary>,
