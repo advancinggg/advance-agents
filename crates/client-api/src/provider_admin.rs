@@ -394,6 +394,9 @@ pub struct ClientProviderSummary {
     pub available_models: Vec<ClientProviderSignInModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_model: Option<String>,
+    /// `true` when this entry is dedicated solely to embeddings (`embedding-only: true`).
+    #[serde(default)]
+    pub embedding_only: bool,
     /// `bearer | x-api-key | api-key`; absent = the backend's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_scheme: Option<String>,
@@ -514,6 +517,9 @@ pub struct ClientCreateProviderRequest {
     /// Explicit `private-inference` mark (refused as `true` on `agent-cli` and `chatgpt-oauth`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_inference: Option<bool>,
+    /// When `Some(true)`, marks this entry as dedicated solely to embeddings (`model_aliases` may be `{}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_only: Option<bool>,
     pub cost: ClientProviderCost,
     /// Required (the runtime refuses an entry without a rate limit).
     pub rate_limit: ClientProviderRateLimit,
@@ -602,6 +608,9 @@ pub struct ClientUpdateProviderRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub private_inference: Option<Option<bool>>,
+    /// When `Some(true)`, marks this entry as dedicated solely to embeddings; `Some(false)` clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_only: Option<bool>,
 }
 
 /// An update field that an explicit `null` clears: absent stays `None` (`#[serde(default)]`),
@@ -635,6 +644,7 @@ impl ClientUpdateProviderRequest {
             && self.reasoning_effort.is_none()
             && self.system_messages.is_none()
             && self.private_inference.is_none()
+            && self.embedding_only.is_none()
     }
 }
 
@@ -780,6 +790,21 @@ pub fn validate_model_aliases(aliases: &BTreeMap<String, String>) -> Result<(), 
     if aliases.is_empty() || aliases.len() > MAX_MODEL_ALIASES {
         return Err(invalid("model_aliases must have 1..=64 entries"));
     }
+    validate_model_alias_entries(aliases)
+}
+
+/// Bounded map of bounded control-free strings (`0..=64` entries), permitted when the entry
+/// declares an explicit `embedding_model` (an embedding-only provider entry).
+pub fn validate_model_aliases_allow_empty(
+    aliases: &BTreeMap<String, String>,
+) -> Result<(), ClientError> {
+    if aliases.len() > MAX_MODEL_ALIASES {
+        return Err(invalid("model_aliases must have 0..=64 entries"));
+    }
+    validate_model_alias_entries(aliases)
+}
+
+fn validate_model_alias_entries(aliases: &BTreeMap<String, String>) -> Result<(), ClientError> {
     for (key, value) in aliases {
         for s in [key, value] {
             if s.is_empty() || s.len() > MAX_MODEL_ALIAS_LEN || s.chars().any(|c| c.is_control()) {
@@ -1069,7 +1094,16 @@ pub fn validate_create_request(req: &ClientCreateProviderRequest) -> Result<(), 
         }
         None => {}
     }
-    validate_model_aliases(&req.model_aliases)?;
+    if req.embedding_only == Some(true) {
+        if req.embedding_model.is_none() {
+            return Err(invalid(
+                "embedding_model is required for embedding_only providers",
+            ));
+        }
+        validate_model_aliases_allow_empty(&req.model_aliases)?;
+    } else {
+        validate_model_aliases(&req.model_aliases)?;
+    }
     validate_model_context_windows(&req.model_context_windows)?;
     if let Some(model) = &req.embedding_model {
         validate_optional_string(model, "invalid embedding_model")?;
@@ -1200,7 +1234,11 @@ pub fn validate_update_request(req: &ClientUpdateProviderRequest) -> Result<(), 
         validate_endpoint(endpoint)?;
     }
     if let Some(aliases) = &req.model_aliases {
-        validate_model_aliases(aliases)?;
+        if req.embedding_only == Some(true) {
+            validate_model_aliases_allow_empty(aliases)?;
+        } else {
+            validate_model_aliases(aliases)?;
+        }
     }
     if let Some(windows) = &req.model_context_windows {
         validate_model_context_windows(windows)?;

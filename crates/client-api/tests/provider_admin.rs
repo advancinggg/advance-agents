@@ -119,6 +119,7 @@ fn summary(id: &str, selected: bool) -> ClientProviderSummary {
             .collect(),
         model_context_windows: Default::default(),
         embedding_model: None,
+        embedding_only: false,
         auth_scheme: None,
         auth_source: None,
         generate_timeout_secs: None,

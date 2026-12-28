@@ -310,10 +310,11 @@ impl EntityProvider for WiredEntityProvider {
         };
         let store = Arc::clone(&self.store);
         let agent = request.agent_id.clone();
-        let rows = Self::block_on(async move {
-            store.query_with_timezone(&agent, req, tz_override).await
-        })?
-        .map_err(map_err)?;
+        let rows =
+            Self::block_on(
+                async move { store.query_with_timezone(&agent, req, tz_override).await },
+            )?
+            .map_err(map_err)?;
         Ok(ClientEntityPage {
             rows: rows.into_iter().take(limit).map(row_dto).collect(),
             next_cursor: None,

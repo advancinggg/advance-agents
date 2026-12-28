@@ -409,13 +409,11 @@ impl AgentAdminAdapter {
         };
         let bytes = read_agent_yaml(&root_ws);
         if parent_handle == self.handle_of(&self.root_id) {
-            let root_doc_caps: Vec<String> = crate::agent_config::active_capabilities_with(
-                bytes.as_deref(),
-                &self.capabilities,
-            )
-            .into_iter()
-            .map(|c| c.capability.as_str().to_string())
-            .collect();
+            let root_doc_caps: Vec<String> =
+                crate::agent_config::active_capabilities_with(bytes.as_deref(), &self.capabilities)
+                    .into_iter()
+                    .map(|c| c.capability.as_str().to_string())
+                    .collect();
             return parent_live
                 .iter()
                 .filter(|c| root_doc_caps.contains(c))
@@ -557,10 +555,17 @@ impl AgentAdminAdapter {
     /// `llm.provider` must name a configured `llm-providers[].id` (the live config, so a provider
     /// added by a hot-reload is accepted without a restart).
     fn validate_llm_provider(&self, llm: &ClientAgentLlm) -> Result<(), ProviderError> {
+        let cfg = self.config.current();
         if let Some(provider) = &llm.provider {
-            let cfg = self.config.current();
             if !cfg.llm_providers.iter().any(|p| &p.id == provider) {
                 return Err(ProviderError::UnknownProvider(provider.clone()));
+            }
+        }
+        if let Some(embed_provider) = &llm.embedding_provider {
+            if embed_provider != "none"
+                && !cfg.llm_providers.iter().any(|p| &p.id == embed_provider)
+            {
+                return Err(ProviderError::UnknownProvider(embed_provider.clone()));
             }
         }
         Ok(())
@@ -1912,6 +1917,7 @@ fn llm_to_decl(llm: &ClientAgentLlm) -> AgentLlmDecl {
         provider: llm.provider.clone(),
         model: llm.model.clone(),
         constraint: llm.constraint.clone(),
+        embedding_provider: llm.embedding_provider.clone(),
     }
 }
 
@@ -1920,6 +1926,7 @@ fn decl_to_llm(decl: &AgentLlmDecl) -> ClientAgentLlm {
         provider: decl.provider.clone(),
         model: decl.model.clone(),
         constraint: decl.constraint.clone(),
+        embedding_provider: decl.embedding_provider.clone(),
     }
 }
 

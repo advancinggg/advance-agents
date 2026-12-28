@@ -106,8 +106,16 @@ fn strip_title_decorations(mut s: &str) -> &str {
         s = s.trim();
         s = s.trim_matches(WRAPPERS);
         for prefix in [
-            "topic:", "title:", "Topic:", "Title:", "TOPIC:", "TITLE:", "话题:", "话题：",
-            "标题:", "标题：",
+            "topic:",
+            "title:",
+            "Topic:",
+            "Title:",
+            "TOPIC:",
+            "TITLE:",
+            "话题:",
+            "话题：",
+            "标题:",
+            "标题：",
         ] {
             if let Some(rest) = s.strip_prefix(prefix) {
                 s = rest.trim();

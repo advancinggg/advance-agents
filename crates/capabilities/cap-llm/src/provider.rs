@@ -152,11 +152,20 @@ pub fn resolve_provider_and_model(
                     return Ok(make_resolved(provider, name.to_string()));
                 }
             }
-            // 2c. Default fallback.
-            Ok(make_resolved(&providers[0], name.to_string()))
+            // 2c. Default fallback: first chat-capable provider.
+            let head = providers.iter().find(|p| p.serves_chat()).ok_or_else(|| {
+                LlmError::ModelNotAvailable(format!(
+                    "provider {} has no model_aliases and serves embeddings only",
+                    providers[0].id
+                ))
+            })?;
+            Ok(make_resolved(head, name.to_string()))
         }
         None => {
-            let p = &providers[0];
+            let p = providers
+                .iter()
+                .find(|p| p.serves_chat())
+                .unwrap_or(&providers[0]);
             if p.model_aliases.is_empty() {
                 return Err(LlmError::ModelNotAvailable(format!(
                     "provider {} has no model_aliases and no model_hint provided",
@@ -265,6 +274,7 @@ mod tests {
             system_messages: None,
             model_context_windows: Default::default(),
             private_inference: None,
+            embedding_only: false,
         }
     }
 

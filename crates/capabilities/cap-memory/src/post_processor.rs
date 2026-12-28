@@ -3178,8 +3178,7 @@ impl PostProcessor {
                     summary.meta.last_title_update = current_turn;
                 }
             } else if needs_initial {
-                summary.meta.title =
-                    fallback_topic_title(&task_id, &summary.brief, &logged.prompt);
+                summary.meta.title = fallback_topic_title(&task_id, &summary.brief, &logged.prompt);
             }
         } else if summary.meta.title.trim().is_empty() {
             summary.meta.title = fallback_topic_title(&task_id, &summary.brief, &logged.prompt);

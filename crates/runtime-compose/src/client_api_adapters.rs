@@ -766,8 +766,7 @@ impl ServeLoopMessagingProvider {
             (None, Some(reply)) => parse_turn_key(&reply.turn_key).map(|(tid, _)| tid.to_string()),
             (None, None) => None,
         };
-        let in_reply_to: Option<String> =
-            reply_to.map(|r| format!("{}#{}", r.turn_key, r.role));
+        let in_reply_to: Option<String> = reply_to.map(|r| format!("{}#{}", r.turn_key, r.role));
         let context = if effective_task_id.is_some() || in_reply_to.is_some() {
             Some(advance_shared_types::mailbox::MessageContext {
                 task_id: effective_task_id,
@@ -823,7 +822,8 @@ impl ServeLoopMessagingProvider {
                 .and_then(|mailbox| mailbox.deliver(msg)),
         };
         if let Err(e) = delivery {
-            self.replies.forget_unpublished_message(&target, &message_id);
+            self.replies
+                .forget_unpublished_message(&target, &message_id);
             return Err(match e {
                 MsgError::MailboxFull => ProviderError::Unavailable("mailbox_full".to_owned()),
                 MsgError::InvalidPayload(_) => ProviderError::TooLarge("payload".to_owned()),

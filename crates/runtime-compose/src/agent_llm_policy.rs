@@ -43,6 +43,7 @@ pub fn policy_from_decl(decl: &AgentLlmDecl) -> Result<Option<AgentLlmPolicy>, S
         provider: decl.provider.clone(),
         model: decl.model.clone(),
         constraint,
+        embedding_provider: decl.embedding_provider.clone(),
     }))
 }
 
@@ -179,7 +180,10 @@ impl WorkspaceAgentLlmPolicy {
             .filter(|(_, workspace)| {
                 matches!(
                     Self::load(workspace),
-                    Ok(Some(policy)) if policy.provider.as_deref() == Some(provider_id)
+                    Ok(Some(policy))
+                        if policy.provider.as_deref() == Some(provider_id)
+                            || (policy.embedding_provider.as_deref() == Some(provider_id)
+                                && provider_id != "none")
                 )
             })
             .map(|(id, _)| id)
@@ -313,12 +317,14 @@ mod tests {
             provider: Some("p".into()),
             model: None,
             constraint: Some("device:phone".into()),
+            embedding_provider: Some("local-embedding".into()),
         };
         let p = policy_from_decl(&decl).unwrap().unwrap();
         assert_eq!(
             p.constraint,
             Some(cap_llm::UserHardConstraint::DevicePin("phone".into()))
         );
+        assert_eq!(p.embedding_provider.as_deref(), Some("local-embedding"));
         assert!(policy_from_decl(&AgentLlmDecl::default())
             .unwrap()
             .is_none());

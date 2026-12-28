@@ -2456,9 +2456,11 @@ impl CapMemoryHistoryReader {
         };
         let log_path = dir.join(advance_shared_types::turn_log::TURN_LOG_FILENAME);
         if let Some(index) = self.load_turn_index(task_id) {
-            if let Some(entry) = index.turns.into_iter().find(|t| {
-                t.turn == turn && t.task_id == task_id && self.agent_matches(&t.agent_id)
-            }) {
+            if let Some(entry) = index
+                .turns
+                .into_iter()
+                .find(|t| t.turn == turn && t.task_id == task_id && self.agent_matches(&t.agent_id))
+            {
                 if entry.log_offset.start_line > 0 {
                     let lines = cap_memory::turn_log::read_turn_log(
                         &log_path,

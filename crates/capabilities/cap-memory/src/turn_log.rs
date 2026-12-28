@@ -773,12 +773,11 @@ pub fn turn_touched_file_versions(
 /// Extract up to [`MAX_RECORDED_TOOL_PREVIEWS`] lightweight tool call previews from a turn's
 /// logged messages, pairing each call with its answering `tool` message's `is_error` flag.
 pub fn extract_tool_previews(messages: &[TranscriptMessage]) -> Vec<TurnToolPreview> {
-    let failed: Vec<&TranscriptToolCall> =
-        advance_shared_types::turn_log::answered_calls(messages)
-            .into_iter()
-            .zip(messages)
-            .filter_map(|(call, m)| call.filter(|_| m.is_error))
-            .collect();
+    let failed: Vec<&TranscriptToolCall> = advance_shared_types::turn_log::answered_calls(messages)
+        .into_iter()
+        .zip(messages)
+        .filter_map(|(call, m)| call.filter(|_| m.is_error))
+        .collect();
     messages
         .iter()
         .flat_map(|m| m.tool_calls.iter())

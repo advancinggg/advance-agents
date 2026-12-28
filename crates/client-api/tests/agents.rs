@@ -127,6 +127,7 @@ impl MemoryAgentAdmin {
                     provider: Some("local".into()),
                     model: Some("tiny".into()),
                     constraint: None,
+                    embedding_provider: None,
                 }),
                 agents_md: None,
             },
@@ -1515,6 +1516,7 @@ fn ag20_llm_policy_read_update_and_validation() {
             provider: Some("openai".into()),
             model: None,
             constraint: Some("never-cloud".into()),
+            embedding_provider: None,
         })
     );
 

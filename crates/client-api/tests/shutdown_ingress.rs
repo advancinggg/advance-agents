@@ -684,6 +684,7 @@ impl ContextInspectProvider for ContextSentinel {
             embedding: ClientContextEmbedding {
                 active: false,
                 model: None,
+                ..Default::default()
             },
             index: ClientContextIndex { turns: 0, tasks: 0 },
         })

@@ -851,6 +851,7 @@ impl WiredProviderAdmin {
                 .collect(),
             model_context_windows: entry.model_context_windows.clone(),
             embedding_model: entry.embedding_model.clone(),
+            embedding_only: entry.embedding_only,
             auth_scheme: entry.auth_scheme.map(|a| auth_scheme_str(a).to_string()),
             auth_source: (entry.auth_source != ProviderAuthSource::ApiKey)
                 .then(|| entry.auth_source.as_str().to_string()),
@@ -1704,16 +1705,20 @@ impl ProviderAdminProvider for WiredProviderAdmin {
     ) -> Result<ProviderAdminOutcome<ClientProviderDeleteResult>, ProviderError> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let entries = self.entries()?;
-        if !entries.iter().any(|p| p.id == provider_id) {
+        let Some(target) = entries.iter().find(|p| p.id == provider_id) else {
             return Err(ProviderError::NotFound(provider_id.to_string()));
-        }
-        if entries.len() <= 1 {
+        };
+        let remaining_chat = entries
+            .iter()
+            .filter(|p| p.id != provider_id && p.serves_chat())
+            .count();
+        if entries.len() <= 1 || (target.serves_chat() && remaining_chat == 0) {
             return Err(ProviderError::InvalidState("last-provider".into()));
         }
         if !self.references.referenced_by(provider_id).is_empty() {
             return Err(ProviderError::InvalidState("referenced-by-agent".into()));
         }
-        let removed = entries.iter().find(|p| p.id == provider_id).cloned();
+        let removed = Some(target.clone());
         let rx = self.subscribe_if_watching();
         crate::remove_provider_entry(&self.home, provider_id).map_err(write_error)?;
         // A sign-in entry's session goes with it, once nothing names it any more (revoked
@@ -1745,9 +1750,14 @@ impl ProviderAdminProvider for WiredProviderAdmin {
         }
         self.drop_models_generation(provider_id);
         let remaining = self.entries()?;
+        let selected_provider_id = remaining
+            .iter()
+            .find(|p| p.serves_chat())
+            .or_else(|| remaining.first())
+            .map(|p| p.id.clone());
         let result = ClientProviderDeleteResult {
             provider_id: provider_id.to_string(),
-            selected_provider_id: remaining.first().map(|p| p.id.clone()),
+            selected_provider_id,
         };
         let gone = provider_id.to_string();
         let outcome = self.after_yaml_write(ProviderAdminOutcome::new(result), rx, move |cfg| {
@@ -1906,7 +1916,10 @@ impl ProviderAdminProvider for WiredProviderAdmin {
         provider_id: &str,
     ) -> Result<ProviderAdminOutcome<ClientProviderSummary>, ProviderError> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.find(provider_id)?;
+        let (_, target) = self.find(provider_id)?;
+        if target.is_embedding_only() {
+            return Err(ProviderError::InvalidState("embedding-only".into()));
+        }
         let rx = self.subscribe_if_watching();
         crate::select_provider(&self.home, provider_id).map_err(write_error)?;
         // Keep the Landing adopt file consistent with the document even before the daemon's
@@ -2241,6 +2254,9 @@ fn create_mapping(req: &ClientCreateProviderRequest, secret: &str) -> Value {
     if let Some(priv_inf) = req.private_inference {
         m.insert(key("private-inference"), Value::from(priv_inf));
     }
+    if req.embedding_only == Some(true) {
+        m.insert(key("embedding-only"), Value::from(true));
+    }
     cost_into(&mut m, &req.cost);
     m.insert(key("rate-limit"), rate_limit_value(&req.rate_limit));
     if let Some(retry) = &req.retry_default {
@@ -2339,6 +2355,16 @@ fn update_mapping(provider_id: &str, req: &ClientUpdateProviderRequest) -> Value
         m.insert(
             key("private-inference"),
             priv_inf.map_or(Value::Null, Value::from),
+        );
+    }
+    if let Some(emb_only) = req.embedding_only {
+        m.insert(
+            key("embedding-only"),
+            if emb_only {
+                Value::from(true)
+            } else {
+                Value::Null
+            },
         );
     }
     Value::Mapping(m)
@@ -3796,6 +3822,7 @@ database:
             reasoning_effort: None,
             system_messages: None,
             private_inference: None,
+            embedding_only: None,
             cost: ClientProviderCost {
                 input_per_mtoken: 0.001,
                 output_per_mtoken: 0.001,
@@ -6083,5 +6110,71 @@ post-processor:
             .collect::<String>();
         assert!(!joined.contains(first));
         assert!(!joined.contains(second));
+    }
+
+    #[test]
+    fn embedding_only_provider_can_be_created_and_deleted_but_not_selected_as_last_chat_provider() {
+        let f = Fixture::new();
+        let admin = f.admin();
+
+        let created = admin
+            .create_provider(&ClientCreateProviderRequest {
+                provider_id: "local-embedding".into(),
+                backend_class: Some("local".into()),
+                model_aliases: std::collections::BTreeMap::new(),
+                embedding_model: Some("Qwen3-Embedding-8B-Q8_0".into()),
+                embedding_only: Some(true),
+                cost: ClientProviderCost {
+                    input_per_mtoken: 0.001,
+                    output_per_mtoken: 0.001,
+                    ..Default::default()
+                },
+                rate_limit: ClientProviderRateLimit {
+                    requests_per_minute: 60,
+                    tokens_per_minute: 60_000,
+                },
+                ..Default::default()
+            })
+            .expect("create embedding-only local entry");
+        assert!(created.value.model_aliases.is_empty());
+        assert_eq!(
+            created.value.embedding_model.as_deref(),
+            Some("Qwen3-Embedding-8B-Q8_0")
+        );
+        assert!(!created.value.selected);
+
+        // Selecting an embedding-only entry as the default chat provider is refused.
+        assert_eq!(
+            admin.select_provider("local-embedding").unwrap_err(),
+            ProviderError::InvalidState("embedding-only".into())
+        );
+
+        // Delete all chat-capable providers except one so only 1 chat provider remains alongside `local-embedding`.
+        let chat_ids: Vec<String> = admin
+            .list_providers()
+            .expect("list")
+            .into_iter()
+            .filter(|p| !p.embedding_only)
+            .map(|p| p.provider_id)
+            .collect();
+        let last_chat = chat_ids.last().expect("at least one chat provider").clone();
+        for id in &chat_ids[..chat_ids.len() - 1] {
+            admin
+                .delete_provider(id)
+                .expect("delete non-last chat provider");
+        }
+        assert_eq!(
+            admin.delete_provider(&last_chat).unwrap_err(),
+            ProviderError::InvalidState("last-provider".into())
+        );
+
+        // Deleting `local-embedding` succeeds and leaves `last_chat` selected.
+        let deleted = admin
+            .delete_provider("local-embedding")
+            .expect("delete embedding-only entry");
+        assert_eq!(
+            deleted.value.selected_provider_id.as_deref(),
+            Some(last_chat.as_str())
+        );
     }
 }

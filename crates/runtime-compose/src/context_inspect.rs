@@ -27,17 +27,19 @@ pub struct ContextSnapshot {
     pub sequence: u64,
 }
 
-/// One agent's embedding posture: whether its chat provider serves embeddings
-/// right now, and with which model.
+/// One agent's embedding posture: whether an embedding route serves it right
+/// now, with which provider/model/privacy level, or why none is available.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmbeddingPosture {
     pub active: bool,
     pub model: Option<String>,
+    pub provider_id: Option<String>,
+    pub private: Option<bool>,
+    pub unavailable_reason: Option<String>,
 }
 
 /// Answers an agent's [`EmbeddingPosture`] by its BARE cap id at the moment it
-/// is asked. Embedding follows each agent's own chat provider, so the posture is
-/// per agent and changes with the provider config / the agent's `llm:` policy —
+/// is asked. Embedding follows each agent's live provider config / `llm:` policy —
 /// never a value frozen at daemon start.
 pub type EmbeddingPostureSource = Arc<dyn Fn(&str) -> EmbeddingPosture + Send + Sync>;
 
@@ -48,8 +50,20 @@ pub fn gateway_embedding_posture(gateway: Arc<cap_llm::LlmGateway>) -> Embedding
             Ok(route) => EmbeddingPosture {
                 active: true,
                 model: Some(route.model),
+                provider_id: Some(route.provider_id),
+                private: Some(route.private),
+                unavailable_reason: None,
             },
-            Err(_) => EmbeddingPosture::default(),
+            Err(unavail) => {
+                let reason = gateway.embedding_unavailable_code(&unavail).to_string();
+                EmbeddingPosture {
+                    active: false,
+                    model: None,
+                    provider_id: None,
+                    private: None,
+                    unavailable_reason: Some(reason),
+                }
+            }
         },
     )
 }
@@ -313,6 +327,9 @@ impl ContextInspectProvider for ContextInspectAdapter {
             embedding: ClientContextEmbedding {
                 active: posture.active,
                 model: posture.model,
+                provider_id: posture.provider_id,
+                private: posture.private,
+                unavailable_reason: posture.unavailable_reason,
             },
             index: ClientContextIndex { turns, tasks },
         })
@@ -384,6 +401,7 @@ mod tests {
             fixed_embedding_posture(EmbeddingPosture {
                 active: true,
                 model: Some("text-embedding-3-small".into()),
+                ..Default::default()
             }),
             None,
             "root",
@@ -520,6 +538,7 @@ mod tests {
                 EmbeddingPosture {
                     active: model.is_some(),
                     model,
+                    ..Default::default()
                 }
             })
         };

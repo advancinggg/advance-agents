@@ -328,10 +328,7 @@ async fn conv01_root_and_child_timeline_topics_rename_and_turn_detail_over_produ
     // Quoting user turn A:1 automatically resolves user_text excerpt!
     let reply_ref = page1.turns[1].reply_to.as_ref().expect("reply_to present");
     assert_eq!(reply_ref.role, "user");
-    assert_eq!(
-        reply_ref.excerpt,
-        "检查客户端对话历史为什么重启后看不到"
-    );
+    assert_eq!(reply_ref.excerpt, "检查客户端对话历史为什么重启后看不到");
 
     // 4. Upward pagination (`before_cursor`) fetches A:1 (10:00), with LeakDetector redaction + tool preview!
     let page2_env = post_read(
@@ -438,8 +435,8 @@ async fn conv01_root_and_child_timeline_topics_rename_and_turn_detail_over_produ
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn conv02_send_message_targets_active_root_and_child_binds_topic_and_reply_to_and_rejects_sub()
-{
+async fn conv02_send_message_targets_active_root_and_child_binds_topic_and_reply_to_and_rejects_sub(
+) {
     let (_g, ws, cfg, home) = fresh_workspace(
         "capabilities:\n  fs: true\n  llm: true\n  memory: true\n  lifecycle: true\n",
     );

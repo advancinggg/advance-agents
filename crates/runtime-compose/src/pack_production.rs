@@ -423,10 +423,7 @@ impl SchedulerWorkflowExecutor {
     /// Bind the Home Vault primary timezone source so pack-declared scheduled components
     /// (`WorkflowTrigger::Schedule`) fire in the Vault's configured IANA timezone rather than
     /// hardcoded UTC.
-    pub fn with_timezone_source(
-        mut self,
-        source: crate::timezone::HomeTimezoneSource,
-    ) -> Self {
+    pub fn with_timezone_source(mut self, source: crate::timezone::HomeTimezoneSource) -> Self {
         self.timezone_source = Some(source);
         self
     }

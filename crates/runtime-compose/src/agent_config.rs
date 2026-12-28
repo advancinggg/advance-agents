@@ -983,12 +983,22 @@ pub struct AgentLlmDecl {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
+    #[serde(
+        rename = "embedding-provider",
+        alias = "embedding_provider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub embedding_provider: Option<String>,
 }
 
 impl AgentLlmDecl {
     /// `true` when no field is set (an empty block is equivalent to no block).
     pub fn is_empty(&self) -> bool {
-        self.provider.is_none() && self.model.is_none() && self.constraint.is_none()
+        self.provider.is_none()
+            && self.model.is_none()
+            && self.constraint.is_none()
+            && self.embedding_provider.is_none()
     }
 }
 
@@ -1013,6 +1023,13 @@ pub fn validate_llm_decl(decl: &AgentLlmDecl) -> Result<(), AgentConfigError> {
     if let Some(constraint) = &decl.constraint {
         cap_llm::parse_constraint(constraint)
             .map_err(|e| AgentConfigError::InvalidLlm(e.to_string()))?;
+    }
+    if let Some(embed_provider) = &decl.embedding_provider {
+        cap_lifecycle::validate_agent_id(embed_provider).map_err(|_| {
+            AgentConfigError::InvalidLlm(format!(
+                "invalid embedding-provider id {embed_provider:?}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1152,6 +1169,7 @@ mod llm_tests {
                 provider: Some("local".into()),
                 model: None,
                 constraint: Some("never-cloud".into()),
+                embedding_provider: Some("local-embedding".into()),
             }),
         );
         let text = serde_yml::to_string(&serde_yml::Value::Mapping(doc.clone())).unwrap();
@@ -1162,6 +1180,7 @@ mod llm_tests {
         assert_eq!(decl.provider.as_deref(), Some("local"));
         assert!(decl.model.is_none(), "None fields are not written");
         assert_eq!(decl.constraint.as_deref(), Some("never-cloud"));
+        assert_eq!(decl.embedding_provider.as_deref(), Some("local-embedding"));
         // Replace, then clear.
         upsert_llm_block(
             &mut doc,

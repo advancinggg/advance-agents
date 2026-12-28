@@ -4985,11 +4985,8 @@ async fn t24_contractors_nodes_callable_and_multidevice_prompt_summary() {
     let primary = TestHarness::build(true, Some(RelayReport::none()));
     let worker = TestHarness::build(false, Some(RelayReport::none()));
 
-    let worker_bin = write_executable_python(
-        &worker.toolchain_dir,
-        "agy",
-        "import sys\nsys.exit(0)\n",
-    );
+    let worker_bin =
+        write_executable_python(&worker.toolchain_dir, "agy", "import sys\nsys.exit(0)\n");
     worker
         .manager
         .register_custom_recipe(ContractorRecipe {
@@ -5008,10 +5005,8 @@ async fn t24_contractors_nodes_callable_and_multidevice_prompt_summary() {
             acp_auth_method: None,
         })
         .unwrap();
-    let worker_signin = cap_contractors::vendor_sign_in_dir(
-        &worker.contractor_root,
-        ContractorVendor::Antigravity,
-    );
+    let worker_signin =
+        cap_contractors::vendor_sign_in_dir(&worker.contractor_root, ContractorVendor::Antigravity);
     fs::create_dir_all(worker_signin.join(".config/antigravity")).unwrap();
     fs::write(
         worker_signin.join(".config/antigravity/credentials.json"),
@@ -5035,7 +5030,9 @@ async fn t24_contractors_nodes_callable_and_multidevice_prompt_summary() {
         "missing local host identity in summary: {summary}"
     );
     assert!(
-        summary.contains("mesh compute nodes: \"Advance的Mac mini\" [id=dev_a5ca6050f1f15de30c40288b77752671"),
+        summary.contains(
+            "mesh compute nodes: \"Advance的Mac mini\" [id=dev_a5ca6050f1f15de30c40288b77752671"
+        ),
         "missing remote mesh node in summary: {summary}"
     );
     assert!(
@@ -5059,7 +5056,12 @@ async fn t24_contractors_nodes_callable_and_multidevice_prompt_summary() {
     let mut ctx = test_host_ctx();
     ctx.function = "contractors::nodes".into();
     let out = family
-        .invoke("contractors__nodes", ctx, "call-nodes-1", json!({ "refresh": true }))
+        .invoke(
+            "contractors__nodes",
+            ctx,
+            "call-nodes-1",
+            json!({ "refresh": true }),
+        )
         .await
         .unwrap();
     assert!(!out.is_error, "nodes error: {}", out.content);
@@ -5247,11 +5249,23 @@ for raw in sys.stdin:
 
     let relayed = worker
         .manager
-        .relay_vendor_oauth_callback("antigravity", &format!("{decoded_redir}?code=google_code_ok"))
+        .relay_vendor_oauth_callback(
+            "antigravity",
+            &format!("{decoded_redir}?code=google_code_ok"),
+        )
         .unwrap();
     assert_eq!(relayed.status_code, 200);
-    assert!(relayed.signed_in, "expected signed_in == true after OAuth callback relay");
-    assert!(worker.manager.vendor_status("antigravity").unwrap().signed_in);
+    assert!(
+        relayed.signed_in,
+        "expected signed_in == true after OAuth callback relay"
+    );
+    assert!(
+        worker
+            .manager
+            .vendor_status("antigravity")
+            .unwrap()
+            .signed_in
+    );
 
     // 5. Subsequent `antigravity` ACP job succeeds and receives staged cold-boot aux files!
     let pending = worker

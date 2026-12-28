@@ -136,8 +136,8 @@ pub(crate) fn register(api: &mut ClientApi, slot: MessagingProviderSlot) {
         Method::Post,
         routes::PATH_MESSAGES,
         HandlerSpec::mutation(true, move |ctx| {
-            let mut req: ClientSendMessageRequest =
-                serde_json::from_value(ctx.body.clone()).map_err(|_| {
+            let mut req: ClientSendMessageRequest = serde_json::from_value(ctx.body.clone())
+                .map_err(|_| {
                     ClientError::new(ClientErrorCode::ProjectionRejected, "invalid message body")
                 })?;
             if req.to.is_empty() {

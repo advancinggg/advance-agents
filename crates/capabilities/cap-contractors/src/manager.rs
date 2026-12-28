@@ -146,7 +146,10 @@ pub trait RemoteContractorDispatcher: Send + Sync + 'static {
     /// from in-memory roster + cached readiness without blocking on network I/O).
     /// May optionally include an `is_local == true` entry carrying the local host's Mesh
     /// `device_id` and `display_name`, which `ContractorsManager` merges with local readiness.
-    fn list_remote_compute_nodes(&self, probe_live: bool) -> Vec<crate::model::ContractorComputeNodeView> {
+    fn list_remote_compute_nodes(
+        &self,
+        probe_live: bool,
+    ) -> Vec<crate::model::ContractorComputeNodeView> {
         let _ = probe_live;
         Vec::new()
     }
@@ -672,8 +675,7 @@ impl ContractorsManager {
             (false, false) => "enabled; no contractor CLI detected on this Mac yet".to_string(),
         };
 
-        let remote: Vec<&crate::model::ContractorComputeNodeView> =
-            nodes.iter().skip(1).collect();
+        let remote: Vec<&crate::model::ContractorComputeNodeView> = nodes.iter().skip(1).collect();
         if !remote.is_empty() {
             let rendered: Vec<String> = remote
                 .into_iter()

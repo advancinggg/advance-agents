@@ -173,12 +173,18 @@ pub struct ClientAgentLlm {
     /// Hard placement constraint: `always-local` | `never-cloud` | `device:<id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
+    /// Optional explicit embedding provider override (`llm-providers[].id`, or `"none"` to opt out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_provider: Option<String>,
 }
 
 impl ClientAgentLlm {
     /// `true` when no field is set — the "clear the block" form on create/update.
     pub fn is_empty(&self) -> bool {
-        self.provider.is_none() && self.model.is_none() && self.constraint.is_none()
+        self.provider.is_none()
+            && self.model.is_none()
+            && self.constraint.is_none()
+            && self.embedding_provider.is_none()
     }
 }
 
@@ -517,6 +523,14 @@ pub fn validate_agent_llm(llm: &ClientAgentLlm) -> Result<(), ClientError> {
     }
     if let Some(constraint) = &llm.constraint {
         validate_llm_constraint(constraint)?;
+    }
+    if let Some(embed_provider) = &llm.embedding_provider {
+        if embed_provider.is_empty()
+            || embed_provider.len() > MAX_AGENT_ID_LEN
+            || !embed_provider.chars().all(is_id_char)
+        {
+            return Err(invalid("invalid llm embedding_provider id"));
+        }
     }
     Ok(())
 }
@@ -957,6 +971,7 @@ mod tests {
             provider: Some("local".into()),
             model: Some("tiny".into()),
             constraint: Some("always-local".into()),
+            embedding_provider: Some("local-embedding".into()),
         };
         assert!(validate_agent_llm(&ok).is_ok());
         assert!(validate_agent_llm(&ClientAgentLlm::default()).is_ok());

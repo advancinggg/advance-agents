@@ -72,6 +72,11 @@ pub async fn chat_preflight(
     if is_cancelled.load(Ordering::SeqCst) {
         return Err(LlmError::ProviderError("cancelled".into()));
     }
+    let embedding_only = config
+        .current()
+        .llm_providers
+        .first()
+        .is_some_and(|p| p.is_embedding_only());
     let gateway = LlmGateway::new(
         config,
         chain,
@@ -80,24 +85,28 @@ pub async fn chat_preflight(
         Arc::new(NoopRepetition),
         "root".into(),
     );
-    let params = ChatParams {
-        model: None,
-        temperature: None,
-        max_tokens: Some(16),
-        stop_sequences: None,
-        tools: None,
-        reasoning_off: false,
-    };
-    let messages = vec![ChatMessage {
-        role: ChatRole::User,
-        content: "ping".into(),
-        tool_call_id: None,
-        tool_calls: Vec::new(),
-    }];
     if is_cancelled.load(Ordering::SeqCst) {
         return Err(LlmError::ProviderError("cancelled".into()));
     }
-    gateway.chat(messages, params).await?;
+    if embedding_only {
+        gateway.embed("ping").await?;
+    } else {
+        let params = ChatParams {
+            model: None,
+            temperature: None,
+            max_tokens: Some(16),
+            stop_sequences: None,
+            tools: None,
+            reasoning_off: false,
+        };
+        let messages = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "ping".into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+        gateway.chat(messages, params).await?;
+    }
     if is_cancelled.load(Ordering::SeqCst) {
         return Err(LlmError::ProviderError("cancelled".into()));
     }

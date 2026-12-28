@@ -1002,6 +1002,10 @@ pub struct LlmProviderConfig {
     /// (`local` and `mesh-remote` true; `cloud-http` and `agent-cli` false). `Some(true)` is
     /// refused on `agent-cli` and with `auth-source: chatgpt-oauth`.
     pub private_inference: Option<bool>,
+    /// `embedding-only`: when `true`, this entry serves only `/v1/embeddings` (`serves_chat() == false`),
+    /// never participates in chat/generate/stream selection, and acts as an automatic privacy-monotonic
+    /// embedding route for chat providers that lack their own `embedding-model`.
+    pub embedding_only: bool,
 }
 
 /// Why `private_inference` is invalid for `(class, auth_source)`, if it is.
@@ -1081,6 +1085,16 @@ impl LlmProviderConfig {
         self.private_inference
             .unwrap_or_else(|| self.backend_class.private_by_default())
     }
+
+    /// Whether this entry serves chat/generate/stream requests (`!self.embedding_only`).
+    pub fn serves_chat(&self) -> bool {
+        !self.embedding_only
+    }
+
+    /// Whether this entry is dedicated solely to embeddings (`self.embedding_only`).
+    pub fn is_embedding_only(&self) -> bool {
+        self.embedding_only
+    }
 }
 
 #[derive(Deserialize)]
@@ -1135,6 +1149,8 @@ struct LlmProviderConfigRaw {
     model_context_windows: BTreeMap<String, u32>,
     #[serde(rename = "private-inference", default)]
     private_inference: Option<bool>,
+    #[serde(rename = "embedding-only", default)]
+    embedding_only: bool,
 }
 
 impl TryFrom<LlmProviderConfigRaw> for LlmProviderConfig {
@@ -1321,6 +1337,25 @@ impl TryFrom<LlmProviderConfigRaw> for LlmProviderConfig {
         {
             return Err(why.into());
         }
+        if raw.embedding_only {
+            if raw
+                .embedding_model
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err("embedding-only: true requires a non-empty embedding-model".into());
+            }
+            if auth_source == ProviderAuthSource::ChatGptOAuth
+                || backend_class == InferenceBackendClass::AgentCli
+                || matches!(backend, Some(ProviderBackend::AnthropicMessages))
+            {
+                return Err(
+                    "embedding-only: true is invalid on backends without an embeddings API".into(),
+                );
+            }
+        }
         Ok(Self {
             id: raw.id,
             endpoint: raw.endpoint,
@@ -1347,6 +1382,7 @@ impl TryFrom<LlmProviderConfigRaw> for LlmProviderConfig {
             system_messages,
             model_context_windows: raw.model_context_windows,
             private_inference: raw.private_inference,
+            embedding_only: raw.embedding_only,
         })
     }
 }
@@ -1388,6 +1424,7 @@ impl fmt::Debug for LlmProviderConfig {
             .field("system_messages", &self.system_messages)
             .field("model_context_windows", &self.model_context_windows)
             .field("private_inference", &self.private_inference)
+            .field("embedding_only", &self.embedding_only)
             .finish()
     }
 }

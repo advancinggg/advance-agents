@@ -31,12 +31,18 @@ pub struct AgentLlmPolicy {
     pub model: Option<String>,
     /// A hard placement constraint applied to every request of the agent.
     pub constraint: Option<UserHardConstraint>,
+    /// Optional explicit embedding provider override (`llm-providers[].id`, or `"none"` to
+    /// disable embeddings for this agent). Still bound by `constraint` and privacy monotonicity.
+    pub embedding_provider: Option<String>,
 }
 
 impl AgentLlmPolicy {
     /// `true` when no field is set (the block is present but empty — equivalent to absent).
     pub fn is_empty(&self) -> bool {
-        self.provider.is_none() && self.model.is_none() && self.constraint.is_none()
+        self.provider.is_none()
+            && self.model.is_none()
+            && self.constraint.is_none()
+            && self.embedding_provider.is_none()
     }
 }
 

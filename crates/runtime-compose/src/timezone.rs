@@ -232,10 +232,7 @@ impl ProductionTurnTimeReader {
         }
     }
 
-    pub fn with_clock(
-        mut self,
-        clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
-    ) -> Self {
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Self {
         self.clock = clock;
         self
     }
@@ -277,7 +274,10 @@ mod tests {
 
     #[test]
     fn parses_iana_and_posix_colon_prefixes() {
-        assert_eq!(parse_iana_timezone("Asia/Shanghai"), Some(Tz::Asia__Shanghai));
+        assert_eq!(
+            parse_iana_timezone("Asia/Shanghai"),
+            Some(Tz::Asia__Shanghai)
+        );
         assert_eq!(
             parse_iana_timezone(":America/Los_Angeles"),
             Some(Tz::America__Los_Angeles)

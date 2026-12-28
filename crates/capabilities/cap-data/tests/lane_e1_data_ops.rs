@@ -1733,7 +1733,11 @@ async fn inline_items_carry_independent_agenda_fields_and_drive_parent_status_ro
     .await
     .unwrap();
     assert_eq!(
-        s.get("alice", note.clone()).await.unwrap().status.as_deref(),
+        s.get("alice", note.clone())
+            .await
+            .unwrap()
+            .status
+            .as_deref(),
         Some("doing")
     );
 

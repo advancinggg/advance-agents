@@ -153,13 +153,25 @@ pub struct ClientContextAssembly {
 }
 
 /// The embedding posture behind recall + task routing.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ClientContextEmbedding {
     /// A real embedding provider backs the query + the turn-end index writes.
     pub active: bool,
     /// The embedding model id when active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The provider entry serving embeddings when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    /// Whether the active embedding route is a private inference route (`local`, `mesh-remote`,
+    /// or `cloud-http` with `private-inference: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<bool>,
+    /// Machine-readable reason when `active == false` (`no_chat_provider`,
+    /// `chat_provider_unknown`, `provider_not_usable`, `local_embedding_missing`,
+    /// `no_embedding_provider`, `privacy_mismatch`, `disabled_by_policy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 /// The agent's turn / task embedding index (rows the turn-end pipeline wrote).

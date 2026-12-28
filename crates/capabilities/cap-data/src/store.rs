@@ -977,7 +977,8 @@ impl DataStore {
                     })
                     .collect();
                 if !inline.is_empty() {
-                    let rollup = cap_fs::frontmatter::derive_parent_status_rollup(&doc.items, &schema);
+                    let rollup =
+                        cap_fs::frontmatter::derive_parent_status_rollup(&doc.items, &schema);
                     if let Some(r) = rollup {
                         if file_row.status.is_none() {
                             file_row.status = Some(r.derived.to_string());
@@ -1384,7 +1385,9 @@ impl DataStore {
         let (prev, body) = self.read_doc(agent, &path).await?;
         if matches!(target, Target::Path(_)) {
             let schema = self.schema();
-            if let Some(rollup) = cap_fs::frontmatter::derive_parent_status_rollup(&prev.items, &schema) {
+            if let Some(rollup) =
+                cap_fs::frontmatter::derive_parent_status_rollup(&prev.items, &schema)
+            {
                 for op in &ops {
                     match op {
                         PatchOp::Set(field, value) if field == "status" => {

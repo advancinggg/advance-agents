@@ -610,9 +610,7 @@ impl BoundedSettlements {
             self.by_message
                 .insert(message_id.to_string(), StoredSettlement::default());
         }
-        self.by_message
-            .get_mut(message_id)
-            .expect("inserted above")
+        self.by_message.get_mut(message_id).expect("inserted above")
     }
 
     fn take(&mut self, message_id: &str) -> Option<StoredSettlement> {
@@ -1418,7 +1416,9 @@ impl cap_memory::TurnSettlementSource for ReplyRegistry {
             Some(
                 match pending {
                     Some(ModelFailure::UsageLimit) => cap_llm::SUBSCRIPTION_USAGE_LIMIT_CLASS,
-                    Some(ModelFailure::Provider) => advance_client_api::FAILURE_CLASS_PROVIDER_ERROR,
+                    Some(ModelFailure::Provider) => {
+                        advance_client_api::FAILURE_CLASS_PROVIDER_ERROR
+                    }
                     None => advance_client_api::FAILURE_CLASS_AGENT_ERROR,
                 }
                 .to_string(),

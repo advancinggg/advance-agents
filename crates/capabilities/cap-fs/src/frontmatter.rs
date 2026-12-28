@@ -1183,17 +1183,25 @@ mod tests {
         let mut ids = crate::frontmatter::UlidIdSource;
         let now = chrono::Utc::now();
 
-        let err = ensure_markdown_frontmatter("compute-use.md", raw, None, None, &schema, &mut ids, now)
-            .expect_err("aspect name used as field key must fail closed with guidance");
+        let err =
+            ensure_markdown_frontmatter("compute-use.md", raw, None, None, &schema, &mut ids, now)
+                .expect_err("aspect name used as field key must fail closed with guidance");
         let msg = err.to_string();
         assert!(
             msg.contains("`agenda` is an aspect name") && msg.contains("items:"),
             "unexpected error message: {msg}"
         );
 
-        let imported =
-            normalize_imported_markdown_frontmatter("compute-use.md", raw, None, None, &schema, &mut ids, now)
-                .expect("external import must preserve colliding aspect key under imported_agenda");
+        let imported = normalize_imported_markdown_frontmatter(
+            "compute-use.md",
+            raw,
+            None,
+            None,
+            &schema,
+            &mut ids,
+            now,
+        )
+        .expect("external import must preserve colliding aspect key under imported_agenda");
         let imported_str = String::from_utf8(imported).unwrap();
         assert!(
             imported_str.contains("imported_agenda:") && !imported_str.contains("\nagenda:\n"),
@@ -1227,14 +1235,19 @@ mod tests {
         .unwrap();
         let (doc1, _) = parse_frontmatter(&step1).unwrap().unwrap();
         assert_eq!(
-            doc1.fields.get(Value::String("status".into())).and_then(Value::as_str),
+            doc1.fields
+                .get(Value::String("status".into()))
+                .and_then(Value::as_str),
             Some("doing")
         );
 
         // 2. Trying to force parent status to `done` while item B is `todo` fails closed.
         let bad = b"---\nid: e-parent01\ntitle: Compute use\nstatus: done\nitems:\n  - id: e-item01\n    title: A\n    status: doing\n  - id: e-item02\n    title: B\n    status: todo\n---\n";
         let err = normalize(bad, Some(&doc1), &schema, &mut ids, now).unwrap_err();
-        assert!(err.to_string().contains("inline items derive status"), "{err}");
+        assert!(
+            err.to_string().contains("inline items derive status"),
+            "{err}"
+        );
 
         // 3. Completing both items rolls parent up to `done` and derives `completed_at`.
         let step2 = normalize(
@@ -1247,10 +1260,14 @@ mod tests {
         .unwrap();
         let (doc2, _) = parse_frontmatter(&step2).unwrap().unwrap();
         assert_eq!(
-            doc2.fields.get(Value::String("status".into())).and_then(Value::as_str),
+            doc2.fields
+                .get(Value::String("status".into()))
+                .and_then(Value::as_str),
             Some("done")
         );
-        assert!(doc2.fields.contains_key(Value::String("completed_at".into())));
+        assert!(doc2
+            .fields
+            .contains_key(Value::String("completed_at".into())));
 
         // 4. Adding a new `todo` item to a `done` parent automatically reopens parent to `doing`
         //    and unsets `completed_at` without tripping manual `done -> doing` transition checks.
@@ -1264,9 +1281,13 @@ mod tests {
         .unwrap();
         let (doc3, _) = parse_frontmatter(&step3).unwrap().unwrap();
         assert_eq!(
-            doc3.fields.get(Value::String("status".into())).and_then(Value::as_str),
+            doc3.fields
+                .get(Value::String("status".into()))
+                .and_then(Value::as_str),
             Some("doing")
         );
-        assert!(!doc3.fields.contains_key(Value::String("completed_at".into())));
+        assert!(!doc3
+            .fields
+            .contains_key(Value::String("completed_at".into())));
     }
 }

@@ -752,8 +752,7 @@ mod tests {
         let mut timed_la_evening = row("2026-12-27T18:00:00-08:00", None, None, &[]);
         timed_la_evening.id = advance_shared_types::entity::EntityId("e-2".into());
         timed_la_evening.path = "evening.md".into();
-        timed_la_evening.fields =
-            serde_json::json!({ "starts": "2026-12-27T18:00:00-08:00", "tz": "America/Los_Angeles" });
+        timed_la_evening.fields = serde_json::json!({ "starts": "2026-12-27T18:00:00-08:00", "tz": "America/Los_Angeles" });
         timed_la_evening.aspects = vec!["agenda".into()];
 
         idx.replace_path("alice", "a.md", vec![floating_due])

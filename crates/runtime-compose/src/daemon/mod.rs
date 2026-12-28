@@ -1393,12 +1393,11 @@ async fn try_spawn_agent_loop(
             let home_tz = Arc::clone(&home_tz_source);
             Arc::new(move || Some(home_tz().name().to_string()))
         };
-        let turn_time: Arc<dyn advance_context_engine::TurnTimeContextReader> = Arc::new(
-            crate::timezone::ProductionTurnTimeReader::new(
+        let turn_time: Arc<dyn advance_context_engine::TurnTimeContextReader> =
+            Arc::new(crate::timezone::ProductionTurnTimeReader::new(
                 home_tz_source,
                 Some(reply_registry.clone()),
-            ),
-        );
+            ));
         let inner = crate::context_wiring::build_context_assembler_for_agent_production(
             crate::context_wiring::ProductionAssemblerParts {
                 event_bus: assembler_bus,

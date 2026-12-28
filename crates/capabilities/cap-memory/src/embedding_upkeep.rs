@@ -184,6 +184,30 @@ impl EmbeddingUpkeep {
         Self::default()
     }
 
+    /// Clear any anti-thrash rest period and settled flag (for `Some(agent_id)` or all tracked
+    /// agents when `None`) after an explicit operator provider or embedding configuration update
+    /// so `heal_vectors` catches up task briefs immediately on the next turn.
+    pub fn clear_rest(&self, agent_id: Option<&str>) {
+        let mut agents = self
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match agent_id {
+            Some(id) => {
+                if let Some(state) = agents.get_mut(id) {
+                    state.resting_since = None;
+                    state.settled = false;
+                }
+            }
+            None => {
+                for state in agents.values_mut() {
+                    state.resting_since = None;
+                    state.settled = false;
+                }
+            }
+        }
+    }
+
     fn with<R>(&self, agent_id: &str, act: impl FnOnce(&mut AgentUpkeep) -> R) -> R {
         let mut agents = self
             .agents
@@ -692,5 +716,29 @@ mod tests {
         // The newest agent is tracked; the rest its entry displaced start over.
         let newest = format!("agent-{}", MAX_TRACKED_AGENTS * 3 - 1);
         assert!(!upkeep.may_catch_up(&newest, "embed-a", after(1)));
+    }
+
+    #[test]
+    fn clear_rest_bypasses_model_switch_and_failure_rest_immediately() {
+        let upkeep = EmbeddingUpkeep::new();
+        assert!(upkeep.may_catch_up("root", "embed-a", t0()));
+        upkeep.settle("root");
+        assert!(upkeep.is_settled("root"));
+
+        // Switching to a new embedding model enters the 600s anti-thrash rest window.
+        assert!(!upkeep.may_catch_up("root", "embed-b", after(5)));
+        assert!(upkeep.is_resting("root", after(5)));
+
+        // Explicit operator activation clears the rest for `root` immediately.
+        upkeep.clear_rest(Some("root"));
+        assert!(!upkeep.is_resting("root", after(5)));
+        assert!(!upkeep.is_settled("root"));
+        assert!(upkeep.may_catch_up("root", "embed-b", after(5)));
+
+        // Global clear (`None`) also wakes resting agents after a transient failure.
+        assert!(upkeep.request_failed("root", task(), "brief", after(6)));
+        assert!(upkeep.is_resting("root", after(6)));
+        upkeep.clear_rest(None);
+        assert!(upkeep.may_catch_up("root", "embed-b", after(6)));
     }
 }

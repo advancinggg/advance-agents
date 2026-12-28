@@ -231,7 +231,9 @@ pub fn attach_child_context(
             as crate::context_wiring::LiveContractorsStatusSource
     });
     let home_tz_source = Arc::new(crate::timezone::HomeTimezoneResolver::new(
-        deps.home_root.clone().or_else(|| Some(workspace.to_path_buf())),
+        deps.home_root
+            .clone()
+            .or_else(|| Some(workspace.to_path_buf())),
     ))
     .into_source();
     let live_timezone: crate::context_wiring::LiveTimezoneSource = {
@@ -239,10 +241,7 @@ pub fn attach_child_context(
         Arc::new(move || Some(home_tz().name().to_string()))
     };
     let turn_time: Arc<dyn advance_context_engine::TurnTimeContextReader> = Arc::new(
-        crate::timezone::ProductionTurnTimeReader::new(
-            home_tz_source,
-            deps.reply_registry.clone(),
-        ),
+        crate::timezone::ProductionTurnTimeReader::new(home_tz_source, deps.reply_registry.clone()),
     );
     let inner = crate::context_wiring::build_context_assembler_for_agent_production(
         crate::context_wiring::ProductionAssemblerParts {

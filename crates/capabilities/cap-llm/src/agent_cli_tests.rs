@@ -59,6 +59,7 @@ fn agent_cli_cfg() -> LlmProviderConfig {
         system_messages: None,
         model_context_windows: Default::default(),
         private_inference: None,
+        embedding_only: false,
     }
 }
 

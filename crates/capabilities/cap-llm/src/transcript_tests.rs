@@ -1827,6 +1827,7 @@ async fn agent_cli_callable_emulation_drives_multi_turn_tool_loop_and_flattens_h
         system_messages: None,
         model_context_windows: Default::default(),
         private_inference: None,
+        embedding_only: false,
     }];
 
     let cli_chain = Arc::new(MockHttpSecurityChain::default());

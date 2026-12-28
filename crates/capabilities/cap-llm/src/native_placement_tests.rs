@@ -26,6 +26,7 @@ impl AgentLlmPolicySource for PinPolicy {
                 provider: Some(self.provider.clone()),
                 model: None,
                 constraint: None,
+                embedding_provider: None,
             })
         } else {
             None
@@ -66,6 +67,7 @@ fn agent_cli_cfg() -> LlmProviderConfig {
         system_messages: None,
         model_context_windows: Default::default(),
         private_inference: None,
+        embedding_only: false,
     }
 }
 

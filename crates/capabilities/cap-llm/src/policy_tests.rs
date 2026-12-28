@@ -88,6 +88,7 @@ fn cloud(id: &str, endpoint: &str, aliases: &[(&str, &str)]) -> LlmProviderConfi
         system_messages: None,
         model_context_windows: Default::default(),
         private_inference: None,
+        embedding_only: false,
     }
 }
 
@@ -2105,4 +2106,201 @@ fn handed_over_knowledge_allowed_and_chat_route_follow_live_policy() {
     empty.llm_providers.clear();
     rig.config.set_config(empty);
     assert!(!rig.gateway.handed_over_knowledge_allowed("root"));
+}
+
+#[test]
+fn decoupled_embedding_plan_enforces_locality_and_privacy_monotonicity() {
+    use crate::gateway::EmbeddingRoute;
+
+    // 1. Local chat WITHOUT local-embedding NEVER leaks to Along Private TEE cloud,
+    //    and reports `local_embedding_missing`.
+    let splash_chat = local("splash-qwen4", "qwen4-35b-a3b");
+    let mut along_tee = cloud(
+        "along",
+        "https://cloud-api.near.ai",
+        &[("default", "deepseek-v4")],
+    );
+    along_tee.private_inference = Some(true);
+    along_tee.embedding_model = Some("tee-embed-v1".into());
+    let public_openai = cloud("openai", "https://api.openai.com", &[("gpt4o", "gpt-4o")]);
+
+    let rig = embed_rig(vec![
+        splash_chat.clone(),
+        along_tee.clone(),
+        public_openai.clone(),
+    ]);
+    rig.policy.set("root", pin("splash-qwen4"));
+    let unavail = rig
+        .gateway
+        .embedding_route_for("root")
+        .expect_err("local chat must not fall back to cloud embeddings");
+    assert_eq!(
+        rig.gateway.embedding_unavailable_code(&unavail),
+        "local_embedding_missing"
+    );
+
+    // Even an explicit `embedding_provider: "along"` (CloudHttp private) on a Local chat agent
+    // is refused by locality monotonicity (local chat stays strictly inside local / mesh).
+    rig.policy.set(
+        "root",
+        AgentLlmPolicy {
+            provider: Some("splash-qwen4".into()),
+            embedding_provider: Some("along".into()),
+            ..Default::default()
+        },
+    );
+    let mismatch = rig
+        .gateway
+        .embedding_route_for("root")
+        .expect_err("local chat refuses cloud embedding_provider");
+    assert_eq!(
+        rig.gateway.embedding_unavailable_code(&mismatch),
+        "privacy_mismatch"
+    );
+
+    // 2. Adding dedicated `local-embedding` (`model_aliases: {}`, `embedding_model: Some(...)`):
+    //    - Never selected for chat / chat_model_for
+    //    - Serves local chat (including Turn-1 cold boot when unpinned across multiple chat providers)
+    //    - Serves private CloudHttp chat-only and public CloudHttp chat-only
+    let mut local_embed = local("local-embedding", "unused");
+    local_embed.model_aliases.clear();
+    local_embed.embedding_model = Some("Qwen3-Embedding-8B-Q8_0".into());
+    local_embed.embedding_only = true;
+    assert!(local_embed.is_embedding_only() && !local_embed.serves_chat());
+
+    let mut private_chat_only = cloud(
+        "corp-tee",
+        "https://tee.corp.internal",
+        &[("default", "qwen3-coder")],
+    );
+    private_chat_only.private_inference = Some(true);
+
+    let mut anthropic_chat_only = cloud(
+        "anthropic",
+        "https://api.anthropic.com",
+        &[("sonnet", "claude-sonnet-4-5")],
+    );
+    anthropic_chat_only.backend = Some(ProviderBackend::AnthropicMessages);
+
+    let rig = embed_rig(vec![
+        local_embed.clone(),
+        splash_chat.clone(),
+        private_chat_only.clone(),
+        anthropic_chat_only.clone(),
+        public_openai.clone(),
+    ]);
+
+    // Turn-1 cold boot (unpinned `root`, multiple chat providers, `NotServedYet`):
+    // `local-embedding` is NOT selected as a chat provider, yet Turn-1 prompt embedding succeeds
+    // on `local-embedding` with zero network egress!
+    assert_eq!(rig.gateway.chat_model_for("root"), None);
+    let cold_route = rig
+        .gateway
+        .embedding_route_for("root")
+        .expect("Turn-1 cold boot uses local-embedding");
+    assert_eq!(
+        cold_route,
+        EmbeddingRoute {
+            provider_id: "local-embedding".into(),
+            model: "Qwen3-Embedding-8B-Q8_0".into(),
+            private: true,
+        }
+    );
+
+    // Pinned to `splash-qwen4` (local chat): embeds on `local-embedding` and keeps handed-over knowledge allowed.
+    rig.policy.set("root", pin("splash-qwen4"));
+    assert_eq!(
+        rig.gateway
+            .chat_route_for("root")
+            .expect("chat route skips local-embedding")
+            .provider
+            .id,
+        "splash-qwen4"
+    );
+    assert_eq!(
+        rig.gateway
+            .embedding_route_for("root")
+            .expect("embeds locally"),
+        EmbeddingRoute {
+            provider_id: "local-embedding".into(),
+            model: "Qwen3-Embedding-8B-Q8_0".into(),
+            private: true,
+        }
+    );
+    assert!(rig.gateway.handed_over_knowledge_allowed("root"));
+
+    // Pinned to `corp-tee` (private CloudHttp chat-only): uses `local-embedding` (`private: true`),
+    // and refuses an explicit public `embedding_provider: "openai"`.
+    rig.policy.set("root", pin("corp-tee"));
+    assert_eq!(
+        rig.gateway
+            .embedding_route_for("root")
+            .expect("private cloud hops to local-embedding")
+            .provider_id,
+        "local-embedding"
+    );
+    assert!(rig.gateway.handed_over_knowledge_allowed("root"));
+
+    rig.policy.set(
+        "root",
+        AgentLlmPolicy {
+            provider: Some("corp-tee".into()),
+            embedding_provider: Some("openai".into()),
+            ..Default::default()
+        },
+    );
+    let err = rig
+        .gateway
+        .embedding_route_for("root")
+        .expect_err("private cloud must reject non-private embedding_provider");
+    assert_eq!(
+        rig.gateway.embedding_unavailable_code(&err),
+        "privacy_mismatch"
+    );
+    assert!(!rig.gateway.handed_over_knowledge_allowed("root"));
+
+    // Pinned to `anthropic` (public CloudHttp chat-only): uses `local-embedding` automatically,
+    // can override with `embedding_provider: "openai"`, and can opt out with `"none"`.
+    rig.policy.set("root", pin("anthropic"));
+    assert_eq!(
+        rig.gateway
+            .embedding_route_for("root")
+            .expect("public chat-only uses local-embedding")
+            .provider_id,
+        "local-embedding"
+    );
+    rig.policy.set(
+        "root",
+        AgentLlmPolicy {
+            provider: Some("anthropic".into()),
+            embedding_provider: Some("openai".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        rig.gateway
+            .embedding_route_for("root")
+            .expect("explicit openai"),
+        EmbeddingRoute {
+            provider_id: "openai".into(),
+            model: "text-embedding-3-small".into(),
+            private: false,
+        }
+    );
+    rig.policy.set(
+        "root",
+        AgentLlmPolicy {
+            provider: Some("anthropic".into()),
+            embedding_provider: Some("none".into()),
+            ..Default::default()
+        },
+    );
+    let disabled = rig
+        .gateway
+        .embedding_route_for("root")
+        .expect_err("explicit none disables embeddings");
+    assert_eq!(
+        rig.gateway.embedding_unavailable_code(&disabled),
+        "disabled_by_policy"
+    );
 }

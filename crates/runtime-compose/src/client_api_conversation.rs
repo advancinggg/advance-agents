@@ -197,7 +197,11 @@ fn read_capped_regular(root: &Path, path: &Path, max_bytes: u64) -> Option<Strin
     Some(buf)
 }
 
-fn read_log_tail_grouped(root: &Path, path: &Path, max_bytes: u64) -> BTreeMap<u32, Vec<TurnLogLine>> {
+fn read_log_tail_grouped(
+    root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> BTreeMap<u32, Vec<TurnLogLine>> {
     let mut grouped: BTreeMap<u32, Vec<TurnLogLine>> = BTreeMap::new();
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return grouped;
@@ -367,7 +371,11 @@ fn list_agent_task_dirs(tasks_root: &Path, filter_task: Option<&str>) -> Vec<(St
 }
 
 fn load_task_summary(tasks_root: &Path, task_dir: &Path, agent: &ResolvedAgent) -> Option<Summary> {
-    let raw = read_capped_regular(tasks_root, &task_dir.join(TASK_SUMMARY_FILENAME), MAX_YAML_BYTES)?;
+    let raw = read_capped_regular(
+        tasks_root,
+        &task_dir.join(TASK_SUMMARY_FILENAME),
+        MAX_YAML_BYTES,
+    )?;
     let summary = serde_yml::from_str::<Summary>(&raw).ok()?;
     if !agent.matches_embedded_id(&summary.meta.agent_id) {
         return None;
@@ -492,7 +500,9 @@ fn collect_task_turns(
             .map(|ls| {
                 let parts: Vec<&str> = ls
                     .iter()
-                    .filter(|l| l.message.role == "assistant" && !l.message.content.trim().is_empty())
+                    .filter(|l| {
+                        l.message.role == "assistant" && !l.message.content.trim().is_empty()
+                    })
                     .map(|l| l.message.content.as_str())
                     .collect();
                 parts.join("\n\n")
@@ -520,9 +530,7 @@ fn collect_task_turns(
         let timestamp = entry_opt
             .map(|e| e.timestamp.clone())
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                lines.and_then(|ls| ls.first().map(|l| l.ts.clone()))
-            })
+            .or_else(|| lines.and_then(|ls| ls.first().map(|l| l.ts.clone())))
             .unwrap_or_default();
         let timestamp_ms = parse_rfc3339_ms(&timestamp);
 
@@ -611,7 +619,10 @@ fn encode_cursor_token(
             .map_err(|_| ProviderError::Unavailable("cursor_seal".into())),
         None => {
             let envelope = format!("{agent_handle}|{}|{anchor}", task_filter.unwrap_or("*"));
-            Ok(format!("plain.{}", URL_SAFE_NO_PAD.encode(envelope.as_bytes())))
+            Ok(format!(
+                "plain.{}",
+                URL_SAFE_NO_PAD.encode(envelope.as_bytes())
+            ))
         }
     }
 }
@@ -645,7 +656,11 @@ fn decode_cursor_token(
         .ok_or_else(|| ProviderError::InvalidRequest("invalid before_cursor".into()))
 }
 
-fn atomic_write_regular_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), ProviderError> {
+fn atomic_write_regular_file(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), ProviderError> {
     if !is_real_dir(dir) {
         return Err(ProviderError::Unavailable("task dir".into()));
     }
@@ -786,13 +801,12 @@ impl ConversationProvider for AgentConversationAdapter {
                                 } else {
                                     u_txt.as_str()
                                 };
-                                excerpt =
-                                    truncate_at_char(src.trim(), MAX_EXCERPT_DISPLAY_BYTES).to_string();
+                                excerpt = truncate_at_char(src.trim(), MAX_EXCERPT_DISPLAY_BYTES)
+                                    .to_string();
                             }
                         }
                     } else {
-                        excerpt =
-                            truncate_at_char(&excerpt, MAX_EXCERPT_DISPLAY_BYTES).to_string();
+                        excerpt = truncate_at_char(&excerpt, MAX_EXCERPT_DISPLAY_BYTES).to_string();
                     }
                     ClientConversationReplyRef {
                         turn_key: r.turn_key,
@@ -1294,11 +1308,7 @@ mod tests {
         );
         // Empty persisted excerpt was automatically populated from target turn A:1's assistant answer!
         assert_eq!(
-            page_latest.turns[1]
-                .reply_to
-                .as_ref()
-                .unwrap()
-                .excerpt,
+            page_latest.turns[1].reply_to.as_ref().unwrap().excerpt,
             "Checking config...\n\n已定位到未拉取会话流接口。"
         );
 

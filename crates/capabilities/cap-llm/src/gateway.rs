@@ -1783,7 +1783,7 @@ impl advance_shared_types::inference::LocalInferenceResolve for LlmGateway {
         let p = cfg
             .llm_providers
             .iter()
-            .find(|p| p.backend_class == InferenceBackendClass::Local)
+            .find(|p| p.backend_class == InferenceBackendClass::Local && p.serves_chat())
             .ok_or_else(|| {
                 advance_shared_types::inference::LocalInferenceResolveError::Unavailable(
                     "no local provider".into(),
@@ -1891,6 +1891,39 @@ pub enum EmbeddingUnavailable {
         provider_id: String,
         reason: EmbeddingIncapable,
     },
+    /// The agent's `llm.embedding-provider` explicitly disabled embeddings (`"none"`).
+    DisabledByPolicy,
+    /// The requested embedding provider has weaker privacy/locality guarantees than the
+    /// agent's chat provider.
+    PrivacyMismatch {
+        chat_provider: String,
+        embedding_provider: String,
+    },
+}
+
+impl EmbeddingUnavailable {
+    /// Stable machine-readable unavailability code for Client API diagnostics.
+    pub fn reason_code(&self, cfg: &advance_runtime::config::RuntimeConfig) -> &'static str {
+        match self {
+            EmbeddingUnavailable::NoChatProvider(_) => "no_chat_provider",
+            EmbeddingUnavailable::ChatProviderUnknown => "chat_provider_unknown",
+            EmbeddingUnavailable::ChatProviderNotUsable { .. } => "provider_not_usable",
+            EmbeddingUnavailable::ProviderCannotEmbed { provider_id, .. } => {
+                let is_local = cfg
+                    .llm_providers
+                    .iter()
+                    .find(|p| p.id == *provider_id)
+                    .is_some_and(|p| p.backend_class == InferenceBackendClass::Local);
+                if is_local {
+                    "local_embedding_missing"
+                } else {
+                    "no_embedding_provider"
+                }
+            }
+            EmbeddingUnavailable::DisabledByPolicy => "disabled_by_policy",
+            EmbeddingUnavailable::PrivacyMismatch { .. } => "privacy_mismatch",
+        }
+    }
 }
 
 impl std::fmt::Display for EmbeddingUnavailable {
@@ -1909,6 +1942,16 @@ impl std::fmt::Display for EmbeddingUnavailable {
                 provider_id,
                 reason,
             } => write!(f, "chat provider {provider_id} {}", reason.as_str()),
+            EmbeddingUnavailable::DisabledByPolicy => {
+                write!(f, "embeddings disabled by agent llm policy")
+            }
+            EmbeddingUnavailable::PrivacyMismatch {
+                chat_provider,
+                embedding_provider,
+            } => write!(
+                f,
+                "embedding provider {embedding_provider} does not meet privacy requirements of chat provider {chat_provider}"
+            ),
         }
     }
 }
@@ -2138,7 +2181,24 @@ impl LlmGateway {
         providers: &'a [LlmProviderConfig],
     ) -> Result<std::borrow::Cow<'a, [LlmProviderConfig]>, LlmError> {
         let named_by_caller = ctx.params.model.is_some();
-        let admitted = self.apply_agent_policy(ctx, providers)?;
+        let raw_admitted = self.apply_agent_policy(ctx, providers)?;
+        let admitted: std::borrow::Cow<'a, [LlmProviderConfig]> =
+            if raw_admitted.iter().any(|p| p.is_embedding_only()) {
+                let chat_only: Vec<LlmProviderConfig> = raw_admitted
+                    .iter()
+                    .filter(|p| p.serves_chat())
+                    .cloned()
+                    .collect();
+                if chat_only.is_empty() && !raw_admitted.is_empty() {
+                    return Err(LlmError::ModelNotAvailable(format!(
+                        "provider {} has no model_aliases and serves embeddings only",
+                        raw_admitted[0].id
+                    )));
+                }
+                std::borrow::Cow::Owned(chat_only)
+            } else {
+                raw_admitted
+            };
         if ctx.caller != Caller::HostForAgent {
             return Ok(admitted);
         }
@@ -2156,44 +2216,240 @@ impl LlmGateway {
         Ok(std::borrow::Cow::Owned(vec![entry.provider]))
     }
 
-    /// Resolve where `agent_id`'s embedding requests go, from the CURRENT provider config
-    /// and the agent's CURRENT `llm:` policy.
-    ///
-    /// The route is the entry the agent chats on ([`Self::chat_entry`]) and it is the ONLY
-    /// entry an embedding may reach. There is no hop to another entry: an agent whose chat
-    /// provider cannot embed has no embeddings.
-    fn embedding_plan(&self, agent_id: &str) -> Result<EmbeddingPlan, EmbeddingUnavailable> {
-        let cfg = self.config_provider.current();
-        let mut ctx = LlmRequestContext {
-            agent_id: agent_id.to_string(),
-            ..Default::default()
-        };
-        let providers = self
-            .apply_agent_policy(&mut ctx, &cfg.llm_providers)
-            .map_err(EmbeddingUnavailable::NoChatProvider)?;
-        let entry = self.chat_entry(agent_id, &providers, &ctx.user_constraints)?;
-        let provider_cfg = entry.provider;
-        let model = embedding_model_for(&provider_cfg).map_err(|reason| {
-            EmbeddingUnavailable::ProviderCannotEmbed {
-                provider_id: provider_cfg.id.clone(),
-                reason,
-            }
-        })?;
-        // The request names the embedding model only; no chat model is placed for it.
+    fn build_embedding_plan(
+        provider_cfg: LlmProviderConfig,
+        model: String,
+        placement_reason: &str,
+        policy_source: crate::policy::LlmPolicySource,
+    ) -> EmbeddingPlan {
         let mut resolved = crate::provider::make_resolved(&provider_cfg, model.clone());
         resolved.embedding_model = Some(model.clone());
-        Ok(EmbeddingPlan {
+        EmbeddingPlan {
             placement: crate::placement::PlacementRecord {
                 endpoint_id: provider_cfg.id.clone(),
                 model_revision: model.clone(),
-                placement_reason: entry.known_from.placement_reason().into(),
+                placement_reason: placement_reason.into(),
                 strength: crate::placement::Strength::unbound(),
             },
             provider_cfg,
             resolved,
             model,
-            policy_source: ctx.policy_source,
-        })
+            policy_source,
+        }
+    }
+
+    fn embedding_fallback_tier(p: &LlmProviderConfig) -> u8 {
+        match (p.backend_class, p.is_private()) {
+            (InferenceBackendClass::Local, true) => 0,
+            (InferenceBackendClass::MeshRemote, true) => 1,
+            (_, true) => 2,
+            _ => 3,
+        }
+    }
+
+    /// Resolve where `agent_id`'s embedding requests go, from the CURRENT provider config
+    /// and the agent's CURRENT `llm:` policy, enforcing strict privacy & locality monotonicity:
+    ///
+    /// 1. Explicit `policy.embedding_provider` (`"none"` disables; otherwise must exist, pass
+    ///    hard constraints, embed, and preserve privacy/locality of the chat route).
+    /// 2. The agent's active `chat_entry` when it serves embeddings directly.
+    /// 3. Dedicated embedding-only entries (`model_aliases.is_empty() && embedding_model != None`)
+    ///    that pass hard constraints and preserve privacy/locality monotonicity (`Local` chat only
+    ///    pairs with `Local` or `MeshRemote` private embeddings; `private` chat only pairs with
+    ///    `private` embeddings).
+    fn embedding_plan(&self, agent_id: &str) -> Result<EmbeddingPlan, EmbeddingUnavailable> {
+        let bare = agent_id.strip_prefix("agent:").unwrap_or(agent_id);
+        let cfg = self.config_provider.current();
+        let explicit_embed_pin = self
+            .agent_policy
+            .as_ref()
+            .and_then(|s| s.policy_for(bare))
+            .and_then(|p| p.embedding_provider);
+        let mut ctx = LlmRequestContext {
+            agent_id: bare.to_string(),
+            ..Default::default()
+        };
+        let providers = self
+            .apply_agent_policy(&mut ctx, &cfg.llm_providers)
+            .map_err(EmbeddingUnavailable::NoChatProvider)?;
+        let chat_cands: Vec<LlmProviderConfig> = providers
+            .iter()
+            .filter(|p| p.serves_chat())
+            .cloned()
+            .collect();
+        let telemetry = self.placement_telemetry.as_ref();
+
+        if let Some(embed_pin) = explicit_embed_pin {
+            ctx.policy_source = crate::policy::LlmPolicySource::Agent;
+            if embed_pin == "none" {
+                return Err(EmbeddingUnavailable::DisabledByPolicy);
+            }
+            let embed_cfg = cfg
+                .llm_providers
+                .iter()
+                .find(|p| p.id == embed_pin)
+                .cloned()
+                .ok_or_else(|| {
+                    EmbeddingUnavailable::NoChatProvider(LlmError::ModelNotAvailable(format!(
+                        "embedding_provider {embed_pin} not configured for agent {bare}"
+                    )))
+                })?;
+            if !crate::placement::admits_now(&embed_cfg, &ctx.user_constraints, telemetry) {
+                return Err(EmbeddingUnavailable::ChatProviderNotUsable {
+                    provider_id: embed_cfg.id,
+                });
+            }
+            let chat_ref = self
+                .chat_entry(bare, &chat_cands, &ctx.user_constraints)
+                .ok()
+                .map(|e| e.provider);
+            let (chat_id, requires_local_mesh, requires_private) = match &chat_ref {
+                Some(cp) => (
+                    cp.id.clone(),
+                    cp.backend_class == InferenceBackendClass::Local && cp.is_private(),
+                    cp.is_private(),
+                ),
+                None => {
+                    let mut adm = chat_cands
+                        .iter()
+                        .filter(|p| crate::placement::admits(p, &ctx.user_constraints));
+                    let first_id = adm
+                        .clone()
+                        .next()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| bare.to_string());
+                    let req_local = adm
+                        .clone()
+                        .any(|p| p.backend_class == InferenceBackendClass::Local && p.is_private());
+                    let req_priv = adm.any(LlmProviderConfig::is_private);
+                    (first_id, req_local, req_priv)
+                }
+            };
+            if (requires_local_mesh
+                && !(embed_cfg.backend_class.uses_inference_port() && embed_cfg.is_private()))
+                || (requires_private && !embed_cfg.is_private())
+            {
+                return Err(EmbeddingUnavailable::PrivacyMismatch {
+                    chat_provider: chat_id,
+                    embedding_provider: embed_cfg.id,
+                });
+            }
+            let model = embedding_model_for(&embed_cfg).map_err(|reason| {
+                EmbeddingUnavailable::ProviderCannotEmbed {
+                    provider_id: embed_cfg.id.clone(),
+                    reason,
+                }
+            })?;
+            return Ok(Self::build_embedding_plan(
+                embed_cfg,
+                model,
+                "agent_embedding_policy",
+                ctx.policy_source,
+            ));
+        }
+
+        // Alias-less single-entry config (`t74g`): only an embedding-only provider exists.
+        if chat_cands.is_empty() && providers.len() == 1 {
+            let only = providers[0].clone();
+            if !crate::placement::admits_now(&only, &ctx.user_constraints, telemetry) {
+                return Err(EmbeddingUnavailable::ChatProviderNotUsable {
+                    provider_id: only.id,
+                });
+            }
+            let model = embedding_model_for(&only).map_err(|reason| {
+                EmbeddingUnavailable::ProviderCannotEmbed {
+                    provider_id: only.id.clone(),
+                    reason,
+                }
+            })?;
+            return Ok(Self::build_embedding_plan(
+                only,
+                model,
+                "policy",
+                ctx.policy_source,
+            ));
+        }
+
+        match self.chat_entry(bare, &chat_cands, &ctx.user_constraints) {
+            Ok(entry) => {
+                let provider_cfg = entry.provider;
+                match embedding_model_for(&provider_cfg) {
+                    Ok(model) => Ok(Self::build_embedding_plan(
+                        provider_cfg,
+                        model,
+                        entry.known_from.placement_reason(),
+                        ctx.policy_source,
+                    )),
+                    Err(reason) => {
+                        let req_local_mesh = provider_cfg.backend_class
+                            == InferenceBackendClass::Local
+                            && provider_cfg.is_private();
+                        let req_private = provider_cfg.is_private();
+                        let mut dedicated: Vec<(usize, &LlmProviderConfig, String)> = cfg
+                            .llm_providers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.is_embedding_only())
+                            .filter(|(_, p)| {
+                                crate::placement::admits_now(p, &ctx.user_constraints, telemetry)
+                            })
+                            .filter(|(_, p)| {
+                                if req_local_mesh {
+                                    p.backend_class.uses_inference_port() && p.is_private()
+                                } else if req_private {
+                                    p.is_private()
+                                } else {
+                                    true
+                                }
+                            })
+                            .filter_map(|(idx, p)| embedding_model_for(p).ok().map(|m| (idx, p, m)))
+                            .collect();
+                        dedicated
+                            .sort_by_key(|(idx, p, _)| (Self::embedding_fallback_tier(p), *idx));
+                        if let Some((_, best, model)) = dedicated.into_iter().next() {
+                            return Ok(Self::build_embedding_plan(
+                                best.clone(),
+                                model,
+                                "dedicated_embedding_fallback",
+                                ctx.policy_source,
+                            ));
+                        }
+                        Err(EmbeddingUnavailable::ProviderCannotEmbed {
+                            provider_id: provider_cfg.id,
+                            reason,
+                        })
+                    }
+                }
+            }
+            Err(NoChatEntry::NotServedYet) => {
+                // Turn-1 cold boot with multiple chat providers: an admitted on-device Local
+                // dedicated embedding-only sidecar has zero network egress and safely serves
+                // any local or cloud chat provider before Turn 1 settles `chats_served`.
+                if let Some((best, model)) = cfg
+                    .llm_providers
+                    .iter()
+                    .filter(|p| {
+                        p.is_embedding_only()
+                            && p.backend_class == InferenceBackendClass::Local
+                            && p.is_private()
+                            && crate::placement::admits_now(p, &ctx.user_constraints, telemetry)
+                    })
+                    .find_map(|p| embedding_model_for(p).ok().map(|m| (p, m)))
+                {
+                    return Ok(Self::build_embedding_plan(
+                        best.clone(),
+                        model,
+                        "dedicated_local_embedding",
+                        ctx.policy_source,
+                    ));
+                }
+                Err(EmbeddingUnavailable::ChatProviderUnknown)
+            }
+            Err(NoChatEntry::NotAdmitted(e)) => Err(EmbeddingUnavailable::NoChatProvider(e)),
+            Err(NoChatEntry::NotUsableNow(id)) => {
+                Err(EmbeddingUnavailable::ChatProviderNotUsable { provider_id: id })
+            }
+        }
     }
 
     /// The embedding route of `agent_id` (the BARE cap agent id), or why it has none.
@@ -2213,6 +2469,13 @@ impl LlmGateway {
         })
     }
 
+    /// Stable machine-readable diagnostic token for [`EmbeddingUnavailable`], evaluated against
+    /// the current provider configuration snapshot.
+    pub fn embedding_unavailable_code(&self, unavail: &EmbeddingUnavailable) -> &'static str {
+        let cfg = self.config_provider.current();
+        unavail.reason_code(&cfg)
+    }
+
     /// Resolve the provider entry and bound chat model `agent_id` chats on right now, from a
     /// single snapshot of the live config and policy. Makes no request.
     pub fn chat_route_for(&self, agent_id: &str) -> Result<ChatRoute, NoChatRoute> {
@@ -2225,8 +2488,13 @@ impl LlmGateway {
         let providers = self
             .apply_agent_policy(&mut ctx, &cfg.llm_providers)
             .map_err(NoChatRoute::NotAdmitted)?;
+        let chat_cands: Vec<LlmProviderConfig> = providers
+            .iter()
+            .filter(|p| p.serves_chat())
+            .cloned()
+            .collect();
         let entry = self
-            .chat_entry(bare, &providers, &ctx.user_constraints)
+            .chat_entry(bare, &chat_cands, &ctx.user_constraints)
             .map_err(|none| match none {
                 NoChatEntry::NotAdmitted(e) => NoChatRoute::NotAdmitted(e),
                 NoChatEntry::NotServedYet => NoChatRoute::NotServedYet,
@@ -2268,9 +2536,17 @@ impl LlmGateway {
         };
         let mut admitted = providers
             .iter()
-            .filter(|p| crate::placement::admits(p, &ctx.user_constraints))
+            .filter(|p| p.serves_chat() && crate::placement::admits(p, &ctx.user_constraints))
             .peekable();
-        admitted.peek().is_some() && admitted.all(LlmProviderConfig::is_private)
+        let chat_private = admitted.peek().is_some() && admitted.all(LlmProviderConfig::is_private);
+        if !chat_private {
+            return false;
+        }
+        match self.embedding_route_for(bare) {
+            Ok(route) => route.private,
+            Err(EmbeddingUnavailable::PrivacyMismatch { .. }) => false,
+            Err(_) => true,
+        }
     }
 
     /// The model `agent_id` (the BARE cap agent id) chats on, and the context window its
@@ -2295,8 +2571,13 @@ impl LlmGateway {
             ..Default::default()
         };
         let providers = self.apply_agent_policy(&mut ctx, &cfg.llm_providers).ok()?;
+        let chat_cands: Vec<LlmProviderConfig> = providers
+            .iter()
+            .filter(|p| p.serves_chat())
+            .cloned()
+            .collect();
         let entry = self
-            .chat_entry(agent_id, &providers, &ctx.user_constraints)
+            .chat_entry(agent_id, &chat_cands, &ctx.user_constraints)
             .ok()?;
         let p = &entry.provider;
         let policy_model = ctx.params.model.clone();
@@ -3810,7 +4091,7 @@ impl LlmGateway {
             .and_then(|source| source.policy_for(agent_id));
         let candidate = match policy.as_ref().and_then(|p| p.provider.as_deref()) {
             Some(pin) => cfg.llm_providers.iter().find(|p| p.id == pin),
-            None => cfg.llm_providers.first(),
+            None => cfg.llm_providers.iter().find(|p| p.serves_chat()),
         };
         candidate
             .map(|p| crate::callable_emulation::supports_native_callables(p, &self.catalog))
@@ -3900,6 +4181,29 @@ impl LlmGateway {
     ) -> Result<(), LlmError> {
         if is_cancelled.load(Ordering::SeqCst) {
             return Err(LlmError::ProviderError("cancelled".into()));
+        }
+        let cfg = self.config_provider.current();
+        if let Some(entry) = cfg.llm_providers.iter().find(|p| p.id == provider_id) {
+            if entry.is_embedding_only() {
+                let model = embedding_model_for(entry).map_err(|reason| {
+                    LlmError::ModelNotAvailable(format!(
+                        "provider {} {}",
+                        entry.id,
+                        reason.as_str()
+                    ))
+                })?;
+                let plan = Self::build_embedding_plan(
+                    entry.clone(),
+                    model,
+                    "preflight",
+                    crate::policy::LlmPolicySource::Default,
+                );
+                self.embed_on(&self.default_agent_id, plan, "ping").await?;
+                if is_cancelled.load(Ordering::SeqCst) {
+                    return Err(LlmError::ProviderError("cancelled".into()));
+                }
+                return Ok(());
+            }
         }
         let ctx = LlmRequestContext {
             agent_id: self.default_agent_id.clone(),
@@ -7711,6 +8015,7 @@ mod tests {
             system_messages: None,
             model_context_windows: Default::default(),
             private_inference: None,
+            embedding_only: false,
         };
         let cap1 = build_http_cap(&p1, &cfg1).unwrap();
         assert_eq!(
@@ -7767,6 +8072,7 @@ mod tests {
             system_messages: None,
             model_context_windows: Default::default(),
             private_inference: None,
+            embedding_only: false,
         };
         let cap2 = build_http_cap(&p2, &cfg2).unwrap();
         assert_eq!(
@@ -7833,6 +8139,7 @@ mod tests {
                     system_messages: None,
                     model_context_windows: Default::default(),
                     private_inference: None,
+                    embedding_only: false,
                 },
             )
         };

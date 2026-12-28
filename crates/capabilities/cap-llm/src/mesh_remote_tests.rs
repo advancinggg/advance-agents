@@ -56,6 +56,7 @@ fn mesh_cfg() -> LlmProviderConfig {
         system_messages: None,
         model_context_windows: Default::default(),
         private_inference: None,
+        embedding_only: false,
     }
 }
 
@@ -336,6 +337,7 @@ async fn t135_gateway_resolve_returns_local_prefix() {
         system_messages: None,
         model_context_windows: Default::default(),
         private_inference: None,
+        embedding_only: false,
     };
     let mut cfg = fixture_runtime_config();
     cfg.llm_providers = vec![local];

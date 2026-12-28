@@ -749,3 +749,80 @@ async fn the_turn_end_embedder_follows_the_agents_chat_provider() {
         vec![sent("writer", ALPHA, "alpha-embed", "later digest")]
     );
 }
+
+#[tokio::test]
+async fn dedicated_embedding_only_provider_serves_chat_only_agents_and_projects_context_posture() {
+    let mut cfg = config();
+    // Add a dedicated embedding-only private CloudHttp entry (`model-aliases: {}`) so `writer`
+    // (pinned to chat-only `gamma`) automatically routes embeddings to `dedicated-embed` while
+    // ordinary chat providers (`alpha`, `beta`) remain isolated!
+    let dedicated: advance_runtime::config::LlmProviderConfig = serde_yml::from_str(
+        r#"
+id: dedicated-embed
+endpoint: https://alpha.example.test
+api-key-secret: dedicated-embed-key
+embedding-model: qwen3-embed-8b
+embedding-only: true
+private-inference: true
+model-aliases: {}
+cost-per-mtoken-in: 0.001
+cost-per-mtoken-out: 0.001
+"#,
+    )
+    .expect("embedding-only config parses");
+    assert!(dedicated.is_embedding_only());
+    cfg.llm_providers.push(dedicated);
+
+    let upstream = Arc::new(Upstream::default());
+    let bus = Arc::new(Bus::default());
+    let policies = Arc::new(Policies::default());
+    policies.pin("writer", "gamma");
+    let gateway = Arc::new(
+        LlmGateway::new(
+            Arc::new(cap_llm::StaticConfig(Arc::new(cfg))),
+            Arc::clone(&upstream) as Arc<dyn HttpSecurityChain>,
+            Arc::new(cap_llm::PreflightAllowBudget),
+            Arc::clone(&bus) as Arc<dyn EventBusEmit>,
+            Arc::new(cap_llm::NoopRepetition),
+            "root".to_string(),
+        )
+        .with_agent_policy(Arc::clone(&policies) as Arc<dyn AgentLlmPolicySource>),
+    );
+    let rig = Rig {
+        gateway,
+        upstream,
+        bus,
+        policies,
+        index: Arc::new(InMemorySqliteIndex::default()),
+        reports: Arc::new(ContextSnapshotStore::new()),
+    };
+    rig.seed_turn(
+        "writer",
+        1,
+        "writer topic turn embedded by dedicated-embed",
+        [1.0, 0.0],
+        Some("qwen3-embed-8b"),
+    );
+
+    let writer = rig.assembler("writer");
+    let assembled = writer
+        .assemble(turn("writer", "continue topic"))
+        .await
+        .expect("writer assembles with dedicated embedding");
+    assert_eq!(
+        rig.upstream.take(),
+        vec![sent("writer", ALPHA, "qwen3-embed-8b", "continue topic")]
+    );
+    let text = prompt_text(&assembled.messages);
+    assert!(text.contains("writer topic turn embedded by dedicated-embed"));
+
+    let view = rig.inspector().snapshot("writer").expect("writer snapshot");
+    assert!(view.embedding.active);
+    assert_eq!(view.embedding.model.as_deref(), Some("qwen3-embed-8b"));
+    assert_eq!(
+        view.embedding.provider_id.as_deref(),
+        Some("dedicated-embed")
+    );
+    assert_eq!(view.embedding.private, Some(true));
+    assert_eq!(view.embedding.unavailable_reason, None);
+}
