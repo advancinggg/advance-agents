@@ -29,8 +29,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::channels::drive_channel_turn;
-use crate::history_sync::export_post_exit_session_history;
+use crate::channels::drive_channel_turn_with_params;
+use crate::history_sync::export_post_exit_session_history_with_cwd;
 use crate::intake::{
     classify_vault_deliverable_eligibility, copy_inputs_into_workspace,
     import_staged_deliverables_with_options, read_staged_deliverable_slice,
@@ -42,14 +42,14 @@ use crate::model::{
     CasManifestCheckView, ContractorInputMode, ContractorJobDetail, ContractorJobDiffView,
     ContractorJobState, ContractorJobSummary, ContractorNetworkMode,
     ContractorProjectCreateRequest, ContractorProjectTaskState, ContractorProjectView,
-    ContractorRecipe, ContractorRecipeView, ContractorSettings, ContractorSettingsPatch,
-    ContractorSettingsView, ContractorUsageView, ContractorVendor, DeliverableConflictPolicy,
-    DeliverableImportOptions, DeliverableImportReceipt, InputFilePreview, JobEventView,
-    OAuthCallbackRelayView, PendingCommissionView, ProjectChangedFileView, ProjectFileChangeKind,
-    ProjectTaskDiscardReceipt, ProjectTaskMergeReceipt, StagedDeliverableFile,
-    StagedDeliverableSliceView, SyncedSessionHistoryView, VendorInstallState,
-    VendorInstallStatusView, VendorSignInOptions, VendorSignInSessionView, VendorSignInStatusView,
-    WorkerApprovedJobRequest,
+    ContractorRecipe, ContractorRecipeView, ContractorRunParams, ContractorSettings,
+    ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView, ContractorVendor,
+    DeliverableConflictPolicy, DeliverableImportOptions, DeliverableImportReceipt,
+    InputFilePreview, JobEventView, OAuthCallbackRelayView, PendingCommissionView,
+    ProjectChangedFileView, ProjectFileChangeKind, ProjectTaskDiscardReceipt,
+    ProjectTaskMergeReceipt, StagedDeliverableFile, StagedDeliverableSliceView,
+    SyncedSessionHistoryView, VendorInstallState, VendorInstallStatusView, VendorSignInOptions,
+    VendorSignInSessionView, VendorSignInStatusView, WorkerApprovedJobRequest,
 };
 use crate::projects::{
     build_project_view, copy_prior_ephemeral_workspace, create_project_mirror,
@@ -61,12 +61,13 @@ use crate::projects::{
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
-    build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
-    collect_binary_path_dirs, collect_binary_read_roots_with_extras,
-    configure_vendor_credential_key, discover_user_toolchain_bin_dirs,
-    prepare_job_home_and_symlinks, recipe_install_command, recipe_status_note,
-    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark_and_region,
-    unlock_isolated_keychain, vendor_available_regions, verify_antigravity_cli_version,
+    build_contractor_env, build_job_args_with_params, builtin_recipes,
+    check_vendor_sign_in_status, clear_vendor_sign_in, collect_binary_path_dirs,
+    collect_binary_read_roots_with_extras, configure_vendor_credential_key,
+    discover_user_toolchain_bin_dirs, prepare_job_home_and_symlinks, recipe_install_command,
+    recipe_status_note, resolve_recipe_binary,
+    start_sandboxed_vendor_sign_in_with_mark_and_region, unlock_isolated_keychain,
+    vendor_available_regions, vendor_parameter_catalog, verify_antigravity_cli_version,
     ZCODE_BRIEF_FILENAME,
 };
 use crate::usage::{
@@ -105,6 +106,7 @@ pub struct CommissionRequest {
     pub project_id: Option<String>,
     pub task_id: Option<String>,
     pub prior_job_id: Option<String>,
+    pub run_params: ContractorRunParams,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +125,7 @@ pub struct RemoteApprovedCommission {
     pub project_id: Option<String>,
     pub task_id: Option<String>,
     pub prior_job_id: Option<String>,
+    pub run_params: ContractorRunParams,
 }
 
 #[derive(Clone, Debug)]
@@ -532,6 +535,22 @@ impl ContractorsManager {
                 }
             }
         }
+        if let Some(defaults_patch) = patch.vendor_defaults {
+            for (raw_key, raw_params) in defaults_patch {
+                let norm_key = ContractorVendor::parse(&raw_key)
+                    .map(|v| v.as_str().to_owned())
+                    .unwrap_or_else(|| raw_key.trim().to_ascii_lowercase());
+                if norm_key.is_empty() || norm_key.len() > 48 {
+                    continue;
+                }
+                let clean = raw_params.sanitize()?;
+                if clean.is_empty() {
+                    next.vendor_defaults.remove(&norm_key);
+                } else {
+                    next.vendor_defaults.insert(norm_key, clean);
+                }
+            }
+        }
         if let Some(sync_hist) = patch.sync_session_history {
             next.sync_session_history = sync_hist;
         }
@@ -591,6 +610,19 @@ impl ContractorsManager {
                 );
                 let available_regions = vendor_available_regions(r.vendor);
                 let active_region = status.active_region.clone();
+                let parameter_catalog = vendor_parameter_catalog(
+                    r.vendor,
+                    r.channel,
+                    Some(&guard.settings.contractor_root),
+                    self.cfg.real_user_home.as_deref(),
+                );
+                let default_params = guard
+                    .settings
+                    .vendor_defaults
+                    .get(&r.id)
+                    .or_else(|| guard.settings.vendor_defaults.get(vendor_key))
+                    .cloned()
+                    .filter(|p| !p.is_empty());
                 ContractorRecipeView {
                     id: r.id,
                     display_name: r.display_name,
@@ -608,6 +640,8 @@ impl ContractorsManager {
                     usage,
                     available_regions,
                     active_region,
+                    parameter_catalog,
+                    default_params,
                 }
             })
             .collect()
@@ -2019,6 +2053,16 @@ impl ContractorsManager {
             .as_ref()
             .map(|_| ContractorProjectTaskState::Active);
 
+        let clean_req_params = req.run_params.sanitize()?;
+        let vendor_default_params = guard
+            .settings
+            .vendor_defaults
+            .get(&recipe.id)
+            .or_else(|| guard.settings.vendor_defaults.get(recipe.vendor.as_str()))
+            .cloned()
+            .unwrap_or_default();
+        let effective_run_params = clean_req_params.merged_over(&vendor_default_params);
+
         let view = PendingCommissionView {
             approval_id: approval_id.clone(),
             job_id: job_id.clone(),
@@ -2037,6 +2081,7 @@ impl ContractorsManager {
             project_id: resolved_project_id.clone(),
             task_id: resolved_task_id.clone(),
             host_dirty_warning,
+            run_params: effective_run_params.clone(),
         };
 
         let summary = ContractorJobSummary {
@@ -2058,6 +2103,7 @@ impl ContractorsManager {
             task_id: resolved_task_id,
             task_state,
             host_dirty_warning,
+            run_params: effective_run_params,
         };
         let record = StoredJobRecord {
             detail: ContractorJobDetail {
@@ -2116,6 +2162,21 @@ impl ContractorsManager {
         commissioning_agent: &str,
         message: &str,
     ) -> Result<PendingCommissionView, String> {
+        self.queue_follow_up_with_params(
+            prior_job_id,
+            commissioning_agent,
+            message,
+            ContractorRunParams::default(),
+        )
+    }
+
+    pub fn queue_follow_up_with_params(
+        &self,
+        prior_job_id: &str,
+        commissioning_agent: &str,
+        message: &str,
+        override_params: ContractorRunParams,
+    ) -> Result<PendingCommissionView, String> {
         if message.trim().is_empty() {
             return Err("invalid_follow_up: message must not be empty".into());
         }
@@ -2131,7 +2192,9 @@ impl ContractorsManager {
             );
         }
 
-        let (recipe_id, network_mode, allowed_hosts, target_device, project_id, task_id) = {
+        let clean_override = override_params.sanitize()?;
+        let (recipe_id, network_mode, allowed_hosts, target_device, project_id, task_id, prior_params) =
+        {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prior = guard
                 .jobs
@@ -2144,8 +2207,10 @@ impl ContractorsManager {
                 prior.detail.summary.target_device_id.clone(),
                 prior.detail.summary.project_id.clone(),
                 prior.detail.summary.task_id.clone(),
+                prior.detail.summary.run_params.clone(),
             )
         };
+        let merged_params = clean_override.merged_over(&prior_params);
 
         let mut view = self.queue_commission(CommissionRequest {
             commissioning_agent: commissioning_agent.to_owned(),
@@ -2159,6 +2224,7 @@ impl ContractorsManager {
             project_id,
             task_id,
             prior_job_id: Some(prior_job_id.to_owned()),
+            run_params: merged_params,
         })?;
         view.kind = ApprovalKind::FollowUp;
 
@@ -2185,6 +2251,20 @@ impl ContractorsManager {
         approved: bool,
         expected_brief_sha256: &str,
     ) -> Result<ApprovalDecisionView, String> {
+        self.decide_approval_with_params(approval_id, approved, expected_brief_sha256, None)
+    }
+
+    pub fn decide_approval_with_params(
+        self: &Arc<Self>,
+        approval_id: &str,
+        approved: bool,
+        expected_brief_sha256: &str,
+        run_params_override: Option<ContractorRunParams>,
+    ) -> Result<ApprovalDecisionView, String> {
+        let clean_override = match run_params_override {
+            Some(ov) => Some(ov.sanitize()?),
+            None => None,
+        };
         let entry = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let existing = guard
@@ -2200,7 +2280,10 @@ impl ContractorsManager {
                         .into(),
                 );
             }
-            let entry = guard.approvals.remove(approval_id).expect("checked above");
+            let mut entry = guard.approvals.remove(approval_id).expect("checked above");
+            if let Some(ov) = clean_override {
+                entry.view.run_params = ov;
+            }
             let job_id = entry.view.job_id.clone();
             let root = guard.settings.contractor_root.clone();
 
@@ -2248,7 +2331,12 @@ impl ContractorsManager {
 
             if let Some(rec) = guard.jobs.get_mut(&job_id) {
                 rec.detail.summary.state = ContractorJobState::Running;
-                push_job_event(&mut rec.detail, "approved", "approved by operator");
+                rec.detail.summary.run_params = entry.view.run_params.clone();
+                let approved_note = match entry.view.run_params.summary_badge_text() {
+                    Some(badge) => format!("approved by operator ({badge})"),
+                    None => "approved by operator".to_owned(),
+                };
+                push_job_event(&mut rec.detail, "approved", &approved_note);
                 let _ = persist_job_record(&root, rec);
             }
             entry
@@ -2972,6 +3060,16 @@ impl ContractorsManager {
             .as_ref()
             .map(|_| ContractorProjectTaskState::Active);
 
+        let clean_worker_params = req.run_params.sanitize()?;
+        let vendor_def = guard
+            .settings
+            .vendor_defaults
+            .get(&recipe.id)
+            .or_else(|| guard.settings.vendor_defaults.get(recipe.vendor.as_str()))
+            .cloned()
+            .unwrap_or_default();
+        let effective_worker_params = clean_worker_params.merged_over(&vendor_def);
+
         let summary = ContractorJobSummary {
             job_id: req.job_id.clone(),
             recipe_id: recipe.id.clone(),
@@ -2991,6 +3089,7 @@ impl ContractorsManager {
             task_id: resolved_task_id.clone(),
             task_state,
             host_dirty_warning,
+            run_params: effective_worker_params.clone(),
         };
         let record = StoredJobRecord {
             detail: ContractorJobDetail {
@@ -3037,6 +3136,7 @@ impl ContractorsManager {
                 project_id: resolved_project_id,
                 task_id: resolved_task_id,
                 host_dirty_warning,
+                run_params: effective_worker_params,
             },
             raw_brief: req.brief,
             input_paths: remote_local_paths,
@@ -3108,6 +3208,7 @@ impl ContractorsManager {
             project_id: entry.view.project_id.clone(),
             task_id: entry.view.task_id.clone(),
             prior_job_id: entry.prior_job_id.clone(),
+            run_params: entry.view.run_params.clone(),
         };
 
         let mgr_for_ev = Arc::clone(&self);
@@ -3376,7 +3477,7 @@ impl ContractorsManager {
         // flush & checkpoint SQLite session history cleanly before any SIGKILL fallback.
         let _ = kill_marked_tree(&mark, Duration::from_millis(650));
 
-        let (contractor_root, sync_history_enabled, recipe_vendor, project_base_opt) = {
+        let (contractor_root, sync_history_enabled, recipe_vendor, project_base_opt, preferred_host_cwd) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let vendor = find_recipe(&guard.settings, &entry.view.recipe_id)
                 .map(|r| r.vendor)
@@ -3389,11 +3490,18 @@ impl ContractorsManager {
                     .map(|t| (pid.clone(), tid.clone(), t.base_commit_oid.clone())),
                 _ => None,
             };
+            let host_cwd = entry
+                .view
+                .project_id
+                .as_deref()
+                .and_then(|pid| guard.projects.get(pid))
+                .and_then(|p| p.host_repo_path.as_ref().map(PathBuf::from));
             (
                 guard.settings.contractor_root.clone(),
                 guard.settings.sync_session_history,
                 vendor,
                 pbase,
+                host_cwd,
             )
         };
         let job_dir = contractor_root.join("jobs").join(&job_id);
@@ -3421,10 +3529,11 @@ impl ContractorsManager {
                 let homes = self.cfg.along_homes.clone();
                 let brief_disp = entry.view.display_brief.clone();
                 match tokio::task::spawn_blocking(move || {
-                    export_post_exit_session_history(
+                    export_post_exit_session_history_with_cwd(
                         recipe_vendor,
                         &jh,
                         &ws,
+                        preferred_host_cwd.as_deref(),
                         &real_home,
                         &homes,
                         &brief_disp,
@@ -3815,11 +3924,12 @@ impl ContractorsManager {
         )
         .map_err(|e| e.to_string())?;
 
+        let effective_job_args = build_job_args_with_params(&recipe, &entry.view.run_params);
         let mut child = spawn_sandboxed(
             self.cfg.process_policy,
             &profile,
             &binary,
-            &recipe.job_args,
+            &effective_job_args,
             &env_map,
             &workspace,
             StdioMode::Piped,
@@ -3830,11 +3940,12 @@ impl ContractorsManager {
 
         let turn_res = tokio::time::timeout(
             Duration::from_secs(deadline_secs),
-            drive_channel_turn(
+            drive_channel_turn_with_params(
                 recipe.channel,
                 &mut child,
                 &workspace,
                 &entry.raw_brief,
+                &entry.view.run_params,
                 |kind, text| {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(rec) = guard.jobs.get_mut(job_id) {
@@ -3935,6 +4046,7 @@ fn build_settings_view(
         daily_limit_per_vendor: settings.daily_limit_per_vendor,
         job_deadline_secs: settings.job_deadline_secs,
         vendor_plans: settings.vendor_plans.clone(),
+        vendor_defaults: settings.vendor_defaults.clone(),
         sync_session_history: settings.sync_session_history,
     }
 }
@@ -4054,6 +4166,7 @@ fn load_or_init_settings(root: &Path) -> Result<ContractorSettings, String> {
         job_deadline_secs: DEFAULT_JOB_DEADLINE_SECS,
         custom_recipes: Vec::new(),
         vendor_plans: BTreeMap::new(),
+        vendor_defaults: BTreeMap::new(),
         sync_session_history: true,
     };
     save_settings(root, &defaults)?;

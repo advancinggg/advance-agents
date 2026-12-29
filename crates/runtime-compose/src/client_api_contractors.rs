@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use advance_client_api::{map_contractor_error, ClientError, ClientErrorCode, ContractorsProvider};
 use cap_contractors::{
-    CommissionRequest, ContractorNetworkMode, ContractorSettingsPatch, ContractorsManager,
-    VendorSignInOptions, CONTRACTORS_CAPABILITY,
+    CommissionRequest, ContractorNetworkMode, ContractorRunParams, ContractorSettingsPatch,
+    ContractorsManager, VendorSignInOptions, CONTRACTORS_CAPABILITY,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -363,9 +363,10 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
                     "missing string `brief_sha256`",
                 )
             })?;
+        let run_params_override = parse_opt_run_params(body)?;
         let decision = self
             .manager
-            .decide_approval(approval_id, approved, brief_sha256)
+            .decide_approval_with_params(approval_id, approved, brief_sha256, run_params_override)
             .map_err(|e| map_contractor_error(&e))?;
         to_value(decision)
     }
@@ -436,6 +437,7 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let run_params = parse_opt_run_params(body)?.unwrap_or_default();
 
         let pending = self
             .manager
@@ -451,6 +453,7 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
                 project_id,
                 task_id,
                 prior_job_id: None,
+                run_params,
             })
             .map_err(|e| map_contractor_error(&e))?;
         to_value(pending)
@@ -460,9 +463,10 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
         let message = body.get("message").and_then(Value::as_str).ok_or_else(|| {
             ClientError::new(ClientErrorCode::InvalidRequest, "missing `message`")
         })?;
+        let run_params = parse_opt_run_params(body)?.unwrap_or_default();
         let pending = self
             .manager
-            .queue_follow_up(job_id, "operator", message)
+            .queue_follow_up_with_params(job_id, "operator", message, run_params)
             .map_err(|e| map_contractor_error(&e))?;
         to_value(pending)
     }
@@ -682,6 +686,89 @@ impl ContractorsProvider for ClientApiContractorsAdapter {
             .map_err(|e| map_contractor_error(&e))?;
         to_value(diff)
     }
+}
+
+fn parse_opt_run_params(body: &Value) -> Result<Option<ContractorRunParams>, ClientError> {
+    if let Some(rp_val) = body.get("run_params") {
+        if rp_val.is_null() {
+            return Ok(None);
+        }
+        let parsed: ContractorRunParams = serde_json::from_value(rp_val.clone()).map_err(|_| {
+            ClientError::new(ClientErrorCode::InvalidRequest, "invalid `run_params` object")
+        })?;
+        let clean = parsed.sanitize().map_err(|e| map_contractor_error(&e))?;
+        return Ok(Some(clean));
+    }
+
+    let has_top_level = [
+        "model",
+        "reasoning_effort",
+        "effort",
+        "speed_mode",
+        "speed",
+        "execution_mode",
+        "mode",
+        "fallback_model",
+        "max_turns",
+        "max_budget_usd",
+        "extra_config",
+    ]
+    .iter()
+    .any(|k| body.get(*k).is_some_and(|v| !v.is_null()));
+    if !has_top_level {
+        return Ok(None);
+    }
+
+    let str_opt = |keys: &[&str]| -> Result<Option<String>, ClientError> {
+        for k in keys {
+            if let Some(v) = body.get(*k) {
+                if v.is_null() {
+                    continue;
+                }
+                let s = v.as_str().ok_or_else(|| {
+                    ClientError::new(
+                        ClientErrorCode::InvalidRequest,
+                        format!("`{k}` must be a string"),
+                    )
+                })?;
+                return Ok(Some(s.to_owned()));
+            }
+        }
+        Ok(None)
+    };
+    let max_turns = match body.get("max_turns") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            ClientError::new(ClientErrorCode::InvalidRequest, "`max_turns` must be a positive integer")
+        })? as u32),
+    };
+    let max_budget_usd = match body.get("max_budget_usd") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_f64().ok_or_else(|| {
+            ClientError::new(ClientErrorCode::InvalidRequest, "`max_budget_usd` must be a number")
+        })?),
+    };
+    let extra_config = match body.get("extra_config") {
+        None | Some(Value::Null) => std::collections::BTreeMap::new(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+            ClientError::new(
+                ClientErrorCode::InvalidRequest,
+                "`extra_config` must be a string-to-string object",
+            )
+        })?,
+    };
+    let raw = ContractorRunParams {
+        model: str_opt(&["model"])?,
+        reasoning_effort: str_opt(&["reasoning_effort", "effort"])?,
+        speed_mode: str_opt(&["speed_mode", "speed"])?,
+        execution_mode: str_opt(&["execution_mode", "mode"])?,
+        fallback_model: str_opt(&["fallback_model"])?,
+        max_turns,
+        max_budget_usd,
+        extra_config,
+    };
+    let clean = raw.sanitize().map_err(|e| map_contractor_error(&e))?;
+    Ok(Some(clean))
 }
 
 fn parse_opt_strings(body: &Value, key: &str) -> Result<Vec<String>, ClientError> {

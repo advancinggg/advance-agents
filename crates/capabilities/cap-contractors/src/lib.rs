@@ -16,8 +16,11 @@ pub use callables::{
     register_contractors_callables, ContractorsCallableDeps, ContractorsFamily,
     DELIVERABLE_BLOCKED_TEXT, VERBS,
 };
-pub use channels::{drive_channel_turn, ChannelTurnResult};
-pub use history_sync::{along_history_title, export_post_exit_session_history};
+pub use channels::{drive_channel_turn, drive_channel_turn_with_params, ChannelTurnResult};
+pub use history_sync::{
+    along_history_title, export_post_exit_session_history,
+    export_post_exit_session_history_with_cwd,
+};
 pub use intake::{
     classify_vault_deliverable_eligibility, copy_inputs_into_workspace,
     import_staged_deliverables_to_vault, import_staged_deliverables_with_options,
@@ -34,15 +37,16 @@ pub use model::{
     wrap_contractor_deliverable, ApprovalDecisionView, ApprovalKind, CasInputEntry,
     CasManifestCheckView, ChannelKind, ContractorComputeNodeView, ContractorInputMode,
     ContractorJobDetail, ContractorJobDiffView, ContractorJobState, ContractorJobSummary,
-    ContractorNetworkMode, ContractorProjectCreateRequest, ContractorProjectTaskState,
-    ContractorProjectTaskView, ContractorProjectView, ContractorRecipe, ContractorRecipeView,
-    ContractorRegionOption, ContractorSettings, ContractorSettingsPatch, ContractorSettingsView,
-    ContractorUsageView, ContractorVendor, DeliverableConflictPolicy, DeliverableImportOptions,
-    DeliverableImportReceipt, InputFilePreview, JobEventView, OAuthCallbackRelayView,
-    PendingCommissionView, PersistedContractorRecord, ProjectChangedFileView,
-    ProjectFileChangeKind, ProjectTaskDiscardReceipt, ProjectTaskMergeReceipt,
-    SkippedDeliverableFile, StagedDeliverableFile, StagedDeliverableSliceView,
-    SyncedSessionHistoryView, VendorInstallState, VendorInstallStatusView, VendorPlanOverride,
+    ContractorModelOption, ContractorNetworkMode, ContractorProjectCreateRequest,
+    ContractorProjectTaskState, ContractorProjectTaskView, ContractorProjectView, ContractorRecipe,
+    ContractorRecipeView, ContractorRegionOption, ContractorRunParams, ContractorSettings,
+    ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView, ContractorVendor,
+    DeliverableConflictPolicy, DeliverableImportOptions, DeliverableImportReceipt,
+    InputFilePreview, JobEventView, OAuthCallbackRelayView, PendingCommissionView,
+    PersistedContractorRecord, ProjectChangedFileView, ProjectFileChangeKind,
+    ProjectTaskDiscardReceipt, ProjectTaskMergeReceipt, SkippedDeliverableFile,
+    StagedDeliverableFile, StagedDeliverableSliceView, SyncedSessionHistoryView,
+    VendorInstallState, VendorInstallStatusView, VendorParameterCatalogView, VendorPlanOverride,
     VendorSignInOptions, VendorSignInSessionView, VendorSignInStatusView, WorkerApprovedJobRequest,
     CONTRACTORS_CAPABILITY, CONTRACTORS_NS, CONTRACTOR_OUTPUT_BEGIN, CONTRACTOR_OUTPUT_END,
 };
@@ -51,9 +55,10 @@ pub use proxy::{
     normalize_host, start_forward_proxy, ProxyPolicy, RunningForwardProxy,
 };
 pub use recipes::{
-    build_contractor_env, builtin_recipes, check_vendor_sign_in_status, clear_vendor_sign_in,
-    collect_binary_read_roots, configure_vendor_credential_key, detect_active_vendor_region,
-    extract_verified_https_url, prepare_job_home_and_symlinks, recipe_status_note,
-    resolve_recipe_binary, start_sandboxed_vendor_sign_in, vendor_available_regions,
+    build_contractor_env, build_job_args_with_params, builtin_recipes,
+    check_vendor_sign_in_status, clear_vendor_sign_in, collect_binary_read_roots,
+    configure_vendor_credential_key, detect_active_vendor_region, extract_verified_https_url,
+    prepare_job_home_and_symlinks, recipe_status_note, resolve_recipe_binary,
+    start_sandboxed_vendor_sign_in, vendor_available_regions, vendor_parameter_catalog,
     vendor_sign_in_dir,
 };

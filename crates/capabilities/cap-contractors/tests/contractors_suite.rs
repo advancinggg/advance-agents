@@ -16,14 +16,16 @@ use advance_shared_types::capability::{CapParams, GrantDecision};
 use advance_shared_types::process_policy::ProcessPolicy;
 use advance_shared_types::traits::GrantCheck;
 use cap_contractors::{
-    build_vetted_vendor_install_script, check_volume_free_space, context_holds_contractor_output,
-    host_matches_allowlist, stage_outbox_deliverables, start_forward_proxy, vendor_sign_in_dir,
-    wrap_contractor_deliverable, ApprovalKind, CasInputEntry, ChannelKind, CommissionRequest,
-    ContractorInputMode, ContractorJobState, ContractorNetworkMode, ContractorRecipe,
-    ContractorSettingsPatch, ContractorVendor, ContractorsCallableDeps, ContractorsFamily,
-    ContractorsManager, ContractorsManagerConfig, ProxyPolicy, RemoteApprovedCommission,
-    RemoteCompletedJob, RemoteContractorDispatcher, StagedDeliverableSliceView,
-    VendorSignInOptions, WorkerApprovedJobRequest,
+    build_job_args_with_params, build_vetted_vendor_install_script, check_volume_free_space,
+    context_holds_contractor_output, export_post_exit_session_history_with_cwd,
+    host_matches_allowlist, stage_outbox_deliverables, start_forward_proxy,
+    vendor_parameter_catalog, vendor_sign_in_dir, wrap_contractor_deliverable, ApprovalKind,
+    CasInputEntry, ChannelKind, CommissionRequest, ContractorInputMode, ContractorJobState,
+    ContractorNetworkMode, ContractorRecipe, ContractorRunParams, ContractorSettingsPatch,
+    ContractorVendor, ContractorsCallableDeps, ContractorsFamily, ContractorsManager,
+    ContractorsManagerConfig, ProxyPolicy, RemoteApprovedCommission, RemoteCompletedJob,
+    RemoteContractorDispatcher, StagedDeliverableSliceView, VendorSignInOptions,
+    WorkerApprovedJobRequest,
 };
 use cap_http::{DefaultLeakDetector, DefaultPromptInjectionHelpers};
 use cap_sandbox::{RelayReport, RelaySign};
@@ -4598,6 +4600,7 @@ impl RemoteContractorDispatcher for LoopbackMeshDispatcher {
                 project_id: req.project_id,
                 task_id: req.task_id,
                 prior_job_id: req.prior_job_id,
+                run_params: req.run_params,
             })?;
 
         let detail = self
@@ -5787,4 +5790,746 @@ for raw in sys.stdin:
             .join(&s_tid)
             .exists()
     );
+}
+
+#[tokio::test]
+async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
+    use cap_contractors::export_post_exit_session_history;
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let vault_home = base.join("vault-home");
+    let fake_user_home = base.join("real-user-home");
+    let contractor_root = base.join("Along/Contractors");
+    let toolchain_dir = base.join("toolchain");
+    let linked_repo = base.join("my-linked-repo");
+    fs::create_dir_all(vault_home.join(".advance")).unwrap();
+    fs::create_dir_all(&fake_user_home).unwrap();
+    fs::create_dir_all(&contractor_root).unwrap();
+    fs::create_dir_all(&toolchain_dir).unwrap();
+    fs::create_dir_all(&linked_repo).unwrap();
+
+    // -------------------------------------------------------------------------
+    // 1. Antigravity post-exit history sync:
+    //    - normalizes `trajectory_meta.source` (`17 -> 1`),
+    //    - strips ephemeral `/jobs/.../workspace` from `trajectory_metadata_blob` and sets
+    //      field 18 `project_id = "outside-of-project"` (or matching linked host repo project ID),
+    //    - notifies live running `daemon/hub_*.json` over Connect JSON (`LoadTrajectory`,
+    //      `UpdateConversationAnnotations`, `JetboxWriteSummary`)!
+    // -------------------------------------------------------------------------
+    let hub_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_port = hub_listener.local_addr().unwrap().port();
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<String>();
+    let hub_thread = std::thread::spawn(move || {
+        let _ = hub_listener.set_nonblocking(false);
+        for _ in 0..3 {
+            if let Ok((mut sock, _)) = hub_listener.accept() {
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut acc = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            acc.extend_from_slice(&chunk[..n]);
+                            let s = String::from_utf8_lossy(&acc);
+                            if let Some(idx) = s.find("\r\n\r\n") {
+                                let hdrs = &s[..idx];
+                                let body_len = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        l.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if acc.len() >= idx + 4 + body_len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&acc).into_owned();
+                let _ = req_tx.send(req_str);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        }
+    });
+
+    let daemon_dir = fake_user_home.join(".gemini/antigravity/daemon");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::write(
+        daemon_dir.join(format!("hub_{hub_port}.json")),
+        serde_json::to_vec(&json!({
+            "pid": std::process::id(),
+            "httpPort": hub_port,
+            "csrfToken": "test-csrf-token-123"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed host `conversation_summaries.db` with an existing project entry for `linked_repo`
+    // so we also verify project-linked resolution when `preferred_host_cwd` is supplied.
+    let host_sum_db = fake_user_home.join(".gemini/antigravity/conversation_summaries.db");
+    {
+        let conn = rusqlite::Connection::open(&host_sum_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                created_at INTEGER,
+                updated_at INTEGER,
+                step_count INTEGER,
+                status INTEGER,
+                workspace_uris TEXT,
+                app_data_dir TEXT,
+                raw_summary BLOB,
+                project_id TEXT DEFAULT '',
+                source TEXT DEFAULT ''
+            );",
+        )
+        .unwrap();
+        let linked_uri = format!("file://{}", linked_repo.to_string_lossy());
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Existing Host Conv', 100, 200, 3, 2, ?2, 'antigravity', NULL, 'proj-uuid-777', '')",
+            rusqlite::params!["aaaa1111-2222-4333-8444-555566667777", serde_json::to_string(&vec![linked_uri]).unwrap()],
+        )
+        .unwrap();
+    }
+
+    let agy_job_dir = contractor_root.join("jobs/job_agy_gui");
+    let agy_ws = agy_job_dir.join("workspace");
+    let agy_home = agy_job_dir.join("home");
+    let agy_conv_dir = agy_home.join(".gemini/antigravity-cli/conversations");
+    fs::create_dir_all(&agy_ws).unwrap();
+    fs::create_dir_all(&agy_conv_dir).unwrap();
+    let agy_cid = "f0dfaf2a-ad31-4ab6-897f-74ec47770bd7";
+    {
+        let conn =
+            rusqlite::Connection::open(agy_conv_dir.join(format!("{agy_cid}.db"))).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+             CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
+             CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY, data blob);",
+        )
+        .unwrap();
+        // `source = 17` (`CORTEX_TRAJECTORY_SOURCE_CLI`) + ephemeral field 7 workspace URI in protobuf.
+        conn.execute(
+            "INSERT INTO trajectory_meta VALUES (?1, ?1, 0, 17)",
+            rusqlite::params![agy_cid],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO steps VALUES (0, 14)", []).unwrap();
+        let eph_uri = format!("file://{}", agy_ws.to_string_lossy());
+        let mut proto = Vec::new();
+        proto.push((7u8 << 3) | 2);
+        let mut rem = eph_uri.len();
+        loop {
+            let mut b = (rem & 0x7F) as u8;
+            rem >>= 7;
+            if rem != 0 {
+                b |= 0x80;
+            }
+            proto.push(b);
+            if rem == 0 {
+                break;
+            }
+        }
+        proto.extend_from_slice(eph_uri.as_bytes());
+        conn.execute(
+            "INSERT INTO trajectory_metadata_blob VALUES ('main', ?1)",
+            rusqlite::params![proto],
+        )
+        .unwrap();
+    }
+
+    let agy_synced = export_post_exit_session_history(
+        ContractorVendor::Antigravity,
+        &agy_home,
+        &agy_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Design Advance Studio SVG Logo",
+        Some(agy_cid),
+    )
+    .unwrap()
+    .expect("expected Antigravity synced session");
+    assert_eq!(agy_synced.session_id, agy_cid);
+
+    let _ = hub_thread.join();
+    let mut seen_rpcs = Vec::new();
+    while let Ok(r) = req_rx.try_recv() {
+        seen_rpcs.push(r);
+    }
+    assert_eq!(seen_rpcs.len(), 3, "expected 3 live hub RPC notifications");
+    assert!(seen_rpcs[0].contains("/exa.language_server_pb.LanguageServerService/LoadTrajectory"));
+    assert!(seen_rpcs[0].contains("x-codeium-csrf-token: test-csrf-token-123"));
+    assert!(seen_rpcs[1]
+        .contains("/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations"));
+    assert!(seen_rpcs[2]
+        .contains("/exa.language_server_pb.LanguageServerService/JetboxWriteSummary"));
+    assert!(seen_rpcs[2].contains("\"projectId\":\"outside-of-project\""));
+
+    // Verify exported `.db` has `source = 1` and protobuf `outside-of-project` (no `/jobs/` leak).
+    let host_conv_db = fake_user_home
+        .join(".gemini/antigravity/conversations")
+        .join(format!("{agy_cid}.db"));
+    {
+        let conn = rusqlite::Connection::open(&host_conv_db).unwrap();
+        let src: i64 = conn
+            .query_row(
+                "SELECT source FROM trajectory_meta WHERE trajectory_id = ?1",
+                rusqlite::params![agy_cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(src, 1, "CLI source=17 must normalize to GUI interactive source=1");
+        let blob: Vec<u8> = conn
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let blob_lossy = String::from_utf8_lossy(&blob);
+        assert!(blob_lossy.contains("outside-of-project"));
+        assert!(!blob_lossy.contains("job_agy_gui"));
+    }
+    {
+        let conn = rusqlite::Connection::open(&host_sum_db).unwrap();
+        let (proj_id, src_col): (String, String) = conn
+            .query_row(
+                "SELECT project_id, source FROM conversation_summaries WHERE conversation_id = ?1",
+                rusqlite::params![agy_cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(proj_id, "outside-of-project");
+        assert_eq!(src_col, "");
+    }
+
+    // Also verify project-linked Antigravity task maps directly to `proj-uuid-777`!
+    let _ = fs::remove_dir_all(&daemon_dir);
+    let agy_proj_ws = contractor_root.join("projects/my-proj/tasks/task_01/workspace");
+    let agy_proj_home = contractor_root.join("jobs/job_agy_proj/home");
+    let agy_proj_conv_dir = agy_proj_home.join(".gemini/antigravity/conversations");
+    fs::create_dir_all(&agy_proj_ws).unwrap();
+    fs::create_dir_all(&agy_proj_conv_dir).unwrap();
+    let agy_proj_cid = "b1dfaf2a-ad31-4ab6-897f-74ec47770bd8";
+    {
+        let conn = rusqlite::Connection::open(agy_proj_conv_dir.join(format!("{agy_proj_cid}.db")))
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+             CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trajectory_meta VALUES (?1, ?1, 0, 17)",
+            rusqlite::params![agy_proj_cid],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO steps VALUES (0, 14)", []).unwrap();
+    }
+    export_post_exit_session_history_with_cwd(
+        ContractorVendor::Antigravity,
+        &agy_proj_home,
+        &agy_proj_ws,
+        Some(&linked_repo),
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Linked repo task",
+        Some(agy_proj_cid),
+    )
+    .unwrap()
+    .expect("expected linked Antigravity sync");
+    {
+        let conn = rusqlite::Connection::open(&host_sum_db).unwrap();
+        let proj_id: String = conn
+            .query_row(
+                "SELECT project_id FROM conversation_summaries WHERE conversation_id = ?1",
+                rusqlite::params![agy_proj_cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(proj_id, "proj-uuid-777");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Grok `%2F...` percent-encoded session directory + flat `.jsonl` + `cwd` rewrite
+    // -------------------------------------------------------------------------
+    let grok_ws = contractor_root.join("jobs/job_grok_pct/workspace");
+    let grok_home = contractor_root.join("jobs/job_grok_pct/home");
+    let grok_pct_slug = format!("%2F{}", grok_ws.to_string_lossy().trim_start_matches('/'))
+        .replace('/', "%2F");
+    let grok_sess_dir = grok_home.join(".grok/sessions").join(&grok_pct_slug);
+    fs::create_dir_all(&grok_ws).unwrap();
+    fs::create_dir_all(&grok_sess_dir).unwrap();
+    let grok_sid = "20261229-grok-sess-42";
+    fs::write(
+        grok_sess_dir.join(format!("{grok_sid}.jsonl")),
+        format!(
+            "{{\"type\":\"meta\",\"id\":\"{grok_sid}\",\"cwd\":{:?},\"title\":\"raw\"}}\n",
+            grok_ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let grok_synced = export_post_exit_session_history(
+        ContractorVendor::Grok,
+        &grok_home,
+        &grok_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Audit Grok API",
+        None,
+    )
+    .unwrap()
+    .expect("expected Grok percent-encoded session sync");
+    assert_eq!(grok_synced.session_id, grok_sid);
+    let expected_staging = contractor_root.join("staging");
+    let expected_grok_slug = expected_staging.to_string_lossy().replace('/', "%2F");
+    let exported_grok_jsonl = fs::read_to_string(
+        fake_user_home
+            .join(".grok/sessions")
+            .join(&expected_grok_slug)
+            .join(format!("{grok_sid}.jsonl")),
+    )
+    .unwrap();
+    assert!(!exported_grok_jsonl.contains("job_grok_pct"));
+    assert!(exported_grok_jsonl.contains(&*expected_staging.to_string_lossy()));
+
+    // -------------------------------------------------------------------------
+    // 3. Codex / ChatGPT.app `.codex-global-state.json` `Along Contractors` project assignment
+    // -------------------------------------------------------------------------
+    fs::create_dir_all(fake_user_home.join(".codex")).unwrap();
+    fs::write(
+        fake_user_home.join(".codex/.codex-global-state.json"),
+        b"{\"local-projects\":{},\"project-order\":[]}",
+    )
+    .unwrap();
+    let codex_ws = contractor_root.join("jobs/job_codex_gui/workspace");
+    let codex_home = contractor_root.join("jobs/job_codex_gui/home");
+    let codex_sess_dir = codex_home.join(".codex/sessions/2026/12/29");
+    fs::create_dir_all(&codex_ws).unwrap();
+    fs::create_dir_all(&codex_sess_dir).unwrap();
+    let codex_tid = "019b68aa-1111-7222-8333-444455556666";
+    fs::write(
+        codex_sess_dir.join(format!("rollout-2026-12-29T10-00-00-{codex_tid}.jsonl")),
+        format!(
+            "{{\"timestamp\":\"2026-12-29T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{codex_tid}\",\"cwd\":{:?}}}}}\n",
+            codex_ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let codex_synced = export_post_exit_session_history(
+        ContractorVendor::Codex,
+        &codex_home,
+        &codex_ws,
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Build Rust parser",
+        Some(codex_tid),
+    )
+    .unwrap()
+    .expect("expected Codex synced session");
+    assert_eq!(codex_synced.session_id, codex_tid);
+    let global_state: Value = serde_json::from_slice(
+        &fs::read(fake_user_home.join(".codex/.codex-global-state.json")).unwrap(),
+    )
+    .unwrap();
+    let staging_str = expected_staging.to_string_lossy().into_owned();
+    let codex_proj_id = "local-a10e6c0de001a10e6c0de001a10e6c01";
+    assert_eq!(
+        global_state["local-projects"][codex_proj_id]["name"].as_str(),
+        Some("Along Contractors")
+    );
+    assert_eq!(
+        global_state["local-projects"][codex_proj_id]["rootPaths"][0].as_str(),
+        Some(staging_str.as_str())
+    );
+    assert_eq!(
+        global_state["thread-project-assignments"][codex_tid]["projectId"].as_str(),
+        Some(codex_proj_id)
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Claude & Qwen JSONL `cwd` rewrite from `projects/<pid>/tasks/<tid>/workspace`
+    // -------------------------------------------------------------------------
+    let claude_proj_ws = contractor_root.join("projects/site-app/tasks/task_99/workspace");
+    let claude_home = contractor_root.join("jobs/job_claude_proj/home");
+    let claude_proj_dir = claude_home.join(".claude/projects/-ephemeral-task");
+    fs::create_dir_all(&claude_proj_ws).unwrap();
+    fs::create_dir_all(&claude_proj_dir).unwrap();
+    let claude_sid = "c9991111-2222-4333-8444-555566667777";
+    fs::write(
+        claude_proj_dir.join(format!("{claude_sid}.jsonl")),
+        format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{claude_sid}\",\"cwd\":{:?},\"message\":\"hi\"}}\n",
+            claude_proj_ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    export_post_exit_session_history_with_cwd(
+        ContractorVendor::Claude,
+        &claude_home,
+        &claude_proj_ws,
+        Some(&linked_repo),
+        &fake_user_home,
+        std::slice::from_ref(&vault_home),
+        "Refactor linked repo",
+        Some(claude_sid),
+    )
+    .unwrap()
+    .expect("expected Claude synced session");
+    let linked_slug = linked_repo
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    let claude_out = fs::read_to_string(
+        fake_user_home
+            .join(".claude/projects")
+            .join(&linked_slug)
+            .join(format!("{claude_sid}.jsonl")),
+    )
+    .unwrap();
+    assert!(!claude_out.contains("task_99"));
+    assert!(claude_out.contains(&*linked_repo.to_string_lossy()));
+
+    // -------------------------------------------------------------------------
+    // 5. Unified `ContractorRunParams`:
+    //    - Catalog presets across all 9 vendors + CLI arg builders (`Claude`, `Grok`, `Codex`)
+    //    - Security sanitization rejecting `-flag` option injection & forbidden `extra_config`
+    //    - `vendor_defaults` settings persistence + `decide_approval_with_params` override +
+    //      `follow_up` inheritance + live ACP (`session/set_config_option`, `session/set_mode`)
+    //      and Codex JSON-RPC (`model`, `effort`, `serviceTier = "priority"`, `summary`)!
+    // -------------------------------------------------------------------------
+    for r in cap_contractors::builtin_recipes() {
+        let cat = vendor_parameter_catalog(r.vendor, r.channel, None, Some(&fake_user_home));
+        assert!(
+            !cat.models.is_empty(),
+            "vendor {:?} must expose model catalog",
+            r.vendor
+        );
+    }
+
+    // Security sanitization rejects option injection and dangerous `extra_config` keys!
+    assert!(ContractorRunParams {
+        model: Some("--dangerously-skip-permissions".into()),
+        ..Default::default()
+    }
+    .sanitize()
+    .is_err());
+    for bad_key in ["sandbox_permissions", "mcp_servers", "auth_token", "api_key"] {
+        let mut extra = BTreeMap::new();
+        extra.insert(bad_key.to_owned(), "evil".to_owned());
+        assert!(
+            ContractorRunParams {
+                extra_config: extra,
+                ..Default::default()
+            }
+            .sanitize()
+            .is_err(),
+            "expected `{bad_key}` to be rejected"
+        );
+    }
+
+    // Verify Claude & Grok CLI arg builders with unified params.
+    let claude_recipe = cap_contractors::builtin_recipes()
+        .into_iter()
+        .find(|r| r.vendor == ContractorVendor::Claude)
+        .unwrap();
+    let claude_args = build_job_args_with_params(
+        &claude_recipe,
+        &ContractorRunParams {
+            model: Some("claude-opus-4-7".into()),
+            reasoning_effort: Some("xhigh".into()),
+            speed_mode: Some("fast".into()),
+            execution_mode: Some("plan".into()),
+            fallback_model: Some("claude-sonnet-4-6".into()),
+            max_turns: Some(12),
+            max_budget_usd: Some(2.5),
+            extra_config: BTreeMap::new(),
+        },
+    );
+    assert!(claude_args.windows(2).any(|w| w == ["--model", "claude-opus-4-7"]));
+    assert!(claude_args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+    assert!(claude_args
+        .windows(2)
+        .any(|w| w == ["--fallback-model", "claude-sonnet-4-6"]));
+    assert!(claude_args.windows(2).any(|w| w == ["--max-turns", "12"]));
+    assert!(claude_args
+        .windows(2)
+        .any(|w| w == ["--max-budget-usd", "2.50"]));
+    assert!(claude_args
+        .windows(2)
+        .any(|w| w[0] == "--settings" && w[1].contains("\"fastMode\":true")));
+
+    let grok_recipe = cap_contractors::builtin_recipes()
+        .into_iter()
+        .find(|r| r.vendor == ContractorVendor::Grok)
+        .unwrap();
+    let grok_args = build_job_args_with_params(
+        &grok_recipe,
+        &ContractorRunParams {
+            model: Some("grok-4.20".into()),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        grok_args,
+        vec![
+            "agent",
+            "-m",
+            "grok-4.20",
+            "--reasoning-effort",
+            "high",
+            "stdio"
+        ]
+    );
+
+    // End-to-end sandboxed ACP (`session/set_config_option` + `session/set_mode`) & Codex JSON-RPC
+    // (`model`, `effort`, `serviceTier="priority"`, `summary`, `personality`)!
+    let h = TestHarness::build(false, None);
+    let acp_bin = write_executable_python(
+        &h.toolchain_dir,
+        "fake-acp-params",
+        r#"import json, sys
+seen = {"config": {}, "mode": None, "model": None}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        res = {
+            "sessionId": "sess-params-1",
+            "configOptions": [
+                {"id": "model", "category": "model", "currentValue": "gemini-4-carbon", "options": [{"value": "gemini-4-neon"}, {"value": "gemini-4-carbon"}]},
+                {"id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]},
+                {"id": "speed", "currentValue": "standard", "options": [{"value": "standard"}, {"value": "fast"}]}
+            ],
+            "modes": {"currentModeId": "auto", "availableModes": [{"id": "auto"}, {"id": "plan"}]}
+        }
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":res}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        seen["config"][params.get("configId")] = params.get("value")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_mode":
+        seen["mode"] = params.get("modeId")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_model":
+        seen["model"] = params.get("modelId")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        text = f"ACP_PARAMS:{json.dumps(seen, sort_keys=True)}"
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-params-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+    );
+    let codex_bin = write_executable_python(
+        &h.toolchain_dir,
+        "fake-codex-params",
+        r#"import json, sys
+thread_params = {}
+turn_params = {}
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"userAgent":"fake"}}) + "\n")
+        sys.stdout.flush()
+    elif method == "thread/start":
+        thread_params = params
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"thread":{"id":"thr-p1"}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "turn/start":
+        turn_params = params
+        out = {
+            "thread_model": thread_params.get("model"),
+            "thread_tier": thread_params.get("serviceTier"),
+            "thread_personality": thread_params.get("personality"),
+            "turn_model": turn_params.get("model"),
+            "turn_effort": turn_params.get("effort"),
+            "turn_tier": turn_params.get("serviceTier"),
+            "turn_summary": turn_params.get("summary"),
+        }
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"turn":{"id":"t1"}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":json.dumps(out, sort_keys=True)}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+    );
+
+    let mut vendor_defaults = BTreeMap::new();
+    vendor_defaults.insert(
+        "antigravity".to_owned(),
+        ContractorRunParams {
+            model: Some("gemini-4-carbon".into()),
+            reasoning_effort: Some("medium".into()),
+            ..Default::default()
+        },
+    );
+    h.manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "agy-param-test".into(),
+            display_name: "AGY Param Test".into(),
+            vendor: ContractorVendor::Antigravity,
+            channel: ChannelKind::AcpStdio,
+            binary_candidates: vec![acp_bin.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+    h.manager
+        .register_custom_recipe(ContractorRecipe {
+            id: "codex-param-test".into(),
+            display_name: "Codex Param Test".into(),
+            vendor: ContractorVendor::Codex,
+            channel: ChannelKind::CodexAppServer,
+            binary_candidates: vec![codex_bin.to_string_lossy().into_owned()],
+            job_args: vec![],
+            sign_in_args: vec![],
+            sign_in_files: vec![],
+            sign_in_hosts: vec![],
+            allowed_hosts: vec![],
+            default_network: ContractorNetworkMode::Pinned,
+            uses_isolated_keychain: false,
+            acp_auth_method: None,
+        })
+        .unwrap();
+    h.manager
+        .update_settings(ContractorSettingsPatch {
+            vendor_defaults: Some(vendor_defaults),
+            ..Default::default()
+        })
+        .unwrap();
+    fs::create_dir_all(vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity).join(".gemini"))
+        .unwrap();
+    fs::write(
+        vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity).join(".gemini/oauth_creds.json"),
+        b"{}",
+    )
+    .unwrap();
+    fs::create_dir_all(vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Codex).join(".codex"))
+        .unwrap();
+    fs::write(
+        vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Codex).join(".codex/auth.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    // Queue commission inheriting `vendor_defaults` (`gemini-4-carbon`, `medium`), then override at
+    // human approval time (`gemini-4-neon`, `xhigh`, `fast`, `plan`)!
+    let p1 = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "agy-param-test".into(),
+            brief: "Test ACP parameters".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(p1.run_params.model.as_deref(), Some("gemini-4-carbon"));
+    assert_eq!(p1.run_params.reasoning_effort.as_deref(), Some("medium"));
+
+    h.manager
+        .decide_approval_with_params(
+            &p1.approval_id,
+            true,
+            &p1.brief_sha256,
+            Some(ContractorRunParams {
+                model: Some("gemini-4-neon".into()),
+                reasoning_effort: Some("xhigh".into()),
+                speed_mode: Some("fast".into()),
+                execution_mode: Some("plan".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let d1 = h
+        .manager
+        .wait_for_terminal(&p1.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(d1.summary.state, ContractorJobState::Finished, "err={:?}", d1.summary.error);
+    assert_eq!(d1.summary.run_params.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(d1.summary.run_params.reasoning_effort.as_deref(), Some("xhigh"));
+    let ans1 = d1.final_answer_plain.as_deref().unwrap_or("");
+    assert!(ans1.contains("\"model\": \"gemini-4-neon\""), "got: {ans1}");
+    assert!(ans1.contains("\"thought_level\": \"xhigh\""), "got: {ans1}");
+    assert!(ans1.contains("\"speed\": \"fast\""), "got: {ans1}");
+    assert!(ans1.contains("\"mode\": \"plan\""), "got: {ans1}");
+
+    // Follow-up automatically inherits the prior job's overridden `run_params`!
+    let f1 = h
+        .manager
+        .queue_follow_up(&p1.job_id, "agent-main", "Continue with same settings")
+        .unwrap();
+    assert_eq!(f1.run_params.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(f1.run_params.reasoning_effort.as_deref(), Some("xhigh"));
+    assert_eq!(f1.run_params.speed_mode.as_deref(), Some("fast"));
+
+    // Codex JSON-RPC run with `gpt-5.4`, `xhigh`, `fast` (`serviceTier = "priority"`), and `extra_config`!
+    let mut codex_extra = BTreeMap::new();
+    codex_extra.insert("summary".into(), "concise".into());
+    codex_extra.insert("personality".into(), "pragmatic".into());
+    let p2 = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "codex-param-test".into(),
+            brief: "Test Codex parameters".into(),
+            run_params: ContractorRunParams {
+                model: Some("gpt-5.4".into()),
+                reasoning_effort: Some("xhigh".into()),
+                speed_mode: Some("fast".into()),
+                extra_config: codex_extra,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&p2.approval_id, true, &p2.brief_sha256)
+        .unwrap();
+    let d2 = h
+        .manager
+        .wait_for_terminal(&p2.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(d2.summary.state, ContractorJobState::Finished, "err={:?}", d2.summary.error);
+    let ans2: Value = serde_json::from_str(d2.final_answer_plain.as_deref().unwrap()).unwrap();
+    assert_eq!(ans2["thread_model"], "gpt-5.4");
+    assert_eq!(ans2["turn_model"], "gpt-5.4");
+    assert_eq!(ans2["turn_effort"], "xhigh");
+    assert_eq!(ans2["thread_tier"], "priority");
+    assert_eq!(ans2["turn_tier"], "priority");
+    assert_eq!(ans2["turn_summary"], "concise");
+    assert_eq!(ans2["thread_personality"], "pragmatic");
 }

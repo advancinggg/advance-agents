@@ -118,10 +118,11 @@ pub fn format_runtime_architecture_section(info: &RuntimeInfoView) -> Option<Str
              this host or any paired non-mobile Mesh compute node (secondary Mac, Windows PC, \
              Linux server, or Cloud Worker); inspect paired Mesh devices via `contractors__nodes`, \
              list or create persistent sandbox Git projects via `contractors__projects`, and \
-             commission jobs via `contractors__commission` (optional `device`, `project`, and \
-             `task_id` for multi-round development in one isolated project workspace before \
-             merging to `main`; distinct from in-workspace child agents in `# Available Children`), \
-             which queues a mandatory human approval before launch\n",
+             commission jobs via `contractors__commission` (optional `device`, `project`, `task_id`, \
+             `model`, `reasoning_effort`, `speed`, `mode`, `max_turns`, and `extra_config` — e.g. \
+             choosing model, thinking intensity, or fast 2x speed tier — for multi-round development \
+             in one isolated project workspace before merging to `main`; distinct from in-workspace \
+             child agents in `# Available Children`), which queues a mandatory human approval before launch\n",
         );
     }
     if info

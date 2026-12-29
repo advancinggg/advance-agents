@@ -44,6 +44,33 @@ pub fn export_post_exit_session_history(
     display_brief: &str,
     hint_session_id: Option<&str>,
 ) -> Result<Option<SyncedSessionHistoryView>, String> {
+    export_post_exit_session_history_with_cwd(
+        vendor,
+        job_home,
+        workspace,
+        None,
+        real_user_home,
+        along_homes,
+        display_brief,
+        hint_session_id,
+    )
+}
+
+/// Export sanitized post-exit conversation history with an optional host-linked project directory
+/// (`preferred_host_cwd`, e.g. a linked Git repository under `approved_input_roots`) so project
+/// tasks group directly under that repository in desktop apps (`Antigravity.app`, `Gemini.app`,
+/// `ChatGPT.app` / `Codex`, `Claude Code`, `Grok`, `Kimi Code`, `MiniMax Code`, `DeepSeek`, `Qwen`, `ZCode`).
+#[allow(clippy::too_many_arguments)]
+pub fn export_post_exit_session_history_with_cwd(
+    vendor: ContractorVendor,
+    job_home: &Path,
+    workspace: &Path,
+    preferred_host_cwd: Option<&Path>,
+    real_user_home: &Path,
+    along_homes: &[PathBuf],
+    display_brief: &str,
+    hint_session_id: Option<&str>,
+) -> Result<Option<SyncedSessionHistoryView>, String> {
     if matches!(vendor, ContractorVendor::CustomAcp) {
         return Ok(None);
     }
@@ -57,20 +84,28 @@ pub fn export_post_exit_session_history(
     let clean_hint = hint_session_id
         .map(str::trim)
         .filter(|s| is_safe_id_token(s));
-    let export_cwd = resolve_persistent_export_cwd(workspace, along_homes);
+    let valid_preferred = preferred_host_cwd.filter(|p| {
+        is_real_dir(p) && verify_disjoint_from_along_homes(p, along_homes).is_ok()
+    });
+    let export_cwd = resolve_persistent_export_cwd(workspace, valid_preferred, along_homes);
 
     match vendor {
-        ContractorVendor::Antigravity => {
-            sync_antigravity_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
-        }
+        ContractorVendor::Antigravity => sync_antigravity_history(
+            job_home,
+            &export_cwd,
+            valid_preferred,
+            real_user_home,
+            &title,
+            clean_hint,
+        ),
         ContractorVendor::Claude => {
-            sync_claude_history(job_home, &export_cwd, real_user_home, clean_hint)
+            sync_claude_history(job_home, workspace, &export_cwd, real_user_home, clean_hint)
         }
         ContractorVendor::Codex => {
             sync_codex_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
         }
         ContractorVendor::Grok => {
-            sync_grok_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
+            sync_grok_history(job_home, workspace, &export_cwd, real_user_home, &title, clean_hint)
         }
         ContractorVendor::Kimi => {
             sync_kimi_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
@@ -82,7 +117,7 @@ pub fn export_post_exit_session_history(
             sync_deepseek_history(job_home, &export_cwd, real_user_home, clean_hint)
         }
         ContractorVendor::Qwen => {
-            sync_qwen_history(job_home, &export_cwd, real_user_home, clean_hint)
+            sync_qwen_history(job_home, workspace, &export_cwd, real_user_home, clean_hint)
         }
         ContractorVendor::Zcode => {
             sync_zcode_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
@@ -93,39 +128,57 @@ pub fn export_post_exit_session_history(
 
 /// Resolve a stable, persistent directory outside Along Vaults for exported session `cwd` metadata.
 ///
-/// During execution, `workspace` is `<contractor_root>/jobs/<job_id>/workspace`, which is ephemeral.
-/// Pointing exported GUI/TUI session metadata at `<contractor_root>/staging` guarantees the `cwd`
-/// directory always exists on disk after job cleanup and groups all `[Along]` tasks cleanly under a
-/// single project root in desktop apps like Codex Desktop.
-fn resolve_persistent_export_cwd(workspace: &Path, along_homes: &[PathBuf]) -> PathBuf {
-    let is_ephemeral_job_ws = workspace.file_name().and_then(|n| n.to_str()) == Some("workspace")
-        && workspace
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("jobs");
-    if is_ephemeral_job_ws {
-        if let Some(contractor_root) = workspace
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
+/// Recognizes both ephemeral job workspaces (`<contractor_root>/jobs/<job_id>/workspace`) and
+/// sandbox project task workspaces (`<contractor_root>/projects/<project_id>/tasks/<task_id>/workspace`,
+/// which are auto-cleaned on Merge/Discard), mapping them to `preferred_host_cwd` (when linked to a
+/// real host Git repository) or `<contractor_root>/staging` so exported GUI/TUI history never points
+/// to a deleted sandbox folder.
+fn resolve_persistent_export_cwd(
+    workspace: &Path,
+    preferred_host_cwd: Option<&Path>,
+    along_homes: &[PathBuf],
+) -> PathBuf {
+    if let Some(pref) = preferred_host_cwd {
+        return pref.to_path_buf();
+    }
+    let is_ws_leaf = workspace.file_name().and_then(|n| n.to_str()) == Some("workspace");
+    let ephemeral_contractor_root = if is_ws_leaf {
+        let p2 = workspace.parent().and_then(|p| p.parent());
+        if p2.and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("jobs") {
+            p2.and_then(|p| p.parent())
+        } else if p2.and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("tasks")
+            && p2
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("projects")
         {
-            if verify_not_symlink(contractor_root).is_ok() {
-                let staging = contractor_root.join("staging");
-                if !staging.exists() {
-                    let _ = fs::create_dir(&staging);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
-                    }
-                }
-                if is_real_dir(&staging)
-                    && verify_disjoint_from_along_homes(&staging, along_homes).is_ok()
+            p2.and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(contractor_root) = ephemeral_contractor_root {
+        if verify_not_symlink(contractor_root).is_ok() {
+            let staging = contractor_root.join("staging");
+            if !staging.exists() {
+                let _ = fs::create_dir(&staging);
+                #[cfg(unix)]
                 {
-                    return staging;
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
                 }
+            }
+            if is_real_dir(&staging)
+                && verify_disjoint_from_along_homes(&staging, along_homes).is_ok()
+            {
+                return staging;
             }
         }
     }
@@ -137,6 +190,7 @@ fn resolve_persistent_export_cwd(workspace: &Path, along_homes: &[PathBuf]) -> P
 fn sync_antigravity_history(
     job_home: &Path,
     workspace: &Path,
+    preferred_host_cwd: Option<&Path>,
     real_user_home: &Path,
     title: &str,
     hint_session_id: Option<&str>,
@@ -200,7 +254,22 @@ fn sync_antigravity_history(
         return Ok(None);
     };
 
-    let (clean_db_bytes, step_count) = sanitize_and_checkpoint_antigravity_db(&src_db_path)?;
+    let matched_host_project = preferred_host_cwd.and_then(|host_cwd| {
+        let host_uri = path_to_file_uri(host_cwd);
+        lookup_antigravity_project_id_for_uri(real_user_home, &host_uri)
+            .map(|pid| (pid, host_uri))
+    });
+    let resolved_project_id = matched_host_project
+        .as_ref()
+        .map(|(pid, _)| pid.clone())
+        .unwrap_or_else(|| "outside-of-project".to_owned());
+    let linked_host_uri = matched_host_project.as_ref().map(|(_, u)| u.as_str());
+
+    let (clean_db_bytes, step_count) = sanitize_and_checkpoint_antigravity_db(
+        &src_db_path,
+        &resolved_project_id,
+        linked_host_uri,
+    )?;
     let pbtxt_bytes =
         format!("title:\"{}\" tags:\"along\"\n", escape_pbtxt_string(title)).into_bytes();
     let workspace_uris_json = serde_json::to_string(&vec![path_to_file_uri(workspace)])
@@ -318,9 +387,15 @@ fn sync_antigravity_history(
             if src_sum_db.exists() {
                 let mut overrides = BTreeMap::new();
                 overrides.insert("title".to_owned(), SqlValue::Text(title.to_owned()));
+                overrides.insert("preview".to_owned(), SqlValue::Text(title.to_owned()));
                 overrides.insert(
                     "workspace_uris".to_owned(),
                     SqlValue::Text(workspace_uris_json.clone()),
+                );
+                overrides.insert("source".to_owned(), SqlValue::Text(String::new()));
+                overrides.insert(
+                    "project_id".to_owned(),
+                    SqlValue::Text(resolved_project_id.clone()),
                 );
                 overrides.insert(
                     "app_data_dir".to_owned(),
@@ -344,6 +419,7 @@ fn sync_antigravity_history(
                     &conv_id,
                     title,
                     &workspace_uris_json,
+                    &resolved_project_id,
                     dst_sub,
                     step_count,
                 );
@@ -354,6 +430,11 @@ fn sync_antigravity_history(
     if !wrote_any {
         return Ok(None);
     }
+
+    // Best-effort hot notification to any live running `Antigravity.app` / `Gemini.app` hub daemons
+    // (`~/.gemini/antigravity/daemon/hub_*.json`) so the archived session appears in the open
+    // desktop GUI sidebar immediately without requiring an app restart.
+    notify_live_antigravity_hubs_best_effort(real_user_home, &conv_id, title, &resolved_project_id);
 
     Ok(Some(SyncedSessionHistoryView {
         session_id: escape_untrusted_display_text(&conv_id),
@@ -366,7 +447,303 @@ fn sync_antigravity_history(
     }))
 }
 
-fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<(Vec<u8>, i64), String> {
+fn lookup_antigravity_project_id_for_uri(real_user_home: &Path, target_uri: &str) -> Option<String> {
+    let sum_db = real_user_home.join(".gemini/antigravity/conversation_summaries.db");
+    if !is_real_regular_file(&sum_db) {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &sum_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let cols: BTreeSet<String> = table_column_names(&conn, "conversation_summaries")
+        .ok()?
+        .into_iter()
+        .collect();
+    if !cols.contains("project_id") || !cols.contains("workspace_uris") {
+        return None;
+    }
+    let order_col = if cols.contains("last_modified_time") {
+        "last_modified_time"
+    } else if cols.contains("updated_at") {
+        "updated_at"
+    } else {
+        "rowid"
+    };
+    let sql = format!(
+        "SELECT project_id, workspace_uris FROM conversation_summaries
+         WHERE project_id != '' AND project_id != 'outside-of-project' AND project_id != 'default-cli-project'
+         ORDER BY {order_col} DESC LIMIT 200"
+    );
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?;
+    for (pid, uris_raw) in rows.flatten() {
+        if !is_safe_id_token(&pid) {
+            continue;
+        }
+        if let Ok(uris) = serde_json::from_str::<Vec<String>>(&uris_raw) {
+            if uris.iter().any(|u| {
+                u == target_uri
+                    || u.strip_suffix('/').unwrap_or(u)
+                        == target_uri.strip_suffix('/').unwrap_or(target_uri)
+            }) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn encode_proto_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_proto_bytes_field(field_num: u64, payload: &[u8], out: &mut Vec<u8>) {
+    encode_proto_varint((field_num << 3) | 2, out);
+    encode_proto_varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+fn rewrite_antigravity_trajectory_metadata_blob(
+    raw: &[u8],
+    project_id: &str,
+    linked_host_uri: Option<&str>,
+) -> Vec<u8> {
+    // Strip ephemeral sandbox workspace fields:
+    //   1 = workspaces (`WorkspaceInfo`), 7 = workspace_uris, 18 = project_id, 19 = environment_id
+    let drop_fields = [1u64, 7, 18, 19];
+    let mut out = Vec::with_capacity(raw.len() + 128);
+    let mut i = 0usize;
+    let n = raw.len();
+    let mut parse_ok = true;
+    while i < n {
+        let start = i;
+        let mut tag = 0u64;
+        let mut shift = 0u32;
+        loop {
+            if i >= n || shift >= 64 {
+                parse_ok = false;
+                break;
+            }
+            let b = raw[i];
+            i += 1;
+            tag |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        if !parse_ok {
+            break;
+        }
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x7;
+        match wire_type {
+            0 => {
+                while i < n && (raw[i] & 0x80) != 0 {
+                    i += 1;
+                }
+                if i >= n {
+                    parse_ok = false;
+                    break;
+                }
+                i += 1;
+            }
+            1 => {
+                if i + 8 > n {
+                    parse_ok = false;
+                    break;
+                }
+                i += 8;
+            }
+            2 => {
+                let mut len = 0u64;
+                let mut lshift = 0u32;
+                loop {
+                    if i >= n || lshift >= 64 {
+                        parse_ok = false;
+                        break;
+                    }
+                    let b = raw[i];
+                    i += 1;
+                    len |= u64::from(b & 0x7F) << lshift;
+                    if (b & 0x80) == 0 {
+                        break;
+                    }
+                    lshift += 7;
+                }
+                if !parse_ok {
+                    break;
+                }
+                let Ok(ulen) = usize::try_from(len) else {
+                    parse_ok = false;
+                    break;
+                };
+                if i.saturating_add(ulen) > n {
+                    parse_ok = false;
+                    break;
+                }
+                i += ulen;
+            }
+            5 => {
+                if i + 4 > n {
+                    parse_ok = false;
+                    break;
+                }
+                i += 4;
+            }
+            _ => {
+                parse_ok = false;
+                break;
+            }
+        }
+        if !drop_fields.contains(&field_num) {
+            out.extend_from_slice(&raw[start..i]);
+        }
+    }
+    if !parse_ok {
+        return raw.to_vec();
+    }
+    if let Some(uri) = linked_host_uri {
+        let mut ws_msg = Vec::new();
+        encode_proto_bytes_field(1, uri.as_bytes(), &mut ws_msg);
+        encode_proto_bytes_field(1, &ws_msg, &mut out);
+        encode_proto_bytes_field(7, uri.as_bytes(), &mut out);
+    }
+    if !project_id.is_empty() {
+        encode_proto_bytes_field(18, project_id.as_bytes(), &mut out);
+    }
+    out
+}
+
+fn notify_live_antigravity_hubs_best_effort(
+    real_user_home: &Path,
+    conv_id: &str,
+    title: &str,
+    project_id: &str,
+) {
+    let daemon_dir = real_user_home.join(".gemini/antigravity/daemon");
+    if !is_real_dir(&daemon_dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&daemon_dir) else {
+        return;
+    };
+    for ent in entries.flatten().take(16) {
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("hub_") || !fname.ends_with(".json") {
+            continue;
+        }
+        let Ok(raw) = read_regular_nofollow_bounded(&p, 4096) else {
+            continue;
+        };
+        let Ok(info) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        let Some(pid) = info.get("pid").and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(port) = info
+            .get("httpPort")
+            .and_then(Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&pt| pt >= 1024)
+        else {
+            continue;
+        };
+        let Some(csrf) = info
+            .get("csrfToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains('\r') && !s.contains('\n'))
+        else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            if pid <= 1 || unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                continue;
+            }
+        }
+        for (rpc_method, body_val) in [
+            ("LoadTrajectory", json!({ "cascadeId": conv_id })),
+            (
+                "UpdateConversationAnnotations",
+                json!({
+                    "cascadeId": conv_id,
+                    "annotations": { "title": title, "tags": ["along"] },
+                    "mergeAnnotations": true
+                }),
+            ),
+            (
+                "JetboxWriteSummary",
+                json!({ "cascadeId": conv_id, "projectId": project_id }),
+            ),
+        ] {
+            let _ = post_loopback_connect_json(
+                port,
+                &format!("/exa.language_server_pb.LanguageServerService/{rpc_method}"),
+                csrf,
+                &body_val,
+            );
+        }
+    }
+}
+
+fn post_loopback_connect_json(
+    port: u16,
+    path: &str,
+    csrf_token: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    use std::io::Read;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(400)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let mut pkt = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\n\
+         Connect-Protocol-Version: 1\r\n\
+         x-codeium-csrf-token: {csrf_token}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    pkt.extend_from_slice(&body);
+    stream.write_all(&pkt).map_err(|e| e.to_string())?;
+    let mut resp_head = [0u8; 256];
+    let _ = stream.read(&mut resp_head);
+    Ok(())
+}
+
+fn sanitize_and_checkpoint_antigravity_db(
+    src_db_path: &Path,
+    project_id: &str,
+    linked_host_uri: Option<&str>,
+) -> Result<(Vec<u8>, i64), String> {
     let raw_db = read_regular_nofollow_bounded(src_db_path, MAX_HISTORY_FILE_BYTES)?;
     if raw_db.len() < 16 || &raw_db[..16] != b"SQLite format 3\0" {
         return Err("antigravity_history_invalid_sqlite_header".into());
@@ -414,6 +791,40 @@ fn sanitize_and_checkpoint_antigravity_db(src_db_path: &Path) -> Result<(Vec<u8>
             .unwrap_or(1)
             .max(1);
 
+        // Normalize `trajectory_meta.source = 1` (GUI trajectory source rather than CLI `17`)
+        // and strip ephemeral sandbox workspace URIs from `trajectory_metadata_blob` while
+        // stamping `project_id` (`"outside-of-project"` or linked host project UUID) so
+        // `Antigravity.app` and `Gemini.app` display the archived conversation in their sidebars.
+        if let Ok(meta_cols) = table_column_names(&src_conn, "trajectory_meta") {
+            if meta_cols.iter().any(|c| c == "source") {
+                let _ = src_conn.execute("UPDATE trajectory_meta SET source = 1", []);
+            }
+        }
+        let has_blob_table: i64 = src_conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_blob_table > 0 {
+            if let Ok(raw_blob) = src_conn.query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1",
+                [],
+                |r| r.get::<_, Vec<u8>>(0),
+            ) {
+                let rewritten = rewrite_antigravity_trajectory_metadata_blob(
+                    &raw_blob,
+                    project_id,
+                    linked_host_uri,
+                );
+                let _ = src_conn.execute(
+                    "UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = 'main'",
+                    params![rewritten],
+                );
+            }
+        }
+
         src_conn
             .execute(
                 "VACUUM INTO ?1",
@@ -450,6 +861,7 @@ fn insert_fallback_antigravity_summary_row_noclobber(
     conv_id: &str,
     title: &str,
     workspace_uris_json: &str,
+    project_id: &str,
     app_data_dir: &str,
     step_count: i64,
 ) -> Result<bool, String> {
@@ -480,7 +892,7 @@ fn insert_fallback_antigravity_summary_row_noclobber(
             SqlValue::Text("CASCADE_RUN_STATUS_IDLE".to_owned()),
         ),
         ("source", SqlValue::Text(String::new())),
-        ("project_id", SqlValue::Text(String::new())),
+        ("project_id", SqlValue::Text(project_id.to_owned())),
         ("agent_name", SqlValue::Text(String::new())),
         ("parent_conversation_id", SqlValue::Text(String::new())),
         ("nesting_depth", SqlValue::Integer(0)),
@@ -521,6 +933,7 @@ fn insert_fallback_antigravity_summary_row_noclobber(
 
 fn sync_claude_history(
     job_home: &Path,
+    raw_workspace: &Path,
     export_cwd: &Path,
     real_user_home: &Path,
     hint_session_id: Option<&str>,
@@ -579,19 +992,21 @@ fn sync_claude_history(
         return Ok(None);
     };
 
-    let bytes = read_regular_nofollow_bounded(&src_jsonl, MAX_HISTORY_FILE_BYTES)?;
-    validate_jsonl_bytes(&bytes)?;
+    let raw_bytes = read_regular_nofollow_bounded(&src_jsonl, MAX_HISTORY_FILE_BYTES)?;
+    validate_jsonl_bytes(&raw_bytes)?;
+    let bytes = rewrite_jsonl_workspace_cwd(&raw_bytes, raw_workspace, export_cwd);
 
-    let mut target_slugs = vec![proj_slug.clone()];
+    let mut target_slugs = Vec::new();
     if let Some(exp_slug) = claude_project_slug(export_cwd) {
-        if !target_slugs.contains(&exp_slug) {
-            target_slugs.push(exp_slug);
-        }
+        target_slugs.push(exp_slug);
     }
     if let Some(home_slug) = claude_project_slug(real_user_home) {
         if !target_slugs.contains(&home_slug) {
             target_slugs.push(home_slug);
         }
+    }
+    if !target_slugs.contains(&proj_slug) {
+        target_slugs.push(proj_slug);
     }
 
     let mut wrote = false;
@@ -821,6 +1236,7 @@ fn sync_codex_history(
     }
 
     let _ = append_codex_session_index_noclobber(real_user_home, &thread_id, title);
+    let _ = sync_codex_desktop_global_state_noclobber(real_user_home, &thread_id, &export_cwd_str);
 
     Ok(Some(SyncedSessionHistoryView {
         session_id: escape_untrusted_display_text(&thread_id),
@@ -1182,10 +1598,135 @@ fn append_codex_session_index_noclobber(
     Ok(())
 }
 
+/// Register the `"Along Contractors"` local project root (and assign `thread_id` to it when not
+/// already assigned) in `~/.codex/.codex-global-state.json` so `ChatGPT.app` / Codex Desktop
+/// surfaces Along contractor sessions directly in its project-grouped left sidebar.
+fn sync_codex_desktop_global_state_noclobber(
+    real_user_home: &Path,
+    thread_id: &str,
+    export_cwd: &str,
+) -> Result<(), String> {
+    let gs_path = real_user_home.join(".codex/.codex-global-state.json");
+    if !is_real_regular_file(&gs_path) {
+        return Ok(());
+    }
+    let raw = read_regular_nofollow_bounded(&gs_path, 16 * 1024 * 1024)?;
+    let Ok(mut root) = serde_json::from_slice::<Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(());
+    };
+
+    const LOCAL_ALONG_PROJ_ID: &str = "local-a10e6c0de001a10e6c0de001a10e6c01";
+    let now_ms = Utc::now().timestamp_millis();
+    let mut target_proj_id = LOCAL_ALONG_PROJ_ID.to_owned();
+    let mut dirty = false;
+
+    let local_projects = obj
+        .entry("local-projects".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(lp_map) = local_projects.as_object_mut() {
+        let existing_match = lp_map.iter().find_map(|(pid, pval)| {
+            pval.get("rootPaths")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(export_cwd)))
+                .then(|| pid.clone())
+        });
+        if let Some(found_id) = existing_match {
+            target_proj_id = found_id;
+        } else if !lp_map.contains_key(LOCAL_ALONG_PROJ_ID) {
+            lp_map.insert(
+                LOCAL_ALONG_PROJ_ID.to_owned(),
+                json!({
+                    "id": LOCAL_ALONG_PROJ_ID,
+                    "name": "Along Contractors",
+                    "rootPaths": [export_cwd],
+                    "createdAt": now_ms,
+                    "updatedAt": now_ms,
+                }),
+            );
+            dirty = true;
+        }
+    }
+
+    let proj_order = obj
+        .entry("project-order".to_owned())
+        .or_insert_with(|| json!([]));
+    if let Some(order_arr) = proj_order.as_array_mut() {
+        if !order_arr
+            .iter()
+            .any(|v| v.as_str() == Some(target_proj_id.as_str()))
+        {
+            order_arr.push(Value::String(target_proj_id.clone()));
+            dirty = true;
+        }
+    }
+
+    let assignments = obj
+        .entry("thread-project-assignments".to_owned())
+        .or_insert_with(|| json!({}));
+    if let Some(assign_map) = assignments.as_object_mut() {
+        if !assign_map.contains_key(thread_id) {
+            assign_map.insert(
+                thread_id.to_owned(),
+                json!({
+                    "projectKind": "local",
+                    "projectId": target_proj_id,
+                }),
+            );
+            dirty = true;
+        }
+    }
+
+    if !dirty {
+        return Ok(());
+    }
+
+    let codex_dir = real_user_home.join(".codex");
+    if !is_real_dir(&codex_dir) {
+        return Ok(());
+    }
+    let serialized = serde_json::to_vec(&root).map_err(|e| e.to_string())?;
+    let mut tmp = NamedTempFile::new_in(&codex_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(&serialized).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    let _ = tmp.persist(&gs_path);
+    Ok(())
+}
+
 // MARK: - 4. Grok (`~/.grok/sessions/<project-slug>/<session-id>/` + `session_search.sqlite`)
+
+fn is_safe_grok_project_slug(s: &str) -> bool {
+    (1..=240).contains(&s.len())
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '%'))
+}
+
+fn grok_percent_encode_cwd(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(*b as char),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
 
 fn sync_grok_history(
     job_home: &Path,
+    raw_workspace: &Path,
     workspace: &Path,
     real_user_home: &Path,
     title: &str,
@@ -1197,9 +1738,10 @@ fn sync_grok_history(
         return Ok(None);
     }
 
-    // Grok uses either `.grok/sessions/<project_hash>/<session_uuid>/*` (2-level) or
-    // `.grok/sessions/<session_uuid>/*` (1-level).
-    let mut candidates: Vec<(Option<String>, String, PathBuf, SystemTime)> = Vec::new();
+    // Grok uses `.grok/sessions/<percent_encoded_cwd_or_hash>/<session_uuid>/*` (2-level),
+    // `.grok/sessions/<percent_encoded_cwd>/<session_uuid>.jsonl` (flat file in encoded project dir),
+    // or `.grok/sessions/<session_uuid>/*` (1-level).
+    let mut candidates: Vec<(Option<String>, String, PathBuf, bool, SystemTime)> = Vec::new();
     for l1_ent in fs::read_dir(&sessions_dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -1208,10 +1750,10 @@ fn sync_grok_history(
         let Some(l1_name) = l1_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_safe_dir_slug(l1_name) || !is_real_dir(&l1_path) {
+        if !is_safe_grok_project_slug(l1_name) || !is_real_dir(&l1_path) {
             continue;
         }
-        let mut saw_nested_session_dir = false;
+        let mut saw_nested = false;
         if let Ok(l2_iter) = fs::read_dir(&l1_path) {
             for l2_ent in l2_iter.flatten() {
                 let l2_path = l2_ent.path();
@@ -1219,90 +1761,192 @@ fn sync_grok_history(
                     continue;
                 };
                 if is_safe_id_token(l2_name) && is_real_dir(&l2_path) {
-                    saw_nested_session_dir = true;
+                    saw_nested = true;
                     let mtime = fs::symlink_metadata(&l2_path)
                         .and_then(|m| m.modified())
                         .unwrap_or(UNIX_EPOCH);
-                    candidates.push((Some(l1_name.to_owned()), l2_name.to_owned(), l2_path, mtime));
+                    candidates.push((
+                        Some(l1_name.to_owned()),
+                        l2_name.to_owned(),
+                        l2_path,
+                        true,
+                        mtime,
+                    ));
+                } else if l2_name != "prompt_history.jsonl"
+                    && is_safe_dir_slug(l2_name)
+                    && is_allowed_grok_data_file(l2_name)
+                    && is_real_regular_file(&l2_path)
+                {
+                    let stem = l2_name
+                        .strip_suffix(".jsonl")
+                        .or_else(|| l2_name.strip_suffix(".json"))
+                        .unwrap_or(l2_name);
+                    if is_safe_id_token(stem) {
+                        saw_nested = true;
+                        let mtime = fs::symlink_metadata(&l2_path)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(UNIX_EPOCH);
+                        candidates.push((
+                            Some(l1_name.to_owned()),
+                            stem.to_owned(),
+                            l2_path,
+                            false,
+                            mtime,
+                        ));
+                    }
                 }
             }
         }
-        if !saw_nested_session_dir && is_safe_id_token(l1_name) {
+        if !saw_nested && is_safe_id_token(l1_name) {
             let mtime = fs::symlink_metadata(&l1_path)
                 .and_then(|m| m.modified())
                 .unwrap_or(UNIX_EPOCH);
-            candidates.push((None, l1_name.to_owned(), l1_path, mtime));
+            candidates.push((None, l1_name.to_owned(), l1_path, true, mtime));
         }
     }
 
     candidates.sort_by(|a, b| {
         let a_hint = Some(a.1.as_str()) == hint_session_id;
         let b_hint = Some(b.1.as_str()) == hint_session_id;
-        b_hint.cmp(&a_hint).then_with(|| b.3.cmp(&a.3))
+        b_hint.cmp(&a_hint).then_with(|| b.4.cmp(&a.4))
     });
 
-    let Some((opt_proj_slug, session_id, src_sess_dir, _)) = candidates.into_iter().next() else {
+    let Some((opt_proj_slug, session_id, src_sess_entry, is_dir_entry, _)) =
+        candidates.into_iter().next()
+    else {
         return Ok(None);
     };
 
-    let rel_dst = match &opt_proj_slug {
-        Some(proj) => Path::new(".grok/sessions").join(proj).join(&session_id),
-        None => Path::new(".grok/sessions").join(&session_id),
-    };
-    let dst_sess_dir = ensure_dir_chain_not_symlink(real_user_home, &rel_dst)?;
+    let export_grok_slug = grok_percent_encode_cwd(workspace);
+    let mut dst_proj_slugs: Vec<Option<String>> = Vec::new();
+    match &opt_proj_slug {
+        Some(orig_slug) => {
+            if orig_slug.starts_with("%2F") || orig_slug.starts_with("%2f") {
+                if is_safe_grok_project_slug(&export_grok_slug) {
+                    dst_proj_slugs.push(Some(export_grok_slug.clone()));
+                }
+                let home_slug = grok_percent_encode_cwd(real_user_home);
+                if is_safe_grok_project_slug(&home_slug) && home_slug != export_grok_slug {
+                    dst_proj_slugs.push(Some(home_slug));
+                }
+            } else {
+                dst_proj_slugs.push(Some(orig_slug.clone()));
+                if is_safe_grok_project_slug(&export_grok_slug) {
+                    dst_proj_slugs.push(Some(export_grok_slug.clone()));
+                }
+            }
+        }
+        None => dst_proj_slugs.push(None),
+    }
 
     let mut wrote_files = 0usize;
     let mut search_excerpt = String::new();
-    for f_ent in fs::read_dir(&src_sess_dir)
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        let fpath = f_ent.path();
-        let Some(fname) = fpath.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !is_safe_dir_slug(fname) || !is_allowed_grok_data_file(fname) {
-            continue;
+
+    if is_dir_entry {
+        let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
+        for f_ent in fs::read_dir(&src_sess_entry)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let fpath = f_ent.path();
+            let Some(fname) = fpath.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_dir_slug(fname) || !is_allowed_grok_data_file(fname) {
+                continue;
+            }
+            let Ok(raw_bytes) = read_regular_nofollow_bounded(&fpath, MAX_HISTORY_FILE_BYTES)
+            else {
+                continue;
+            };
+            let Ok(text_utf8) = std::str::from_utf8(&raw_bytes) else {
+                continue;
+            };
+            if fname.ends_with(".jsonl") && validate_jsonl_bytes(&raw_bytes).is_err() {
+                continue;
+            }
+            if fname.ends_with(".json") && serde_json::from_slice::<Value>(&raw_bytes).is_err() {
+                continue;
+            }
+            if search_excerpt.len() < 4096 {
+                let take: String = text_utf8.chars().take(1024).collect();
+                search_excerpt.push_str(&take);
+                search_excerpt.push('\n');
+            }
+            let bytes = if fname.ends_with(".jsonl") {
+                rewrite_jsonl_workspace_cwd(&raw_bytes, raw_workspace, workspace)
+            } else {
+                raw_bytes
+            };
+            collected.push((fname.to_owned(), bytes));
         }
-        let Ok(bytes) = read_regular_nofollow_bounded(&fpath, MAX_HISTORY_FILE_BYTES) else {
-            continue;
-        };
-        let Ok(text_utf8) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if fname.ends_with(".jsonl") && validate_jsonl_bytes(&bytes).is_err() {
-            continue;
+
+        for slug_opt in &dst_proj_slugs {
+            let rel_dst = match slug_opt {
+                Some(proj) => Path::new(".grok/sessions").join(proj).join(&session_id),
+                None => Path::new(".grok/sessions").join(&session_id),
+            };
+            let dst_sess_dir = ensure_dir_chain_not_symlink(real_user_home, &rel_dst)?;
+            for (fname, bytes) in &collected {
+                if write_atomic_noclobber_0600(&dst_sess_dir, fname, bytes)?.is_some() {
+                    wrote_files += 1;
+                }
+            }
         }
-        if fname.ends_with(".json") && serde_json::from_slice::<Value>(&bytes).is_err() {
-            continue;
+    } else {
+        let fname = src_sess_entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let raw_bytes = read_regular_nofollow_bounded(&src_sess_entry, MAX_HISTORY_FILE_BYTES)?;
+        if !validate_text_transcript_file(&fname, &raw_bytes) {
+            return Ok(None);
         }
-        if search_excerpt.len() < 4096 {
+        if let Ok(text_utf8) = std::str::from_utf8(&raw_bytes) {
             let take: String = text_utf8.chars().take(1024).collect();
             search_excerpt.push_str(&take);
-            search_excerpt.push('\n');
         }
-        if write_atomic_noclobber_0600(&dst_sess_dir, fname, &bytes)?.is_some() {
-            wrote_files += 1;
+        let bytes = if fname.ends_with(".jsonl") {
+            rewrite_jsonl_workspace_cwd(&raw_bytes, raw_workspace, workspace)
+        } else {
+            raw_bytes
+        };
+        for slug_opt in &dst_proj_slugs {
+            let rel_dst = match slug_opt {
+                Some(proj) => Path::new(".grok/sessions").join(proj),
+                None => Path::new(".grok/sessions").to_path_buf(),
+            };
+            let dst_dir = ensure_dir_chain_not_symlink(real_user_home, &rel_dst)?;
+            if write_atomic_noclobber_0600(&dst_dir, &fname, &bytes)?.is_some() {
+                wrote_files += 1;
+            }
         }
     }
 
-    // Also copy sibling `<project_slug>/*.jsonl` index files if present.
+    // Also copy sibling `<project_slug>/*.jsonl` index files (non-clobber) if present.
     if let Some(ref proj) = opt_proj_slug {
         let src_proj_dir = sessions_dir.join(proj);
-        let dst_proj_dir = ensure_dir_chain_not_symlink(
-            real_user_home,
-            Path::new(".grok/sessions").join(proj).as_path(),
-        )?;
-        if let Ok(p_iter) = fs::read_dir(&src_proj_dir) {
-            for p_ent in p_iter.flatten() {
-                let p_path = p_ent.path();
-                let Some(pname) = p_path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
+        for slug_opt in &dst_proj_slugs {
+            let Some(dst_slug) = slug_opt.as_deref() else {
+                continue;
+            };
+            let dst_proj_dir = ensure_dir_chain_not_symlink(
+                real_user_home,
+                Path::new(".grok/sessions").join(dst_slug).as_path(),
+            )?;
+            if let Ok(p_iter) = fs::read_dir(&src_proj_dir) {
+                for p_ent in p_iter.flatten() {
+                    let p_path = p_ent.path();
+                    let Some(pname) = p_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
                 };
-                if pname.ends_with(".jsonl") && is_safe_dir_slug(pname) {
-                    if let Ok(bytes) = read_regular_nofollow_bounded(&p_path, 4 * 1024 * 1024) {
-                        if validate_jsonl_bytes(&bytes).is_ok() {
-                            let _ = write_atomic_noclobber_0600(&dst_proj_dir, pname, &bytes)?;
+                    if pname.ends_with(".jsonl") && is_safe_dir_slug(pname) {
+                        if let Ok(bytes) = read_regular_nofollow_bounded(&p_path, 4 * 1024 * 1024)
+                        {
+                            if validate_jsonl_bytes(&bytes).is_ok() {
+                                let _ = write_atomic_noclobber_0600(&dst_proj_dir, pname, &bytes)?;
+                            }
                         }
                     }
                 }
@@ -1491,12 +2135,18 @@ fn sync_kimi_history(
         }
     }
 
-    // Touch `.kimi-code/sessions/.index-dirty` if safe so `Kimi Code.app` rescans session folders.
+    // Touch `.kimi-code/sessions/.index-dirty` on every sync so `Kimi Code.app` rescans session folders.
     let host_sessions = real_user_home.join(".kimi-code/sessions");
     if is_real_dir(&host_sessions) {
         let dirty = host_sessions.join(".index-dirty");
         if fs::symlink_metadata(&dirty).is_err() {
             let _ = write_atomic_noclobber_0600(&host_sessions, ".index-dirty", b"1\n");
+        } else if is_real_regular_file(&dirty) {
+            let ts_payload = format!("{}\n", Utc::now().timestamp_millis()).into_bytes();
+            if let Ok(mut tmp) = NamedTempFile::new_in(&host_sessions) {
+                let _ = tmp.write_all(&ts_payload);
+                let _ = tmp.persist(&dirty);
+            }
         }
     }
 
@@ -1830,6 +2480,7 @@ fn dsh_workspace_slug(path: &Path) -> Option<String> {
 
 fn sync_qwen_history(
     job_home: &Path,
+    raw_workspace: &Path,
     export_cwd: &Path,
     real_user_home: &Path,
     hint_session_id: Option<&str>,
@@ -1911,16 +2562,22 @@ fn sync_qwen_history(
         return Ok(None);
     };
 
-    let bytes = read_regular_nofollow_bounded(&src_file, MAX_HISTORY_FILE_BYTES)?;
-    if !validate_text_transcript_file(&fname, &bytes) {
+    let raw_bytes = read_regular_nofollow_bounded(&src_file, MAX_HISTORY_FILE_BYTES)?;
+    if !validate_text_transcript_file(&fname, &raw_bytes) {
         return Err("qwen_history_invalid_transcript".into());
     }
+    let bytes = if fname.ends_with(".jsonl") {
+        rewrite_jsonl_workspace_cwd(&raw_bytes, raw_workspace, export_cwd)
+    } else {
+        raw_bytes
+    };
 
-    let mut target_slugs = vec![src_slug];
+    let mut target_slugs = Vec::new();
     if let Some(exp_slug) = claude_project_slug(export_cwd) {
-        if !target_slugs.contains(&exp_slug) {
-            target_slugs.push(exp_slug);
-        }
+        target_slugs.push(exp_slug);
+    }
+    if !target_slugs.contains(&src_slug) {
+        target_slugs.push(src_slug);
     }
 
     let mut wrote = false;
@@ -2096,6 +2753,52 @@ fn sync_zcode_history(
             session_id
         )),
     }))
+}
+
+fn rewrite_jsonl_workspace_cwd(bytes: &[u8], raw_workspace: &Path, export_cwd: &Path) -> Vec<u8> {
+    if raw_workspace == export_cwd {
+        return bytes.to_vec();
+    }
+    let Some(raw_str) = raw_workspace.to_str().filter(|s| !s.is_empty()) else {
+        return bytes.to_vec();
+    };
+    let Some(exp_str) = export_cwd.to_str().filter(|s| !s.is_empty()) else {
+        return bytes.to_vec();
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes.to_vec();
+    };
+    if !text.contains(raw_str) {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(mut v) = serde_json::from_str::<Value>(trimmed) {
+            let mut changed = false;
+            if let Some(obj) = v.as_object_mut() {
+                for key in ["cwd", "workspace", "workingDirectory", "projectDir"] {
+                    if obj.get(key).and_then(Value::as_str) == Some(raw_str) {
+                        obj.insert(key.to_owned(), Value::String(exp_str.to_owned()));
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Ok(ser) = serde_json::to_vec(&v) {
+                    out.extend_from_slice(&ser);
+                    out.push(b'\n');
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(trimmed.as_bytes());
+        out.push(b'\n');
+    }
+    out
 }
 
 fn validate_text_transcript_file(fname: &str, bytes: &[u8]) -> bool {

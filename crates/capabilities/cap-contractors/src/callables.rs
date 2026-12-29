@@ -27,7 +27,7 @@ use serde_json::{json, Map, Value};
 use crate::manager::{CommissionRequest, ContractorsManager};
 use crate::model::{
     wrap_contractor_deliverable, ContractorJobDetail, ContractorJobState, ContractorNetworkMode,
-    ContractorProjectCreateRequest, CONTRACTORS_CAPABILITY, CONTRACTORS_NS,
+    ContractorProjectCreateRequest, ContractorRunParams, CONTRACTORS_CAPABILITY, CONTRACTORS_NS,
 };
 
 pub const VERBS: &[&str] = &[
@@ -192,6 +192,14 @@ fn verb_specs() -> Vec<VerbDef> {
                     "inputs": { "type": "array", "items": { "type": "string" }, "description": "Optional external file/folder paths under approved input folders (or under the target Mesh device's approved folders when `input_mode` is `remote_local`)." },
                     "device": { "type": "string", "description": "Optional Mesh target `device_id` or `display_name` (call `contractors__nodes` to inspect exact paired device names, IDs, and per-node ready recipes). Omit to run on Primary or auto-select an online signed-in Mesh node." },
                     "input_mode": { "type": "string", "enum": ["staged", "remote_local"], "description": "Optional input delivery mode for remote Mesh devices: `staged` (default, SHA-256 deduplicated streaming push from Primary) or `remote_local` (zero-byte mount of paths already resident on the target device)." },
+                    "model": { "type": "string", "description": "Optional model ID or alias for the contractor (e.g. `gemini-4-neon`, `gpt-6.3-astra`, `opus`, `sonnet`, `grok-4.6`, `kimi-k2.5`, `MiniMax-M2.5`, `deepseek-reasoner`, `qwen3-coder-plus`, `glm-5`)." },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning / thinking intensity (`none`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`)." },
+                    "speed": { "type": "string", "enum": ["standard", "fast", "flex"], "description": "Optional speed / service tier (`standard`, `fast` for 2x priority/turbo tier, or `flex` for economy tier)." },
+                    "mode": { "type": "string", "description": "Optional execution mode (`default`, `accept-edits`, `auto`, `plan`)." },
+                    "fallback_model": { "type": "string", "description": "Optional fallback model when the primary model is busy (e.g. Claude Code `--fallback-model`)." },
+                    "max_turns": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Optional maximum agent turns budget (`1..=500`)." },
+                    "max_budget_usd": { "type": "number", "description": "Optional maximum USD spend limit where supported." },
+                    "extra_config": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional safe vendor tuning parameters (e.g. Codex `personality`: `none|friendly|pragmatic`, `summary`: `auto|concise|detailed|none`)." },
                     "wait_secs": { "type": "integer", "minimum": 0, "maximum": 120, "description": "Optional seconds to wait for operator approval and completion before returning pending status." }
                 },
                 "required": ["recipe", "brief"],
@@ -200,13 +208,21 @@ fn verb_specs() -> Vec<VerbDef> {
         },
         VerbDef {
             verb: "follow_up",
-            description: "Send a follow-up task message for an existing contractor job behind mandatory human review (`policy = always`).".into(),
+            description: "Send a follow-up task message for an existing contractor job behind mandatory human review (`policy = always`), optionally overriding `model`, `reasoning_effort`, `speed`, or `mode` for this round.".into(),
             idempotent: false,
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "Prior contractor job ID." },
                     "message": { "type": "string", "description": "Plain-text follow-up message shown verbatim to the operator for approval." },
+                    "model": { "type": "string", "description": "Optional model override for this follow-up round." },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning intensity override (`none`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`)." },
+                    "speed": { "type": "string", "enum": ["standard", "fast", "flex"], "description": "Optional speed / service tier override (`standard`, `fast`, `flex`)." },
+                    "mode": { "type": "string", "description": "Optional execution mode override (`default`, `accept-edits`, `auto`, `plan`)." },
+                    "fallback_model": { "type": "string", "description": "Optional fallback model override." },
+                    "max_turns": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "max_budget_usd": { "type": "number" },
+                    "extra_config": { "type": "object", "additionalProperties": { "type": "string" } },
                     "wait_secs": { "type": "integer", "minimum": 0, "maximum": 120 }
                 },
                 "required": ["job_id", "message"],
@@ -535,6 +551,7 @@ async fn handle_commission(
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(120);
+    let run_params = parse_run_params_from_callable_args(args)?;
 
     let pending = match deps.manager.queue_commission(CommissionRequest {
         commissioning_agent: ctx.agent_id.clone(),
@@ -548,6 +565,7 @@ async fn handle_commission(
         project_id,
         task_id,
         prior_job_id: None,
+        run_params,
     }) {
         Ok(p) => p,
         Err(err) => {
@@ -583,12 +601,74 @@ async fn handle_commission(
             "target_device_name": pending.target_device_name,
             "input_mode": pending.input_mode,
             "network_mode": pending.network_mode,
+            "run_params": pending.run_params,
             "brief_sha256": pending.brief_sha256,
             "note": "Mandatory human review required: execution awaits operator confirmation in Along."
         }))
         .unwrap_or_default(),
         is_error: false,
     })
+}
+
+fn parse_run_params_from_callable_args(
+    args: &Map<String, Value>,
+) -> Result<ContractorRunParams, CallableError> {
+    let opt_s = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = args
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_owned());
+            }
+        }
+        None
+    };
+    let max_turns = match args.get("max_turns") {
+        Some(v) if !v.is_null() => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    CallableError::InvalidArguments("`max_turns` must be a positive integer".into())
+                })?,
+        ),
+        _ => None,
+    };
+    let max_budget_usd = match args.get("max_budget_usd") {
+        Some(v) if !v.is_null() => Some(v.as_f64().ok_or_else(|| {
+            CallableError::InvalidArguments("`max_budget_usd` must be a number".into())
+        })?),
+        _ => None,
+    };
+    let mut extra_config = std::collections::BTreeMap::new();
+    if let Some(extra_val) = args.get("extra_config") {
+        if !extra_val.is_null() {
+            let obj = extra_val.as_object().ok_or_else(|| {
+                CallableError::InvalidArguments("`extra_config` must be a JSON object".into())
+            })?;
+            for (k, v) in obj {
+                let sv = v.as_str().ok_or_else(|| {
+                    CallableError::InvalidArguments(format!(
+                        "`extra_config.{k}` must be a string"
+                    ))
+                })?;
+                extra_config.insert(k.clone(), sv.to_owned());
+            }
+        }
+    }
+    let raw = ContractorRunParams {
+        model: opt_s(&["model"]),
+        reasoning_effort: opt_s(&["reasoning_effort", "effort"]),
+        speed_mode: opt_s(&["speed", "speed_mode"]),
+        execution_mode: opt_s(&["mode", "execution_mode"]),
+        fallback_model: opt_s(&["fallback_model"]),
+        max_turns,
+        max_budget_usd,
+        extra_config,
+    };
+    raw.sanitize().map_err(CallableError::InvalidArguments)
 }
 
 async fn handle_follow_up(
@@ -604,8 +684,12 @@ async fn handle_follow_up(
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(120);
+    let run_params = parse_run_params_from_callable_args(args)?;
 
-    let pending = match deps.manager.queue_follow_up(job_id, &ctx.agent_id, message) {
+    let pending = match deps
+        .manager
+        .queue_follow_up_with_params(job_id, &ctx.agent_id, message, run_params)
+    {
         Ok(p) => p,
         Err(err) => return map_manager_err_to_outcome(call_id, "follow_up", err),
     };

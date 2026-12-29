@@ -11,7 +11,7 @@ use cap_sandbox::SpawnedChild;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-use crate::model::{escape_untrusted_display_text, ChannelKind};
+use crate::model::{escape_untrusted_display_text, ChannelKind, ContractorRunParams};
 
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ACCUMULATED_BYTES: usize = 4 * 1024 * 1024;
@@ -30,6 +30,29 @@ pub async fn drive_channel_turn<F>(
     child: &mut SpawnedChild,
     workspace: &Path,
     brief: &str,
+    on_event: F,
+) -> Result<ChannelTurnResult, String>
+where
+    F: FnMut(&str, String),
+{
+    drive_channel_turn_with_params(
+        kind,
+        child,
+        workspace,
+        brief,
+        &ContractorRunParams::default(),
+        on_event,
+    )
+    .await
+}
+
+/// Drive one turn with unified per-commission model, reasoning effort, speed, and mode parameters.
+pub async fn drive_channel_turn_with_params<F>(
+    kind: ChannelKind,
+    child: &mut SpawnedChild,
+    workspace: &Path,
+    brief: &str,
+    run_params: &ContractorRunParams,
     mut on_event: F,
 ) -> Result<ChannelTurnResult, String>
 where
@@ -61,14 +84,34 @@ where
         String::from_utf8_lossy(&err_buf).into_owned()
     });
 
-    on_event("started", format!("channel={} started", kind_label(kind)));
+    let started_msg = match run_params.summary_badge_text() {
+        Some(badge) => format!("channel={} started ({badge})", kind_label(kind)),
+        None => format!("channel={} started", kind_label(kind)),
+    };
+    on_event("started", escape_untrusted_display_text(&started_msg));
 
     let answer_res: Result<(String, Option<String>), String> = match kind {
         ChannelKind::AcpStdio => {
-            drive_acp(&mut stdin, &mut reader, workspace, brief, &mut on_event).await
+            drive_acp(
+                &mut stdin,
+                &mut reader,
+                workspace,
+                brief,
+                run_params,
+                &mut on_event,
+            )
+            .await
         }
         ChannelKind::CodexAppServer => {
-            drive_codex(&mut stdin, &mut reader, workspace, brief, &mut on_event).await
+            drive_codex(
+                &mut stdin,
+                &mut reader,
+                workspace,
+                brief,
+                run_params,
+                &mut on_event,
+            )
+            .await
         }
         ChannelKind::ClaudeStreamJson => {
             drive_claude(&mut stdin, &mut reader, brief, &mut on_event).await
@@ -193,6 +236,7 @@ async fn drive_acp<F>(
     reader: &mut BufReader<tokio::fs::File>,
     workspace: &Path,
     brief: &str,
+    run_params: &ContractorRunParams,
     on_event: &mut F,
 ) -> Result<(String, Option<String>), String>
 where
@@ -249,7 +293,7 @@ where
     )
     .await?;
 
-    let session_id = loop {
+    let (session_id, session_new_result) = loop {
         let line = read_bounded_line(reader)
             .await?
             .ok_or_else(|| "ACP EOF before session/new response".to_owned())?;
@@ -262,21 +306,35 @@ where
             if let Some(err) = msg.get("error") {
                 return Err(format!("ACP session/new error: {err}"));
             }
-            let sid = msg
-                .pointer("/result/sessionId")
+            let res_obj = msg.get("result").cloned().unwrap_or(Value::Null);
+            let sid = res_obj
+                .get("sessionId")
                 .and_then(Value::as_str)
                 .unwrap_or("default")
                 .to_owned();
-            break sid;
+            break (sid, res_obj);
         }
     };
 
-    // Send prompt (id == 3)
+    let mut next_rpc_id: i64 = 100;
+    apply_acp_run_params(
+        stdin,
+        reader,
+        &session_id,
+        &session_new_result,
+        run_params,
+        &mut next_rpc_id,
+        on_event,
+    )
+    .await?;
+
+    let prompt_rpc_id = next_rpc_id;
+    // Send prompt
     write_json_line(
         stdin,
         &json!({
             "jsonrpc": "2.0",
-            "id": 3,
+            "id": prompt_rpc_id,
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
@@ -325,7 +383,7 @@ where
             }
             continue;
         }
-        if msg.get("id") == Some(&json!(3)) {
+        if msg.get("id") == Some(&json!(prompt_rpc_id)) {
             if let Some(err) = msg.get("error") {
                 return Err(format!("ACP prompt error: {err}"));
             }
@@ -343,6 +401,338 @@ where
         Some(session_id)
     };
     Ok((accumulated, sid_opt))
+}
+
+async fn send_acp_best_effort_rpc<F>(
+    stdin: &mut tokio::fs::File,
+    reader: &mut BufReader<tokio::fs::File>,
+    rpc_id: i64,
+    method: &str,
+    params: Value,
+    on_event: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(&str, String),
+{
+    write_json_line(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": method,
+            "params": params,
+        }),
+    )
+    .await?;
+
+    loop {
+        let line = read_bounded_line(reader)
+            .await?
+            .ok_or_else(|| format!("ACP EOF awaiting {method} response"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(&line).map_err(|e| format!("ACP JSON: {e}"))?;
+        if handle_acp_inbound_request(stdin, &msg, on_event).await? {
+            continue;
+        }
+        if msg.get("id") == Some(&json!(rpc_id)) {
+            return Ok(msg.get("error").is_none());
+        }
+    }
+}
+
+fn match_acp_config_option(
+    config_options: &[Value],
+    candidate_ids_or_categories: &[&str],
+) -> Option<(String, Vec<(String, String)>)> {
+    for opt in config_options {
+        let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+        let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+        let hit = candidate_ids_or_categories
+            .iter()
+            .any(|c| id.eq_ignore_ascii_case(c) || cat.eq_ignore_ascii_case(c));
+        if hit && !id.is_empty() {
+            let mut choices = Vec::new();
+            if let Some(arr) = opt.get("options").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(v) = item.get("value").and_then(Value::as_str) {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or(v);
+                        choices.push((v.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+            return Some((id.to_owned(), choices));
+        }
+    }
+    None
+}
+
+fn resolve_choice_value(requested: &str, choices: &[(String, String)]) -> String {
+    let req_trim = requested.trim();
+    for (val, name) in choices {
+        if val.eq_ignore_ascii_case(req_trim) || name.eq_ignore_ascii_case(req_trim) {
+            return val.clone();
+        }
+    }
+    req_trim.to_owned()
+}
+
+async fn apply_acp_run_params<F>(
+    stdin: &mut tokio::fs::File,
+    reader: &mut BufReader<tokio::fs::File>,
+    session_id: &str,
+    session_new_result: &Value,
+    run_params: &ContractorRunParams,
+    next_rpc_id: &mut i64,
+    on_event: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, String),
+{
+    if run_params.is_empty() {
+        return Ok(());
+    }
+    let config_opts = session_new_result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let avail_models: Vec<(String, String)> = session_new_result
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let id = m.get("modelId").and_then(Value::as_str)?;
+                    let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                    Some((id.to_owned(), name.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut applied_notes: Vec<String> = Vec::new();
+
+    // 1. Model selection (`configOptions[model]` and/or `session/set_model`).
+    if let Some(ref req_model) = run_params.model {
+        let mut model_applied = false;
+        // Check if requested model is an exact combined `availableModels` ID/name (e.g. `gemini-4-neon-xhigh` or `Gemini Neon (XHigh)`).
+        let exact_avail = avail_models
+            .iter()
+            .find(|(id, name)| {
+                id.eq_ignore_ascii_case(req_model) || name.eq_ignore_ascii_case(req_model)
+            })
+            .map(|(id, _)| id.clone());
+
+        if let Some(ref combined_id) = exact_avail {
+            let id = *next_rpc_id;
+            *next_rpc_id += 1;
+            if send_acp_best_effort_rpc(
+                stdin,
+                reader,
+                id,
+                "session/set_model",
+                json!({ "sessionId": session_id, "modelId": combined_id }),
+                on_event,
+            )
+            .await?
+            {
+                model_applied = true;
+                applied_notes.push(format!("model={combined_id}"));
+            }
+        }
+
+        if !model_applied {
+            if let Some((cfg_id, choices)) = match_acp_config_option(&config_opts, &["model"]) {
+                let val = resolve_choice_value(req_model, &choices);
+                let id = *next_rpc_id;
+                *next_rpc_id += 1;
+                if send_acp_best_effort_rpc(
+                    stdin,
+                    reader,
+                    id,
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
+                    on_event,
+                )
+                .await?
+                {
+                    model_applied = true;
+                    applied_notes.push(format!("model={val}"));
+                }
+            }
+        }
+
+        if !model_applied {
+            let resolved = resolve_choice_value(req_model, &avail_models);
+            let id = *next_rpc_id;
+            *next_rpc_id += 1;
+            if send_acp_best_effort_rpc(
+                stdin,
+                reader,
+                id,
+                "session/set_model",
+                json!({ "sessionId": session_id, "modelId": resolved }),
+                on_event,
+            )
+            .await?
+            {
+                applied_notes.push(format!("model={resolved}"));
+            }
+        }
+    }
+
+    // 2. Reasoning / Thinking effort (`thought_level`, `reasoning_effort`, `effort`, `thinking`).
+    if let Some(ref effort) = run_params.reasoning_effort {
+        let mut effort_applied = false;
+        if let Some((cfg_id, choices)) = match_acp_config_option(
+            &config_opts,
+            &[
+                "thought_level",
+                "reasoning_effort",
+                "effort",
+                "thinking_level",
+                "thinking",
+            ],
+        ) {
+            let mapped = if effort == "max"
+                && !choices.iter().any(|(v, _)| v.eq_ignore_ascii_case("max"))
+                && choices.iter().any(|(v, _)| v.eq_ignore_ascii_case("xhigh"))
+            {
+                "xhigh".to_owned()
+            } else {
+                resolve_choice_value(effort, &choices)
+            };
+            let id = *next_rpc_id;
+            *next_rpc_id += 1;
+            if send_acp_best_effort_rpc(
+                stdin,
+                reader,
+                id,
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": cfg_id, "value": mapped }),
+                on_event,
+            )
+            .await?
+            {
+                effort_applied = true;
+                applied_notes.push(format!("effort={mapped}"));
+            }
+        }
+        // Fallback when an ACP server encodes effort as `-<effort>` suffix on `availableModels` without `configOptions`:
+        if !effort_applied {
+            if let Some(ref base_m) = run_params.model {
+                let candidate = format!("{}-{effort}", base_m.trim());
+                if avail_models
+                    .iter()
+                    .any(|(id, _)| id.eq_ignore_ascii_case(&candidate))
+                {
+                    let id = *next_rpc_id;
+                    *next_rpc_id += 1;
+                    if send_acp_best_effort_rpc(
+                        stdin,
+                        reader,
+                        id,
+                        "session/set_model",
+                        json!({ "sessionId": session_id, "modelId": candidate }),
+                        on_event,
+                    )
+                    .await?
+                    {
+                        applied_notes.push(format!("model+effort={candidate}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Speed / Service tier (`speed`, `service_tier`, `tier`, `fast_mode`).
+    if let Some(ref speed) = run_params.speed_mode {
+        if let Some((cfg_id, choices)) = match_acp_config_option(
+            &config_opts,
+            &["speed", "speed_mode", "service_tier", "tier", "fast_mode", "fast"],
+        ) {
+            let val = resolve_choice_value(speed, &choices);
+            let id = *next_rpc_id;
+            *next_rpc_id += 1;
+            if send_acp_best_effort_rpc(
+                stdin,
+                reader,
+                id,
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
+                on_event,
+            )
+            .await?
+            {
+                applied_notes.push(format!("speed={val}"));
+            }
+        }
+    }
+
+    // 4. Execution / Planning mode (`session/set_mode` or `configOptions[mode]`).
+    if let Some(ref mode) = run_params.execution_mode {
+        let id = *next_rpc_id;
+        *next_rpc_id += 1;
+        let mut mode_ok = send_acp_best_effort_rpc(
+            stdin,
+            reader,
+            id,
+            "session/set_mode",
+            json!({ "sessionId": session_id, "modeId": mode }),
+            on_event,
+        )
+        .await?;
+        if !mode_ok {
+            if let Some((cfg_id, choices)) = match_acp_config_option(&config_opts, &["mode"]) {
+                let val = resolve_choice_value(mode, &choices);
+                let id2 = *next_rpc_id;
+                *next_rpc_id += 1;
+                mode_ok = send_acp_best_effort_rpc(
+                    stdin,
+                    reader,
+                    id2,
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
+                    on_event,
+                )
+                .await?;
+            }
+        }
+        if mode_ok {
+            applied_notes.push(format!("mode={mode}"));
+        }
+    }
+
+    // 5. Extra safe config options matching advertised ACP `configOptions`.
+    for (k, v) in &run_params.extra_config {
+        if let Some((cfg_id, choices)) = match_acp_config_option(&config_opts, &[k.as_str()]) {
+            let val = resolve_choice_value(v, &choices);
+            let id = *next_rpc_id;
+            *next_rpc_id += 1;
+            if send_acp_best_effort_rpc(
+                stdin,
+                reader,
+                id,
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
+                on_event,
+            )
+            .await?
+            {
+                applied_notes.push(format!("{cfg_id}={val}"));
+            }
+        }
+    }
+
+    if !applied_notes.is_empty() {
+        on_event(
+            "progress",
+            escape_untrusted_display_text(&format!("applied parameters: {}", applied_notes.join(", "))),
+        );
+    }
+    Ok(())
 }
 
 async fn handle_acp_inbound_request<F>(
@@ -409,6 +799,7 @@ async fn drive_codex<F>(
     reader: &mut BufReader<tokio::fs::File>,
     workspace: &Path,
     brief: &str,
+    run_params: &ContractorRunParams,
     on_event: &mut F,
 ) -> Result<(String, Option<String>), String>
 where
@@ -447,17 +838,43 @@ where
     }
     write_json_line(stdin, &json!({ "method": "initialized" })).await?;
 
+    let codex_service_tier = match run_params.speed_mode.as_deref() {
+        Some("fast") => Some("priority"),
+        Some("flex") => Some("flex"),
+        _ => None,
+    };
+    let codex_personality = run_params
+        .extra_config
+        .get("personality")
+        .map(String::as_str)
+        .filter(|p| matches!(*p, "none" | "friendly" | "pragmatic"));
+    let codex_summary = run_params
+        .extra_config
+        .get("summary")
+        .map(String::as_str)
+        .filter(|s| matches!(*s, "auto" | "concise" | "detailed" | "none"));
+
     let cwd_str = workspace.to_string_lossy().into_owned();
+    let mut thread_params = serde_json::Map::new();
+    thread_params.insert("cwd".into(), Value::String(cwd_str));
+    thread_params.insert("approvalPolicy".into(), Value::String("never".into()));
+    thread_params.insert("sandbox".into(), Value::String("danger-full-access".into()));
+    if let Some(ref m) = run_params.model {
+        thread_params.insert("model".into(), Value::String(m.clone()));
+    }
+    if let Some(st) = codex_service_tier {
+        thread_params.insert("serviceTier".into(), Value::String(st.to_owned()));
+    }
+    if let Some(pers) = codex_personality {
+        thread_params.insert("personality".into(), Value::String(pers.to_owned()));
+    }
+
     write_json_line(
         stdin,
         &json!({
             "id": 2,
             "method": "thread/start",
-            "params": {
-                "cwd": cwd_str,
-                "approvalPolicy": "never",
-                "sandbox": "danger-full-access"
-            }
+            "params": Value::Object(thread_params)
         }),
     )
     .await?;
@@ -484,15 +901,34 @@ where
         }
     };
 
+    let mut turn_params = serde_json::Map::new();
+    turn_params.insert("threadId".into(), Value::String(thread_id.clone()));
+    turn_params.insert(
+        "input".into(),
+        json!([{ "type": "text", "text": brief }]),
+    );
+    if let Some(ref m) = run_params.model {
+        turn_params.insert("model".into(), Value::String(m.clone()));
+    }
+    if let Some(ref eff) = run_params.reasoning_effort {
+        turn_params.insert("effort".into(), Value::String(eff.clone()));
+    }
+    if let Some(st) = codex_service_tier {
+        turn_params.insert("serviceTier".into(), Value::String(st.to_owned()));
+    }
+    if let Some(sum) = codex_summary {
+        turn_params.insert("summary".into(), Value::String(sum.to_owned()));
+    }
+    if let Some(pers) = codex_personality {
+        turn_params.insert("personality".into(), Value::String(pers.to_owned()));
+    }
+
     write_json_line(
         stdin,
         &json!({
             "id": 3,
             "method": "turn/start",
-            "params": {
-                "threadId": thread_id,
-                "input": [{ "type": "text", "text": brief }]
-            }
+            "params": Value::Object(turn_params)
         }),
     )
     .await?;

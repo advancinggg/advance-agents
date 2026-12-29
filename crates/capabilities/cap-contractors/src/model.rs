@@ -214,6 +214,401 @@ pub struct VendorSignInOptions {
     pub api_key: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractorModelOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorParameterCatalogView {
+    #[serde(default)]
+    pub models: Vec<ContractorModelOption>,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub speed_modes: Vec<String>,
+    #[serde(default)]
+    pub execution_modes: Vec<String>,
+    #[serde(default)]
+    pub supports_fallback_model: bool,
+    #[serde(default)]
+    pub supports_max_turns: bool,
+    #[serde(default)]
+    pub supports_max_budget_usd: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_config_keys: Vec<String>,
+}
+
+/// Unified model, reasoning intensity, speed/tier, and turn-budget parameters across all
+/// contractor agents (`Claude Code`, `Codex/ChatGPT`, `Antigravity/Gemini`, `Grok`, `Kimi`,
+/// `MiniMax`, `DeepSeek`, `Qwen`, `ZCode/GLM`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContractorRunParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_config: BTreeMap<String, String>,
+}
+
+fn is_safe_model_or_mode_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && !s.starts_with('-')
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | ' ' | '(' | ')')
+        })
+}
+
+fn is_forbidden_extra_config_key(key_lower: &str) -> bool {
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+        "sandbox",
+        "approval",
+        "permission",
+        "allow",
+        "deny",
+        "mcp",
+        "hook",
+        "plugin",
+        "skill",
+        "exec",
+        "shell",
+        "command",
+        "env",
+        "path",
+        "cwd",
+        "dir",
+        "root",
+        "auth",
+        "token",
+        "secret",
+        "key",
+        "cred",
+        "proxy",
+        "network",
+        "url",
+        "endpoint",
+        "host",
+        "socket",
+        "leader",
+        "bypass",
+        "yolo",
+        "danger",
+    ];
+    FORBIDDEN_SUBSTRINGS
+        .iter()
+        .any(|bad| key_lower.contains(bad))
+}
+
+impl ContractorRunParams {
+    pub fn is_empty(&self) -> bool {
+        self.model.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && self
+                .speed_mode
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && self
+                .execution_mode
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && self
+                .fallback_model
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && self.max_turns.is_none()
+            && self.max_budget_usd.is_none()
+            && self.extra_config.is_empty()
+    }
+
+    /// Validate and normalize user- or agent-supplied run parameters, rejecting option-injection
+    /// tokens (`-flag`) and security-sensitive `extra_config` keys.
+    pub fn sanitize(&self) -> Result<Self, String> {
+        let clean_opt = |raw: &Option<String>, field: &str, max_len: usize, lower: bool| -> Result<Option<String>, String> {
+            let Some(val) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Ok(None);
+            };
+            if !is_safe_model_or_mode_token(val, max_len) {
+                return Err(format!("invalid_run_param: invalid `{field}` value {val:?}"));
+            }
+            Ok(Some(if lower {
+                val.to_ascii_lowercase()
+            } else {
+                val.to_owned()
+            }))
+        };
+
+        let model = clean_opt(&self.model, "model", 96, false)?;
+        let fallback_model = clean_opt(&self.fallback_model, "fallback_model", 96, false)?;
+        let reasoning_effort = match clean_opt(&self.reasoning_effort, "reasoning_effort", 32, true)? {
+            Some(e) => {
+                let norm = match e.as_str() {
+                    "extra" | "extra-high" | "extra_high" => "xhigh".to_owned(),
+                    "minimal" => "low".to_owned(),
+                    "standard" | "normal" | "balanced" => "medium".to_owned(),
+                    other => other.to_owned(),
+                };
+                if !norm
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return Err(format!(
+                        "invalid_run_param: invalid `reasoning_effort` {norm:?}"
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+        let speed_mode = match clean_opt(&self.speed_mode, "speed_mode", 24, true)? {
+            Some(s) => {
+                let norm = match s.as_str() {
+                    "default" | "normal" | "regular" => return Ok_speed_none_sentinel(
+                        model,
+                        reasoning_effort,
+                        &self.execution_mode,
+                        fallback_model,
+                        self.max_turns,
+                        self.max_budget_usd,
+                        &self.extra_config,
+                        &clean_opt,
+                    ),
+                    "turbo" | "priority" | "2x" | "highspeed" => "fast".to_owned(),
+                    "economy" | "batch" | "low-cost" => "flex".to_owned(),
+                    "standard" | "fast" | "flex" => s,
+                    other => {
+                        return Err(format!(
+                            "invalid_run_param: unsupported `speed_mode` {other:?} (expected `standard`, `fast`, or `flex`)"
+                        ));
+                    }
+                };
+                if norm == "standard" {
+                    None
+                } else {
+                    Some(norm)
+                }
+            }
+            None => None,
+        };
+
+        finish_sanitize_run_params(
+            model,
+            reasoning_effort,
+            speed_mode,
+            &self.execution_mode,
+            fallback_model,
+            self.max_turns,
+            self.max_budget_usd,
+            &self.extra_config,
+            &clean_opt,
+        )
+    }
+
+    /// Merge explicit per-job parameters (`self`) over configured per-vendor `defaults`.
+    pub fn merged_over(&self, defaults: &Self) -> Self {
+        let mut extra = defaults.extra_config.clone();
+        for (k, v) in &self.extra_config {
+            if v.trim().is_empty() {
+                extra.remove(k);
+            } else {
+                extra.insert(k.clone(), v.clone());
+            }
+        }
+        Self {
+            model: self.model.clone().or_else(|| defaults.model.clone()),
+            reasoning_effort: self
+                .reasoning_effort
+                .clone()
+                .or_else(|| defaults.reasoning_effort.clone()),
+            speed_mode: self
+                .speed_mode
+                .clone()
+                .or_else(|| defaults.speed_mode.clone()),
+            execution_mode: self
+                .execution_mode
+                .clone()
+                .or_else(|| defaults.execution_mode.clone()),
+            fallback_model: self
+                .fallback_model
+                .clone()
+                .or_else(|| defaults.fallback_model.clone()),
+            max_turns: self.max_turns.or(defaults.max_turns),
+            max_budget_usd: self.max_budget_usd.or(defaults.max_budget_usd),
+            extra_config: extra,
+        }
+    }
+
+    pub fn summary_badge_text(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ref m) = self.model {
+            parts.push(format!("model={m}"));
+        }
+        if let Some(ref e) = self.reasoning_effort {
+            parts.push(format!("effort={e}"));
+        }
+        if let Some(ref sp) = self.speed_mode {
+            parts.push(format!("speed={sp}"));
+        }
+        if let Some(ref em) = self.execution_mode {
+            parts.push(format!("mode={em}"));
+        }
+        if let Some(mt) = self.max_turns {
+            parts.push(format!("max_turns={mt}"));
+        }
+        if let Some(b) = self.max_budget_usd {
+            parts.push(format!("budget=${b:.2}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+#[allow(clippy::too_many_arguments, non_snake_case)]
+fn Ok_speed_none_sentinel<F>(
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    execution_mode_raw: &Option<String>,
+    fallback_model: Option<String>,
+    max_turns: Option<u32>,
+    max_budget_usd: Option<f64>,
+    extra_config: &BTreeMap<String, String>,
+    clean_opt: &F,
+) -> Result<ContractorRunParams, String>
+where
+    F: Fn(&Option<String>, &str, usize, bool) -> Result<Option<String>, String>,
+{
+    finish_sanitize_run_params(
+        model,
+        reasoning_effort,
+        None,
+        execution_mode_raw,
+        fallback_model,
+        max_turns,
+        max_budget_usd,
+        extra_config,
+        clean_opt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_sanitize_run_params<F>(
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    speed_mode: Option<String>,
+    execution_mode_raw: &Option<String>,
+    fallback_model: Option<String>,
+    max_turns_raw: Option<u32>,
+    max_budget_raw: Option<f64>,
+    extra_raw: &BTreeMap<String, String>,
+    clean_opt: &F,
+) -> Result<ContractorRunParams, String>
+where
+    F: Fn(&Option<String>, &str, usize, bool) -> Result<Option<String>, String>,
+{
+    let execution_mode = match clean_opt(execution_mode_raw, "execution_mode", 32, true)? {
+        Some(m) if m == "default" => None,
+        Some(m) => {
+            if !m
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Err(format!(
+                    "invalid_run_param: invalid `execution_mode` {m:?}"
+                ));
+            }
+            Some(m)
+        }
+        None => None,
+    };
+    let max_turns = match max_turns_raw {
+        Some(0) => None,
+        Some(n) if n <= 500 => Some(n),
+        Some(n) => {
+            return Err(format!(
+                "invalid_run_param: `max_turns` {n} exceeds maximum 500"
+            ))
+        }
+        None => None,
+    };
+    let max_budget_usd = match max_budget_raw {
+        Some(v) if v.is_finite() && (0.01..=10_000.0).contains(&v) => {
+            Some((v * 100.0).round() / 100.0)
+        }
+        Some(0.0) => None,
+        Some(v) => {
+            return Err(format!(
+                "invalid_run_param: `max_budget_usd` {v:?} must be between 0.01 and 10000.0"
+            ))
+        }
+        None => None,
+    };
+    if extra_raw.len() > 16 {
+        return Err("invalid_run_param: `extra_config` supports at most 16 entries".into());
+    }
+    let mut extra_config = BTreeMap::new();
+    for (raw_k, raw_v) in extra_raw {
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        if k.len() > 64
+            || k.starts_with('-')
+            || !k
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!(
+                "invalid_run_param: invalid `extra_config` key {k:?}"
+            ));
+        }
+        if is_forbidden_extra_config_key(&k.to_ascii_lowercase()) {
+            return Err(format!(
+                "invalid_run_param: security-restricted `extra_config` key {k:?} is not permitted"
+            ));
+        }
+        if v.len() > 128 || v.chars().any(|c| c.is_control()) {
+            return Err(format!(
+                "invalid_run_param: invalid `extra_config` value for key {k:?}"
+            ));
+        }
+        extra_config.insert(k.to_owned(), v.to_owned());
+    }
+
+    Ok(ContractorRunParams {
+        model,
+        reasoning_effort,
+        speed_mode,
+        execution_mode,
+        fallback_model,
+        max_turns,
+        max_budget_usd,
+        extra_config,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContractorRecipeView {
     pub id: String,
@@ -238,6 +633,10 @@ pub struct ContractorRecipeView {
     pub available_regions: Vec<ContractorRegionOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_region: Option<String>,
+    #[serde(default)]
+    pub parameter_catalog: VendorParameterCatalogView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_params: Option<ContractorRunParams>,
 }
 
 fn default_sync_session_history() -> bool {
@@ -268,6 +667,8 @@ pub struct ContractorSettings {
     pub custom_recipes: Vec<ContractorRecipe>,
     #[serde(default)]
     pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
+    #[serde(default)]
+    pub vendor_defaults: BTreeMap<String, ContractorRunParams>,
     #[serde(default = "default_sync_session_history")]
     pub sync_session_history: bool,
 }
@@ -284,6 +685,8 @@ pub struct ContractorSettingsPatch {
     pub job_deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor_plans: Option<BTreeMap<String, VendorPlanOverride>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_defaults: Option<BTreeMap<String, ContractorRunParams>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_session_history: Option<bool>,
 }
@@ -303,6 +706,8 @@ pub struct ContractorSettingsView {
     pub job_deadline_secs: u64,
     #[serde(default)]
     pub vendor_plans: BTreeMap<String, VendorPlanOverride>,
+    #[serde(default)]
+    pub vendor_defaults: BTreeMap<String, ContractorRunParams>,
     #[serde(default = "default_sync_session_history")]
     pub sync_session_history: bool,
 }
@@ -425,6 +830,8 @@ pub struct WorkerApprovedJobRequest {
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "ContractorRunParams::is_empty")]
+    pub run_params: ContractorRunParams,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +874,8 @@ pub struct PendingCommissionView {
     pub task_id: Option<String>,
     #[serde(default)]
     pub host_dirty_warning: bool,
+    #[serde(default, skip_serializing_if = "ContractorRunParams::is_empty")]
+    pub run_params: ContractorRunParams,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -585,6 +994,8 @@ pub struct ContractorJobSummary {
     pub task_state: Option<ContractorProjectTaskState>,
     #[serde(default)]
     pub host_dirty_warning: bool,
+    #[serde(default, skip_serializing_if = "ContractorRunParams::is_empty")]
+    pub run_params: ContractorRunParams,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

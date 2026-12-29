@@ -252,6 +252,7 @@ pub fn map_contractor_error(err: &str) -> ClientError {
         | "invalid_api_key"
         | "unsupported_api_key_auth"
         | "invalid_oauth_callback"
+        | "invalid_run_param"
         | "cas_integrity_mismatch" => ClientErrorCode::InvalidRequest,
         _ => ClientErrorCode::InvalidRequest,
     };
