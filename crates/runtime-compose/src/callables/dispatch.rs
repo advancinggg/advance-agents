@@ -290,7 +290,7 @@ impl CallableDispatcher {
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let is_error = match &result {
-            Ok(o) => o.is_error,
+            Ok((o, _)) => o.is_error,
             Err(_) => true,
         };
         self.events.emit(Event {
@@ -313,8 +313,12 @@ impl CallableDispatcher {
             duration_ms: Some(duration_ms),
         });
 
-        let (record_id, content) = match &result {
-            Ok(outcome) => (outcome.call_id.as_str(), outcome.content.clone()),
+        let (record_id, content, tool_images) = match &result {
+            Ok((outcome, images)) => (
+                outcome.call_id.as_str(),
+                outcome.content.clone(),
+                images.as_slice(),
+            ),
             Err(err) => (
                 call_id.as_str(),
                 format!(
@@ -322,6 +326,7 @@ impl CallableDispatcher {
                     err.wit_case(),
                     err.payload()
                 ),
+                &[][..],
             ),
         };
         if cap_contractors::context_holds_contractor_output(&content) {
@@ -347,16 +352,17 @@ impl CallableDispatcher {
                 .and_then(std::sync::Weak::upgrade),
             ctx.transcript_scope.as_deref(),
         ) {
-            gw.record_tool_outcome(
+            gw.record_tool_outcome_with_images(
                 &ctx.agent_id,
                 scope,
                 record_id,
                 &event_name,
                 &content,
+                tool_images,
                 is_error,
             );
         }
-        result
+        result.map(|(outcome, _)| outcome)
     }
 
     async fn invoke_body(
@@ -366,7 +372,7 @@ impl CallableDispatcher {
         name: &str,
         payload: InvokePayload,
         entry: Option<&CallableDefinition>,
-    ) -> Result<CallableOutcome, CallableError> {
+    ) -> Result<(CallableOutcome, Vec<cap_llm::ToolResultImage>), CallableError> {
         let entry = entry.ok_or_else(|| CallableError::NotFound(name.to_string()))?;
         if crate::program_executor::current_program_call_depth() >= 1
             && (entry.source == CallableSource::WasmTool || entry.name.starts_with("execution__"))
@@ -459,7 +465,7 @@ impl CallableDispatcher {
         spec: CallableSpec,
         call_id: String,
         args: Value,
-    ) -> Result<CallableOutcome, CallableError> {
+    ) -> Result<(CallableOutcome, Vec<cap_llm::ToolResultImage>), CallableError> {
         match self.grant.check(
             &ctx.agent_id,
             &spec.capability,
@@ -497,7 +503,10 @@ impl CallableDispatcher {
             run_id: ctx.run_id.clone(),
             iteration: ctx.iteration,
         };
-        spec.handler.call(inner_ctx, call_id, args).await
+        let mut outcome = spec.handler.call(inner_ctx, call_id, args).await?;
+        let (clean, images) = extract_tool_result_images(&outcome.content);
+        outcome.content = clean;
+        Ok((outcome, images))
     }
 
     async fn invoke_wasm(
@@ -506,7 +515,7 @@ impl CallableDispatcher {
         name: &str,
         call_id: String,
         arguments: &str,
-    ) -> Result<CallableOutcome, CallableError> {
+    ) -> Result<(CallableOutcome, Vec<cap_llm::ToolResultImage>), CallableError> {
         match self.grant.check(
             &ctx.agent_id,
             "tools",
@@ -534,16 +543,26 @@ impl CallableDispatcher {
                 .invoke(&ctx.agent_id, &tool_id, &method, arguments.as_bytes())
                 .await
             {
-                Ok(bytes) => Ok(CallableOutcome {
-                    call_id,
-                    content: cap_result(String::from_utf8_lossy(&bytes).into_owned()),
-                    is_error: false,
-                }),
-                Err(err) => Ok(CallableOutcome {
-                    call_id,
-                    content: cap_result(err.to_string()),
-                    is_error: true,
-                }),
+                Ok(bytes) => {
+                    let (clean, images) =
+                        extract_tool_result_images(&String::from_utf8_lossy(&bytes));
+                    Ok((
+                        CallableOutcome {
+                            call_id,
+                            content: cap_result(clean),
+                            is_error: false,
+                        },
+                        images,
+                    ))
+                }
+                Err(err) => Ok((
+                    CallableOutcome {
+                        call_id,
+                        content: cap_result(err.to_string()),
+                        is_error: true,
+                    },
+                    Vec::new(),
+                )),
             };
         }
         let wasm = self
@@ -556,16 +575,25 @@ impl CallableDispatcher {
             .invoke_as(&ctx.agent_id, &tool_id, &method, arguments.as_bytes())
             .await
         {
-            Ok(bytes) => Ok(CallableOutcome {
-                call_id,
-                content: cap_result(String::from_utf8_lossy(&bytes).into_owned()),
-                is_error: false,
-            }),
-            Err(err) => Ok(CallableOutcome {
-                call_id,
-                content: cap_result(err.to_string()),
-                is_error: true,
-            }),
+            Ok(bytes) => {
+                let (clean, images) = extract_tool_result_images(&String::from_utf8_lossy(&bytes));
+                Ok((
+                    CallableOutcome {
+                        call_id,
+                        content: cap_result(clean),
+                        is_error: false,
+                    },
+                    images,
+                ))
+            }
+            Err(err) => Ok((
+                CallableOutcome {
+                    call_id,
+                    content: cap_result(err.to_string()),
+                    is_error: true,
+                },
+                Vec::new(),
+            )),
         }
     }
 
@@ -575,7 +603,7 @@ impl CallableDispatcher {
         name: &str,
         call_id: String,
         arguments: &[u8],
-    ) -> Result<CallableOutcome, CallableError> {
+    ) -> Result<(CallableOutcome, Vec<cap_llm::ToolResultImage>), CallableError> {
         let (server, tool) = split_method_name(name);
         let (client, gate) = {
             let mcp = self.mcp.read().unwrap_or_else(|e| e.into_inner());
@@ -607,17 +635,24 @@ impl CallableDispatcher {
         {
             Ok(bytes) => {
                 let is_error = mcp_tool_failed(&bytes);
-                Ok(CallableOutcome {
-                    call_id,
-                    content: cap_result(String::from_utf8_lossy(&bytes).into_owned()),
-                    is_error,
-                })
+                let (clean, images) = extract_tool_result_images(&String::from_utf8_lossy(&bytes));
+                Ok((
+                    CallableOutcome {
+                        call_id,
+                        content: cap_result(clean),
+                        is_error,
+                    },
+                    if is_error { Vec::new() } else { images },
+                ))
             }
-            Err(err) => Ok(CallableOutcome {
-                call_id,
-                content: cap_result(err.to_string()),
-                is_error: true,
-            }),
+            Err(err) => Ok((
+                CallableOutcome {
+                    call_id,
+                    content: cap_result(err.to_string()),
+                    is_error: true,
+                },
+                Vec::new(),
+            )),
         }
     }
 }
@@ -673,10 +708,18 @@ fn is_high_impact_tainted_call(name: &str, source: CallableSource, args: &Value)
     {
         return true;
     }
-    if (name.starts_with("browser__") || name.starts_with("screen__"))
+    if (name.starts_with("browser__")
+        || name.starts_with("screen__")
+        || name.starts_with("computer_use__"))
         && !matches!(
             name,
-            "browser__tabs" | "browser__snapshot" | "browser__read" | "screen__snapshot"
+            "browser__tabs"
+                | "browser__snapshot"
+                | "browser__read"
+                | "screen__snapshot"
+                | "computer_use__observe"
+                | "computer_use__displays"
+                | "computer_use__devices"
         )
     {
         return true;
@@ -723,6 +766,80 @@ fn params_signature_hash(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(PRIME);
     }
     h
+}
+
+/// Maximum base64 payload bytes accepted per transient tool-result image attachment (4 MiB).
+const MAX_TOOL_RESULT_IMAGE_B64_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum transient images extracted from a single tool result.
+const MAX_TOOL_RESULT_IMAGES: usize = 4;
+
+fn parse_single_tool_image(v: &Value) -> Option<cap_llm::ToolResultImage> {
+    let obj = v.as_object()?;
+    let mime = obj
+        .get("mime")
+        .or_else(|| obj.get("media_type"))
+        .and_then(Value::as_str)?
+        .trim();
+    if !matches!(
+        mime,
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) {
+        return None;
+    }
+    let data = obj
+        .get("data_base64")
+        .or_else(|| obj.get("base64"))
+        .or_else(|| obj.get("data"))
+        .and_then(Value::as_str)?
+        .trim();
+    if data.is_empty() || data.len() > MAX_TOOL_RESULT_IMAGE_B64_BYTES {
+        return None;
+    }
+    if !data
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(cap_llm::ToolResultImage {
+        mime: mime.to_string(),
+        data_base64: data.to_string(),
+    })
+}
+
+/// Extract optional `"__tool_image"` / `"__tool_images"` multimodal attachments from a JSON
+/// tool output BEFORE [`cap_result`] truncates text length, stripping the base64 blobs out of
+/// the text JSON so persisted turn logs and text token estimates stay compact.
+fn extract_tool_result_images(raw: &str) -> (String, Vec<cap_llm::ToolResultImage>) {
+    if !raw.contains("\"__tool_image") {
+        return (raw.to_string(), Vec::new());
+    }
+    let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else {
+        return (raw.to_string(), Vec::new());
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        return (raw.to_string(), Vec::new());
+    };
+    let mut images = Vec::new();
+    if let Some(single) = obj.remove("__tool_image") {
+        if let Some(img) = parse_single_tool_image(&single) {
+            images.push(img);
+        }
+    }
+    if let Some(multi) = obj.remove("__tool_images") {
+        if let Some(arr) = multi.as_array() {
+            for item in arr {
+                if images.len() >= MAX_TOOL_RESULT_IMAGES {
+                    break;
+                }
+                if let Some(img) = parse_single_tool_image(item) {
+                    images.push(img);
+                }
+            }
+        }
+    }
+    let cleaned = serde_json::to_string(&parsed).unwrap_or_else(|_| raw.to_string());
+    (cleaned, images)
 }
 
 fn cap_result(s: String) -> String {
@@ -1279,5 +1396,31 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["write"]);
         assert!(!names.iter().any(|n| n == "generate"));
+    }
+
+    #[test]
+    fn extract_tool_result_images_strips_large_base64_before_cap_result() {
+        let large_b64 = "QUJD".repeat(20_000); // 80 KB > RESULT_CAP_BYTES (32 KB)
+        let raw = serde_json::json!({
+            "__ephemeral_observation": true,
+            "__tool_image": {
+                "mime": "image/jpeg",
+                "data_base64": large_b64,
+            },
+            "observation": "[Safari] Along Docs — https://along.ooo",
+            "elements": [{"id": 1, "role": "button", "label": "Sign In"}],
+        })
+        .to_string();
+        let (clean, images) = extract_tool_result_images(&raw);
+        let capped = cap_result(clean);
+        let parsed: Value = serde_json::from_str(&capped).expect("clean JSON under 32 KB");
+        assert!(parsed.get("__tool_image").is_none());
+        assert_eq!(
+            parsed["observation"].as_str(),
+            Some("[Safari] Along Docs — https://along.ooo")
+        );
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/jpeg");
+        assert_eq!(images[0].data_base64.len(), 80_000);
     }
 }

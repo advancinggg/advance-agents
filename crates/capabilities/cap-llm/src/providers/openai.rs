@@ -9,10 +9,10 @@ use serde_json::{json, Value};
 use crate::cost::CacheUsage;
 use crate::error::LlmError;
 use crate::executor::ExecutionOutcome;
-use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall};
+use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall, ToolResultImage};
 use crate::provider::ResolvedProvider;
 use crate::providers::sse::{SseEvent, SseFrame, SseToolCallDelta, SseUsage};
-use crate::providers::{auth_header_for, ProviderAdapter};
+use crate::providers::{auth_header_for, tool_images_for_call, ProviderAdapter};
 
 pub struct OpenAiAdapter;
 
@@ -21,16 +21,20 @@ pub(crate) const OPENAI_EMBED_MODEL: &str = "text-embedding-3-small";
 impl OpenAiAdapter {
     /// Shared chat body for the buffered and streaming builders (ADR
     /// 2026-07-22 D4 — the stream variant only ADDS fields).
-    fn chat_body(
+    fn chat_body_with_tool_images(
         provider: &ResolvedProvider,
         messages: &[ChatMessage],
         params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
     ) -> Value {
         // The entry's `system-messages: merge` sends the system messages as one; otherwise
         // (absent or `separate`) the messages are sent as they stand, byte for byte.
         let mut body = json!({
             "model": provider.model,
-            "messages": json_messages(&super::outgoing_messages(provider, messages)),
+            "messages": json_messages_with_tool_images(
+                &super::outgoing_messages(provider, messages),
+                tool_images,
+            ),
         });
         if let Some(t) = params.temperature {
             body["temperature"] = json!(t);
@@ -155,8 +159,57 @@ fn parse_sse_tool_call_deltas(value: &Value) -> Option<Vec<SseToolCallDelta>> {
     }
 }
 
-fn json_messages(messages: &[ChatMessage]) -> Value {
-    let arr: Vec<Value> = messages.iter().map(chat_message_to_json).collect();
+fn json_messages_with_tool_images(
+    messages: &[ChatMessage],
+    tool_images: &[(String, Vec<ToolResultImage>)],
+) -> Value {
+    if tool_images.is_empty() {
+        let arr: Vec<Value> = messages.iter().map(chat_message_to_json).collect();
+        return Value::Array(arr);
+    }
+    let mut arr: Vec<Value> = Vec::with_capacity(messages.len() + 1);
+    let mut pending_vision: Vec<(&str, &ToolResultImage)> = Vec::new();
+    let flush_vision = |dst: &mut Vec<Value>, pending: &mut Vec<(&str, &ToolResultImage)>| {
+        if pending.is_empty() {
+            return;
+        }
+        let ids: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
+        let mut parts: Vec<Value> = Vec::with_capacity(pending.len() + 1);
+        parts.push(json!({
+            "type": "text",
+            "text": format!(
+                "[Live visual observation frame attached to tool result ({})]",
+                ids.join(", ")
+            ),
+        }));
+        for (_, img) in pending.drain(..) {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:{};base64,{}", img.mime, img.data_base64),
+                }
+            }));
+        }
+        dst.push(json!({
+            "role": "user",
+            "content": parts,
+        }));
+    };
+    for m in messages {
+        if m.role != ChatRole::Tool {
+            flush_vision(&mut arr, &mut pending_vision);
+        }
+        arr.push(chat_message_to_json(m));
+        if m.role == ChatRole::Tool {
+            if let Some(imgs) = tool_images_for_call(tool_images, m.tool_call_id.as_deref()) {
+                let cid = m.tool_call_id.as_deref().unwrap_or("tool");
+                for img in imgs {
+                    pending_vision.push((cid, img));
+                }
+            }
+        }
+    }
+    flush_vision(&mut arr, &mut pending_vision);
     Value::Array(arr)
 }
 
@@ -197,11 +250,21 @@ impl ProviderAdapter for OpenAiAdapter {
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError> {
+        self.build_chat_request_with_tool_images(provider, messages, params, &[])
+    }
+
+    fn build_chat_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
         let url = format!(
             "{}/v1/chat/completions",
             provider.endpoint.trim_end_matches('/')
         );
-        let body = Self::chat_body(provider, messages, params);
+        let body = Self::chat_body_with_tool_images(provider, messages, params, tool_images);
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| LlmError::ProviderError(format!("serialize chat body: {e}")))?;
         Ok(HttpRequest {
@@ -221,11 +284,21 @@ impl ProviderAdapter for OpenAiAdapter {
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError> {
+        self.build_stream_request_with_tool_images(provider, messages, params, &[])
+    }
+
+    fn build_stream_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
         let url = format!(
             "{}/v1/chat/completions",
             provider.endpoint.trim_end_matches('/')
         );
-        let mut body = Self::chat_body(provider, messages, params);
+        let mut body = Self::chat_body_with_tool_images(provider, messages, params, tool_images);
         body["stream"] = json!(true);
         // Terminal-only usage (MODULE-009-AC-21): the final chunk before
         // [DONE] carries prompt/completion totals only when requested.

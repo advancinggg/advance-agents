@@ -2226,3 +2226,124 @@ async fn turn_fit_emits_numeric_telemetry_on_preflight_trim_and_overflow_refit()
         "overflow turn_fit payload must never leak prompt content"
     );
 }
+
+#[tokio::test]
+async fn tool_result_images_age_out_older_frames_compact_ephemeral_history_and_fallback_on_400() {
+    let bus = Arc::new(MockEventBusEmit::default());
+    let chain = Arc::new(MockHttpSecurityChain::default());
+    chain.push_response(COMPLETIONS, Ok(ok_tools("c1", "computer_use__observe", "{}")));
+    chain.push_response(COMPLETIONS, Ok(ok_tools("c2", "computer_use__click", "{\"id\":1}")));
+    chain.push_response(COMPLETIONS, Ok(ok_tools("c3", "computer_use__click", "{\"id\":2}")));
+    chain.push_response(COMPLETIONS, Ok(ok_tools("c4", "computer_use__sequence", "{\"steps\":[]}")));
+    // Simulate a text-only upstream rejecting image_url with HTTP 400 on the first attempt of hop 5,
+    // followed by 200 OK when gateway retries without the image attachment.
+    chain.push_response(
+        COMPLETIONS,
+        Ok(HttpResponse {
+            status: 400,
+            headers: vec![],
+            body: br#"{"error":{"type":"invalid_request_error","message":"image_url is not supported by this model"}}"#.to_vec(),
+        }),
+    );
+    chain.push_response(COMPLETIONS, Ok(ok_text("Task completed.", 42, 6)));
+
+    let gw = test_gateway_with(Arc::clone(&bus), Arc::clone(&chain));
+    let handler = generate_handler(&gw);
+
+    // Hop 1 -> c1
+    expect_ok(
+        &handler
+            .call(turn_ctx(), vec![prompt_val("Complete checkout")], 1)
+            .await
+            .unwrap(),
+    );
+
+    let obs_json = |step: usize| {
+        serde_json::json!({
+            "__ephemeral_observation": true,
+            "observation": format!("[Safari] Checkout Step {step}"),
+            "elements": [
+                {"id": 1, "role": "button", "label": "Continue"},
+                {"id": 2, "role": "textfield", "label": "Email"},
+            ]
+        })
+        .to_string()
+    };
+
+    for (idx, cid) in [(1usize, "c1"), (2, "c2"), (3, "c3"), (4, "c4")] {
+        let img = crate::ToolResultImage {
+            mime: "image/jpeg".into(),
+            data_base64: format!("FRAMEB64STEP{idx}"),
+        };
+        gw.record_tool_outcome_with_images(
+            AGENT,
+            TURN,
+            cid,
+            "computer_use__click",
+            &obs_json(idx),
+            &[img],
+            false,
+        );
+        expect_ok(
+            &handler
+                .call(turn_ctx(), vec![prompt_val("")], 1)
+                .await
+                .unwrap(),
+        );
+    }
+
+    let bodies = sent_bodies(&chain);
+    // 1 initial + 3 intermediate + 1 image-400 + 1 text-only fallback = 6 HTTP calls.
+    assert_eq!(bodies.len(), 6);
+
+    // Hop 2 (index 1) must include FRAMEB64STEP1 right after tool c1.
+    let hop2_str = bodies[1].to_string();
+    assert!(hop2_str.contains("data:image/jpeg;base64,FRAMEB64STEP1"));
+
+    // Hop 5 first attempt (index 4) must ONLY include FRAMEB64STEP4 (steps 1..3 aged out!),
+    // AND must have L0-compacted c1 & c2 while keeping c3 & c4 intact!
+    let hop5_first = bodies[4].to_string();
+    assert!(hop5_first.contains("data:image/jpeg;base64,FRAMEB64STEP4"));
+    assert!(!hop5_first.contains("FRAMEB64STEP1"));
+    assert!(!hop5_first.contains("FRAMEB64STEP2"));
+    assert!(!hop5_first.contains("FRAMEB64STEP3"));
+    let hop5_msgs = bodies[4]["messages"].as_array().expect("messages array");
+    let tool_contents: Vec<&str> = hop5_msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(tool_contents.len(), 4);
+    assert!(
+        tool_contents[0].starts_with("[collapsed] computer_use__observe → [Safari] Checkout Step 1"),
+        "oldest observation compacted: {}",
+        tool_contents[0]
+    );
+    assert!(
+        tool_contents[1].starts_with("[collapsed] computer_use__click → [Safari] Checkout Step 2"),
+        "second observation compacted: {}",
+        tool_contents[1]
+    );
+    assert!(
+        tool_contents[2].contains("\"elements\""),
+        "third observation kept intact"
+    );
+    assert!(
+        tool_contents[3].contains("\"elements\""),
+        "fourth observation kept intact"
+    );
+
+    // Hop 5 fallback attempt (index 5) stripped the image after HTTP 400 and succeeded!
+    let hop5_fallback = bodies[5].to_string();
+    assert!(!hop5_fallback.contains("FRAMEB64STEP4"));
+
+    // Persisted turn transcript must contain ZERO base64 image strings.
+    let persisted = advance_shared_types::turn_log::TurnTranscriptSource::take_turn_transcript(
+        gw.as_ref(),
+        AGENT,
+    );
+    assert!(!persisted.is_empty());
+    for m in &persisted {
+        assert!(!m.content.contains("FRAMEB64STEP"));
+    }
+}

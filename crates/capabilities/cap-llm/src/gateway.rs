@@ -148,6 +148,31 @@ impl ChatMessage {
     }
 }
 
+/// A transient multimodal image attached to a tool result (`__tool_image` / `__tool_images`),
+/// delivered only on the active turn's next model hop and never persisted in `llm-turns.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolResultImage {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+/// Heuristic filter excluding model families known to be strictly text-only on chat routes.
+fn model_name_is_known_text_only(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("-vl") || m.contains("_vl") || m.contains("vision") || m.contains("multimodal") {
+        return false;
+    }
+    m.starts_with("deepseek-chat")
+        || m.starts_with("deepseek-reasoner")
+        || m.contains("deepseek-r1")
+        || m.contains("deepseek-v3")
+        || m.contains("qwen2.5-coder")
+        || m.contains("qwen3-coder")
+        || m.starts_with("codestral")
+        || m.starts_with("o1-mini")
+        || m.starts_with("o3-mini")
+}
+
 /// One agent's host-owned turn transcript, keyed by the transcript scope of
 /// the guest invocation that wrote it (`HostCallContext::transcript_scope`:
 /// the trusted turn id, or a host-minted per-invocation key).
@@ -158,6 +183,10 @@ struct AgentTranscript {
     /// ([`LlmGateway::record_tool_outcome`]). The L0 rules pass them by, and the turn log marks
     /// them.
     failed: std::collections::BTreeSet<usize>,
+    /// Transient multimodal images attached to tool-result messages by message index, paired
+    /// with their `tool_call_id`. Only the latest tool-call round's images are forwarded on
+    /// the next model call so earlier rounds never re-send stale screenshots.
+    tool_images: std::collections::BTreeMap<usize, (Option<String>, Vec<ToolResultImage>)>,
     /// MODULE-010 S6 — the L0 mark of each message, index for index (PRD §11.3.3), set again
     /// after every message the turn records: the next call of the turn reads the marks instead
     /// of judging the transcript again.
@@ -173,6 +202,7 @@ impl AgentTranscript {
             scope: scope.to_string(),
             messages: Vec::new(),
             failed: std::collections::BTreeSet::new(),
+            tool_images: std::collections::BTreeMap::new(),
             marks: Vec::new(),
             turn_loop: crate::turn_loop::TurnLoop::default(),
         }
@@ -203,33 +233,66 @@ impl AgentTranscript {
 
     /// Mark the transcript after it recorded a message (PRD §11.3.3: L0 runs after every LLM
     /// call, so the next call loads the annotation). The marks judge the calls the model made
-    /// and what it concluded: a result is judged by its call, so its text is not copied.
+    /// and what it concluded; ephemeral observation payloads (`__ephemeral_observation` / UI
+    /// element snapshots) are also passed so Step D compacts snapshots older than the latest two.
     fn mark_l0(&mut self) {
         let view: Vec<TranscriptMessage> = self
             .messages
             .iter()
             .enumerate()
-            .map(|(i, m)| TranscriptMessage {
-                role: chat_role_name(m.role).to_string(),
-                content: if m.role == ChatRole::Assistant {
-                    m.content.clone()
-                } else {
-                    String::new()
-                },
-                tool_calls: m
-                    .tool_calls
-                    .iter()
-                    .map(|c| TranscriptToolCall {
-                        id: c.id.clone(),
-                        name: c.name.clone(),
-                        arguments: c.arguments.clone(),
-                    })
-                    .collect(),
-                tool_call_id: m.tool_call_id.clone(),
-                is_error: self.failed.contains(&i),
+            .map(|(i, m)| {
+                let copy_content = m.role == ChatRole::Assistant
+                    || (m.role == ChatRole::Tool
+                        && (m.content.contains("\"__ephemeral_observation\"")
+                            || m.content.contains("\"elements\"")
+                            || m.content.contains("\"tree_diff\"")));
+                TranscriptMessage {
+                    role: chat_role_name(m.role).to_string(),
+                    content: if copy_content {
+                        m.content.clone()
+                    } else {
+                        String::new()
+                    },
+                    tool_calls: m
+                        .tool_calls
+                        .iter()
+                        .map(|c| TranscriptToolCall {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                            arguments: c.arguments.clone(),
+                        })
+                        .collect(),
+                    tool_call_id: m.tool_call_id.clone(),
+                    is_error: self.failed.contains(&i),
+                }
             })
             .collect();
         self.marks = annotate_transcript(&view);
+    }
+
+    /// Active multimodal tool-result images for the current hop: only images belonging to the
+    /// *latest* assistant tool-call round (after the last assistant reply) are returned. Once
+    /// a subsequent assistant reply is recorded without new tool images, earlier screenshots
+    /// age out automatically.
+    fn active_tool_images(&self) -> Vec<(String, Vec<ToolResultImage>)> {
+        if self.tool_images.is_empty() {
+            return Vec::new();
+        }
+        let round_start = self
+            .messages
+            .iter()
+            .rposition(|m| m.role == ChatRole::Assistant)
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for (&idx, (call_id, imgs)) in self.tool_images.range(round_start..) {
+            if self.failed.contains(&idx) || imgs.is_empty() {
+                continue;
+            }
+            if let Some(cid) = call_id.as_ref().filter(|s| !s.is_empty()) {
+                out.push((cid.clone(), imgs.clone()));
+            }
+        }
+        out
     }
 
     /// The transcript in its L0 view: a message an L0 mark shortens carries the short text
@@ -1472,7 +1535,8 @@ impl LlmGateway {
                     tokens_released: hop_had_completion || commit_tokens > 0,
                 });
             }
-            let req = to_inference_chat_req(resolved, ctx, deadline);
+            let tool_images = self.active_tool_images_for(ctx, resolved);
+            let req = to_inference_chat_req_with_images(resolved, ctx, &tool_images, deadline);
             if resolved.backend_class.is_remote_egress() {
                 if let Err(err) = self.scan_remote_egress(&req.messages) {
                     self.note_port_error_terminal(ctx, tee, commit_tokens, commit_cost);
@@ -2850,6 +2914,7 @@ impl LlmGateway {
             Http {
                 chain: Arc<dyn HttpStreamingChain>,
                 req: HttpRequest,
+                fallback_req_no_images: Option<HttpRequest>,
                 http_cap: HttpCapability,
                 backend: advance_runtime::config::ProviderBackend,
             },
@@ -2861,12 +2926,14 @@ impl LlmGateway {
 
         let is_local = resolved.backend_class.uses_inference_port();
         let live_deadline = Instant::now() + STREAM_HANDLE_TTL;
+        let tool_images = self.active_tool_images_for(&ctx, &resolved);
         let (input_est, upstream) = if is_local {
             drop(chain);
             let port = self.port_for(&resolved)?;
             let mut live_ctx = ctx.clone();
             live_ctx.params = params;
-            let inf_req = to_inference_chat_req(&resolved, &live_ctx, live_deadline);
+            let inf_req =
+                to_inference_chat_req_with_images(&resolved, &live_ctx, &tool_images, live_deadline);
             if resolved.backend_class.is_remote_egress() {
                 self.scan_remote_egress(&inf_req.messages)?;
             }
@@ -2880,13 +2947,26 @@ impl LlmGateway {
             self.ensure_credential_fresh(&resolved, Some(live_deadline))
                 .await?;
             let adapter = select_adapter(resolved.backend);
-            let req = adapter.build_stream_request(&resolved, &ctx.messages, &params)?;
+            let req = adapter.build_stream_request_with_tool_images(
+                &resolved,
+                &ctx.messages,
+                &params,
+                &tool_images,
+            )?;
+            let fallback_req_no_images = if tool_images.is_empty() {
+                None
+            } else {
+                adapter
+                    .build_stream_request(&resolved, &ctx.messages, &params)
+                    .ok()
+            };
             let input_est = req.body.len() as u64;
             (
                 input_est,
                 LiveUpstream::Http {
                     chain,
                     req,
+                    fallback_req_no_images,
                     http_cap,
                     backend: resolved.backend,
                 },
@@ -3045,6 +3125,7 @@ impl LlmGateway {
                 LiveUpstream::Http {
                     chain,
                     req,
+                    fallback_req_no_images,
                     http_cap,
                     backend,
                 } => {
@@ -3056,7 +3137,7 @@ impl LlmGateway {
                         ),
                     )
                     .await;
-                    let (head, mut body) = match dispatched {
+                    let (mut head, mut body) = match dispatched {
                         Err(_) => {
                             fail_begin!(crate::LlmError::ProviderError("stream deadline".into()))
                         }
@@ -3067,6 +3148,41 @@ impl LlmGateway {
                         }
                         Ok(Ok(hb)) => hb,
                     };
+                    if matches!(head.status, 400 | 422) {
+                        if let Some(fallback_req) = fallback_req_no_images {
+                            let peeked = read_refused_body(body.as_mut(), Some(dl)).await;
+                            if !crate::providers::is_context_overflow_refusal(&peeked) {
+                                drop(body);
+                                if let Ok(Ok(hb_retry)) = tokio::time::timeout_at(
+                                    dl,
+                                    under_entry_timeout(
+                                        entry_timeout,
+                                        chain.execute_streaming(
+                                            &agent_owner,
+                                            fallback_req,
+                                            &http_cap,
+                                        ),
+                                    ),
+                                )
+                                .await
+                                {
+                                    head = hb_retry.0;
+                                    body = hb_retry.1;
+                                } else {
+                                    fail_begin!(crate::LlmError::ProviderError(
+                                        "stream fallback failed".into()
+                                    ));
+                                }
+                            } else {
+                                drop(body);
+                                fail_begin!(plan_usage_status_error(
+                                    plan_entry,
+                                    head.status,
+                                    crate::LlmError::ContextTooLong("context too long".into()),
+                                ));
+                            }
+                        }
+                    }
                     if head.status != 200 {
                         // A refused head of a ChatGPT sign-in entry may name a plan-usage
                         // code (a usage limit arrives as a 429), and a 400 of any entry may
@@ -3926,6 +4042,31 @@ impl LlmGateway {
         content: &str,
         is_error: bool,
     ) {
+        self.record_tool_outcome_with_images(
+            agent_id,
+            scope,
+            call_id,
+            name,
+            content,
+            &[],
+            is_error,
+        );
+    }
+
+    /// Append a callable result together with optional transient multimodal observation images.
+    /// The images are held out-of-band on the in-memory [`AgentTranscript`] for the current
+    /// round's next model hop only, and are never persisted into `llm-turns.jsonl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_outcome_with_images(
+        &self,
+        agent_id: &str,
+        scope: &str,
+        call_id: &str,
+        name: &str,
+        content: &str,
+        images: &[ToolResultImage],
+        is_error: bool,
+    ) {
         if scope.is_empty() {
             return;
         }
@@ -3949,11 +4090,58 @@ impl LlmGateway {
                 format!("[tool result: {name}{failed}]\n{content}"),
             )
         };
+        let idx = slot.messages.len();
         if is_error && msg.role == ChatRole::Tool {
-            slot.failed.insert(slot.messages.len());
+            slot.failed.insert(idx);
+        } else if !is_error && msg.role == ChatRole::Tool && !images.is_empty() {
+            slot.tool_images
+                .insert(idx, (msg.tool_call_id.clone(), images.to_vec()));
         }
         slot.messages.push(msg);
         slot.mark_l0();
+    }
+
+    /// Return the active transient tool-result images for `ctx` when routed to `resolved`,
+    /// or an empty vector when the turn has none or the target route is strictly text-only.
+    pub(crate) fn active_tool_images_for(
+        &self,
+        ctx: &LlmRequestContext,
+        resolved: &ResolvedProvider,
+    ) -> Vec<(String, Vec<ToolResultImage>)> {
+        if ctx.transcript != TranscriptMode::Continue
+            || resolved.backend_class == InferenceBackendClass::AgentCli
+            || resolved.uses_chatgpt_sign_in()
+            || model_name_is_known_text_only(&resolved.model)
+        {
+            return Vec::new();
+        }
+        let Some(scope) = ctx.transcript_scope.as_deref().filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        let active = {
+            let guard = self
+                .transcripts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.get(&ctx.agent_id) {
+                Some(slot) if slot.scope == scope => slot.active_tool_images(),
+                _ => Vec::new(),
+            }
+        };
+        if active.is_empty() {
+            return Vec::new();
+        }
+        let cfg = self.config_provider.current();
+        if let Some(p_cfg) = cfg.llm_providers.iter().find(|p| p.id == resolved.id) {
+            if let Some(profile_id) = p_cfg.profile_id.as_deref() {
+                if let Some(profile) = self.catalog.get(profile_id) {
+                    if !profile.capabilities.image {
+                        return Vec::new();
+                    }
+                }
+            }
+        }
+        active
     }
 
     /// MODULE-009 — plan the next guest call of `agent_id`'s turn `scope` within the bounds of
@@ -4602,35 +4790,51 @@ impl LlmGateway {
             };
         }
 
-        let req = adapter.build_chat_request(resolved, &ctx.messages, &ctx.params)?;
-        let sent = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(deadline_exceeded());
+        let tool_images = self.active_tool_images_for(ctx, resolved);
+        let req = adapter.build_chat_request_with_tool_images(
+            resolved,
+            &ctx.messages,
+            &ctx.params,
+            &tool_images,
+        )?;
+        let send_once = |req: HttpRequest| async move {
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(AttemptFailure::from(LlmError::ProviderError(
+                            "deadline-exceeded".into(),
+                        )));
+                    }
+                    match tokio::time::timeout(
+                        remaining,
+                        under_entry_timeout(
+                            resolved.generate_timeout,
+                            self.chain.execute(&ctx.agent_id, req, http_cap),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(sent) => sent.map_err(|e| AttemptFailure::from(map_http_err_to_llm(e))),
+                        Err(_) => Err(deadline_exceeded()),
+                    }
                 }
-                match tokio::time::timeout(
-                    remaining,
-                    under_entry_timeout(
-                        resolved.generate_timeout,
-                        self.chain.execute(&ctx.agent_id, req, http_cap),
-                    ),
-                )
-                .await
-                {
-                    Ok(sent) => sent,
-                    Err(_) => return Err(deadline_exceeded()),
-                }
-            }
-            None => {
-                under_entry_timeout(
+                None => under_entry_timeout(
                     resolved.generate_timeout,
                     self.chain.execute(&ctx.agent_id, req, http_cap),
                 )
                 .await
+                .map_err(|e| AttemptFailure::from(map_http_err_to_llm(e))),
             }
         };
-        let response = sent.map_err(map_http_err_to_llm)?;
+        let mut response = send_once(req).await?;
+        if !tool_images.is_empty()
+            && matches!(response.status, 400 | 422)
+            && !crate::providers::is_context_overflow_refusal(&response.body)
+        {
+            let fallback_req = adapter.build_chat_request(resolved, &ctx.messages, &ctx.params)?;
+            response = send_once(fallback_req).await?;
+        }
         adapter
             .parse_chat_response(response.status, &response.body)
             .map_err(AttemptFailure::from)
@@ -4670,11 +4874,41 @@ impl LlmGateway {
             );
         };
 
-        let req = adapter.build_stream_request(resolved, &ctx.messages, &ctx.params)?;
-        let (head, mut body) = chain
+        let tool_images = self.active_tool_images_for(ctx, resolved);
+        let req = adapter.build_stream_request_with_tool_images(
+            resolved,
+            &ctx.messages,
+            &ctx.params,
+            &tool_images,
+        )?;
+        let (mut head, mut body) = chain
             .execute_streaming(&ctx.agent_id, req, http_cap)
             .await
             .map_err(map_http_err_to_llm)?;
+
+        if !tool_images.is_empty() && matches!(head.status, 400 | 422) {
+            let refused = read_refused_body(body.as_mut(), None).await;
+            drop(body);
+            if !crate::providers::is_context_overflow_refusal(&refused) {
+                let fallback_req =
+                    adapter.build_stream_request(resolved, &ctx.messages, &ctx.params)?;
+                let retried = chain
+                    .execute_streaming(&ctx.agent_id, fallback_req, http_cap)
+                    .await
+                    .map_err(map_http_err_to_llm)?;
+                head = retried.0;
+                body = retried.1;
+            } else {
+                let err = match adapter.parse_chat_response(head.status, &refused) {
+                    Err(err) => err,
+                    Ok(_) => LlmError::ProviderError("stream unexpected status".into()),
+                };
+                return Err(
+                    plan_usage_status_error(resolved.uses_chatgpt_sign_in(), head.status, err)
+                        .into(),
+                );
+            }
+        }
 
         if head.status != 200 {
             let refused = read_refused_body(body.as_mut(), None).await;
@@ -5873,8 +6107,13 @@ impl LlmGateway {
         if resolved.backend_class.uses_inference_port() {
             let port = self.port_for(&resolved)?;
             emit_llm_request(self.event_bus.as_ref(), &ctx, &resolved.model);
-            let req =
-                to_inference_chat_req(&resolved, &ctx, Instant::now() + resolved.generate_budget());
+            let tool_images = self.active_tool_images_for(&ctx, &resolved);
+            let req = to_inference_chat_req_with_images(
+                &resolved,
+                &ctx,
+                &tool_images,
+                Instant::now() + resolved.generate_budget(),
+            );
             let remaining = req.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let mapped = LlmError::ProviderError("deadline-exceeded".into());
@@ -6270,62 +6509,101 @@ pub(crate) async fn under_entry_timeout<T>(
     }
 }
 
-fn to_inference_chat_req(
+fn to_inference_chat_req_with_images(
     resolved: &ResolvedProvider,
     ctx: &LlmRequestContext,
+    tool_images: &[(String, Vec<ToolResultImage>)],
     deadline: Instant,
 ) -> InferenceChatRequest {
+    use advance_shared_types::inference::{encode_vision_frame_message, InferenceVisionFrame};
+
     let flatten_for_cli =
         resolved.backend_class == advance_runtime::config::InferenceBackendClass::AgentCli;
+    let outgoing = crate::providers::outgoing_messages(resolved, &ctx.messages);
+    let mut messages: Vec<InferenceMessage> = Vec::with_capacity(outgoing.len() + 1);
+    let mut pending_vision: Vec<(&str, &ToolResultImage)> = Vec::new();
+    let flush_vision =
+        |dst: &mut Vec<InferenceMessage>, pending: &mut Vec<(&str, &ToolResultImage)>| {
+            if pending.is_empty() {
+                return;
+            }
+            let ids: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
+            let note = format!(
+                "[Live visual observation frame attached to tool result ({})]",
+                ids.join(", ")
+            );
+            let frames: Vec<InferenceVisionFrame> = pending
+                .drain(..)
+                .map(|(_, img)| InferenceVisionFrame {
+                    mime: img.mime.clone(),
+                    data_base64: img.data_base64.clone(),
+                })
+                .collect();
+            dst.push(InferenceMessage::text(
+                "user",
+                encode_vision_frame_message(&note, &frames),
+            ));
+        };
+
+    for m in outgoing.iter() {
+        if m.role != ChatRole::Tool {
+            flush_vision(&mut messages, &mut pending_vision);
+        }
+        if flatten_for_cli {
+            let flattened = match m.role {
+                ChatRole::Tool => InferenceMessage::text(
+                    "user",
+                    match m.tool_call_id.as_deref() {
+                        Some(id) => format!("[tool result: {id}]\n{}", m.content),
+                        None => m.content.clone(),
+                    },
+                ),
+                ChatRole::Assistant if !m.tool_calls.is_empty() && m.content.is_empty() => {
+                    InferenceMessage::text(
+                        "assistant",
+                        m.tool_calls
+                            .iter()
+                            .map(|c| format!("{}({})", c.name, c.arguments))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                }
+                _ => InferenceMessage::text(m.role.as_str(), m.content.clone()),
+            };
+            messages.push(flattened);
+        } else {
+            messages.push(InferenceMessage {
+                role: m.role.as_str().into(),
+                content: m.content.clone(),
+                tool_call_id: m.tool_call_id.clone(),
+                tool_calls: m
+                    .tool_calls
+                    .iter()
+                    .map(|c| advance_shared_types::inference::InferenceToolCall {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        arguments: c.arguments.clone(),
+                    })
+                    .collect(),
+            });
+            if m.role == ChatRole::Tool && !tool_images.is_empty() {
+                if let Some(imgs) =
+                    crate::providers::tool_images_for_call(tool_images, m.tool_call_id.as_deref())
+                {
+                    let cid = m.tool_call_id.as_deref().unwrap_or("tool");
+                    for img in imgs {
+                        pending_vision.push((cid, img));
+                    }
+                }
+            }
+        }
+    }
+    flush_vision(&mut messages, &mut pending_vision);
+
     InferenceChatRequest {
         provider_id: resolved.id.clone(),
         model: resolved.model.clone(),
-        // `system-messages: merge` applies before the IR is built, so a sidecar receives the
-        // merged system message like a cloud entry's upstream does. OpenAI-compatible `local` and
-        // `mesh-remote` ports preserve structured `tool_calls` + `role: "tool"` entries; text-only
-        // `agent-cli` flattens them into user/assistant prose.
-        messages: crate::providers::outgoing_messages(resolved, &ctx.messages)
-            .iter()
-            .map(|m| {
-                if flatten_for_cli {
-                    match m.role {
-                        ChatRole::Tool => InferenceMessage::text(
-                            "user",
-                            match m.tool_call_id.as_deref() {
-                                Some(id) => format!("[tool result: {id}]\n{}", m.content),
-                                None => m.content.clone(),
-                            },
-                        ),
-                        ChatRole::Assistant if !m.tool_calls.is_empty() && m.content.is_empty() => {
-                            InferenceMessage::text(
-                                "assistant",
-                                m.tool_calls
-                                    .iter()
-                                    .map(|c| format!("{}({})", c.name, c.arguments))
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
-                            )
-                        }
-                        _ => InferenceMessage::text(m.role.as_str(), m.content.clone()),
-                    }
-                } else {
-                    InferenceMessage {
-                        role: m.role.as_str().into(),
-                        content: m.content.clone(),
-                        tool_call_id: m.tool_call_id.clone(),
-                        tool_calls: m
-                            .tool_calls
-                            .iter()
-                            .map(|c| advance_shared_types::inference::InferenceToolCall {
-                                id: c.id.clone(),
-                                name: c.name.clone(),
-                                arguments: c.arguments.clone(),
-                            })
-                            .collect(),
-                    }
-                }
-            })
-            .collect(),
+        messages,
         temperature: ctx.params.temperature,
         max_tokens: ctx.params.max_tokens,
         stop_sequences: ctx.params.stop_sequences.clone(),

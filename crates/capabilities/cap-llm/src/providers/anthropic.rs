@@ -8,10 +8,10 @@ use serde_json::{json, Value};
 use crate::cost::CacheUsage;
 use crate::error::LlmError;
 use crate::executor::ExecutionOutcome;
-use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall};
+use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall, ToolResultImage};
 use crate::provider::ResolvedProvider;
 use crate::providers::sse::{SseEvent, SseFrame, SseToolCallDelta, SseUsage};
-use crate::providers::{auth_header_for, ProviderAdapter};
+use crate::providers::{auth_header_for, tool_images_for_call, ProviderAdapter};
 
 pub struct AnthropicAdapter;
 
@@ -81,10 +81,11 @@ impl AnthropicAdapter {
     /// ChatMessages are partitioned — System messages go into `system` (as a
     /// string or structured `cache_control` blocks); User/Assistant stay in
     /// `messages`.
-    fn chat_body(
+    fn chat_body_with_tool_images(
         provider: &ResolvedProvider,
         messages: &[ChatMessage],
         params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
     ) -> Value {
         let mut convo: Vec<Value> = Vec::new();
         for m in messages {
@@ -114,12 +115,33 @@ impl AnthropicAdapter {
                     convo.push(json!({ "role": "assistant", "content": content }));
                 }
                 ChatRole::Tool => {
+                    let result_content = if let Some(imgs) =
+                        tool_images_for_call(tool_images, m.tool_call_id.as_deref())
+                    {
+                        let mut blocks: Vec<Value> = Vec::with_capacity(imgs.len() + 1);
+                        if !m.content.is_empty() {
+                            blocks.push(json!({ "type": "text", "text": m.content }));
+                        }
+                        for img in imgs {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.mime,
+                                    "data": img.data_base64,
+                                }
+                            }));
+                        }
+                        Value::Array(blocks)
+                    } else {
+                        json!(m.content)
+                    };
                     convo.push(json!({
                         "role": "user",
                         "content": [{
                             "type": "tool_result",
                             "tool_use_id": m.tool_call_id.as_deref().unwrap_or(""),
-                            "content": m.content,
+                            "content": result_content,
                         }]
                     }));
                 }
@@ -175,8 +197,18 @@ impl ProviderAdapter for AnthropicAdapter {
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError> {
+        self.build_chat_request_with_tool_images(provider, messages, params, &[])
+    }
+
+    fn build_chat_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
         let url = format!("{}/v1/messages", provider.endpoint.trim_end_matches('/'));
-        let body = Self::chat_body(provider, messages, params);
+        let body = Self::chat_body_with_tool_images(provider, messages, params, tool_images);
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| LlmError::ProviderError(format!("serialize chat body: {e}")))?;
         Ok(HttpRequest {
@@ -193,8 +225,18 @@ impl ProviderAdapter for AnthropicAdapter {
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError> {
+        self.build_stream_request_with_tool_images(provider, messages, params, &[])
+    }
+
+    fn build_stream_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
         let url = format!("{}/v1/messages", provider.endpoint.trim_end_matches('/'));
-        let mut body = Self::chat_body(provider, messages, params);
+        let mut body = Self::chat_body_with_tool_images(provider, messages, params, tool_images);
         body["stream"] = json!(true);
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| LlmError::ProviderError(format!("serialize chat body: {e}")))?;

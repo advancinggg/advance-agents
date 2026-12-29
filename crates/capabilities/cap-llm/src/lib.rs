@@ -125,7 +125,7 @@ pub use gateway::{
     AgentGateway, ChatDelta, ChatMessage, ChatModel, ChatParams, ChatResponse, ChatRole, ChatRoute,
     ChatWindowSource, Embedded, EmbeddingIncapable, EmbeddingRoute, EmbeddingUnavailable,
     LlmGateway, LlmGatewayInternal, LocalSidecarBinder, NoChatRoute, ToolCall, ToolDefinition,
-    TranscriptMode,
+    ToolResultImage, TranscriptMode,
 };
 pub use host_fn::{
     generate_host_llm, register_agent_llm, register_agent_llm_with_turn_cost,

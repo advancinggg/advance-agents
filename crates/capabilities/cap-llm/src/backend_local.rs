@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use advance_shared_types::inference::{
+    decode_vision_frame_message, has_vision_frame_messages, strip_vision_frame_messages,
     InferenceBackendError, InferenceBackendPort, InferenceBackendRegistry, InferenceChatRequest,
     InferenceChatResponse, InferenceEmbedRequest, InferenceEmbedResponse, InferenceStream,
     InferenceStreamClass, InferenceStreamHead, InferenceTextDelta, InferenceToolCall,
@@ -522,6 +523,26 @@ fn oai_chat_body(req: &InferenceChatRequest) -> Value {
         .messages
         .iter()
         .map(|m| {
+            if m.role == "user" {
+                if let Some((note, frames)) = decode_vision_frame_message(&m.content) {
+                    let mut parts: Vec<Value> = Vec::with_capacity(frames.len() + 1);
+                    if !note.is_empty() {
+                        parts.push(json!({ "type": "text", "text": note }));
+                    }
+                    for f in frames {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", f.mime, f.data_base64),
+                            }
+                        }));
+                    }
+                    return json!({
+                        "role": "user",
+                        "content": parts,
+                    });
+                }
+            }
             if m.role == "tool" {
                 let mut obj = json!({
                     "role": "tool",
@@ -709,6 +730,7 @@ impl InferenceBackendPort for SidecarClient {
         req: InferenceChatRequest,
     ) -> Result<InferenceChatResponse, InferenceBackendError> {
         let handoff = self.supervisor.handoff(&self.provider_id).await?;
+        let had_vision = has_vision_frame_messages(&req.messages);
         let body = serde_json::to_vec(&oai_chat_body(&req))
             .map_err(|e| InferenceBackendError::local_transport(format!("serialize: {e}")))?;
         let http = LocalHttpRequest {
@@ -716,9 +738,22 @@ impl InferenceBackendPort for SidecarClient {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body,
             deadline: req.deadline,
-            cancel: req.cancel,
+            cancel: req.cancel.clone(),
         };
-        let resp = self.policy.execute(&handoff, http).await?;
+        let mut resp = self.policy.execute(&handoff, http).await?;
+        if had_vision && matches!(resp.status, 400 | 422 | 500) {
+            let stripped = strip_vision_frame_messages(&req);
+            let retry_body = serde_json::to_vec(&oai_chat_body(&stripped))
+                .map_err(|e| InferenceBackendError::local_transport(format!("serialize: {e}")))?;
+            let retry_http = LocalHttpRequest {
+                path: "/v1/chat/completions".into(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: retry_body,
+                deadline: stripped.deadline,
+                cancel: stripped.cancel,
+            };
+            resp = self.policy.execute(&handoff, retry_http).await?;
+        }
         let outcome = OpenAiAdapter
             .parse_chat_response(resp.status, &resp.body)
             .map_err(map_parse)?;
@@ -773,6 +808,7 @@ impl InferenceBackendPort for SidecarClient {
         req: InferenceChatRequest,
     ) -> Result<(InferenceStreamHead, Box<dyn InferenceStream>), InferenceBackendError> {
         let handoff = self.supervisor.handoff(&self.provider_id).await?;
+        let had_vision = has_vision_frame_messages(&req.messages);
         let mut body_v = oai_chat_body(&req);
         body_v["stream"] = json!(true);
         body_v["stream_options"] = json!({ "include_usage": true });
@@ -787,9 +823,31 @@ impl InferenceBackendPort for SidecarClient {
             ],
             body,
             deadline: req.deadline,
-            cancel: req.cancel,
+            cancel: req.cancel.clone(),
         };
-        let (head, body) = self.policy.execute_streaming(&handoff, http).await?;
+        let (mut head, mut body) = self.policy.execute_streaming(&handoff, http).await?;
+        if had_vision && matches!(head.status, 400 | 422 | 500) {
+            drop(body);
+            let stripped = strip_vision_frame_messages(&req);
+            let mut retry_v = oai_chat_body(&stripped);
+            retry_v["stream"] = json!(true);
+            retry_v["stream_options"] = json!({ "include_usage": true });
+            let retry_bytes = serde_json::to_vec(&retry_v)
+                .map_err(|e| InferenceBackendError::local_transport(format!("serialize: {e}")))?;
+            let retry_http = LocalHttpRequest {
+                path: "/v1/chat/completions".into(),
+                headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Accept".into(), "text/event-stream".into()),
+                ],
+                body: retry_bytes,
+                deadline: stripped.deadline,
+                cancel: stripped.cancel,
+            };
+            let retried = self.policy.execute_streaming(&handoff, retry_http).await?;
+            head = retried.0;
+            body = retried.1;
+        }
         let class = status_class(head.status);
         let stream: Box<dyn InferenceStream> = Box::new(ClientStream {
             body,

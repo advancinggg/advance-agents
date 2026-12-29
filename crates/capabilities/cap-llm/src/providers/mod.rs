@@ -15,9 +15,21 @@ use advance_shared_types::security_validator::{CredentialPosition, HttpRequest};
 
 use crate::error::LlmError;
 use crate::executor::ExecutionOutcome;
-use crate::gateway::{ChatMessage, ChatParams, ChatRole};
+use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolResultImage};
 use crate::provider::ResolvedProvider;
 use crate::providers::sse::{SseEvent, SseFrame};
+
+/// Lookup any active tool-result images attached to `call_id` for the current turn hop.
+pub(crate) fn tool_images_for_call<'a>(
+    tool_images: &'a [(String, Vec<ToolResultImage>)],
+    call_id: Option<&str>,
+) -> Option<&'a [ToolResultImage]> {
+    let id = call_id?;
+    tool_images
+        .iter()
+        .find(|(cid, imgs)| cid == id && !imgs.is_empty())
+        .map(|(_, imgs)| imgs.as_slice())
+}
 
 /// Strip standalone internal cache-breakpoint markers (`<!-- ctx-cache-breakpoint:... -->`)
 /// from `messages` for providers that do not translate them into native cache blocks.
@@ -138,6 +150,18 @@ pub trait ProviderAdapter: Send + Sync {
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError>;
 
+    /// Variant of [`Self::build_chat_request`] carrying transient multimodal tool-result
+    /// images keyed by `tool_call_id`. Defaults to `build_chat_request` when empty.
+    fn build_chat_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        _tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
+        self.build_chat_request(provider, messages, params)
+    }
+
     fn parse_chat_response(&self, status: u16, body: &[u8]) -> Result<ExecutionOutcome, LlmError>;
 
     /// Streaming variant of `build_chat_request` (ADR 2026-07-22 D4; the S4
@@ -155,6 +179,18 @@ pub trait ProviderAdapter: Send + Sync {
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError>;
+
+    /// Streaming variant carrying transient multimodal tool-result images keyed by
+    /// `tool_call_id`. Defaults to `build_stream_request` when empty.
+    fn build_stream_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        _tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
+        self.build_stream_request(provider, messages, params)
+    }
 
     /// Parse one complete SSE frame into a normalized [`SseEvent`].
     ///

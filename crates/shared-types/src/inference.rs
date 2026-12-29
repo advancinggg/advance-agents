@@ -33,6 +33,65 @@ pub struct InferenceToolCallDelta {
     pub arguments: Option<String>,
 }
 
+/// Internal prefix used to tunnel transient multimodal tool-observation frames inside an
+/// [`InferenceMessage`] (`role == "user"`) across the C236 port without changing the frozen
+/// [`InferenceMessage`] / [`InferenceChatRequest`] struct fields.
+pub const VISION_FRAME_MESSAGE_PREFIX: &str = "__advance_vision_frame_v1__:";
+
+/// A transient multimodal image frame attached to a tool observation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InferenceVisionFrame {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[derive(serde::Serialize)]
+struct VisionFrameEnvelope<'a> {
+    note: &'a str,
+    frames: &'a [InferenceVisionFrame],
+}
+
+#[derive(serde::Deserialize)]
+struct OwnedVisionFrameEnvelope {
+    note: String,
+    frames: Vec<InferenceVisionFrame>,
+}
+
+/// Encode `frames` into a synthetic `role == "user"` [`InferenceMessage`] content string.
+pub fn encode_vision_frame_message(note: &str, frames: &[InferenceVisionFrame]) -> String {
+    let json = serde_json::to_string(&VisionFrameEnvelope { note, frames })
+        .unwrap_or_else(|_| "{}".to_string());
+    format!("{VISION_FRAME_MESSAGE_PREFIX}{json}")
+}
+
+/// Decode a synthetic vision-frame [`InferenceMessage`] content string back into `(note, frames)`.
+pub fn decode_vision_frame_message(
+    content: &str,
+) -> Option<(String, Vec<InferenceVisionFrame>)> {
+    let raw = content.strip_prefix(VISION_FRAME_MESSAGE_PREFIX)?;
+    let env: OwnedVisionFrameEnvelope = serde_json::from_str(raw).ok()?;
+    if env.frames.is_empty() {
+        return None;
+    }
+    Some((env.note, env.frames))
+}
+
+/// Whether `messages` carries any synthetic multimodal vision frame message.
+pub fn has_vision_frame_messages(messages: &[InferenceMessage]) -> bool {
+    messages
+        .iter()
+        .any(|m| m.content.starts_with(VISION_FRAME_MESSAGE_PREFIX))
+}
+
+/// Clone `req` with all synthetic multimodal vision frame messages removed (used for
+/// transparent text-only fallback when a local sidecar model lacks a vision projector).
+pub fn strip_vision_frame_messages(req: &InferenceChatRequest) -> InferenceChatRequest {
+    let mut out = req.clone();
+    out.messages
+        .retain(|m| !m.content.starts_with(VISION_FRAME_MESSAGE_PREFIX));
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct InferenceMessage {
     pub role: String,

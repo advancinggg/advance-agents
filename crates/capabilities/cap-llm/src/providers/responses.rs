@@ -23,11 +23,11 @@ use serde_json::{json, Value};
 use crate::cost::CacheUsage;
 use crate::error::LlmError;
 use crate::executor::ExecutionOutcome;
-use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall};
+use crate::gateway::{ChatMessage, ChatParams, ChatRole, ToolCall, ToolResultImage};
 use crate::provider::ResolvedProvider;
 use crate::providers::openai::{OpenAiAdapter, OPENAI_EMBED_MODEL};
 use crate::providers::sse::{SseEvent, SseFrame, SseToolCallDelta, SseUsage};
-use crate::providers::{auth_header_for, ProviderAdapter};
+use crate::providers::{auth_header_for, tool_images_for_call, ProviderAdapter};
 
 pub struct OpenAiResponsesAdapter;
 
@@ -171,11 +171,12 @@ fn in_band_error(data: &str, fallback: &'static str) -> LlmError {
 }
 
 impl OpenAiResponsesAdapter {
-    fn chat_body(
+    fn chat_body_with_tool_images(
         &self,
         provider: &ResolvedProvider,
         messages: &[ChatMessage],
         params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
     ) -> Result<Value, LlmError> {
         // The Responses API has no `stop` parameter; silently dropping the
         // caller's stop-sequences would change semantics, so fail CLOSED
@@ -187,7 +188,36 @@ impl OpenAiResponsesAdapter {
         }
         let mut instructions: Vec<&str> = Vec::new();
         let mut input: Vec<Value> = Vec::new();
+        let mut pending_vision: Vec<(&str, &ToolResultImage)> = Vec::new();
+        let flush_vision =
+            |dst: &mut Vec<Value>, pending: &mut Vec<(&str, &ToolResultImage)>| {
+                if pending.is_empty() {
+                    return;
+                }
+                let ids: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
+                let mut parts: Vec<Value> = Vec::with_capacity(pending.len() + 1);
+                parts.push(json!({
+                    "type": "input_text",
+                    "text": format!(
+                        "[Live visual observation frame attached to tool result ({})]",
+                        ids.join(", ")
+                    ),
+                }));
+                for (_, img) in pending.drain(..) {
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{};base64,{}", img.mime, img.data_base64),
+                    }));
+                }
+                dst.push(json!({
+                    "role": "user",
+                    "content": parts,
+                }));
+            };
         for m in messages {
+            if m.role != ChatRole::Tool {
+                flush_vision(&mut input, &mut pending_vision);
+            }
             match m.role {
                 ChatRole::System
                     if !advance_shared_types::context::is_cache_breakpoint_marker(&m.content) =>
@@ -220,9 +250,20 @@ impl OpenAiResponsesAdapter {
                         "call_id": m.tool_call_id.as_deref().unwrap_or(""),
                         "output": m.content,
                     }));
+                    if !provider.uses_chatgpt_sign_in() {
+                        if let Some(imgs) =
+                            tool_images_for_call(tool_images, m.tool_call_id.as_deref())
+                        {
+                            let cid = m.tool_call_id.as_deref().unwrap_or("tool");
+                            for img in imgs {
+                                pending_vision.push((cid, img));
+                            }
+                        }
+                    }
                 }
             }
         }
+        flush_vision(&mut input, &mut pending_vision);
         let mut body = json!({
             "model": provider.model,
             "input": Value::Array(input),
@@ -297,6 +338,16 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError> {
+        self.build_chat_request_with_tool_images(provider, messages, params, &[])
+    }
+
+    fn build_chat_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
         // The plan route of a ChatGPT sign-in entry only accepts `stream: true`. Refusing
         // here means a buffered call site without a streamed arm can never send an
         // unstreamed request with that entry's token.
@@ -305,7 +356,7 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
                 crate::plan_usage::STREAMED_TRANSPORT_REQUIRED,
             ));
         }
-        let body = self.chat_body(provider, messages, params)?;
+        let body = self.chat_body_with_tool_images(provider, messages, params, tool_images)?;
         self.request_from_body(provider, &body, false)
     }
 
@@ -413,7 +464,17 @@ impl ProviderAdapter for OpenAiResponsesAdapter {
         messages: &[ChatMessage],
         params: &ChatParams,
     ) -> Result<HttpRequest, LlmError> {
-        let mut body = self.chat_body(provider, messages, params)?;
+        self.build_stream_request_with_tool_images(provider, messages, params, &[])
+    }
+
+    fn build_stream_request_with_tool_images(
+        &self,
+        provider: &ResolvedProvider,
+        messages: &[ChatMessage],
+        params: &ChatParams,
+        tool_images: &[(String, Vec<ToolResultImage>)],
+    ) -> Result<HttpRequest, LlmError> {
+        let mut body = self.chat_body_with_tool_images(provider, messages, params, tool_images)?;
         body["stream"] = json!(true);
         self.request_from_body(provider, &body, true)
     }

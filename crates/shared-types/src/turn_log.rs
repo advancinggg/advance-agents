@@ -222,6 +222,101 @@ impl L0Mark {
 /// belongs to the call [`answered_calls`] pairs it with, and the result of a call that failed
 /// ([`TranscriptMessage::is_error`]) neither reads nor writes: a refused write leaves the read
 /// before it alone, and a failed read replaces nothing.
+/// How many of the latest ephemeral UI / environment observation tool results L0 keeps
+/// intact within a turn before compacting older snapshots to one-line skeletons.
+pub const KEEP_LAST_EPHEMERAL_OBSERVATIONS: usize = 2;
+
+/// Extract a concise one-line summary from an ephemeral observation tool result
+/// (`"__ephemeral_observation": true`, or a `computer_use__*` result carrying
+/// `"elements"` / `"observation"`). Returns `None` for ordinary tool outputs so
+/// non-ephemeral tools incur zero JSON parsing overhead.
+pub fn extract_ephemeral_observation_summary(
+    call_name: Option<&str>,
+    content: &str,
+) -> Option<String> {
+    let is_cu_call = call_name.is_some_and(|n| n.starts_with("computer_use__"));
+    if !is_cu_call && !content.contains("\"__ephemeral_observation\"") {
+        return None;
+    }
+    let trimmed = content.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = v.as_object()?;
+    let flagged = obj
+        .get("__ephemeral_observation")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let has_ui_snapshot = obj.contains_key("elements")
+        || obj.contains_key("marks")
+        || obj.contains_key("tree_diff")
+        || obj.contains_key("attributed_markdown");
+    if !(flagged || is_cu_call && has_ui_snapshot) {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let plain_obs = obj
+        .get("observation")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("<<<"));
+    if let Some(obs) = plain_obs {
+        let first_line = obs.lines().next().unwrap_or(obs).trim();
+        parts.push(truncate_at_char(first_line, 180).to_string());
+    } else {
+        if let Some(app) = obj
+            .get("app")
+            .or_else(|| obj.get("active_app"))
+            .or_else(|| obj.get("target_bundle_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("app={}", truncate_at_char(app, 48)));
+        }
+        if let Some(title) = obj
+            .get("target_title")
+            .or_else(|| obj.get("window_title"))
+            .or_else(|| obj.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("title={}", truncate_at_char(title, 72)));
+        }
+        if let Some(url) = obj
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("url={}", truncate_at_char(url, 80)));
+        }
+        if let Some(note) = obj
+            .get("note")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(truncate_at_char(note, 72).to_string());
+        }
+    }
+    if let Some(n) = obj
+        .get("elements")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .filter(|&n| n > 0)
+    {
+        parts.push(format!("{n} UI elements compacted"));
+    }
+    if parts.is_empty() {
+        parts.push("ephemeral observation compacted".to_string());
+    }
+    Some(truncate_at_char(&parts.join(" · "), MAX_CONCLUSION_BYTES).to_string())
+}
+
 /// 1. Step B first: a write (or delete) of a file marks every earlier still-kept read of it
 ///    `Invalid` — the stronger reason, so `read a, write a, read a` leaves the first read stale
 ///    rather than superseded, and the read after the write is kept.
@@ -230,11 +325,15 @@ impl L0Mark {
 ///    another page of it, and replaces nothing.
 /// 3. Step C: an `Invalid` read with an assistant message after it that says something becomes
 ///    a `Skeleton`: `tool(path=…) → <the first sentence of that message>`.
+/// 4. Step D: ephemeral UI / environment observations (`__ephemeral_observation: true` or
+///    `computer_use__*` UI snapshots) older than the latest
+///    [`KEEP_LAST_EPHEMERAL_OBSERVATIONS`] snapshots collapse to a one-line `Skeleton`.
 pub fn annotate_transcript(messages: &[TranscriptMessage]) -> Vec<L0Mark> {
+    let answered = answered_calls(messages);
     // The file each tool result touches: none for a call that failed.
     let touches: Vec<Option<(FileTouch, &TranscriptToolCall)>> = messages
         .iter()
-        .zip(answered_calls(messages))
+        .zip(answered.iter().copied())
         .map(|(m, call)| {
             let call = call.filter(|_| !m.is_error)?;
             file_touch(call).map(|t| (t, call))
@@ -287,6 +386,28 @@ pub fn annotate_transcript(messages: &[TranscriptMessage]) -> Vec<L0Mark> {
         if let (Some(conclusion), Some((_, call))) = (conclusion, &touches[i]) {
             let view = format!("{}(path={path}) → {conclusion}", call.name);
             marks[i] = L0Mark::Skeleton { view };
+        }
+    }
+    // Step D: compact stale ephemeral UI / environment observation payloads older than the
+    // latest KEEP_LAST_EPHEMERAL_OBSERVATIONS snapshots in the transcript.
+    let ephemeral_obs: Vec<(usize, &str, String)> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            if m.role != "tool" || m.is_error || !marks[i].is_keep() {
+                return None;
+            }
+            let call_name = answered[i].map(|c| c.name.as_str());
+            let summary = extract_ephemeral_observation_summary(call_name, &m.content)?;
+            Some((i, call_name.unwrap_or("observation"), summary))
+        })
+        .collect();
+    if ephemeral_obs.len() > KEEP_LAST_EPHEMERAL_OBSERVATIONS {
+        let compact_count = ephemeral_obs.len() - KEEP_LAST_EPHEMERAL_OBSERVATIONS;
+        for (idx, tool_name, summary) in ephemeral_obs.into_iter().take(compact_count) {
+            marks[idx] = L0Mark::Skeleton {
+                view: format!("{tool_name} → {summary}"),
+            };
         }
     }
     marks
@@ -852,5 +973,48 @@ mod tests {
         );
         assert_eq!(first_sentence("Done!Then"), "Done!Then");
         assert_eq!(truncate_at_char("日本語", 4), "日");
+    }
+
+    #[test]
+    fn older_ephemeral_observations_collapse_while_latest_two_stay_intact() {
+        let obs = |n: usize| {
+            serde_json::json!({
+                "__ephemeral_observation": true,
+                "observation": format!("[Safari] Step {n} — https://example.com/step-{n}"),
+                "elements": [
+                    {"id": 1, "role": "button", "label": "Next"},
+                    {"id": 2, "role": "textfield", "label": "Search"},
+                ]
+            })
+            .to_string()
+        };
+        let call_msg = |id: &str, tool: &str| TranscriptMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: vec![TranscriptToolCall {
+                id: id.into(),
+                name: tool.into(),
+                arguments: "{}".into(),
+            }],
+            tool_call_id: None,
+            is_error: false,
+        };
+        let t = vec![
+            call_msg("c1", "computer_use__observe"),
+            result("c1", &obs(1)),
+            call_msg("c2", "computer_use__click"),
+            result("c2", &obs(2)),
+            call_msg("c3", "computer_use__click"),
+            result("c3", &obs(3)),
+            call_msg("c4", "computer_use__sequence"),
+            result("c4", &obs(4)),
+        ];
+        let marks = annotate_transcript(&t);
+        assert!(matches!(&marks[1], L0Mark::Skeleton { view } if view.contains("Step 1") && view.contains("2 UI elements compacted")));
+        assert!(matches!(&marks[3], L0Mark::Skeleton { view } if view.contains("Step 2")));
+        assert_eq!(marks[5], L0Mark::Keep);
+        assert_eq!(marks[7], L0Mark::Keep);
+        assert!(l0_content(&t[1], &marks[1]).starts_with("[collapsed] computer_use__observe → [Safari] Step 1"));
+        assert_eq!(l0_content(&t[7], &marks[7]), obs(4));
     }
 }

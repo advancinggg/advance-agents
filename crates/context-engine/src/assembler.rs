@@ -1181,6 +1181,23 @@ impl ContextAssembler for ContextAssemblerImpl {
         }
         let tools_at = tier2.len();
         tier2.push(system(tier2_tools));
+        if crate::tier2::catalog_tool_names(&unified)
+            .iter()
+            .any(|n| n == "computer_use__sequence")
+        {
+            tier2.push(system(
+                "# Interactive UI & Computer Use Execution\n\n\
+                 - Prefer `computer_use__sequence` to batch deterministic multi-step UI flows \
+                   (`click`, `type`, `press_key`, `scroll`, `wait_until`) in a single turn \
+                   instead of issuing one tool call per step.\n\
+                 - Target interactive elements by `[id]` or stable `loc=` locator from the \
+                   latest observation, and attach `wait_until` (`text_contains`, `url_contains`, \
+                   `element_exists`) so transitions settle without extra observation round-trips.\n\
+                 - Older UI observations collapse automatically; treat the latest observation \
+                   and attached live visual frame as ground truth.\n"
+                    .to_string(),
+            ));
+        }
         tier2.push(system(tier2_delegates));
         // ── Tier 2 ⑭ (Wave-12 Lane C): "Active Task Decomposition" — the active
         // task's non-orphaned subtasks. Omitted when empty.
@@ -2347,8 +2364,18 @@ fn render_turn_block(
             "tool" => {
                 let name = answered[i].map_or("tool", |call| call.name.as_str());
                 let failed = if message.is_error { " (failed)" } else { "" };
+                let rendered = if !message.is_error && mark.is_keep() {
+                    advance_shared_types::turn_log::extract_ephemeral_observation_summary(
+                        Some(name),
+                        &message.content,
+                    )
+                    .map(|summary| format!("[prior turn observation] {summary}"))
+                    .unwrap_or_else(|| content.clone())
+                } else {
+                    content
+                };
                 body.push(format!(
-                    "result of {}{failed}: {content}",
+                    "result of {}{failed}: {rendered}",
                     sanitize_description(name)
                 ));
             }
