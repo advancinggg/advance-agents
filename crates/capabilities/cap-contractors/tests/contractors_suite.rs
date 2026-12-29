@@ -5176,10 +5176,14 @@ if "login" in sys.argv:
     srv.handle_request()
     srv.server_close()
     if received["ok"]:
+        # Store unified token via default-keychain (NO keychain path arg, matching go-keyring in agy 1.6.1!)
+        subprocess.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "gemini", "-a", "antigravity-unified", "-w", "TOK_LOGIN_161"], check=True)
+        open(os.path.expanduser("~/.gemini/antigravity-unified-session"), "w").close()
         sys.exit(0)
     sys.exit(1)
 
-# `agy acp` mode: require `.gemini/antigravity-cli/cache/acp-auth-state.json` staged from sign-in!
+# `agy acp` mode: require `.gemini/antigravity-cli/cache/acp-auth-state.json` + 0-byte
+# `.gemini/antigravity-unified-session` + unlocked default-keychain item (`go-keyring` style, no kc arg)!
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -5191,14 +5195,24 @@ for raw in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
     elif method == "session/new":
         st_path = os.path.expanduser("~/.gemini/antigravity-cli/cache/acp-auth-state.json")
-        if not os.path.isfile(st_path):
+        us_path = os.path.expanduser("~/.gemini/antigravity-unified-session")
+        kc_path = os.path.expanduser("~/Library/Keychains/login.keychain-db")
+        if not os.path.isfile(st_path) or not os.path.exists(us_path) or not os.path.isfile(kc_path):
             print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
             break
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s_agy_161"}}), flush=True)
+        r_tok = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified", "-w"], capture_output=True, text=True)
+        if r_tok.returncode != 0 or not r_tok.stdout.strip():
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "Authentication required"}}), flush=True)
+            break
+        tok = r_tok.stdout.strip()
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": f"s_agy_161_{tok}"}}), flush=True)
     elif method == "session/prompt":
         jb = os.path.expanduser("~/.gemini/antigravity-cli/jetski_state.pbtxt")
-        has_aux = os.path.isfile(jb)
-        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s_agy_161", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"AGY_161_OK:aux={has_aux}"}}}}), flush=True)
+        us = os.path.expanduser("~/.gemini/antigravity-unified-session")
+        r_tok = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified", "-w"], capture_output=True, text=True)
+        tok = r_tok.stdout.strip() if r_tok.returncode == 0 else "NONE"
+        has_aux = os.path.isfile(jb) and os.path.exists(us)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s_agy_161", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"AGY_161_OK:aux={has_aux}:tok={tok}"}}}}), flush=True)
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
         break
 "#,
@@ -5307,7 +5321,59 @@ for raw in sys.stdin:
     );
     assert_eq!(
         done.final_answer_plain.as_deref(),
-        Some("AGY_161_OK:aux=True")
+        Some("AGY_161_OK:aux=True:tok=TOK_LOGIN_161")
+    );
+
+    // 6. Verify zero-re-login self-healing for a pre-v0.1.111 sign-in folder layout:
+    //    - ONLY regular file `Library/Keychains/login.keychain-db` exists (no `contractor.keychain-db`),
+    //    - Stale `Library/Preferences/com.apple.security.plist` exists in `sign_in_dir`,
+    //    - `.gemini/antigravity-unified-session` is missing on disk (simulating pre-v0.1.111 login).
+    let canonical_kc = agy_signin.join("Library/Keychains/contractor.keychain-db");
+    let legacy_kc = agy_signin.join("Library/Keychains/login.keychain-db");
+    let _ = fs::remove_file(&legacy_kc);
+    fs::rename(&canonical_kc, &legacy_kc).unwrap();
+    let _ = fs::remove_file(agy_signin.join(".gemini/antigravity-unified-session"));
+    fs::create_dir_all(agy_signin.join("Library/Preferences")).unwrap();
+    fs::write(
+        agy_signin.join("Library/Preferences/com.apple.security.plist"),
+        b"stale-host-security-plist",
+    )
+    .unwrap();
+    assert!(worker.manager.vendor_status("antigravity").unwrap().signed_in);
+
+    let pending_legacy = worker
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "antigravity".into(),
+            brief: "run agy 1.6.1 job from legacy pre-v0.1.111 sign-in folder".into(),
+            requested_network: Some(ContractorNetworkMode::Pinned),
+            ..Default::default()
+        })
+        .unwrap();
+    worker
+        .manager
+        .decide_approval(
+            &pending_legacy.approval_id,
+            true,
+            &pending_legacy.brief_sha256,
+        )
+        .unwrap();
+    let done_legacy = worker
+        .manager
+        .wait_for_terminal(&pending_legacy.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(
+        done_legacy.summary.state,
+        ContractorJobState::Finished,
+        "legacy pre-v0.1.111 sign-in job failed: {:?} events={:?}",
+        done_legacy.summary.error,
+        done_legacy.events
+    );
+    assert_eq!(
+        done_legacy.final_answer_plain.as_deref(),
+        Some("AGY_161_OK:aux=True:tok=TOK_LOGIN_161")
     );
 }
 

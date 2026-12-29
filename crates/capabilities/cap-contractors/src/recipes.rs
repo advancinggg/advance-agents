@@ -22,6 +22,7 @@ use crate::model::{
 };
 
 pub const ISOLATED_KEYCHAIN_REL_PATH: &str = "Library/Keychains/login.keychain-db";
+pub const ISOLATED_KEYCHAIN_CANONICAL_REL_PATH: &str = "Library/Keychains/contractor.keychain-db";
 pub const ISOLATED_KEYCHAIN_MARKER: &str = ".along-signed-in";
 pub const ALONG_REGION_MARKER: &str = ".along-region";
 pub const ALONG_API_KEY_REL_PATH: &str = ".along-api-key.json";
@@ -170,6 +171,7 @@ pub fn builtin_recipes() -> Vec<ContractorRecipe> {
             ],
             allowed_hosts: with_common_hosts(&[
                 "*.googleapis.com",
+                "*.googleusercontent.com",
                 "*.google.com",
                 "antigravity.google",
                 "auth.cloud.google",
@@ -1402,10 +1404,14 @@ pub fn check_vendor_sign_in_status(
         }
     }
     if recipe.uses_isolated_keychain {
-        let kc = dir.join(ISOLATED_KEYCHAIN_REL_PATH);
-        let kc_ok = fs::symlink_metadata(&kc)
+        let kc_canonical = dir.join(ISOLATED_KEYCHAIN_CANONICAL_REL_PATH);
+        let kc_legacy = dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+        let kc_ok = fs::symlink_metadata(&kc_canonical)
             .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || fs::symlink_metadata(&kc_legacy)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
         if kc_ok && !present.is_empty() {
             present.push(ISOLATED_KEYCHAIN_REL_PATH.to_owned());
         } else {
@@ -1772,16 +1778,6 @@ pub fn prepare_job_home_and_symlinks(
             rel_targets.push(dyn_rel);
         }
     }
-    if recipe.uses_isolated_keychain {
-        for extra in [
-            ISOLATED_KEYCHAIN_REL_PATH,
-            "Library/Preferences/com.apple.security.plist",
-        ] {
-            if !rel_targets.iter().any(|r| r == extra) {
-                rel_targets.push(extra.to_owned());
-            }
-        }
-    }
 
     let stage_ephemeral_copies = recipe.uses_isolated_keychain
         || matches!(
@@ -1800,13 +1796,19 @@ pub fn prepare_job_home_and_symlinks(
     // 1. `<contractor_root>/sign-ins/<vendor>/` remains completely unmounted/unreachable from
     //    `SandboxKind::Job` (`target_files` is empty), so the kept sign-in files cannot be mutated;
     // 2. Inside `job_home`, token refreshes and lockfile writes succeed without `EROFS`/`EPERM`,
-    //    and `job_home` is wiped immediately on job exit.
+    //    and `job_home` is wiped immediately on job exit;
+    // 3. Do NOT copy `Library/Preferences/com.apple.security.plist` from `sign_in_root` into
+    //    `job_home` (it stores absolute `<sign_in_root>/Library/Keychains/...` paths outside
+    //    `job_home`); `unlock_isolated_keychain` writes a clean per-job search list & default
+    //    keychain pointing at `<job_home>/Library/Keychains/contractor.keychain-db` (avoiding
+    //    macOS `SecKeychainUnlock`'s loginwindow intercept on the literal basename `login.keychain-db`).
     if stage_ephemeral_copies {
         for aux in [
             ALONG_REGION_MARKER,
             ".kimi-code/region",
             ".minimax/config.yaml",
             ZCODE_SECRET_REL_PATH,
+            ".gemini/antigravity-unified-session",
             ".gemini/antigravity-cli/cache/onboarding.json",
             ".gemini/antigravity-cli/jetski_state.pbtxt",
             ".gemini/antigravity-cli/installation_id",
@@ -1819,17 +1821,39 @@ pub fn prepare_job_home_and_symlinks(
             }
         }
         let mut copied_keychain = false;
+        if recipe.uses_isolated_keychain {
+            let src_canonical = sign_in_root.join(ISOLATED_KEYCHAIN_CANONICAL_REL_PATH);
+            let src_legacy = sign_in_root.join(ISOLATED_KEYCHAIN_REL_PATH);
+            let dst_canonical = job_home.join(ISOLATED_KEYCHAIN_CANONICAL_REL_PATH);
+            copied_keychain = if copy_signin_file_nofollow_0600(&src_canonical, &dst_canonical)? {
+                true
+            } else {
+                copy_signin_file_nofollow_0600(&src_legacy, &dst_canonical)?
+            };
+            if copied_keychain {
+                ensure_login_keychain_compat_symlink(job_home)?;
+            }
+        }
         for rel in &rel_targets {
-            if !is_safe_rel_path(rel) {
+            if !is_safe_rel_path(rel)
+                || rel == ISOLATED_KEYCHAIN_REL_PATH
+                || rel == ISOLATED_KEYCHAIN_CANONICAL_REL_PATH
+            {
                 continue;
             }
             let src = sign_in_root.join(rel);
             let dst = job_home.join(rel);
-            if copy_signin_file_nofollow_0600(&src, &dst)? && rel == ISOLATED_KEYCHAIN_REL_PATH {
-                copied_keychain = true;
-            }
+            copy_signin_file_nofollow_0600(&src, &dst)?;
         }
         if recipe.vendor == ContractorVendor::Antigravity && copied_keychain {
+            let unified_marker = job_home.join(".gemini/antigravity-unified-session");
+            if !unified_marker.exists() {
+                if let Some(parent) = unified_marker.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&unified_marker, b"")?;
+                set_file_mode_0600(&unified_marker);
+            }
             let auth_state_path =
                 job_home.join(".gemini/antigravity-cli/cache/acp-auth-state.json");
             if !auth_state_path.exists() {
@@ -2162,6 +2186,122 @@ fn parse_semver_major_minor(text: &str) -> Option<(u32, u32, String)> {
     None
 }
 
+fn ensure_login_keychain_compat_symlink(home_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let canonical = home_dir.join(ISOLATED_KEYCHAIN_CANONICAL_REL_PATH);
+        if !canonical.is_file() {
+            return Ok(());
+        }
+        let compat_link = home_dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+        if let Ok(meta) = fs::symlink_metadata(&compat_link) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&compat_link) {
+                    if target == Path::new("contractor.keychain-db") {
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = fs::remove_file(&compat_link);
+        }
+        std::os::unix::fs::symlink("contractor.keychain-db", &compat_link)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home_dir;
+    }
+    Ok(())
+}
+
+fn promote_legacy_login_keychain_to_canonical(home_dir: &Path) {
+    let canonical = home_dir.join(ISOLATED_KEYCHAIN_CANONICAL_REL_PATH);
+    let legacy = home_dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+    let canonical_is_reg = fs::symlink_metadata(&canonical)
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !canonical_is_reg {
+        let legacy_is_reg = fs::symlink_metadata(&legacy)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if legacy_is_reg && fs::rename(&legacy, &canonical).is_ok() {
+            set_file_mode_0600(&canonical);
+        }
+    }
+    let _ = ensure_login_keychain_compat_symlink(home_dir);
+}
+
+fn try_unlock_empty_password_keychain(
+    policy: ProcessPolicy,
+    profile: &GeneratedProfile,
+    kc_path: &Path,
+    env_map: &BTreeMap<String, String>,
+    work_dir: &Path,
+) -> bool {
+    let sec_bin = PathBuf::from("/usr/bin/security");
+    if !sec_bin.exists() || !kc_path.is_file() {
+        return false;
+    }
+    let canonical_kc = kc_path.canonicalize().unwrap_or_else(|_| kc_path.to_path_buf());
+    let kc_str = canonical_kc.to_string_lossy().into_owned();
+    let unlock_args = vec![
+        "unlock-keychain".to_owned(),
+        "-p".to_owned(),
+        String::new(),
+        kc_str,
+    ];
+    spawn_sandboxed(
+        policy,
+        profile,
+        &sec_bin,
+        &unlock_args,
+        env_map,
+        work_dir,
+        StdioMode::Null,
+        StdioMode::Null,
+        StdioMode::Null,
+    )
+    .ok()
+    .and_then(|ch| ch.wait_blocking().ok())
+    .is_some_and(|code| code == 0)
+}
+
+fn register_isolated_keychain_search_and_default(
+    policy: ProcessPolicy,
+    profile: &GeneratedProfile,
+    kc_path: &Path,
+    env_map: &BTreeMap<String, String>,
+    work_dir: &Path,
+) {
+    let sec_bin = PathBuf::from("/usr/bin/security");
+    if !sec_bin.exists() || !kc_path.is_file() {
+        return;
+    }
+    let canonical_kc = kc_path.canonicalize().unwrap_or_else(|_| kc_path.to_path_buf());
+    let kc_str = canonical_kc.to_string_lossy().into_owned();
+    for subcmd in ["list-keychains", "default-keychain"] {
+        let args = vec![
+            subcmd.to_owned(),
+            "-d".to_owned(),
+            "user".to_owned(),
+            "-s".to_owned(),
+            kc_str.clone(),
+        ];
+        if let Ok(ch) = spawn_sandboxed(
+            policy,
+            profile,
+            &sec_bin,
+            &args,
+            env_map,
+            work_dir,
+            StdioMode::Null,
+            StdioMode::Null,
+            StdioMode::Null,
+        ) {
+            let _ = ch.wait_blocking();
+        }
+    }
+}
+
 fn ensure_isolated_keychain_initialized(
     policy: ProcessPolicy,
     profile: &GeneratedProfile,
@@ -2169,7 +2309,7 @@ fn ensure_isolated_keychain_initialized(
     env_map: &BTreeMap<String, String>,
     work_dir: &Path,
 ) -> Result<(), String> {
-    let kc_path = sign_in_dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+    let kc_path = sign_in_dir.join(ISOLATED_KEYCHAIN_CANONICAL_REL_PATH);
     if let Some(parent) = kc_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -2178,12 +2318,19 @@ fn ensure_isolated_keychain_initialized(
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    if kc_path.is_file() {
-        return Ok(());
-    }
     let sec_bin = PathBuf::from("/usr/bin/security");
     if !sec_bin.exists() {
         return Ok(());
+    }
+    promote_legacy_login_keychain_to_canonical(sign_in_dir);
+    if kc_path.is_file() {
+        if try_unlock_empty_password_keychain(policy, profile, &kc_path, env_map, work_dir) {
+            register_isolated_keychain_search_and_default(
+                policy, profile, &kc_path, env_map, work_dir,
+            );
+            return Ok(());
+        }
+        let _ = fs::remove_file(&kc_path);
     }
     let kc_str = kc_path.to_string_lossy().into_owned();
     let create_args = vec![
@@ -2215,6 +2362,8 @@ fn ensure_isolated_keychain_initialized(
             create_err.trim()
         ));
     }
+    set_file_mode_0600(&kc_path);
+    let _ = ensure_login_keychain_compat_symlink(sign_in_dir);
 
     let settings_args = vec!["set-keychain-settings".to_owned(), kc_str];
     if let Ok(ch2) = spawn_sandboxed(
@@ -2230,12 +2379,15 @@ fn ensure_isolated_keychain_initialized(
     ) {
         let _ = ch2.wait_blocking();
     }
+    let _ = try_unlock_empty_password_keychain(policy, profile, &kc_path, env_map, work_dir);
+    register_isolated_keychain_search_and_default(policy, profile, &kc_path, env_map, work_dir);
     Ok(())
 }
 
-/// Unlock an isolated empty-password contractor keychain (`<home_dir>/Library/Keychains/login.keychain-db`)
-/// inside `profile` so both ephemeral per-job `0600` keychain copies and post-reboot `SecurityServer`
-/// sessions never block waiting on an interactive unlock prompt.
+/// Unlock an isolated empty-password contractor keychain (`<home_dir>/Library/Keychains/contractor.keychain-db`,
+/// with relative symlink `login.keychain-db -> contractor.keychain-db`) and register it as both the
+/// user keychain search list and default keychain inside `profile` so `go-keyring` / `security -i`
+/// token reads and refreshes never hit macOS `SecKeychainUnlock`'s loginwindow intercept or stale paths.
 pub fn unlock_isolated_keychain(
     policy: ProcessPolicy,
     profile: &GeneratedProfile,
@@ -2243,54 +2395,13 @@ pub fn unlock_isolated_keychain(
     env_map: &BTreeMap<String, String>,
     work_dir: &Path,
 ) {
-    let kc_path = home_dir.join(ISOLATED_KEYCHAIN_REL_PATH);
+    promote_legacy_login_keychain_to_canonical(home_dir);
+    let kc_path = home_dir.join(ISOLATED_KEYCHAIN_CANONICAL_REL_PATH);
     if !kc_path.is_file() {
         return;
     }
-    let sec_bin = PathBuf::from("/usr/bin/security");
-    if !sec_bin.exists() {
-        return;
-    }
-    let kc_str = kc_path.to_string_lossy().into_owned();
-    let unlock_args = vec![
-        "unlock-keychain".to_owned(),
-        "-p".to_owned(),
-        String::new(),
-        kc_str.clone(),
-    ];
-    if let Ok(ch) = spawn_sandboxed(
-        policy,
-        profile,
-        &sec_bin,
-        &unlock_args,
-        env_map,
-        work_dir,
-        StdioMode::Null,
-        StdioMode::Null,
-        StdioMode::Null,
-    ) {
-        let _ = ch.wait_blocking();
-    }
-    let list_args = vec![
-        "list-keychains".to_owned(),
-        "-d".to_owned(),
-        "user".to_owned(),
-        "-s".to_owned(),
-        kc_str,
-    ];
-    if let Ok(ch2) = spawn_sandboxed(
-        policy,
-        profile,
-        &sec_bin,
-        &list_args,
-        env_map,
-        work_dir,
-        StdioMode::Null,
-        StdioMode::Null,
-        StdioMode::Null,
-    ) {
-        let _ = ch2.wait_blocking();
-    }
+    let _ = try_unlock_empty_password_keychain(policy, profile, &kc_path, env_map, work_dir);
+    register_isolated_keychain_search_and_default(policy, profile, &kc_path, env_map, work_dir);
 }
 
 fn write_open_url_capture_shim(work_dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
@@ -2854,6 +2965,11 @@ pub async fn start_sandboxed_vendor_sign_in_with_mark_and_region(
                     );
                 }
                 if vendor_bg == ContractorVendor::Antigravity {
+                    let _ = write_signin_file_atomic_0600(
+                        &sign_in_dir_bg,
+                        ".gemini/antigravity-unified-session",
+                        b"",
+                    );
                     let _ = write_signin_file_atomic_0600(
                         &sign_in_dir_bg,
                         ".gemini/antigravity-cli/cache/acp-auth-state.json",
