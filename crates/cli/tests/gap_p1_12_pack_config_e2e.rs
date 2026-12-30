@@ -44,7 +44,7 @@ fn pcfg_02_explicit_section_is_honoured_and_validated() {
         &path,
         format!(
             "{base}\npack:\n  packs-dir: .advance/packs\n  fetch-timeout-sec: 30\n  approval: auto-reject\n  trust-roots:\n    - {}\n",
-            "ab".repeat(32)
+            "ab".repeat(1984)
         ),
     )
     .unwrap();

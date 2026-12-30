@@ -1762,9 +1762,13 @@ impl PackConfig {
             return Err("pack.fetch-timeout-sec must be in [1, 3600]".into());
         }
         for (i, root) in self.trust_roots.iter().enumerate() {
-            if root.len() != 64 || !root.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let valid_composite_pk = root.len() == 3968 && root.bytes().all(|b| b.is_ascii_hexdigit());
+            let valid_sha256_fp = root
+                .strip_prefix("sha256:")
+                .is_some_and(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !valid_composite_pk && !valid_sha256_fp {
                 return Err(format!(
-                    "pack.trust-roots[{i}] must be a 64-hex-char ed25519 public key"
+                    "pack.trust-roots[{i}] must be a 3968-hex-char ed25519-mldsa65 composite public key or `sha256:<64-hex>` fingerprint"
                 ));
             }
         }

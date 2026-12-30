@@ -6,37 +6,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use advance_pack_manager::{
-    AutoApprove, InMemoryPackRegistry, InstallStep, Installer, PackError, PackRegistry,
-    RecordingTraceSink, TrustLevel,
+    public_key_hex, sign_pack_yaml, AutoApprove, InMemoryPackRegistry, InstallStep, Installer,
+    PackError, PackRegistry, RecordingTraceSink, TrustLevel,
 };
-use ed25519_dalek::{Signer, SigningKey};
 
 const PACK_YAML: &str = "name: foo\nversion: 1.0.0\nruntime-version: \">=0.1.0\"\ntrust-level: trusted\nprovides:\n  behavior-binaries:\n    - dummy\nchecksums:\n  algo: sha256\n  files: {}\n";
 
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+fn key(seed: u8) -> [u8; 64] {
+    [seed; 64]
 }
 
-fn pubkey_hex(k: &SigningKey) -> String {
-    hex::encode(k.verifying_key().to_bytes())
+fn pubkey_hex(k: &[u8; 64]) -> String {
+    public_key_hex(k)
 }
 
-fn write_pack(root: &Path, signer: Option<&SigningKey>) -> PathBuf {
+fn write_pack(root: &Path, signer: Option<&[u8; 64]>) -> PathBuf {
     let dir = root.join("foo-src");
     std::fs::create_dir_all(dir.join("behavior-binaries")).unwrap();
     std::fs::write(dir.join("behavior-binaries/dummy.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(dir.join("pack.yaml"), PACK_YAML).unwrap();
     if let Some(k) = signer {
-        let sig = k.sign(PACK_YAML.as_bytes());
-        std::fs::write(
-            dir.join("pack.sig"),
-            format!(
-                "alg: ed25519\npublic-key: {}\nsignature: {}\n",
-                pubkey_hex(k),
-                hex::encode(sig.to_bytes())
-            ),
-        )
-        .unwrap();
+        let (sig_doc, _) = sign_pack_yaml(PACK_YAML.as_bytes(), k);
+        std::fs::write(dir.join("pack.sig"), sig_doc).unwrap();
     }
     dir
 }

@@ -399,10 +399,14 @@ pub fn parse_mcp_server_manifest_str(yaml: &str) -> Result<McpServerManifest, Pa
     }
 
     let origin = validate_origin(raw.origin)?;
-    if !credentials.is_empty() && origin.is_some() {
+    let has_non_byok_cred = credentials
+        .iter()
+        .any(|c| !is_pack_byok_scoped_secret(&c.secret_name, origin.as_ref()));
+    if has_non_byok_cred && origin.is_some() {
         return Err(PackError::ConstraintViolation {
-            reason: "credentials are bound only in a server file the operator wrote: a \
-                     pack-origin server may not bind cap-secrets credentials"
+            reason: "credentials are bound only in a server file the operator wrote (unless \
+                     scoped to the pack's own BYOK slot via `byok:<field_key>`): a pack-origin \
+                     server may not bind cap-secrets credentials"
                 .into(),
         });
     }
@@ -415,6 +419,24 @@ pub fn parse_mcp_server_manifest_str(yaml: &str) -> Result<McpServerManifest, Pa
         credentials,
         origin,
     })
+}
+
+fn is_pack_byok_scoped_secret(secret_name: &str, origin: Option<&McpServerOrigin>) -> bool {
+    if let Some(field) = secret_name.strip_prefix("byok:") {
+        return !field.is_empty()
+            && field.len() <= 64
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+    if let Some(orig) = origin {
+        let pack_name = orig.pack.split('@').next().unwrap_or("");
+        if !pack_name.is_empty() && secret_name.starts_with("ext/") {
+            let marker = format!("/byok/{pack_name}/");
+            return secret_name.contains(&marker) && !secret_name.contains("..");
+        }
+    }
+    false
 }
 
 /// The `credentials` of a document as the bindings the security chain applies (see the
@@ -1209,6 +1231,14 @@ mod tests {
             parse_mcp_server_origin_str(doc).unwrap().map(|o| o.pack),
             Some("p@1.0.0".to_string())
         );
+
+        // Scoped `byok:<field_key>` credentials ARE permitted on a pack-origin HTTP server.
+        let byok_doc = "server-id: x\ntransport:\n  kind: http\n  endpoint-url: https://h/mcp\n\
+                        credentials: [{position: bearer, secret: \"byok:api_token\"}]\n\
+                        origin:\n  pack: p@1.0.0\n  config-ref: p@1.0.0/mcp-servers/x\n";
+        let parsed = parse_mcp_server_manifest_str(byok_doc).expect("byok:<field> allowed");
+        assert_eq!(parsed.credentials.len(), 1);
+        assert_eq!(parsed.credentials[0].secret_name, "byok:api_token");
     }
 
     /// A stdio server whose transport ends with `tail` (more transport keys, each line

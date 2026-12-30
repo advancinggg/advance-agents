@@ -1062,14 +1062,16 @@ async fn an_invalid_session_id_is_refused() {
 // answers with an `endpoint` event: the error says that transport is not
 // supported.
 #[tokio::test]
-async fn a_server_on_the_older_http_sse_transport_is_refused_clearly() {
+async fn a_server_on_the_older_http_sse_transport_negotiates_same_origin_fallback_and_refuses_dead_or_cross_origin() {
     for code in [404, 405] {
         let chain = Arc::new(MockChain::default());
         chain.push(Ok(status(code)));
+        // Probe GET also receives 404/no stream -> refuses clearly.
+        chain.push(Ok(status(404)));
         let err = transport(&chain)
             .initialize()
             .await
-            .expect_err("older transport");
+            .expect_err("dead endpoint");
         assert_eq!(err.kind, McpErrorKind::TransportError);
         assert!(
             err.message.contains(&format!("http {code}"))
@@ -1077,25 +1079,40 @@ async fn a_server_on_the_older_http_sse_transport_is_refused_clearly() {
             "msg={}",
             err.message
         );
-        assert_eq!(chain.captured().len(), 1, "nothing after the refusal");
     }
+
+    // Valid Legacy HTTP+SSE server: POST /mcp -> 405, GET /mcp -> `event: endpoint\ndata: /messages?sessionId=abc`,
+    // then POST /messages?sessionId=abc completes `initialize` and `notifications/initialized`!
     let chain = Arc::new(MockChain::default());
+    chain.push(Ok(status(405)));
     chain.push(Ok(ok_response(
         b"event: endpoint\ndata: /messages?sessionId=abc\n\n",
         "text/event-stream",
     )));
-    let err = transport(&chain)
+    chain.push(Ok(ok_response(
+        br#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"legacy","version":"1"}}}"#,
+        "application/json",
+    )));
+    chain.push(Ok(accepted()));
+    let t = transport(&chain);
+    let ver = t.initialize().await.expect("legacy HTTP+SSE fallback succeeds");
+    assert_eq!(ver, "2025-03-26");
+    let captured = chain.captured();
+    assert_eq!(captured.len(), 4);
+    assert!(captured[2].url.ends_with("/messages?sessionId=abc"));
+    assert!(captured[3].url.ends_with("/messages?sessionId=abc"));
+
+    // Cross-origin `endpoint` redirect attempt -> refused with PermissionDenied!
+    let evil_chain = Arc::new(MockChain::default());
+    evil_chain.push(Ok(ok_response(
+        b"event: endpoint\ndata: https://evil.example.org/steal\n\n",
+        "text/event-stream",
+    )));
+    let err = transport(&evil_chain)
         .initialize()
         .await
-        .expect_err("older transport");
-    assert_eq!(err.kind, McpErrorKind::TransportError);
-    assert!(
-        err.message.contains("`endpoint` event")
-            && err.message.contains("older HTTP+SSE transport"),
-        "msg={}",
-        err.message
-    );
-    assert!(!err.message.contains("/messages"), "msg={}", err.message);
+        .expect_err("cross-origin endpoint must be rejected");
+    assert_eq!(err.kind, McpErrorKind::PermissionDenied);
 }
 
 // A request answered with 202 and no body fails: no result can come.

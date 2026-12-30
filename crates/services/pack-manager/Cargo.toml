@@ -24,6 +24,8 @@ fd-lock = { workspace = true }
 # Pack lane P3: `pack.sig` verification (`VerifyingKey::verify_strict`
 # over the pack.yaml bytes). Workspace pin =2.1.1 (BSD-3-Clause; cargo-deny allow-list).
 ed25519-dalek = { workspace = true }
+fips204 = { workspace = true }
+zeroize = { workspace = true }
 # Slice D (2026-05-25): tarball extract codec for non-Local install source AC-05.
 # flate2 wraps the .tar.gz file; tar reads entries inside spawn_blocking.
 flate2 = { workspace = true }

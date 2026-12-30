@@ -1,14 +1,14 @@
 [workspace]
-members = ["crates/shared-types", "crates/agent-behavior-native", "crates/runtime", "crates/cli", "crates/runtime-compose", "crates/git", "crates/capabilities/cap-fs", "crates/capabilities/cap-secrets", "crates/capabilities/cap-http", "crates/capabilities/cap-llm", "crates/capabilities/cap-grant", "crates/capabilities/cap-memory", "crates/capabilities/cap-tools", "crates/capabilities/cap-skills", "crates/capabilities/cap-mcp", "crates/capabilities/cap-channel", "crates/capabilities/cap-lifecycle", "crates/capabilities/cap-data", "crates/capabilities/cap-ui", "crates/capabilities/cap-sandbox", "crates/capabilities/cap-contractors", "crates/database", "crates/event-bus", "crates/cost-tracker", "crates/messaging", "crates/messaging/reply-tracker", "crates/run-manager", "crates/scheduler", "crates/scheduler/auto-loop", "crates/context-engine", "crates/services/pack-manager", "crates/services/observability-xtask", "crates/system-acceptance", "crates/build-agent", "crates/client-api", "crates/genui", "crates/advance-core", "crates/embedded-runtime-bridge", "crates/advance-home"]
+members = ["crates/shared-types", "crates/agent-behavior-native", "crates/runtime", "crates/cli", "crates/runtime-compose", "crates/git", "crates/capabilities/cap-fs", "crates/capabilities/cap-secrets", "crates/capabilities/cap-http", "crates/capabilities/cap-llm", "crates/capabilities/cap-grant", "crates/capabilities/cap-memory", "crates/capabilities/cap-tools", "crates/capabilities/cap-skills", "crates/capabilities/cap-mcp", "crates/capabilities/cap-channel", "crates/capabilities/cap-lifecycle", "crates/capabilities/cap-data", "crates/capabilities/cap-ui", "crates/capabilities/cap-sandbox", "crates/capabilities/cap-contractors", "crates/database", "crates/event-bus", "crates/cost-tracker", "crates/messaging", "crates/messaging/reply-tracker", "crates/run-manager", "crates/scheduler", "crates/scheduler/auto-loop", "crates/context-engine", "crates/services/pack-manager", "crates/services/observability-xtask", "crates/system-acceptance", "crates/build-agent", "crates/client-api", "crates/genui", "crates/advance-core", "crates/embedded-runtime-bridge", "crates/advance-home", "crates/packs/pack-guest-sdk"]
 exclude = ["crates/packs/agenda-tools", "crates/runtime/tests/fixtures/guest-rust-minimal", "crates/runtime/tests/fixtures/guest-rust-with-caps", "crates/runtime/tests/fixtures/guest-rust-j01-skeleton", "crates/runtime/tests/fixtures/guest-rust-mem-skeleton", "crates/runtime/tests/fixtures/guest-rust-hello-llm", "crates/runtime/tests/fixtures/guest-rust-llm-tools", "crates/runtime/tests/fixtures/guest-rust-callables", "crates/runtime-compose/tests/fixtures/guest-rust-ext-probe", "crates/runtime-compose/tests/fixtures/guest-rust-llm-noerr", "crates/system-acceptance/tests/fixtures/guest-rust-llm-stream", "crates/system-acceptance/tests/fixtures/guest-rust-llm-stream-abandon"]
 resolver = "2"
 
 [workspace.package]
 # Single source of truth for every member crate version (pre-genesis unification,
 # OPEN-CORE-PUBLISH-RUNBOOK §Pre-genesis #1). Members inherit via
-# `version.workspace = true`. Consumers pin releases by git tag (v0.1.114), so this
+# `version.workspace = true`. Consumers pin releases by git tag (v0.1.115), so this
 # version and the release tag must move together.
-version = "0.1.114"
+version = "0.1.115"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # The public OSS remote (final name adjudicated 2026-08-07: the ORIGINAL URL is kept
@@ -186,6 +186,7 @@ rustix = { version = "=0.38.44", default-features = false, features = ["std", "f
 # `zeroize`); no `rand_core` — production never generates keys, and the witness tests
 # derive deterministic keys from fixed seeds.
 ed25519-dalek = "=2.1.1"
+fips204 = "=0.5.2"
 # Pack lane P3: the cli `HttpsRegistryClient` (registry index + tarball
 # download) shares cap-http's exact reqwest posture, so the pin moves from cap-http's
 # manifest to here (single source of truth). rustls-tls avoids native-tls/openssl;

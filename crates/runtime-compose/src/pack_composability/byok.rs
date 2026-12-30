@@ -150,6 +150,11 @@ pub struct PackByokField {
     /// `"cloudflare_api"`, `"github_pat"`).
     #[serde(default)]
     pub shared_provider: Option<String>,
+    /// When `true`, this field holds non-secret public metadata (such as region, account label,
+    /// or query identifier) that may be projected safely to the pack's own sandboxed WASM runtime.
+    /// Defaults to `false` (strict write-only secret).
+    #[serde(default)]
+    pub public: bool,
     #[serde(default)]
     pub placeholder: Option<String>,
     #[serde(default = "default_true")]
@@ -211,6 +216,7 @@ impl Default for HomeByokState {
 
 struct GlobalByokRegistry {
     homes: HashMap<PathBuf, HomeByokState>,
+    last_prefix: Option<String>,
     trust_policy: Arc<dyn PackTrustPolicy>,
     custom_preflights: HashMap<String, CustomPreflightFn>,
     scoped_preflights: HashMap<String, ScopedCustomPreflightFn>,
@@ -224,6 +230,7 @@ fn registry() -> &'static Mutex<GlobalByokRegistry> {
     REG.get_or_init(|| {
         Mutex::new(GlobalByokRegistry {
             homes: HashMap::new(),
+            last_prefix: None,
             trust_policy: Arc::new(ExplicitGrantsOnlyTrustPolicy),
             custom_preflights: HashMap::new(),
             scoped_preflights: HashMap::new(),
@@ -232,6 +239,15 @@ fn registry() -> &'static Mutex<GlobalByokRegistry> {
             telemetry_providers: HashMap::new(),
         })
     })
+}
+
+/// Active `ExtensionSecrets` prefix used to namespace BYOK credential slots.
+pub fn active_byok_secret_prefix() -> String {
+    let guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .last_prefix
+        .clone()
+        .unwrap_or_else(|| "ext/pack-chrome/".to_string())
 }
 
 /// Register the host's [`PackTrustPolicy`] governing cross-pack `shared_provider` keyring access.
@@ -409,6 +425,9 @@ fn derive_profile_id_from_label(
 pub fn bind_home_secrets(home: &Path, secrets: Option<ExtensionSecrets>) {
     let key = canonical_or_owned(home);
     let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ref s) = secrets {
+        guard.last_prefix = Some(s.prefix().to_string());
+    }
     let entry = guard.homes.entry(key).or_default();
     entry.secrets = secrets;
 }
@@ -540,7 +559,7 @@ pub fn grant_shared_provider_to_pack(
 
 /// Enumerate installed packs `<home>/.advance/packs/<name>@<version>` keeping the highest lexical
 /// version directory per canonical `pack_name`.
-fn discover_installed_pack_dirs(home: &Path) -> BTreeMap<String, PathBuf> {
+pub fn discover_installed_pack_dirs(home: &Path) -> BTreeMap<String, PathBuf> {
     let packs_root = home.join(".advance").join("packs");
     let Ok(meta) = fs::symlink_metadata(&packs_root) else {
         return BTreeMap::new();

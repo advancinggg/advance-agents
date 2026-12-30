@@ -16,22 +16,16 @@ use advance_cli::pack_bridges::{
     PackSkillBridge,
 };
 use advance_pack_manager::{
-    AutoApprove, InMemoryPackRegistry, Installer, McpTransportDecl, PackError, PackRegistry,
-    SecretStore, SecretValue,
+    public_key_hex, sign_pack_yaml, AutoApprove, InMemoryPackRegistry, Installer,
+    McpTransportDecl, PackError, PackRegistry, SecretStore, SecretValue,
 };
 use cap_fs::meta_schema::{FieldType, MetaSchemaLoader};
 use cap_grant::preset::PresetRegistry;
 use cap_mcp::McpTransportSpec;
 use cap_skills::{AdminPoolStorage, Provenance, TrustLevel};
-use ed25519_dalek::{Signer, SigningKey};
 
-/// FIXTURE (P3 §4.1): since lane P3 an unsigned `trust-level: trusted` claim is
-/// DOWNGRADED to `untrusted` at install, so a fixture pack is only effectively
-/// trusted when its `pack.yaml` is signed by a configured trust root. The
-/// "trusted" packs below carry a `pack.sig` from this fixed key and the
-/// installer is given its public key as the sole root.
-fn trust_root_key() -> SigningKey {
-    SigningKey::from_bytes(&[42u8; 32])
+fn trust_root_seed() -> [u8; 64] {
+    [42u8; 64]
 }
 
 const MCP_STDIO: &str = "server-id: local-tools\ndescription: stdio server\ntransport:\n  kind: stdio\n  command: /usr/bin/true\n  args: []\nsecret-refs:\n  API_TOKEN: mcp-token\n";
@@ -76,17 +70,8 @@ fn write_pack(root: &Path, name: &str, trust: &str) -> PathBuf {
     let pack_yaml = format!("name: {name}\nversion: 1.0.0\nruntime-version: \">=0.1.0\"\ntrust-level: {trust}\nprovides:\n  skills:\n    - web-search\n  mcp-servers:\n    - local\n    - remote\n    - loopback\n    - keyed\n    - envy\n  presets:\n    - data-readonly\n  meta-schema-extensions:\n    - todo\n  memory-seeds:\n    - base\nchecksums:\n  algo: sha256\n  files: {{}}\n");
     std::fs::write(dir.join("pack.yaml"), &pack_yaml).unwrap();
     if trust == "trusted" {
-        let key = trust_root_key();
-        let sig = key.sign(pack_yaml.as_bytes());
-        std::fs::write(
-            dir.join("pack.sig"),
-            format!(
-                "alg: ed25519\npublic-key: {}\nsignature: {}\n",
-                hex::encode(key.verifying_key().to_bytes()),
-                hex::encode(sig.to_bytes())
-            ),
-        )
-        .unwrap();
+        let (sig_doc, _) = sign_pack_yaml(pack_yaml.as_bytes(), &trust_root_seed());
+        std::fs::write(dir.join("pack.sig"), sig_doc).unwrap();
     }
     dir
 }
@@ -94,9 +79,7 @@ fn write_pack(root: &Path, name: &str, trust: &str) -> PathBuf {
 async fn registry_with(packs: &Path, srcs: &[PathBuf]) -> Arc<dyn PackRegistry> {
     let registry = Arc::new(InMemoryPackRegistry::new(packs.to_path_buf()));
     let inst = Installer::new(packs, registry.clone(), "0.1.0", Arc::new(AutoApprove))
-        .with_trust_roots(vec![hex::encode(
-            trust_root_key().verifying_key().to_bytes(),
-        )]);
+        .with_trust_roots(vec![public_key_hex(&trust_root_seed())]);
     for s in srcs {
         inst.install(s.to_str().unwrap()).await.expect("install");
     }

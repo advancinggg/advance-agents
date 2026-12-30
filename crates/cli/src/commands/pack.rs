@@ -612,11 +612,11 @@ pub fn build_pack(src: &Path, out_root: &Path) -> Result<BuiltPack, PackBuildErr
 
 // ── `advance pack keygen` / `sign` / `bundle` ────────────────
 
-/// Sign `<dir>/pack.yaml` with `secret` (an ed25519 seed), write `<dir>/pack.sig`, and return
-/// the lower-case hex public key (the trust root operators list in `pack.trust-roots`).
+/// Sign `<dir>/pack.yaml` with `secret` (a 64-byte PQ-Hybrid `ed25519-mldsa65` seed), write
+/// `<dir>/pack.sig`, and return the lower-case hex composite public key (`pack.trust-roots`).
 /// Re-signing overwrites an existing `pack.sig` — the normal flow after editing the manifest.
 /// The written signature is verified with the installer's own verifier before returning.
-pub fn sign_pack(dir: &Path, secret: &[u8; 32]) -> Result<String, PackBuildError> {
+pub fn sign_pack(dir: &Path, secret: &[u8; 64]) -> Result<String, PackBuildError> {
     let manifest_path = dir.join("pack.yaml");
     let bytes = std::fs::read(&manifest_path)
         .map_err(|e| PackBuildError::Io(format!("{}: {e}", manifest_path.display())))?;
@@ -667,38 +667,39 @@ pub fn bundle_pack_with(
         .map_err(|e| PackBuildError::Pack(e.to_string()))
 }
 
-/// Read a signing key file: 64 hex chars (what `keygen` writes; surrounding whitespace
-/// ignored) or exactly 32 raw bytes.
-pub fn read_signing_key(path: &Path) -> Result<[u8; 32], PackBuildError> {
+/// Read a PQ-Hybrid signing key file: 128 hex chars (what `keygen` writes; surrounding whitespace
+/// ignored) or exactly 64 raw bytes.
+pub fn read_signing_key(path: &Path) -> Result<[u8; 64], PackBuildError> {
     let raw =
         std::fs::read(path).map_err(|e| PackBuildError::Io(format!("{}: {e}", path.display())))?;
-    if raw.len() == 32 {
-        let mut seed = [0u8; 32];
+    if raw.len() == 64 {
+        let mut seed = [0u8; 64];
         seed.copy_from_slice(&raw);
         return Ok(seed);
     }
     let text = std::str::from_utf8(&raw)
         .map_err(|_| {
-            PackBuildError::Manifest("signing key must be 64 hex chars or 32 raw bytes".into())
+            PackBuildError::Manifest("signing key must be 128 hex chars or 64 raw bytes".into())
         })?
         .trim();
-    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if text.len() != 128 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(PackBuildError::Manifest(
-            "signing key must be 64 hex chars or 32 raw bytes".into(),
+            "signing key must be 128 hex chars or 64 raw bytes".into(),
         ));
     }
     let bytes = hex::decode(text).map_err(|e| PackBuildError::Manifest(e.to_string()))?;
-    let mut seed = [0u8; 32];
+    let mut seed = [0u8; 64];
     seed.copy_from_slice(&bytes);
     Ok(seed)
 }
 
-/// Generate an ed25519 signing key from OS randomness, write it to `out` as 64 hex chars
-/// (created exclusively, mode 0600 on Unix), and return the public key hex.
+/// Generate a 64-byte PQ-Hybrid (`ed25519-mldsa65`) signing key from OS randomness, write it to
+/// `out` as 128 hex chars (created exclusively, mode 0600 on Unix), and return the composite
+/// public key hex.
 pub fn generate_signing_key(out: &Path) -> Result<String, PackBuildError> {
     use rand::RngCore;
     use std::io::Write;
-    let mut seed = [0u8; 32];
+    let mut seed = [0u8; 64];
     rand::rngs::OsRng.fill_bytes(&mut seed);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

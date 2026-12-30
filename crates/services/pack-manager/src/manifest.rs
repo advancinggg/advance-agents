@@ -173,7 +173,7 @@ fn validate_provides_names(kind: &str, names: &[String]) -> Result<(), PackError
 /// pre-parse scan flagging them is a defense-in-depth false positive
 /// rather than a real reject. The flat-document policy means no pack
 /// SHOULD need anchors/aliases at all.
-pub(crate) fn yaml_has_alias_refs(text: &str) -> bool {
+pub fn yaml_has_alias_refs(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {

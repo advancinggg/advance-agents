@@ -1,0 +1,55 @@
+package advance:runtime@0.1.0;
+
+interface agent-callables {
+    enum callable-source { host-fn, wasm-tool, mcp-tool }
+
+    record callable-definition {
+        name: string,
+        description: string,
+        parameters: string,
+        source: callable-source,
+        idempotent: option<bool>,
+    }
+
+    record callable-result {
+        call-id: string,
+        content: string,
+        is-error: bool,
+    }
+
+    variant callable-error {
+        not-found(string),
+        permission-denied(string),
+        invalid-arguments(string),
+        repetition-terminated(string),
+        budget-exceeded(string),
+        internal(string),
+    }
+
+    list-callables: func() -> result<list<callable-definition>, callable-error>;
+    invoke-callable: func(call-id: string, name: string, arguments: string)
+        -> result<callable-result, callable-error>;
+}
+
+interface tool-exports {
+    record method-info {
+        name: string,
+        description: option<string>,
+        input-schema: option<string>,
+        output-schema: option<string>,
+        idempotent: option<bool>,
+    }
+
+    record tool-description {
+        description: string,
+        methods: list<method-info>,
+    }
+
+    describe: func() -> tool-description;
+    execute: func(method: string, params: list<u8>) -> result<list<u8>, string>;
+}
+
+world pack-guest {
+    import agent-callables;
+    export tool-exports;
+}

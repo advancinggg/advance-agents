@@ -13,9 +13,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use advance_pack_manager::{public_key_hex, sign_pack_yaml};
 use assert_cmd::Command;
 use axum::{extract::State, routing::get, Router};
-use ed25519_dalek::{Signer, SigningKey};
 use predicates::prelude::*;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -36,21 +36,13 @@ fn init_workspace(root: &Path, extra_pack_yaml: &str) -> PathBuf {
     ws
 }
 
-fn write_signed_pack(root: &Path, key: &SigningKey) -> PathBuf {
+fn write_signed_pack(root: &Path, key: &[u8; 64]) -> PathBuf {
     let dir = root.join("foo-src");
     std::fs::create_dir_all(dir.join("behavior-binaries")).unwrap();
     std::fs::write(dir.join("behavior-binaries/dummy.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(dir.join("pack.yaml"), PACK_YAML).unwrap();
-    let sig = key.sign(PACK_YAML.as_bytes());
-    std::fs::write(
-        dir.join("pack.sig"),
-        format!(
-            "alg: ed25519\npublic-key: {}\nsignature: {}\n",
-            hex::encode(key.verifying_key().to_bytes()),
-            hex::encode(sig.to_bytes())
-        ),
-    )
-    .unwrap();
+    let (sig_doc, _) = sign_pack_yaml(PACK_YAML.as_bytes(), key);
+    std::fs::write(dir.join("pack.sig"), sig_doc).unwrap();
     dir
 }
 
@@ -61,8 +53,8 @@ fn hex_of(bytes: &[u8]) -> String {
 #[test]
 fn cw_01_trust_roots_from_config_keep_a_root_signed_pack_trusted() {
     let tmp = TempDir::new().unwrap();
-    let key = SigningKey::from_bytes(&[7u8; 32]);
-    let pk = hex::encode(key.verifying_key().to_bytes());
+    let key = [7u8; 64];
+    let pk = public_key_hex(&key);
     let src = write_signed_pack(tmp.path(), &key);
 
     // Root configured → trusted survives.

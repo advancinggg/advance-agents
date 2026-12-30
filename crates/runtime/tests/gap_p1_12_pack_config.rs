@@ -17,13 +17,15 @@ fn pc_01_defaults_are_the_documented_ones_and_validate() {
 
 #[test]
 fn pc_02_yaml_shape_kebab_case_and_deny_unknown_fields() {
-    let cfg: PackConfig = serde_yml::from_str(
-        "packs-dir: .advance/packs\nfetch-timeout-sec: 30\napproval: auto-reject\ntrust-roots:\n  - abababababababababababababababababababababababababababababababab\nregistry-url: https://registry.example.com\n",
-    )
+    let cfg: PackConfig = serde_yml::from_str(&format!(
+        "packs-dir: .advance/packs\nfetch-timeout-sec: 30\napproval: auto-reject\ntrust-roots:\n  - {}\n  - sha256:{}\nregistry-url: https://registry.example.com\n",
+        "ab".repeat(1984),
+        "cd".repeat(32)
+    ))
     .expect("full section parses");
     assert_eq!(cfg.fetch_timeout_sec, 30);
     assert_eq!(cfg.approval, PackApprovalPolicy::AutoReject);
-    assert_eq!(cfg.trust_roots.len(), 1);
+    assert_eq!(cfg.trust_roots.len(), 2);
     assert_eq!(
         cfg.registry_url.as_deref(),
         Some("https://registry.example.com")
@@ -62,11 +64,11 @@ fn pc_03_validate_rejects_bad_shapes() {
         ),
         (
             "non-hex trust root",
-            Box::new(|c| c.trust_roots = vec!["zz".repeat(32)]),
+            Box::new(|c| c.trust_roots = vec!["zz".repeat(1984)]),
         ),
         (
-            "short trust root",
-            Box::new(|c| c.trust_roots = vec!["ab".repeat(16)]),
+            "legacy 32-byte single-curve ed25519 trust root rejected",
+            Box::new(|c| c.trust_roots = vec!["ab".repeat(32)]),
         ),
         (
             "plain http registry on a public host",

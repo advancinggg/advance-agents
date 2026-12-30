@@ -1313,14 +1313,14 @@ done
     // A pack workflow's register-mcp-server writes the operator file and makes the
     // server callable; applying it again succeeds; uninstalling the pack removes the file.
     /// The signing key whose public key the pack homes below trust.
-    fn trusted_key() -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(&[42u8; 32])
+    fn trusted_seed() -> [u8; 64] {
+        [42u8; 64]
     }
 
-    /// A home declaring `mcp` and `lifecycle` whose `pack.trust-roots` names [`trusted_key`],
+    /// A home declaring `mcp` and `lifecycle` whose `pack.trust-roots` names [`trusted_seed`],
     /// with `tail` appended to its runtime config.
     fn pack_home(tail: &str) -> Home {
-        let pk = hex::encode(trusted_key().verifying_key().to_bytes());
+        let pk = advance_pack_manager::public_key_hex(&trusted_seed());
         home(
             "capabilities:\n  mcp: true\n  lifecycle: true\n",
             KEY_ENV,
@@ -1355,10 +1355,6 @@ done
     /// `transport` (the lines after `kind: stdio`), and whose workflow `mcp` registers it.
     /// Returns the pack's source directory.
     fn signed_stdio_pack(home: &Home, name: &str, server_id: &str, transport: &str) -> PathBuf {
-        use ed25519_dalek::Signer;
-
-        let key = trusted_key();
-        let pk = hex::encode(key.verifying_key().to_bytes());
         let src = home.root.parent().unwrap().join("src/p");
         std::fs::create_dir_all(src.join("mcp-servers")).unwrap();
         std::fs::create_dir_all(src.join("workflows")).unwrap();
@@ -1381,16 +1377,9 @@ done
              algo: sha256\n  files: {{}}\n"
         );
         std::fs::write(src.join("pack.yaml"), &pack_yaml).unwrap();
-        let sig = key.sign(pack_yaml.as_bytes());
-        std::fs::write(
-            src.join("pack.sig"),
-            format!(
-                "alg: ed25519\npublic-key: {}\nsignature: {}\n",
-                pk,
-                hex::encode(sig.to_bytes())
-            ),
-        )
-        .unwrap();
+        let (sig_doc, _) =
+            advance_pack_manager::sign_pack_yaml(pack_yaml.as_bytes(), &trusted_seed());
+        std::fs::write(src.join("pack.sig"), sig_doc).unwrap();
         src
     }
 
@@ -1580,7 +1569,7 @@ done
             env!("CARGO_PKG_VERSION"),
             Arc::new(advance_pack_manager::AutoApprove),
         )
-        .with_trust_roots(vec![hex::encode(trusted_key().verifying_key().to_bytes())])
+        .with_trust_roots(vec![advance_pack_manager::public_key_hex(&trusted_seed())])
         .install(src.to_str().unwrap())
         .await
         .expect("install before boot");
@@ -2605,7 +2594,7 @@ done
         let (anonymous_double, anonymous_port) = guarded_double().await;
         let endpoint = format!("http://127.0.0.1:{port}/mcp");
 
-        let pk = hex::encode(trusted_key().verifying_key().to_bytes());
+        let pk = advance_pack_manager::public_key_hex(&trusted_seed());
         let home = home(
             "capabilities:\n  fs: true\n  mcp: true\n",
             KEY_ENV,

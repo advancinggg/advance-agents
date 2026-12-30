@@ -179,6 +179,8 @@ struct Session {
     id: Option<String>,
     /// The protocol version agreed when the session started.
     protocol_version: Option<&'static str>,
+    /// Same-origin POST URL negotiated via Legacy `HTTP+SSE` `event: endpoint`, if active.
+    legacy_post_url: Option<String>,
 }
 
 /// Why and when a transport closed.
@@ -407,18 +409,38 @@ impl HttpMcpTransport {
         required: Option<&'static str>,
     ) -> Result<&'static str, McpError> {
         let id = self.allocate_id();
-        let body = message_body(&JsonRpcRequest::new(id, "initialize", initialize_params()))?;
-        let response = self
-            .post(None, &Session::default(), body)
+        let init_body = message_body(&JsonRpcRequest::new(id, "initialize", initialize_params()))?;
+        let mut bootstrap_session = Session::default();
+        let mut response = self
+            .post(None, &bootstrap_session, init_body.clone())
             .await
             .map_err(|e| with_step("initialize", e))?;
+
+        // Legacy HTTP+SSE automatic negotiation:
+        // 1) If POST returned 404 or 405, probe `GET` on `endpoint_url` for `event: endpoint`;
+        // 2) Or if POST itself returned a `text/event-stream` carrying `event: endpoint`.
         if matches!(response.status, 404 | 405) {
-            return Err(McpError::transport(format!(
-                "initialize: http {}: the endpoint does not take MCP messages by POST; \
-                 {OLD_TRANSPORT}",
-                response.status
-            )));
+            if let Some(legacy_url) = self.probe_legacy_sse_endpoint().await? {
+                bootstrap_session.legacy_post_url = Some(legacy_url);
+                response = self
+                    .post(None, &bootstrap_session, init_body)
+                    .await
+                    .map_err(|e| with_step("initialize", e))?;
+            } else {
+                return Err(McpError::transport(format!(
+                    "initialize: http {}: the endpoint does not take MCP messages by POST; \
+                     {OLD_TRANSPORT}",
+                    response.status
+                )));
+            }
+        } else if let Some(legacy_url) = self.extract_inline_legacy_endpoint(&response)? {
+            bootstrap_session.legacy_post_url = Some(legacy_url);
+            response = self
+                .post(None, &bootstrap_session, init_body)
+                .await
+                .map_err(|e| with_step("initialize", e))?;
         }
+
         let session_id = session_id_of(&response);
         let result = self
             .answer(response, id)
@@ -434,6 +456,7 @@ impl HttpMcpTransport {
             epoch: self.session().epoch + 1,
             id: session_id,
             protocol_version: Some(version),
+            legacy_post_url: bootstrap_session.legacy_post_url,
         };
         let body = message_body(&JsonRpcNotification::new("notifications/initialized", None))?;
         let response = self
@@ -443,6 +466,47 @@ impl HttpMcpTransport {
         accepted(&response).map_err(|e| with_step("notifications/initialized", e))?;
         *self.session() = session;
         Ok(version)
+    }
+
+    async fn probe_legacy_sse_endpoint(&self) -> Result<Option<String>, McpError> {
+        self.fail_if_closed()?;
+        let req = HttpRequest {
+            method: HttpMethod::Get,
+            url: self.endpoint_url.clone(),
+            headers: vec![("accept".to_string(), "text/event-stream".to_string())],
+            body: Vec::new(),
+        };
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            self.options.request_timeout,
+            self.chain.execute(&self.server_id, req, &self.capability),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        if !(200..300).contains(&resp.status) {
+            return Ok(None);
+        }
+        self.extract_inline_legacy_endpoint(&resp)
+    }
+
+    fn extract_inline_legacy_endpoint(
+        &self,
+        response: &HttpResponse,
+    ) -> Result<Option<String>, McpError> {
+        if !(200..300).contains(&response.status) {
+            return Ok(None);
+        }
+        let content_type = header(response, "content-type").unwrap_or_default();
+        let media_type = content_type.split(';').next().unwrap_or_default().trim();
+        if !media_type.eq_ignore_ascii_case("text/event-stream") {
+            return Ok(None);
+        }
+        let Some(raw_ep) = find_sse_endpoint_event(&response.body) else {
+            return Ok(None);
+        };
+        let resolved = resolve_same_origin_mcp_endpoint(&self.endpoint_url, &raw_ep)?;
+        Ok(Some(resolved))
     }
 
     /// POST one JSON-RPC message through the security chain in `session`, for
@@ -476,7 +540,10 @@ impl HttpMcpTransport {
         }
         let http_req = HttpRequest {
             method: HttpMethod::Post,
-            url: self.endpoint_url.clone(),
+            url: session
+                .legacy_post_url
+                .clone()
+                .unwrap_or_else(|| self.endpoint_url.clone()),
             headers,
             body,
         };
@@ -713,6 +780,93 @@ fn decode_sse(body: &[u8], expected_id: u64) -> Result<Answer, McpError> {
     Err(McpError::invalid_response(format!(
         "no jsonrpc response with id={expected_id} in sse stream"
     )))
+}
+
+fn find_sse_endpoint_event(body: &[u8]) -> Option<String> {
+    if body.len() > MAX_SSE_TOTAL_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let mut cur_event: Option<&str> = None;
+    let mut cur_data: Vec<&str> = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if cur_event == Some("endpoint") && !cur_data.is_empty() {
+                return Some(cur_data.join("\n").trim().to_string());
+            }
+            cur_event = None;
+            cur_data.clear();
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, val) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => cur_event = Some(val.trim()),
+            "data" => cur_data.push(val),
+            _ => {}
+        }
+    }
+    if cur_event == Some("endpoint") && !cur_data.is_empty() {
+        return Some(cur_data.join("\n").trim().to_string());
+    }
+    None
+}
+
+fn resolve_same_origin_mcp_endpoint(base_url: &str, raw_target: &str) -> Result<String, McpError> {
+    let target = raw_target.trim();
+    if target.is_empty()
+        || target.len() > 2048
+        || target.contains('{')
+        || target.contains('}')
+        || target.chars().any(char::is_control)
+    {
+        return Err(McpError::transport(
+            "invalid legacy HTTP+SSE endpoint event target",
+        ));
+    }
+    let (base_scheme, base_rest) = base_url
+        .split_once("://")
+        .ok_or_else(|| McpError::transport("invalid base url"))?;
+    let base_authority = base_rest.split(['/', '?', '#']).next().unwrap_or("");
+    if base_authority.is_empty() {
+        return Err(McpError::transport("invalid base url authority"));
+    }
+    let base_origin = format!("{base_scheme}://{base_authority}");
+    if target.starts_with("https://") || target.starts_with("http://") {
+        let (t_scheme, t_rest) = target
+            .split_once("://")
+            .ok_or_else(|| McpError::transport("invalid legacy endpoint url"))?;
+        let t_auth = t_rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !t_scheme.eq_ignore_ascii_case(base_scheme)
+            || !t_auth.eq_ignore_ascii_case(base_authority)
+        {
+            return Err(McpError::new(
+                McpErrorKind::PermissionDenied,
+                "cross-origin legacy HTTP+SSE endpoint rejected",
+            ));
+        }
+        return Ok(target.to_string());
+    }
+    if target.starts_with('/') {
+        return Ok(format!("{base_origin}{target}"));
+    }
+    let base_path = base_rest
+        .strip_prefix(base_authority)
+        .unwrap_or("/")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/");
+    let parent = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    Ok(format!("{base_origin}{parent}{target}"))
 }
 
 /// One SSE event block being read.

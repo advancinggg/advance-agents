@@ -163,13 +163,17 @@ impl PackMcpBridge {
                     }));
                 }
                 let host = endpoint_host(&endpoint_url).to_string();
+                let resolved_creds = rewrite_pack_byok_credentials(
+                    &manifest.credentials,
+                    &resolution.pack_name,
+                );
                 McpTransportSpec::Http {
                     endpoint_url,
                     capability: HttpCapability {
                         allowlist: Allowlist {
                             patterns: vec![host],
                         },
-                        credentials: Vec::new(),
+                        credentials: resolved_creds,
                         component_id: manifest.server_id.clone(),
                     },
                 }
@@ -323,19 +327,56 @@ pub trait McpEntrySink: Send + Sync {
     fn deregister(&self, server_id: &str) -> Result<(), PackBridgeError>;
 }
 
-/// Refuse a pack's server manifest that binds `credentials`: only a server file the
-/// operator wrote may bind cap-secrets credentials to an http server's requests.
+/// Refuse a pack's server manifest that binds raw arbitrary `cap-secrets` credentials;
+/// permit credentials explicitly scoped to the pack's own BYOK slot (`byok:<field_key>`).
 fn refuse_credentials(manifest: &McpServerManifest, pack: &str) -> Result<(), PackBridgeError> {
-    if manifest.credentials.is_empty() {
+    let pack_name = pack.split('@').next().unwrap_or("");
+    let all_byok_scoped = manifest.credentials.iter().all(|c| {
+        if let Some(field) = c.secret_name.strip_prefix("byok:") {
+            !field.is_empty()
+                && field.len() <= 64
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        } else if !pack_name.is_empty() && c.secret_name.starts_with("ext/") {
+            let marker = format!("/byok/{pack_name}/");
+            c.secret_name.contains(&marker) && !c.secret_name.contains("..")
+        } else {
+            false
+        }
+    });
+    if all_byok_scoped {
         return Ok(());
     }
     Err(PackBridgeError::Pack(PackError::ConstraintViolation {
         reason: format!(
-            "mcp-server {} of pack {pack} binds credentials; pack-origin http servers may not \
-             bind cap-secrets credentials (only an operator's own server file may)",
+            "mcp-server {} of pack {pack} binds credentials outside `byok:<field_key>`; \
+             pack-origin http servers may not bind cap-secrets credentials \
+             (only an operator's own server file or `byok:<field_key>` may)",
             manifest.server_id
         ),
     }))
+}
+
+fn rewrite_pack_byok_credentials(
+    creds: &[advance_shared_types::security_validator::CredentialBinding],
+    pack_name: &str,
+) -> Vec<advance_shared_types::security_validator::CredentialBinding> {
+    let prefix = crate::pack_composability::byok::active_byok_secret_prefix();
+    creds
+        .iter()
+        .map(|c| {
+            let secret_name = if let Some(field) = c.secret_name.strip_prefix("byok:") {
+                format!("{prefix}byok/{pack_name}/{field}")
+            } else {
+                c.secret_name.clone()
+            };
+            advance_shared_types::security_validator::CredentialBinding {
+                position: c.position.clone(),
+                secret_name,
+            }
+        })
+        .collect()
 }
 
 /// The refusal of a workflow step's secret-ref named as one of the manifest's `env` literals: a
