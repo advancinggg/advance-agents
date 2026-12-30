@@ -1,19 +1,19 @@
 <svg width="1600" height="520" viewBox="0 0 1600 520" fill="none" xmlns="http://www.w3.org/2000/svg">
   <rect width="1600" height="520" fill="#000000"/>
-  <circle cx="161" cy="260" r="180" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
-  <circle cx="161" cy="260" r="280" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1" stroke-dasharray="4 8"/>
-  <circle cx="161" cy="260" r="420" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
-  <line x1="0" y1="260" x2="1600" y2="260" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
-  <line x1="161" y1="0" x2="161" y2="520" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
+  <circle cx="367" cy="253" r="180" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
+  <circle cx="367" cy="253" r="280" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1" stroke-dasharray="4 8"/>
+  <circle cx="367" cy="253" r="420" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
+  <line x1="0" y1="253" x2="1600" y2="253" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
+  <line x1="367" y1="0" x2="367" y2="520" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="1"/>
   <rect x="28.5" y="28.5" width="1543" height="463" stroke="#222222" stroke-width="1"/>
   <text x="84" y="75" fill="#737373" font-family="'Geist Mono', monospace" font-size="13" letter-spacing="2.6">SOLE PRINCIPAL // CORE NODE 01</text>
   <text x="1516" y="75" fill="#737373" font-family="'Geist Mono', monospace" font-size="13" letter-spacing="2.6" text-anchor="end">TELEMETRY: ZERO AMBIENT I/O</text>
-  <rect x="84.5" y="173.5" width="153" height="153" fill="#000000" fill-opacity="0.85" stroke="#2E2E2E" stroke-width="1"/>
-  <rect x="84" y="173" width="14" height="2" fill="#A3A3A3"/>
-  <rect x="84" y="173" width="2" height="14" fill="#A3A3A3"/>
-  <rect x="224" y="325" width="14" height="2" fill="#A3A3A3"/>
-  <rect x="236" y="313" width="2" height="14" fill="#A3A3A3"/>
-  <g transform="translate(102 191) scale(0.23046875)">
+  <rect x="267.5" y="153.5" width="199" height="199" fill="#000000" fill-opacity="0.85" stroke="#2E2E2E" stroke-width="1"/>
+  <rect x="267" y="153" width="14" height="2" fill="#A3A3A3"/>
+  <rect x="267" y="153" width="2" height="14" fill="#A3A3A3"/>
+  <rect x="453" y="351" width="14" height="2" fill="#A3A3A3"/>
+  <rect x="465" y="339" width="2" height="14" fill="#A3A3A3"/>
+  <g transform="translate(287 173) scale(0.31250000)">
   <path d="M 446.45 182.89 A 204 204 0 0 1 430.86 361.07 L 406.86 346.65 A 176 176 0 0 0 420.31 192.93 Z" fill="#FFFFFF"/>
   <path d="M 361.07 430.86 A 204 204 0 0 1 150.93 430.86 L 165.35 406.86 A 176 176 0 0 0 346.65 406.86 Z" fill="#FFFFFF"/>
   <path d="M 81.14 361.07 A 204 204 0 0 1 81.14 150.93 L 105.14 165.35 A 176 176 0 0 0 105.14 346.65 Z" fill="#FFFFFF"/>
@@ -33,9 +33,11 @@
   </g>
 
   </g>
+  <g transform="translate(229 0)">
   <text x="284" y="255" fill="#FFFFFF" font-family="'Geist', 'Inter', sans-serif" font-size="82" font-weight="700" letter-spacing="6">ADVANCE</text>
   <text x="735.05" y="255" fill="#9E9E9E" font-family="'Geist', 'Inter', sans-serif" font-size="82" font-weight="400" letter-spacing="7">AGENTS</text>
   <text x="284" y="308" fill="#D8D8D8" font-family="'Geist', 'Inter', sans-serif" font-size="23">Capability-governed Rust runtime for filesystem-native autonomous AI agents.</text>
+  </g>
   <line x1="84" y1="421.5" x2="1516" y2="421.5" stroke="#242424" stroke-width="1"/>
   <text x="84" y="454" fill="#A3A3A3" font-family="'Geist Mono', monospace" font-size="14" letter-spacing="2.4">RUST 1.91.0 · 39 CRATES · DUAL-LAYER WASM/NATIVE</text>
   <text x="1516" y="454" fill="#FFFFFF" font-family="'Geist Mono', monospace" font-size="14" letter-spacing="2.4" text-anchor="end">MIT / APACHE-2.0</text>
