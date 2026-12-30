@@ -121,6 +121,10 @@ impl ComposeCx {
         self.secrets.as_ref()
     }
 
+    pub fn pack_capabilities(&self) -> crate::pack_composability::HomeCapabilityRegistry {
+        crate::pack_composability::pack_capabilities_for_home(&self.home)
+    }
+
     /// Test seam for sibling unit tests: every view is dead (answers ShutDown /
     /// Deny), the spawner refuses, profile Daemon, processes Allow.
     #[cfg(feature = "test-support")]

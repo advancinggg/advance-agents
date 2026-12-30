@@ -132,6 +132,7 @@ pub mod observation_projection;
 // `wiring.rs`. The `advance pack install|list|uninstall` admin surface lives in
 // `commands/pack.rs`.
 pub mod pack_bridges;
+pub mod pack_composability;
 pub mod pack_production;
 pub mod pack_wiring;
 // Pack lane P3 — the production HTTPS `RegistryClient`

@@ -14,6 +14,7 @@ mod tools;
 mod ui;
 
 pub use crate::compose::compose;
+pub use crate::pack_composability;
 pub use crate::vault_maintenance::vault_maintenance_for;
 pub use crate::vault_maintenance::VaultMaintenanceHandle;
 pub use crate::vault_maintenance::VaultMaintenanceStatus;
