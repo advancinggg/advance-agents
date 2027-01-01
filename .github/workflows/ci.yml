@@ -238,6 +238,9 @@ jobs:
   # ---------------------------------------------------------------------------
   ios-bridge:
     name: bridge (aarch64-apple-ios)
+    # Serialize macos-15 arm64 jobs (`operator-fs-macos` finishes in ~2.5 min) so two
+    # simultaneous arm64 runner requests do not hit GitHub's 15-minute hosted queue timeout.
+    needs: operator-fs-macos
     runs-on: macos-15
     timeout-minutes: 90
     env:

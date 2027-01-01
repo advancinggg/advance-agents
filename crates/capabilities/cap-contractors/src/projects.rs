@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use advance_shared_types::process_policy::{ProcessPolicy, SpawnSite};
 use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult};
 use cap_sandbox::validate_root_disjoint_from_homes;
 use serde::{Deserialize, Serialize};
@@ -301,7 +302,15 @@ struct GitOutput {
     stderr: String,
 }
 
-fn run_clean_git(contractor_root: &Path, cwd: &Path, args: &[&str]) -> Result<GitOutput, String> {
+fn run_clean_git(
+    policy: ProcessPolicy,
+    contractor_root: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<GitOutput, String> {
+    policy
+        .admit(SpawnSite::Contractor)
+        .map_err(|e| format!("process_forbidden: {e}"))?;
     let empty_home = projects_root_dir(contractor_root).join(".git-clean-home");
     let _ = fs::create_dir_all(&empty_home);
     set_mode_0700(&empty_home);
@@ -343,8 +352,13 @@ fn run_clean_git(contractor_root: &Path, cwd: &Path, args: &[&str]) -> Result<Gi
     })
 }
 
-fn run_clean_git_ok(contractor_root: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = run_clean_git(contractor_root, cwd, args)?;
+fn run_clean_git_ok(
+    policy: ProcessPolicy,
+    contractor_root: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let out = run_clean_git(policy, contractor_root, cwd, args)?;
     if out.status != 0 {
         return Err(format!(
             "git_command_failed: git {} exited {}: {}",
@@ -356,8 +370,19 @@ fn run_clean_git_ok(contractor_root: &Path, cwd: &Path, args: &[&str]) -> Result
     Ok(out.stdout)
 }
 
-fn git_rev_parse(contractor_root: &Path, repo: &Path, rev: &str) -> Option<String> {
-    let out = run_clean_git(contractor_root, repo, &["rev-parse", "--verify", rev]).ok()?;
+fn git_rev_parse(
+    policy: ProcessPolicy,
+    contractor_root: &Path,
+    repo: &Path,
+    rev: &str,
+) -> Option<String> {
+    let out = run_clean_git(
+        policy,
+        contractor_root,
+        repo,
+        &["rev-parse", "--verify", rev],
+    )
+    .ok()?;
     if out.status != 0 {
         return None;
     }
@@ -515,8 +540,9 @@ pub fn validate_approved_host_repo(
     Ok(canon)
 }
 
-pub fn is_host_repo_dirty(contractor_root: &Path, host_repo: &Path) -> bool {
+pub fn is_host_repo_dirty(policy: ProcessPolicy, contractor_root: &Path, host_repo: &Path) -> bool {
     let Ok(out) = run_clean_git(
+        policy,
         contractor_root,
         host_repo,
         &["status", "--porcelain", "--untracked-files=normal"],
@@ -527,12 +553,18 @@ pub fn is_host_repo_dirty(contractor_root: &Path, host_repo: &Path) -> bool {
 }
 
 fn scan_repo_tree_at_ref_for_secrets(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     repo: &Path,
     git_ref: &str,
     leak_detector: &dyn LeakDetector,
 ) -> Result<(), String> {
-    let ls = run_clean_git_ok(contractor_root, repo, &["ls-tree", "-r", "-z", git_ref])?;
+    let ls = run_clean_git_ok(
+        policy,
+        contractor_root,
+        repo,
+        &["ls-tree", "-r", "-z", git_ref],
+    )?;
     let mut total_scanned = 0usize;
     for entry_bytes in ls.split(|&b| b == 0) {
         if entry_bytes.is_empty() || total_scanned >= MAX_TOTAL_HEAD_TEXT_SCAN_BYTES {
@@ -549,7 +581,8 @@ fn scan_repo_tree_at_ref_for_secrets(
             continue;
         }
         let spec = format!("{git_ref}:{rel_path}");
-        let Ok(blob) = run_clean_git(contractor_root, repo, &["cat-file", "-s", &spec]) else {
+        let Ok(blob) = run_clean_git(policy, contractor_root, repo, &["cat-file", "-s", &spec])
+        else {
             continue;
         };
         if blob.status != 0 {
@@ -562,7 +595,7 @@ fn scan_repo_tree_at_ref_for_secrets(
         if sz == 0 || sz > MAX_SINGLE_HEAD_TEXT_SCAN_BYTES {
             continue;
         }
-        let Ok(raw) = run_clean_git_ok(contractor_root, repo, &["show", &spec]) else {
+        let Ok(raw) = run_clean_git_ok(policy, contractor_root, repo, &["show", &spec]) else {
             continue;
         };
         if raw.contains(&0) {
@@ -584,17 +617,18 @@ fn scan_repo_tree_at_ref_for_secrets(
 }
 
 pub fn build_project_view(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     rec: &StoredProjectRecord,
 ) -> ContractorProjectView {
     let base_git = project_base_git_dir(contractor_root, &rec.project_id);
     let branch_ref = format!("refs/heads/{}", rec.default_branch);
-    let base_head_oid = git_rev_parse(contractor_root, &base_git, &branch_ref)
-        .or_else(|| git_rev_parse(contractor_root, &base_git, "HEAD"));
+    let base_head_oid = git_rev_parse(policy, contractor_root, &base_git, &branch_ref)
+        .or_else(|| git_rev_parse(policy, contractor_root, &base_git, "HEAD"));
     let host_dirty = rec
         .host_repo_path
         .as_deref()
-        .is_some_and(|hp| hp.is_dir() && is_host_repo_dirty(contractor_root, hp));
+        .is_some_and(|hp| hp.is_dir() && is_host_repo_dirty(policy, contractor_root, hp));
 
     let mut tasks: Vec<ContractorProjectTaskView> = rec
         .tasks
@@ -641,6 +675,7 @@ pub fn build_project_view(
 }
 
 pub fn create_project_mirror(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     existing_projects: &BTreeMap<String, StoredProjectRecord>,
     req: &ContractorProjectCreateRequest,
@@ -723,6 +758,7 @@ pub fn create_project_mirror(
             Some(b) => validate_branch_name(b)?,
             None => {
                 let sym = run_clean_git(
+                    policy,
                     contractor_root,
                     host_repo,
                     &["symbolic-ref", "--short", "HEAD"],
@@ -737,7 +773,7 @@ pub fn create_project_mirror(
         };
 
         let branch_ref = format!("refs/heads/{detected_branch}");
-        if git_rev_parse(contractor_root, host_repo, &branch_ref).is_none() {
+        if git_rev_parse(policy, contractor_root, host_repo, &branch_ref).is_none() {
             let _ = fs::remove_dir_all(&proj_dir);
             return Err(format!(
                 "project_repo_empty_commits: branch {detected_branch:?} has no committed HEAD in {:?} (run `git commit` first)",
@@ -745,6 +781,7 @@ pub fn create_project_mirror(
             ));
         }
         if let Err(e) = scan_repo_tree_at_ref_for_secrets(
+            policy,
             contractor_root,
             host_repo,
             &branch_ref,
@@ -757,6 +794,7 @@ pub fn create_project_mirror(
         let host_str = host_repo.to_string_lossy().into_owned();
         let base_str = base_git.to_string_lossy().into_owned();
         if let Err(e) = run_clean_git_ok(
+            policy,
             contractor_root,
             &proj_dir,
             &[
@@ -775,6 +813,7 @@ pub fn create_project_mirror(
         }
         scrub_sandbox_git_dir(&base_git, true)?;
         let _ = run_clean_git(
+            policy,
             contractor_root,
             &base_git,
             &["symbolic-ref", "HEAD", &branch_ref],
@@ -792,6 +831,7 @@ pub fn create_project_mirror(
         };
         let base_str = base_git.to_string_lossy().into_owned();
         run_clean_git_ok(
+            policy,
             contractor_root,
             &proj_dir,
             &[
@@ -805,6 +845,7 @@ pub fn create_project_mirror(
         fs::create_dir_all(&seed_dir).map_err(|e| e.to_string())?;
         set_mode_0700(&seed_dir);
         run_clean_git_ok(
+            policy,
             contractor_root,
             &seed_dir,
             &["init", &format!("--initial-branch={branch}")],
@@ -814,17 +855,24 @@ pub fn create_project_mirror(
             format!("# {clean_name}\n").as_bytes(),
         )
         .map_err(|e| e.to_string())?;
-        run_clean_git_ok(contractor_root, &seed_dir, &["add", "README.md"])?;
+        run_clean_git_ok(policy, contractor_root, &seed_dir, &["add", "README.md"])?;
         run_clean_git_ok(
+            policy,
             contractor_root,
             &seed_dir,
             &["commit", "-m", "Initialize project"],
         )?;
         let push_spec = format!("HEAD:refs/heads/{branch}");
-        run_clean_git_ok(contractor_root, &seed_dir, &["push", &base_str, &push_spec])?;
+        run_clean_git_ok(
+            policy,
+            contractor_root,
+            &seed_dir,
+            &["push", &base_str, &push_spec],
+        )?;
         let _ = fs::remove_dir_all(&seed_dir);
         scrub_sandbox_git_dir(&base_git, true)?;
         let _ = run_clean_git(
+            policy,
             contractor_root,
             &base_git,
             &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
@@ -848,6 +896,7 @@ pub fn create_project_mirror(
 /// `base.git` (`Owner Decision 1 — Option 1`: uncommitted dirty changes are NOT copied; returns
 /// `Ok(host_dirty_working_tree)`).
 pub fn sync_project_base_from_host(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     rec: &mut StoredProjectRecord,
     approved_input_roots: &[PathBuf],
@@ -864,16 +913,18 @@ pub fn sync_project_base_from_host(
     scrub_sandbox_git_dir(&base_git, true)?;
 
     let branch_ref = format!("refs/heads/{}", rec.default_branch);
-    let old_oid = git_rev_parse(contractor_root, &base_git, &branch_ref);
-    let host_oid = git_rev_parse(contractor_root, &canon_host, &branch_ref).ok_or_else(|| {
-        format!(
-            "project_branch_missing: branch {:?} not found in host repository",
-            rec.default_branch
-        )
-    })?;
+    let old_oid = git_rev_parse(policy, contractor_root, &base_git, &branch_ref);
+    let host_oid =
+        git_rev_parse(policy, contractor_root, &canon_host, &branch_ref).ok_or_else(|| {
+            format!(
+                "project_branch_missing: branch {:?} not found in host repository",
+                rec.default_branch
+            )
+        })?;
 
     if old_oid.as_deref() != Some(host_oid.as_str()) {
         scan_repo_tree_at_ref_for_secrets(
+            policy,
             contractor_root,
             &canon_host,
             &branch_ref,
@@ -882,6 +933,7 @@ pub fn sync_project_base_from_host(
         let host_str = canon_host.to_string_lossy().into_owned();
         let refspec = format!("+{branch_ref}:{branch_ref}");
         run_clean_git_ok(
+            policy,
             contractor_root,
             &base_git,
             &["fetch", "--no-tags", &host_str, &refspec],
@@ -890,12 +942,13 @@ pub fn sync_project_base_from_host(
         rec.updated_at_ms = now_ms();
     }
 
-    Ok(is_host_repo_dirty(contractor_root, &canon_host))
+    Ok(is_host_repo_dirty(policy, contractor_root, &canon_host))
 }
 
 /// Ensure `<contractor_root>/projects/<project_id>/tasks/<task_id>/workspace` exists and is
 /// scrubbed clean before launching a sandboxed contractor round (`Plan A`).
 pub fn ensure_task_workspace_ready(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     project: &StoredProjectRecord,
     task_id: &str,
@@ -936,6 +989,7 @@ pub fn ensure_task_workspace_ready(
     let base_str = base_git.to_string_lossy().into_owned();
     let ws_str = ws_dir.to_string_lossy().into_owned();
     run_clean_git_ok(
+        policy,
         contractor_root,
         &task_dir,
         &[
@@ -950,7 +1004,7 @@ pub fn ensure_task_workspace_ready(
     scrub_sandbox_git_dir(&ws_dir.join(".git"), false)?;
     fs::create_dir_all(ws_dir.join("outbox")).map_err(|e| e.to_string())?;
 
-    let head_oid = git_rev_parse(contractor_root, &ws_dir, "HEAD")
+    let head_oid = git_rev_parse(policy, contractor_root, &ws_dir, "HEAD")
         .unwrap_or_else(|| task.base_commit_oid.clone());
     Ok((ws_dir, head_oid))
 }
@@ -959,6 +1013,7 @@ pub fn ensure_task_workspace_ready(
 /// any uncommitted working-tree changes inside the task workspace, and compute cumulative
 /// `changed_files` + bounded `unified_diff` relative to `base_commit_oid`.
 pub fn finalize_task_round_after_exit(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     project_id: &str,
     task_id: &str,
@@ -977,6 +1032,7 @@ pub fn finalize_task_round_after_exit(
 
     // Stage all working-tree edits except `outbox/` and `.DS_Store`.
     run_clean_git_ok(
+        policy,
         contractor_root,
         &ws_dir,
         &[
@@ -990,17 +1046,19 @@ pub fn finalize_task_round_after_exit(
         ],
     )?;
 
-    let status_out = run_clean_git_ok(contractor_root, &ws_dir, &["status", "--porcelain"])?;
+    let status_out =
+        run_clean_git_ok(policy, contractor_root, &ws_dir, &["status", "--porcelain"])?;
     if !String::from_utf8_lossy(&status_out).trim().is_empty() {
         let msg = format!("Along contractor round ({recipe_id} · {job_id})");
-        run_clean_git_ok(contractor_root, &ws_dir, &["commit", "-m", &msg])?;
+        run_clean_git_ok(policy, contractor_root, &ws_dir, &["commit", "-m", &msg])?;
     }
 
-    let head_oid = git_rev_parse(contractor_root, &ws_dir, "HEAD")
+    let head_oid = git_rev_parse(policy, contractor_root, &ws_dir, "HEAD")
         .unwrap_or_else(|| base_commit_oid.to_owned());
     let changed_files =
-        compute_changed_files(contractor_root, &ws_dir, base_commit_oid, &head_oid)?;
+        compute_changed_files(policy, contractor_root, &ws_dir, base_commit_oid, &head_oid)?;
     let (unified_diff, truncated) = compute_bounded_unified_diff(
+        policy,
         contractor_root,
         &ws_dir,
         base_commit_oid,
@@ -1029,6 +1087,7 @@ pub fn finalize_task_round_after_exit(
 }
 
 fn compute_changed_files(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     repo: &Path,
     base_oid: &str,
@@ -1039,11 +1098,13 @@ fn compute_changed_files(
     }
     let range = format!("{base_oid}..{head_oid}");
     let ns_raw = run_clean_git_ok(
+        policy,
         contractor_root,
         repo,
         &["diff", "--find-renames", "--name-status", &range],
     )?;
     let num_raw = run_clean_git_ok(
+        policy,
         contractor_root,
         repo,
         &["diff", "--find-renames", "--numstat", &range],
@@ -1103,6 +1164,7 @@ fn compute_changed_files(
 }
 
 fn compute_bounded_unified_diff(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     repo: &Path,
     base_oid: &str,
@@ -1114,6 +1176,7 @@ fn compute_bounded_unified_diff(
     }
     let range = format!("{base_oid}..{head_oid}");
     let raw = run_clean_git_ok(
+        policy,
         contractor_root,
         repo,
         &["diff", "--find-renames", "--no-color", &range],
@@ -1139,6 +1202,7 @@ fn compute_bounded_unified_diff(
 /// (when host-linked) and `base.git`, then delete `projects/<project_id>/tasks/<task_id>/`
 /// automatically per `Owner Decision 2 — Plan A`.
 pub fn merge_task_to_main_and_cleanup(
+    policy: ProcessPolicy,
     contractor_root: &Path,
     project: &mut StoredProjectRecord,
     task_id: &str,
@@ -1168,7 +1232,7 @@ pub fn merge_task_to_main_and_cleanup(
     }
     scrub_sandbox_git_dir(&ws_dir.join(".git"), false)?;
 
-    let head_oid = git_rev_parse(contractor_root, &ws_dir, "HEAD")
+    let head_oid = git_rev_parse(policy, contractor_root, &ws_dir, "HEAD")
         .ok_or_else(|| "task_invalid_head: missing HEAD in task workspace".to_owned())?;
     if head_oid == task_snapshot.base_commit_oid {
         return Err(
@@ -1178,6 +1242,7 @@ pub fn merge_task_to_main_and_cleanup(
     }
 
     let changed_files = compute_changed_files(
+        policy,
         contractor_root,
         &ws_dir,
         &task_snapshot.base_commit_oid,
@@ -1188,7 +1253,12 @@ pub fn merge_task_to_main_and_cleanup(
     }
 
     let range = format!("{}..{head_oid}", task_snapshot.base_commit_oid);
-    let raw_patch = run_clean_git_ok(contractor_root, &ws_dir, &["diff", "--no-color", &range])?;
+    let raw_patch = run_clean_git_ok(
+        policy,
+        contractor_root,
+        &ws_dir,
+        &["diff", "--no-color", &range],
+    )?;
     if let Ok(patch_str) = std::str::from_utf8(&raw_patch) {
         if matches!(
             leak_detector.scan(patch_str, ScanContext::ToolOutput),
@@ -1217,6 +1287,7 @@ pub fn merge_task_to_main_and_cleanup(
             real_user_home,
         )?;
         let sym = run_clean_git(
+            policy,
             contractor_root,
             &canon_host,
             &["symbolic-ref", "--short", "HEAD"],
@@ -1233,6 +1304,7 @@ pub fn merge_task_to_main_and_cleanup(
             ));
         }
         let tracked_dirty = run_clean_git_ok(
+            policy,
             contractor_root,
             &canon_host,
             &["status", "--porcelain", "--untracked-files=no"],
@@ -1247,6 +1319,7 @@ pub fn merge_task_to_main_and_cleanup(
             if cf.kind != ProjectFileChangeKind::Deleted && canon_host.join(&cf.path).exists() {
                 // If an untracked file exists at `cf.path` (not tracked in HEAD), refuse clobbering it.
                 let tracked_chk = run_clean_git(
+                    policy,
                     contractor_root,
                     &canon_host,
                     &["ls-files", "--error-unmatch", "--", &cf.path],
@@ -1262,29 +1335,32 @@ pub fn merge_task_to_main_and_cleanup(
 
         // Fetch ONLY Git objects from `ws_dir` into `canon_host` (hooks & config never cross!).
         run_clean_git_ok(
+            policy,
             contractor_root,
             &canon_host,
             &["fetch", "--no-tags", &ws_str, "HEAD"],
         )?;
         let merge_out = run_clean_git(
+            policy,
             contractor_root,
             &canon_host,
             &["merge", "--no-edit", "-m", &merge_msg, "FETCH_HEAD"],
         )?;
         if merge_out.status != 0 {
-            let _ = run_clean_git(contractor_root, &canon_host, &["merge", "--abort"]);
+            let _ = run_clean_git(policy, contractor_root, &canon_host, &["merge", "--abort"]);
             return Err(format!(
                 "merge_conflict: could not automatically merge task into {:?} ({}); host repository was left untouched",
                 project.default_branch, merge_out.stderr
             ));
         }
 
-        let new_host_oid = git_rev_parse(contractor_root, &canon_host, "HEAD")
+        let new_host_oid = git_rev_parse(policy, contractor_root, &canon_host, "HEAD")
             .ok_or_else(|| "merge_failed: missing HEAD after merge".to_owned())?;
         let host_str = canon_host.to_string_lossy().into_owned();
         let branch_ref = format!("refs/heads/{}", project.default_branch);
         let refspec = format!("+{branch_ref}:{branch_ref}");
         run_clean_git_ok(
+            policy,
             contractor_root,
             &base_git,
             &["fetch", "--no-tags", &host_str, &refspec],
@@ -1298,6 +1374,7 @@ pub fn merge_task_to_main_and_cleanup(
         let base_str = base_git.to_string_lossy().into_owned();
         let tmp_str = tmp_merge.to_string_lossy().into_owned();
         run_clean_git_ok(
+            policy,
             contractor_root,
             &proj_dir,
             &[
@@ -1311,11 +1388,13 @@ pub fn merge_task_to_main_and_cleanup(
         )?;
         let step_res = (|| -> Result<String, String> {
             run_clean_git_ok(
+                policy,
                 contractor_root,
                 &tmp_merge,
                 &["fetch", "--no-tags", &ws_str, "HEAD"],
             )?;
             let m_out = run_clean_git(
+                policy,
                 contractor_root,
                 &tmp_merge,
                 &["merge", "--no-edit", "-m", &merge_msg, "FETCH_HEAD"],
@@ -1328,11 +1407,12 @@ pub fn merge_task_to_main_and_cleanup(
             }
             let push_spec = format!("HEAD:refs/heads/{}", project.default_branch);
             run_clean_git_ok(
+                policy,
                 contractor_root,
                 &tmp_merge,
                 &["push", &base_str, &push_spec],
             )?;
-            git_rev_parse(contractor_root, &tmp_merge, "HEAD")
+            git_rev_parse(policy, contractor_root, &tmp_merge, "HEAD")
                 .ok_or_else(|| "merge_failed: missing HEAD after standalone merge".to_owned())
         })();
         let _ = fs::remove_dir_all(&tmp_merge);

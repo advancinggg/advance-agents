@@ -116,9 +116,11 @@ fn assembler_has_no_session_id_shaped_fields() {
     // read-only; none keeps anything across `assemble()` calls.
     // CONTRACT-263: `reply_referent: Arc<dyn ReplyReferentReader>` (the 23rd read-only
     // port: resolves `in_reply_to` quote-reply referents from the agent's own task logs).
+    // Timezone slice: `turn_time: Arc<dyn TurnTimeContextReader>` (the 24th read-only
+    // port: supplies per-turn IANA timezone + `# Current Time` Tier-3 context).
     let fat = size_of::<Arc<dyn CallableInventoryReader>>();
     let thin = size_of::<Arc<WarningQueue>>();
-    let expected_size = 23 * fat
+    let expected_size = 24 * fat
         + 3 * size_of::<Option<Arc<dyn CallableInventoryReader>>>()
         + size_of::<Option<usize>>()
         + 2 * thin
@@ -128,12 +130,12 @@ fn assembler_has_no_session_id_shaped_fields() {
         size_of_val(&asm),
         expected_size,
         "ContextAssemblerImpl field-set changed — possible provider-state \
-         addition. AC-01 requires the struct hold ONLY 23 Arc<dyn _> \
+         addition. AC-01 requires the struct hold ONLY 24 Arc<dyn _> \
          inverted-dependency ports (incl. the canonical EventBusEmit, the \
          Slice-V1-c SkillSummaryReader, the Stage-C SAT-A 6 L1-L6 reader \
          ports, the Stage-C SAT-E PromptInjectionHelpers, the Wave-12 \
          Lane C DecompositionReader, the RuntimeInfoReader, NativeToolsPort, \
-         RecentTurnsReader and ReplyReferentReader) + 1 optional AssemblyReportSink + 1 optional \
+         RecentTurnsReader, ReplyReferentReader and TurnTimeContextReader) + 1 optional AssemblyReportSink + 1 optional \
          GitBlobReader + 1 optional chat-model source + 1 Option<usize> model-window \
          override + 1 Arc<WarningQueue> + 1 Arc<ContextLoadingConfig> + 1 Vec<String> \
          agent-id alias config (immutable construction config — not session/provider state); \

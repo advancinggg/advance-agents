@@ -847,7 +847,7 @@ impl ContractorsManager {
         };
         let mut out: Vec<ContractorProjectView> = records
             .iter()
-            .map(|r| build_project_view(&root, r))
+            .map(|r| build_project_view(self.cfg.process_policy, &root, r))
             .collect();
         out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
         out
@@ -886,6 +886,7 @@ impl ContractorsManager {
             DEFAULT_FREE_SPACE_FLOOR_BYTES,
         )?;
         let record = create_project_mirror(
+            self.cfg.process_policy,
             &guard.settings.contractor_root,
             &guard.projects,
             &req,
@@ -894,7 +895,11 @@ impl ContractorsManager {
             self.cfg.real_user_home.as_deref(),
             &*self.cfg.leak_detector,
         )?;
-        let view = build_project_view(&guard.settings.contractor_root, &record);
+        let view = build_project_view(
+            self.cfg.process_policy,
+            &guard.settings.contractor_root,
+            &record,
+        );
         guard.projects.insert(record.project_id.clone(), record);
         save_stored_projects(&guard.settings.contractor_root, &guard.projects)?;
         drop(guard);
@@ -935,6 +940,7 @@ impl ContractorsManager {
             .get_mut(&pid)
             .ok_or_else(|| format!("project_not_found: {pid}"))?;
         let _ = sync_project_base_from_host(
+            self.cfg.process_policy,
             &root,
             rec,
             &approved_inputs,
@@ -942,7 +948,7 @@ impl ContractorsManager {
             self.cfg.real_user_home.as_deref(),
             &*self.cfg.leak_detector,
         )?;
-        let view = build_project_view(&root, rec);
+        let view = build_project_view(self.cfg.process_policy, &root, rec);
         save_stored_projects(&root, &guard.projects)?;
         Ok(view)
     }
@@ -1014,6 +1020,7 @@ impl ContractorsManager {
             .map(|t| t.job_ids.clone())
             .unwrap_or_default();
         let receipt = merge_task_to_main_and_cleanup(
+            self.cfg.process_policy,
             &root,
             proj,
             &tid,
@@ -1999,14 +2006,14 @@ impl ContractorsManager {
                         }
                         existing_task.job_ids.push(job_id.clone());
                         existing_task.updated_at_ms = created_at_ms;
-                        let dirty = proj
-                            .host_repo_path
-                            .as_deref()
-                            .is_some_and(|hp| is_host_repo_dirty(&root, hp));
+                        let dirty = proj.host_repo_path.as_deref().is_some_and(|hp| {
+                            is_host_repo_dirty(self.cfg.process_policy, &root, hp)
+                        });
                         save_stored_projects(&root, &guard.projects)?;
                         (Some(pid), Some(tid), dirty)
                     } else {
                         let dirty = sync_project_base_from_host(
+                            self.cfg.process_policy,
                             &root,
                             proj,
                             &approved_inputs,
@@ -2016,15 +2023,14 @@ impl ContractorsManager {
                         )?;
                         let base_git = project_base_git_dir(&root, &pid);
                         let branch_ref = format!("refs/heads/{}", proj.default_branch);
-                        let base_oid =
-                            build_project_view(&root, proj)
-                                .base_head_oid
-                                .ok_or_else(|| {
-                                    format!(
+                        let base_oid = build_project_view(self.cfg.process_policy, &root, proj)
+                            .base_head_oid
+                            .ok_or_else(|| {
+                                format!(
                                     "project_branch_missing: could not resolve {branch_ref} in {}",
                                     base_git.display()
                                 )
-                                })?;
+                            })?;
                         let tid = format!("task_{}", &Uuid::new_v4().simple().to_string()[..12]);
                         let title: String = display_brief
                             .lines()
@@ -2982,15 +2988,15 @@ impl ContractorsManager {
                         }
                         existing.job_ids.push(req.job_id.clone());
                         existing.updated_at_ms = created_at_ms;
-                        let dirty = proj
-                            .host_repo_path
-                            .as_deref()
-                            .is_some_and(|hp| is_host_repo_dirty(&root, hp));
+                        let dirty = proj.host_repo_path.as_deref().is_some_and(|hp| {
+                            is_host_repo_dirty(self.cfg.process_policy, &root, hp)
+                        });
                         save_stored_projects(&root, &guard.projects)?;
                         (Some(pid), Some(tid.clone()), dirty)
                     } else {
                         // First execution of Primary-minted `task_id` on this Worker!
                         let dirty = sync_project_base_from_host(
+                            self.cfg.process_policy,
                             &root,
                             proj,
                             &approved_inputs,
@@ -2998,7 +3004,7 @@ impl ContractorsManager {
                             self.cfg.real_user_home.as_deref(),
                             &*self.cfg.leak_detector,
                         )?;
-                        let base_oid = build_project_view(&root, proj)
+                        let base_oid = build_project_view(self.cfg.process_policy, &root, proj)
                             .base_head_oid
                             .ok_or_else(|| format!("project_branch_missing: {pid}"))?;
                         let title: String = display_brief
@@ -3030,6 +3036,7 @@ impl ContractorsManager {
                     }
                 } else {
                     let dirty = sync_project_base_from_host(
+                        self.cfg.process_policy,
                         &root,
                         proj,
                         &approved_inputs,
@@ -3037,7 +3044,7 @@ impl ContractorsManager {
                         self.cfg.real_user_home.as_deref(),
                         &*self.cfg.leak_detector,
                     )?;
-                    let base_oid = build_project_view(&root, proj)
+                    let base_oid = build_project_view(self.cfg.process_policy, &root, proj)
                         .base_head_oid
                         .ok_or_else(|| format!("project_branch_missing: {pid}"))?;
                     let tid = format!("task_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -3449,14 +3456,16 @@ impl ContractorsManager {
                 (guard.settings.contractor_root.clone(), p)
             };
             let workspace = match (&proj_opt, entry.view.task_id.as_deref()) {
-                (Some(p), Some(tid)) => ensure_task_workspace_ready(&contractor_root, p, tid)
-                    .map(|(ws, _)| ws)
-                    .unwrap_or_else(|_| {
-                        contractor_root
-                            .join("jobs")
-                            .join(&entry.view.job_id)
-                            .join("workspace")
-                    }),
+                (Some(p), Some(tid)) => {
+                    ensure_task_workspace_ready(self.cfg.process_policy, &contractor_root, p, tid)
+                        .map(|(ws, _)| ws)
+                        .unwrap_or_else(|_| {
+                            contractor_root
+                                .join("jobs")
+                                .join(&entry.view.job_id)
+                                .join("workspace")
+                        })
+                }
                 _ => contractor_root
                     .join("jobs")
                     .join(&entry.view.job_id)
@@ -3587,6 +3596,7 @@ impl ContractorsManager {
                     Err("lingering_marked_process: refused post-exit outbox intake".into())
                 } else if let Some((ref pid, ref tid, ref base_oid)) = project_base_opt {
                     match finalize_task_round_after_exit(
+                        self.cfg.process_policy,
                         &contractor_root,
                         pid,
                         tid,
@@ -3773,7 +3783,8 @@ impl ContractorsManager {
 
         let job_dir = contractor_root.join("jobs").join(job_id);
         let workspace = if let Some((ref proj, ref tid)) = project_snapshot {
-            let (ws, _) = ensure_task_workspace_ready(&contractor_root, proj, tid)?;
+            let (ws, _) =
+                ensure_task_workspace_ready(self.cfg.process_policy, &contractor_root, proj, tid)?;
             ws
         } else {
             let ws = job_dir.join("workspace");

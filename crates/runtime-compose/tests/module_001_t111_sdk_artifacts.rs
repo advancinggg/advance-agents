@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const LANE_BASE: &str = include_str!("fixtures/sdk_artifacts_lane_base.sha256");
-const SCHEMA_HASH: &str = "5e80c81515da5965544ccc986d05486fe7e4f2eed88e323f57e00616c006daf3";
+const SCHEMA_HASH: &str = "aa7c486e5588c45b1f5a0a6bc20ff11ae2fecbea5584e3ac05485b2ca42985a7";
 const API_VERSION: &str = "2026-09-17";
 
 fn artifacts_dir() -> PathBuf {
