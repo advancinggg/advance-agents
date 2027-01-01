@@ -41,7 +41,7 @@ GET /client/llm/deltas/stream -> 200 data {"subscribed":true}
 GET /client/messages/{message_id} -> 404 error not_found "resource not found"
 GET /client/packs -> 200 data {"packs":[]}
 GET /client/packs/{pack_id} -> 400 error invalid_request "pack id must be name@version"
-GET /client/providers -> 200 data {"providers":[{"backend_class":"cloud-http","cost":{"input_per_mtoken":2.5,"output_per_mtoken":10.0},"endpoint":"https://api.openai.com","key":{"present":false,"secret_name":"openai-api-key"},"model_aliases":{"gpt":"gpt-4o"},"provider_id":"openai","rate_limit":{"requests_per_minute":1000,"tokens_per_minute":400000},"selected":true,"sidecar_present":false}]}
+GET /client/providers -> 200 data {"providers":[{"backend_class":"cloud-http","cost":{"input_per_mtoken":2.5,"output_per_mtoken":10.0},"embedding_only":false,"endpoint":"https://api.openai.com","key":{"present":false,"secret_name":"openai-api-key"},"model_aliases":{"gpt":"gpt-4o"},"provider_id":"openai","rate_limit":{"requests_per_minute":1000,"tokens_per_minute":400000},"selected":true,"sidecar_present":false}]}
 GET /client/providers/{provider_id} -> 404 error not_found "resource not found"
 GET /client/providers/{provider_id}/sign-in -> 404 error not_found "resource not found"
 GET /client/providers/{provider_id}/usage -> 404 error not_found "resource not found"
@@ -51,7 +51,7 @@ GET /client/runs/{run_id}/history -> 200 data {"entries":[]}
 GET /client/schema -> 200 data {"aspects":[],"hash":"f71ee2ceddddd8aaea66d95975f5c27ec2fbe5c8ef2f60ba2352e5dea0360428"}
 GET /client/secrets/mode -> 200 data {"master_key_source":"env-var","mode":"file","namespace":"default","platform_supported":"<OS_KEYCHAIN_SUPPORTED>","synchronizable":"<OS_KEYCHAIN_SYNCHRONIZABLE>"}
 GET /client/tasks/{task_id}/history -> 200 data {"entries":[]}
-GET /client/tools -> 200 data {"mcp":[],"skills":[],"wasm":[{"description":"Structured data over frontmatter: describe the schema, query the index, and create / patch / delete / promote / demote / apply operations on entities. Every write is validated against the schema and committed by the host.","name":"data"}]}
+GET /client/tools -> 200 data {"mcp":[],"skills":[],"wasm":[{"description":"Structured data over Markdown frontmatter: describe the schema, query the index, and create / patch / delete / promote / demote / apply operations on entities. Multiple inline records inside one Markdown file live under the reserved frontmatter `items:` list (`create` with `parent`), never under an aspect-named key. Every write is validated against the schema and committed by the host.","name":"data"}]}
 == POST reads
 POST /client/agents/{agent_id}/conversation/turn:detail -> 400 error invalid_request "invalid turn detail request"
 POST /client/agents/{agent_id}/conversation:query -> 404 error not_found "resource not found"

@@ -41,7 +41,7 @@ GET /client/llm/deltas/stream -> 200 data {"subscribed":true}
 GET /client/messages/{message_id} -> 404 error not_found "resource not found"
 GET /client/packs -> 200 data {"packs":[]}
 GET /client/packs/{pack_id} -> 400 error invalid_request "pack id must be name@version"
-GET /client/providers -> 200 data {"providers":[{"backend_class":"cloud-http","cost":{"input_per_mtoken":2.5,"output_per_mtoken":10.0},"endpoint":"https://api.openai.com","key":{"present":false,"secret_name":"openai-api-key"},"model_aliases":{"gpt":"gpt-4o"},"provider_id":"openai","rate_limit":{"requests_per_minute":1000,"tokens_per_minute":400000},"selected":true,"sidecar_present":false}]}
+GET /client/providers -> 200 data {"providers":[{"backend_class":"cloud-http","cost":{"input_per_mtoken":2.5,"output_per_mtoken":10.0},"embedding_only":false,"endpoint":"https://api.openai.com","key":{"present":false,"secret_name":"openai-api-key"},"model_aliases":{"gpt":"gpt-4o"},"provider_id":"openai","rate_limit":{"requests_per_minute":1000,"tokens_per_minute":400000},"selected":true,"sidecar_present":false}]}
 GET /client/providers/{provider_id} -> 404 error not_found "resource not found"
 GET /client/providers/{provider_id}/sign-in -> 404 error not_found "resource not found"
 GET /client/providers/{provider_id}/usage -> 404 error not_found "resource not found"
