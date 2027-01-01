@@ -55,10 +55,9 @@ pub use proxy::{
     normalize_host, start_forward_proxy, ProxyPolicy, RunningForwardProxy,
 };
 pub use recipes::{
-    build_contractor_env, build_job_args_with_params, builtin_recipes,
-    check_vendor_sign_in_status, clear_vendor_sign_in, collect_binary_read_roots,
-    configure_vendor_credential_key, detect_active_vendor_region, extract_verified_https_url,
-    prepare_job_home_and_symlinks, recipe_status_note, resolve_recipe_binary,
-    start_sandboxed_vendor_sign_in, vendor_available_regions, vendor_parameter_catalog,
-    vendor_sign_in_dir,
+    build_contractor_env, build_job_args_with_params, builtin_recipes, check_vendor_sign_in_status,
+    clear_vendor_sign_in, collect_binary_read_roots, configure_vendor_credential_key,
+    detect_active_vendor_region, extract_verified_https_url, prepare_job_home_and_symlinks,
+    recipe_status_note, resolve_recipe_binary, start_sandboxed_vendor_sign_in,
+    vendor_available_regions, vendor_parameter_catalog, vendor_sign_in_dir,
 };

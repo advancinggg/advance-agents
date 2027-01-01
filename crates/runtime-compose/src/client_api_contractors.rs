@@ -694,7 +694,10 @@ fn parse_opt_run_params(body: &Value) -> Result<Option<ContractorRunParams>, Cli
             return Ok(None);
         }
         let parsed: ContractorRunParams = serde_json::from_value(rp_val.clone()).map_err(|_| {
-            ClientError::new(ClientErrorCode::InvalidRequest, "invalid `run_params` object")
+            ClientError::new(
+                ClientErrorCode::InvalidRequest,
+                "invalid `run_params` object",
+            )
         })?;
         let clean = parsed.sanitize().map_err(|e| map_contractor_error(&e))?;
         return Ok(Some(clean));
@@ -739,13 +742,19 @@ fn parse_opt_run_params(body: &Value) -> Result<Option<ContractorRunParams>, Cli
     let max_turns = match body.get("max_turns") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| {
-            ClientError::new(ClientErrorCode::InvalidRequest, "`max_turns` must be a positive integer")
+            ClientError::new(
+                ClientErrorCode::InvalidRequest,
+                "`max_turns` must be a positive integer",
+            )
         })? as u32),
     };
     let max_budget_usd = match body.get("max_budget_usd") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_f64().ok_or_else(|| {
-            ClientError::new(ClientErrorCode::InvalidRequest, "`max_budget_usd` must be a number")
+            ClientError::new(
+                ClientErrorCode::InvalidRequest,
+                "`max_budget_usd` must be a number",
+            )
         })?),
     };
     let extra_config = match body.get("extra_config") {

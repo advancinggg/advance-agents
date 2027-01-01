@@ -1516,6 +1516,7 @@ impl PersistentProgramSupervisor for ProgramExecutor {
 mod tests {
     use super::*;
     use advance_shared_types::execution::{ExecutionId, Lifecycle, Trigger};
+    #[cfg(target_os = "macos")]
     use cap_http::DefaultLeakDetector;
     use std::num::NonZeroUsize;
 
@@ -1619,7 +1620,9 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     struct NullBus;
+    #[cfg(target_os = "macos")]
     impl advance_shared_types::traits::EventBusEmit for NullBus {
         fn emit(&self, _: advance_shared_types::event::Event) {}
     }

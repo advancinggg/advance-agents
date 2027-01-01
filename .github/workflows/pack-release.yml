@@ -2,7 +2,7 @@
 #
 # On a `v*` tag (or a manual run): build every pack that has a `packs/<name>.build.yaml` (skill
 # tool.wasm from its guest crate) twice, sign both builds when the `PACK_SIGNING_KEY` repository
-# secret is configured (64 hex chars from `advance pack keygen`), compare the two builds'
+# secret is configured (128 hex chars from `advance pack keygen`), compare the two builds'
 # tarball digests (reproducibility gate), publish every NEW `name@version` into the static
 # registry tree on the `gh-pages` branch under `packs/`, and on a tag attach the tarballs to
 # the GitHub release as plain downloads.

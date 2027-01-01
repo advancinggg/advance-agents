@@ -1062,7 +1062,8 @@ async fn an_invalid_session_id_is_refused() {
 // answers with an `endpoint` event: the error says that transport is not
 // supported.
 #[tokio::test]
-async fn a_server_on_the_older_http_sse_transport_negotiates_same_origin_fallback_and_refuses_dead_or_cross_origin() {
+async fn a_server_on_the_older_http_sse_transport_negotiates_same_origin_fallback_and_refuses_dead_or_cross_origin(
+) {
     for code in [404, 405] {
         let chain = Arc::new(MockChain::default());
         chain.push(Ok(status(code)));
@@ -1095,7 +1096,10 @@ async fn a_server_on_the_older_http_sse_transport_negotiates_same_origin_fallbac
     )));
     chain.push(Ok(accepted()));
     let t = transport(&chain);
-    let ver = t.initialize().await.expect("legacy HTTP+SSE fallback succeeds");
+    let ver = t
+        .initialize()
+        .await
+        .expect("legacy HTTP+SSE fallback succeeds");
     assert_eq!(ver, "2025-03-26");
     let captured = chain.captured();
     assert_eq!(captured.len(), 4);

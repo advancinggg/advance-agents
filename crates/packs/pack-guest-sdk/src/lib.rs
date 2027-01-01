@@ -57,7 +57,8 @@ pub fn format_callable_error(err: &CallableError) -> String {
 /// Low-level JSON host syscall wrapper over `advance:runtime/agent-callables@0.1.0`.
 pub fn call_host_json<T: DeserializeOwned>(callable: &str, args: &Value) -> Result<T, String> {
     let cid = next_call_id(callable);
-    let payload = serde_json::to_string(args).map_err(|e| format!("encode {callable} args: {e}"))?;
+    let payload =
+        serde_json::to_string(args).map_err(|e| format!("encode {callable} args: {e}"))?;
     let res = invoke_callable(&cid, callable, &payload).map_err(|e| format_callable_error(&e))?;
     if res.is_error {
         return Err(res.content);
@@ -391,7 +392,10 @@ pub mod archive {
             .unwrap_or(false)
     }
 
-    pub fn upsert_and_dispatch(record: &ArchiveRecord, dispatch_targets: bool) -> Result<Value, String> {
+    pub fn upsert_and_dispatch(
+        record: &ArchiveRecord,
+        dispatch_targets: bool,
+    ) -> Result<Value, String> {
         call_host_value(
             "archive__upsert",
             &json!({
@@ -412,7 +416,10 @@ pub mod archive {
     }
 
     pub fn set_cursor(key: &str, value: &str) -> Result<(), String> {
-        let _ = call_host_value("archive__set_cursor", &json!({ "key": key, "value": value }))?;
+        let _ = call_host_value(
+            "archive__set_cursor",
+            &json!({ "key": key, "value": value }),
+        )?;
         Ok(())
     }
 }
@@ -507,7 +514,10 @@ pub mod vault {
     }
 
     pub fn append_note(path: &str, markdown: &str) -> Result<(), String> {
-        let _ = call_host_value("fs__append_note", &json!({ "path": path, "markdown": markdown }))?;
+        let _ = call_host_value(
+            "fs__append_note",
+            &json!({ "path": path, "markdown": markdown }),
+        )?;
         Ok(())
     }
 
@@ -519,7 +529,10 @@ pub mod vault {
         Ok(())
     }
 
-    pub fn enqueue_placement(candidates: &[Value], force_redispatch: bool) -> Result<Value, String> {
+    pub fn enqueue_placement(
+        candidates: &[Value],
+        force_redispatch: bool,
+    ) -> Result<Value, String> {
         call_host_value(
             "vault__enqueue_placement",
             &json!({

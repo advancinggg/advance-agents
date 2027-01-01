@@ -44,7 +44,9 @@ pub const CANONICAL_SYSTEM_SLOTS: &[(&str, &str)] = &[
 ];
 
 pub fn normalize_slot_id(raw: &str) -> &str {
-    raw.trim().strip_prefix("slot:").unwrap_or_else(|| raw.trim())
+    raw.trim()
+        .strip_prefix("slot:")
+        .unwrap_or_else(|| raw.trim())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -167,7 +169,9 @@ fn global_slots() -> &'static RwLock<GlobalSlotState> {
 }
 
 pub fn register_native_slot_provider(provider: Arc<dyn SystemSlotProvider>) {
-    let mut guard = global_slots().write().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = global_slots()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     guard
         .native_providers
         .retain(|p| p.provider_id() != provider.provider_id());
@@ -176,14 +180,18 @@ pub fn register_native_slot_provider(provider: Arc<dyn SystemSlotProvider>) {
 
 pub fn register_home_native_slot_provider(home: &Path, provider: Arc<dyn SystemSlotProvider>) {
     let canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let mut guard = global_slots().write().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = global_slots()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     let list = guard.home_native.entry(canon).or_default();
     list.retain(|p| p.provider_id() != provider.provider_id());
     list.push(provider);
 }
 
 pub fn register_wasm_pack_slot_executor(executor: Arc<dyn WasmPackSlotExecutor>) {
-    let mut guard = global_slots().write().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = global_slots()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     guard.wasm_executor = Some(executor);
 }
 
@@ -295,7 +303,9 @@ fn collect_ordered_candidates(
 
     // 2. Merge per-Home and global native host slot providers.
     {
-        let guard = global_slots().read().unwrap_or_else(PoisonError::into_inner);
+        let guard = global_slots()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(local_list) = guard.home_native.get(&canon) {
             for p in local_list {
                 if normalize_slot_id(p.slot_id()) == norm_slot {
@@ -305,7 +315,9 @@ fn collect_ordered_candidates(
         }
         for p in &guard.native_providers {
             if normalize_slot_id(p.slot_id()) == norm_slot
-                && !raw.iter().any(|existing| existing.provider_id() == p.provider_id())
+                && !raw
+                    .iter()
+                    .any(|existing| existing.provider_id() == p.provider_id())
             {
                 raw.push(CandidateKind::Native(Arc::clone(p)));
             }
@@ -337,11 +349,8 @@ fn collect_ordered_candidates(
 
     raw.into_iter()
         .map(|cand| {
-            let disabled = rule.is_some_and(|r| {
-                r.disabled_providers
-                    .iter()
-                    .any(|d| d == cand.provider_id())
-            });
+            let disabled =
+                rule.is_some_and(|r| r.disabled_providers.iter().any(|d| d == cand.provider_id()));
             (cand, !disabled)
         })
         .collect()
@@ -356,7 +365,9 @@ pub async fn invoke_system_slot(
     let prefs = load_slot_preferences(home);
     let candidates = collect_ordered_candidates(home, &req.slot_id, &prefs);
     let wasm_exec = {
-        let guard = global_slots().read().unwrap_or_else(PoisonError::into_inner);
+        let guard = global_slots()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         guard.wasm_executor.clone()
     };
 

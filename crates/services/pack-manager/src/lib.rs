@@ -112,8 +112,8 @@ pub use registry::{
 pub use registry_client::{MockRegistryClient, RegistryClient};
 pub use signature::{
     composite_pubkey_fingerprint_hex, public_key_hex, sign_pack_yaml, verify_pack_sig_document,
-    verify_pack_signature, PACK_COMPOSITE_PUBKEY_LEN, PACK_COMPOSITE_SIG_LEN, PACK_SIGNING_SEED_LEN,
-    PACK_SIG_ALG, PACK_SIG_FILENAME,
+    verify_pack_signature, PACK_COMPOSITE_PUBKEY_LEN, PACK_COMPOSITE_SIG_LEN,
+    PACK_SIGNING_SEED_LEN, PACK_SIG_ALG, PACK_SIG_FILENAME,
 };
 pub use source::{is_commit_sha, parse_source, redact_userinfo, SourceRef};
 pub use verify::verify_checksums;

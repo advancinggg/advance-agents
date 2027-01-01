@@ -2583,7 +2583,9 @@ fn try_unlock_empty_password_keychain(
     if !sec_bin.exists() || !kc_path.is_file() {
         return false;
     }
-    let canonical_kc = kc_path.canonicalize().unwrap_or_else(|_| kc_path.to_path_buf());
+    let canonical_kc = kc_path
+        .canonicalize()
+        .unwrap_or_else(|_| kc_path.to_path_buf());
     let kc_str = canonical_kc.to_string_lossy().into_owned();
     let unlock_args = vec![
         "unlock-keychain".to_owned(),
@@ -2618,7 +2620,9 @@ fn register_isolated_keychain_search_and_default(
     if !sec_bin.exists() || !kc_path.is_file() {
         return;
     }
-    let canonical_kc = kc_path.canonicalize().unwrap_or_else(|_| kc_path.to_path_buf());
+    let canonical_kc = kc_path
+        .canonicalize()
+        .unwrap_or_else(|_| kc_path.to_path_buf());
     let kc_str = canonical_kc.to_string_lossy().into_owned();
     for subcmd in ["list-keychains", "default-keychain"] {
         let args = vec![

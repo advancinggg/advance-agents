@@ -651,7 +651,14 @@ where
     if let Some(ref speed) = run_params.speed_mode {
         if let Some((cfg_id, choices)) = match_acp_config_option(
             &config_opts,
-            &["speed", "speed_mode", "service_tier", "tier", "fast_mode", "fast"],
+            &[
+                "speed",
+                "speed_mode",
+                "service_tier",
+                "tier",
+                "fast_mode",
+                "fast",
+            ],
         ) {
             let val = resolve_choice_value(speed, &choices);
             let id = *next_rpc_id;
@@ -729,7 +736,10 @@ where
     if !applied_notes.is_empty() {
         on_event(
             "progress",
-            escape_untrusted_display_text(&format!("applied parameters: {}", applied_notes.join(", "))),
+            escape_untrusted_display_text(&format!(
+                "applied parameters: {}",
+                applied_notes.join(", ")
+            )),
         );
     }
     Ok(())
@@ -903,10 +913,7 @@ where
 
     let mut turn_params = serde_json::Map::new();
     turn_params.insert("threadId".into(), Value::String(thread_id.clone()));
-    turn_params.insert(
-        "input".into(),
-        json!([{ "type": "text", "text": brief }]),
-    );
+    turn_params.insert("input".into(), json!([{ "type": "text", "text": brief }]));
     if let Some(ref m) = run_params.model {
         turn_params.insert("model".into(), Value::String(m.clone()));
     }

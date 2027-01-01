@@ -78,7 +78,10 @@ fn e4_sign_writes_a_pack_sig_that_a_trust_root_accepts() {
     let tmp = tempfile::TempDir::new().unwrap();
     let dir = agenda_copy(tmp.path());
     let public_hex = sign_pack(&dir, &SECRET).expect("sign");
-    assert_eq!(public_hex.len(), advance_pack_manager::PACK_COMPOSITE_PUBKEY_LEN * 2);
+    assert_eq!(
+        public_hex.len(),
+        advance_pack_manager::PACK_COMPOSITE_PUBKEY_LEN * 2
+    );
     let sig = std::fs::read_to_string(dir.join("pack.sig")).unwrap();
     assert!(
         sig.contains("alg: ed25519-mldsa65") && sig.contains(&public_hex),

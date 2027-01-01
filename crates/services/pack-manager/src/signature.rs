@@ -17,7 +17,10 @@
 
 use std::path::Path;
 
-use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey as EdSigningKey, VerifyingKey as EdVerifyingKey};
+use ed25519_dalek::{
+    Signature as EdSignature, Signer as _, SigningKey as EdSigningKey,
+    VerifyingKey as EdVerifyingKey,
+};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use serde::Deserialize;
@@ -134,7 +137,10 @@ pub fn verify_pack_signature(
 /// Sign `pack_yaml_bytes` deterministically with a 64-byte PQ-Hybrid root seed
 /// (`32 B` Ed25519 seed `||` `32 B` ML-DSA-65 `ξ` seed): returns the `pack.sig`
 /// YAML document text and the lower-case hex composite public key (`3,968` hex chars).
-pub fn sign_pack_yaml(pack_yaml_bytes: &[u8], secret: &[u8; PACK_SIGNING_SEED_LEN]) -> (String, String) {
+pub fn sign_pack_yaml(
+    pack_yaml_bytes: &[u8],
+    secret: &[u8; PACK_SIGNING_SEED_LEN],
+) -> (String, String) {
     let mut ed_seed = [0u8; 32];
     ed_seed.copy_from_slice(&secret[..32]);
     let ed_sk = EdSigningKey::from_bytes(&ed_seed);
@@ -216,9 +222,9 @@ fn parse_and_verify(text: &str, message: &[u8]) -> Result<String, String> {
     let mut ed_sig_arr = [0u8; 64];
     ed_sig_arr.copy_from_slice(&sig_bytes[..64]);
     let ed_sig = EdSignature::from_bytes(&ed_sig_arr);
-    ed_vk
-        .verify_strict(&digest, &ed_sig)
-        .map_err(|_| "Ed25519 half of hybrid signature does not verify over pack.yaml".to_string())?;
+    ed_vk.verify_strict(&digest, &ed_sig).map_err(|_| {
+        "Ed25519 half of hybrid signature does not verify over pack.yaml".to_string()
+    })?;
 
     // 2. Post-Quantum NIST FIPS 204 ML-DSA-65 verification.
     let mut pq_pk_arr = [0u8; 1952];
@@ -303,11 +309,12 @@ mod tests {
             .contains("ML-DSA-65"));
 
         // Alias bomb rejected.
-        assert!(
-            parse_and_verify("alg: &a ed25519-mldsa65\npublic-key: *a\nsignature: *a\n", YAML)
-                .unwrap_err()
-                .contains("alias")
-        );
+        assert!(parse_and_verify(
+            "alg: &a ed25519-mldsa65\npublic-key: *a\nsignature: *a\n",
+            YAML
+        )
+        .unwrap_err()
+        .contains("alias"));
     }
 
     #[test]

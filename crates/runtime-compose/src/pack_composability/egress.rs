@@ -218,7 +218,11 @@ fn collect_origins_from_json_map(
         match val {
             Value::String(s) => {
                 if let Ok(p) = parse_url_parts(s) {
-                    origins.insert(format!("{}://{}", p.scheme, p.authority.to_ascii_lowercase()));
+                    origins.insert(format!(
+                        "{}://{}",
+                        p.scheme,
+                        p.authority.to_ascii_lowercase()
+                    ));
                 }
             }
             Value::Object(sub) => collect_origins_from_json_map(sub, origins),
@@ -630,7 +634,10 @@ pub async fn execute_blind_signed_http(
                 let pass = get_sec(password_field)?;
                 let raw_pair = Zeroizing::new(format!("{}:{}", user.as_str(), pass.as_str()));
                 let b64 = B64_STD.encode(raw_pair.as_bytes());
-                final_headers.insert("Authorization".into(), Zeroizing::new(format!("Basic {b64}")));
+                final_headers.insert(
+                    "Authorization".into(),
+                    Zeroizing::new(format!("Basic {b64}")),
+                );
                 for (hk, hv) in headers {
                     final_headers.insert(hk.clone(), expand_template(hv, &vars, get_sec)?);
                 }
@@ -895,7 +902,11 @@ pub async fn execute_blind_signed_http(
     }
 
     let final_url = rebuild_url(&url_parts);
-    let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS).clamp(1, 120));
+    let timeout = Duration::from_secs(
+        req.timeout_secs
+            .unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS)
+            .clamp(1, 120),
+    );
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -921,7 +932,10 @@ pub async fn execute_blind_signed_http(
     let mut resp_headers = BTreeMap::new();
     for (hn, hv) in resp.headers() {
         let lower = hn.as_str().to_ascii_lowercase();
-        if matches!(lower.as_str(), "set-cookie" | "authorization" | "www-authenticate") {
+        if matches!(
+            lower.as_str(),
+            "set-cookie" | "authorization" | "www-authenticate"
+        ) {
             continue;
         }
         if let Ok(vs) = hv.to_str() {
@@ -978,7 +992,11 @@ fn sign_aws_sigv4_inner(
         .map(|(k, v)| format!("{k}:{v}\n"))
         .collect::<String>();
     let canonical_query = canonical_query_string(query_params);
-    let uri = if canonical_uri.is_empty() { "/" } else { canonical_uri };
+    let uri = if canonical_uri.is_empty() {
+        "/"
+    } else {
+        canonical_uri
+    };
 
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
@@ -1036,7 +1054,11 @@ fn sign_aliyun_acs3_inner(
         .map(|(k, v)| format!("{k}:{v}\n"))
         .collect::<String>();
     let canonical_query = canonical_query_string(query_params);
-    let uri = if canonical_uri.is_empty() { "/" } else { canonical_uri };
+    let uri = if canonical_uri.is_empty() {
+        "/"
+    } else {
+        canonical_uri
+    };
 
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
@@ -1098,7 +1120,10 @@ fn sign_tencent_tc3_inner(
     );
     let secret_service = hmac_sha256_bytes(&secret_date, service.as_bytes());
     let secret_signing = hmac_sha256_bytes(&secret_service, b"tc3_request");
-    let signature = hex::encode(hmac_sha256_bytes(&secret_signing, string_to_sign.as_bytes()));
+    let signature = hex::encode(hmac_sha256_bytes(
+        &secret_signing,
+        string_to_sign.as_bytes(),
+    ));
     let authorization = format!(
         "TC3-HMAC-SHA256 Credential={secret_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
@@ -1139,15 +1164,19 @@ mod tests {
             profiles: BTreeMap::new(),
         };
         let unlisted = parse_url_parts("https://evil.example.org/steal").unwrap();
-        assert!(validate_egress_destination(tmp.path(), "demo", &egress, &unlisted)
-            .await
-            .unwrap_err()
-            .contains("not in pack"));
+        assert!(
+            validate_egress_destination(tmp.path(), "demo", &egress, &unlisted)
+                .await
+                .unwrap_err()
+                .contains("not in pack")
+        );
 
         let loopback = parse_url_parts("http://127.0.0.1:18080/mock").unwrap();
-        assert!(validate_egress_destination(tmp.path(), "demo", &egress, &loopback)
-            .await
-            .is_err());
+        assert!(
+            validate_egress_destination(tmp.path(), "demo", &egress, &loopback)
+                .await
+                .is_err()
+        );
 
         // Operator writes `.advance/pack-data/demo/endpoints.json` -> exact origin allowed for hermetic testing.
         let cfg_dir = tmp.path().join(".advance/pack-data/demo");
@@ -1157,8 +1186,10 @@ mod tests {
             r#"{"mock_base":"http://127.0.0.1:18080"}"#,
         )
         .unwrap();
-        assert!(validate_egress_destination(tmp.path(), "demo", &egress, &loopback)
-            .await
-            .is_ok());
+        assert!(
+            validate_egress_destination(tmp.path(), "demo", &egress, &loopback)
+                .await
+                .is_ok()
+        );
     }
 }

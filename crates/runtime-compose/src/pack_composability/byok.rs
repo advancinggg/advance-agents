@@ -48,12 +48,8 @@ pub trait PackTrustPolicy: Send + Sync {
     /// (for example `"official"` or `"publisher:<pubkey_fingerprint>"`). Two packs returning the
     /// exact same `Some(domain_id)` may share fields declaring identical `shared_provider` tags.
     /// Return `None` to keep a pack isolated unless explicitly granted in `shared_grants.json`.
-    fn trust_domain(
-        &self,
-        home: &Path,
-        pack_name: &str,
-        pack_dir: Option<&Path>,
-    ) -> Option<String>;
+    fn trust_domain(&self, home: &Path, pack_name: &str, pack_dir: Option<&Path>)
+        -> Option<String>;
 }
 
 /// Default fail-closed OSS trust policy: packs are isolated unless explicitly granted in
@@ -61,7 +57,12 @@ pub trait PackTrustPolicy: Send + Sync {
 pub struct ExplicitGrantsOnlyTrustPolicy;
 
 impl PackTrustPolicy for ExplicitGrantsOnlyTrustPolicy {
-    fn trust_domain(&self, _home: &Path, _pack_name: &str, _pack_dir: Option<&Path>) -> Option<String> {
+    fn trust_domain(
+        &self,
+        _home: &Path,
+        _pack_name: &str,
+        _pack_dir: Option<&Path>,
+    ) -> Option<String> {
         None
     }
 }
@@ -328,7 +329,10 @@ fn profile_secret_slot_for(
     ))
 }
 
-fn load_profiles_index_with(secrets: &ExtensionSecrets, pack_name: &str) -> Vec<StoredByokProfileMeta> {
+fn load_profiles_index_with(
+    secrets: &ExtensionSecrets,
+    pack_name: &str,
+) -> Vec<StoredByokProfileMeta> {
     let Ok(slot) = secret_slot_for(secrets, pack_name, PROFILES_INDEX_FIELD) else {
         return Vec::new();
     };
@@ -761,13 +765,8 @@ fn resolve_shared_secret_source_with_manifest(
         }
     }
     let installed_dirs = discover_installed_pack_dirs(home);
-    let sp = lookup_field_shared_provider(
-        home,
-        pack_name,
-        field_key,
-        manifest_hint,
-        &installed_dirs,
-    )?;
+    let sp =
+        lookup_field_shared_provider(home, pack_name, field_key, manifest_hint, &installed_dirs)?;
     resolve_donor_secret_for_provider(home, &secrets, pack_name, &sp, &installed_dirs)
         .map(|(donor, _)| donor)
 }
@@ -1021,15 +1020,23 @@ fn is_group_profile_configured(
     let check_field = |f: &PackByokField| -> bool {
         if profile_id == DEFAULT_BYOK_PROFILE_ID {
             pack_direct_secret_exists(home, pack_name, &f.key)
-                || resolve_shared_secret_source_with_manifest(home, pack_name, &f.key, Some(manifest))
-                    .is_some()
+                || resolve_shared_secret_source_with_manifest(
+                    home,
+                    pack_name,
+                    &f.key,
+                    Some(manifest),
+                )
+                .is_some()
         } else {
             pack_profile_secret_exists(home, pack_name, gid, profile_id, &f.key)
         }
     };
     let has_required = group_fields.iter().any(|f| f.required);
     if has_required {
-        group_fields.iter().filter(|f| f.required).all(|f| check_field(f))
+        group_fields
+            .iter()
+            .filter(|f| f.required)
+            .all(|f| check_field(f))
     } else {
         group_fields.iter().any(|f| check_field(f))
     }
@@ -1056,8 +1063,13 @@ fn project_group_profiles(
         .iter()
         .filter(|f| {
             pack_direct_secret_exists(home, pack_name, &f.key)
-                || resolve_shared_secret_source_with_manifest(home, pack_name, &f.key, Some(manifest))
-                    .is_some()
+                || resolve_shared_secret_source_with_manifest(
+                    home,
+                    pack_name,
+                    &f.key,
+                    Some(manifest),
+                )
+                .is_some()
         })
         .map(|f| Value::String(f.key.clone()))
         .collect();
@@ -1531,7 +1543,8 @@ pub fn set_pack_credentials(
                     }
                 }
             }
-            if !incoming.contains_key(&field.key) && !pack_secret_exists(home, pack_name, &field.key)
+            if !incoming.contains_key(&field.key)
+                && !pack_secret_exists(home, pack_name, &field.key)
             {
                 return Err(ClientError::new(
                     ClientErrorCode::InvalidRequest,
@@ -1751,13 +1764,9 @@ pub fn clear_pack_credentials(
             let default_slot = secret_slot_for(&secrets, pack_name, &field.key)?;
             let _ = secrets.remove(&default_slot);
             for entry in profiles_index.iter().filter(|e| e.group_id == gid) {
-                if let Ok(pslot) = profile_secret_slot_for(
-                    &secrets,
-                    pack_name,
-                    gid,
-                    &entry.profile_id,
-                    &field.key,
-                ) {
+                if let Ok(pslot) =
+                    profile_secret_slot_for(&secrets, pack_name, gid, &entry.profile_id, &field.key)
+                {
                     let _ = secrets.remove(&pslot);
                 }
             }
@@ -1810,8 +1819,7 @@ pub fn clear_pack_credentials(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !still_configured {
-        let _ =
-            project_byok_manifest_with_mode(home, pack_name, &manifest, QuotaQueryMode::Clear);
+        let _ = project_byok_manifest_with_mode(home, pack_name, &manifest, QuotaQueryMode::Clear);
     }
     Ok(refreshed)
 }
@@ -1837,7 +1845,11 @@ fn run_declarative_preflight(
         } => {
             let effective_url =
                 resolve_preflight_url(url, url_env_override.as_deref(), override_path.as_deref());
-            run_http_preflight(&effective_url, AUTHORIZATION.as_str(), &format!("Bearer {secret_val}"))
+            run_http_preflight(
+                &effective_url,
+                AUTHORIZATION.as_str(),
+                &format!("Bearer {secret_val}"),
+            )
         }
         PackByokPreflightSpec::HttpHeaderGet {
             url,
@@ -1997,10 +2009,7 @@ fields:
     required: false
 "#;
         let m = parse_and_validate_byok_yaml(valid).expect("valid manifest");
-        assert_eq!(
-            m.fields[0].shared_provider.as_deref(),
-            Some("helius_rpc")
-        );
+        assert_eq!(m.fields[0].shared_provider.as_deref(), Some("helius_rpc"));
 
         let unsafe_sp = r#"
 title: Bad

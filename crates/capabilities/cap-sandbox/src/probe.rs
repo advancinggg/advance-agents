@@ -114,7 +114,12 @@ pub fn run_start_probe(
                 profile.mark.allow_name
             )));
         }
-        crate::fs_checks::validate_root_disjoint_from_homes(spec.writable_dir, spec.along_homes)?;
+        crate::fs_checks::validate_root_disjoint_from_homes(
+            "writable_dir",
+            spec.writable_dir,
+            spec.along_homes,
+            spec.real_user_home,
+        )?;
 
         let mut temp_canaries: Vec<PathBuf> = Vec::new();
         let mut canary_paths: Vec<String> = Vec::new();
@@ -222,7 +227,12 @@ pub fn run_start_probe(
                 profile.mark.allow_name
             )));
         }
-        crate::fs_checks::validate_root_disjoint_from_homes(spec.writable_dir, spec.along_homes)?;
+        crate::fs_checks::validate_root_disjoint_from_homes(
+            "writable_dir",
+            spec.writable_dir,
+            spec.along_homes,
+            spec.real_user_home,
+        )?;
         let wtest = spec.writable_dir.join(".along-sandbox-probe");
         fs::write(&wtest, b"ok")
             .map_err(|e| SandboxError::ProbeFailed(format!("writable_dir_failed: {e}")))?;

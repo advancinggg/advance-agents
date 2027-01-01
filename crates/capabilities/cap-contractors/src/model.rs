@@ -314,7 +314,11 @@ fn is_forbidden_extra_config_key(key_lower: &str) -> bool {
 
 impl ContractorRunParams {
     pub fn is_empty(&self) -> bool {
-        self.model.as_deref().map(str::trim).unwrap_or("").is_empty()
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
             && self
                 .reasoning_effort
                 .as_deref()
@@ -347,12 +351,18 @@ impl ContractorRunParams {
     /// Validate and normalize user- or agent-supplied run parameters, rejecting option-injection
     /// tokens (`-flag`) and security-sensitive `extra_config` keys.
     pub fn sanitize(&self) -> Result<Self, String> {
-        let clean_opt = |raw: &Option<String>, field: &str, max_len: usize, lower: bool| -> Result<Option<String>, String> {
+        let clean_opt = |raw: &Option<String>,
+                         field: &str,
+                         max_len: usize,
+                         lower: bool|
+         -> Result<Option<String>, String> {
             let Some(val) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 return Ok(None);
             };
             if !is_safe_model_or_mode_token(val, max_len) {
-                return Err(format!("invalid_run_param: invalid `{field}` value {val:?}"));
+                return Err(format!(
+                    "invalid_run_param: invalid `{field}` value {val:?}"
+                ));
             }
             Ok(Some(if lower {
                 val.to_ascii_lowercase()
@@ -363,39 +373,42 @@ impl ContractorRunParams {
 
         let model = clean_opt(&self.model, "model", 96, false)?;
         let fallback_model = clean_opt(&self.fallback_model, "fallback_model", 96, false)?;
-        let reasoning_effort = match clean_opt(&self.reasoning_effort, "reasoning_effort", 32, true)? {
-            Some(e) => {
-                let norm = match e.as_str() {
-                    "extra" | "extra-high" | "extra_high" => "xhigh".to_owned(),
-                    "minimal" => "low".to_owned(),
-                    "standard" | "normal" | "balanced" => "medium".to_owned(),
-                    other => other.to_owned(),
-                };
-                if !norm
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                {
-                    return Err(format!(
-                        "invalid_run_param: invalid `reasoning_effort` {norm:?}"
-                    ));
+        let reasoning_effort =
+            match clean_opt(&self.reasoning_effort, "reasoning_effort", 32, true)? {
+                Some(e) => {
+                    let norm = match e.as_str() {
+                        "extra" | "extra-high" | "extra_high" => "xhigh".to_owned(),
+                        "minimal" => "low".to_owned(),
+                        "standard" | "normal" | "balanced" => "medium".to_owned(),
+                        other => other.to_owned(),
+                    };
+                    if !norm
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    {
+                        return Err(format!(
+                            "invalid_run_param: invalid `reasoning_effort` {norm:?}"
+                        ));
+                    }
+                    Some(norm)
                 }
-                Some(norm)
-            }
-            None => None,
-        };
+                None => None,
+            };
         let speed_mode = match clean_opt(&self.speed_mode, "speed_mode", 24, true)? {
             Some(s) => {
                 let norm = match s.as_str() {
-                    "default" | "normal" | "regular" => return Ok_speed_none_sentinel(
-                        model,
-                        reasoning_effort,
-                        &self.execution_mode,
-                        fallback_model,
-                        self.max_turns,
-                        self.max_budget_usd,
-                        &self.extra_config,
-                        &clean_opt,
-                    ),
+                    "default" | "normal" | "regular" => {
+                        return Ok_speed_none_sentinel(
+                            model,
+                            reasoning_effort,
+                            &self.execution_mode,
+                            fallback_model,
+                            self.max_turns,
+                            self.max_budget_usd,
+                            &self.extra_config,
+                            &clean_opt,
+                        )
+                    }
                     "turbo" | "priority" | "2x" | "highspeed" => "fast".to_owned(),
                     "economy" | "batch" | "low-cost" => "flex".to_owned(),
                     "standard" | "fast" | "flex" => s,
@@ -534,9 +547,7 @@ where
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
             {
-                return Err(format!(
-                    "invalid_run_param: invalid `execution_mode` {m:?}"
-                ));
+                return Err(format!("invalid_run_param: invalid `execution_mode` {m:?}"));
             }
             Some(m)
         }

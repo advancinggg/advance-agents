@@ -65,9 +65,7 @@ pub fn encode_vision_frame_message(note: &str, frames: &[InferenceVisionFrame]) 
 }
 
 /// Decode a synthetic vision-frame [`InferenceMessage`] content string back into `(note, frames)`.
-pub fn decode_vision_frame_message(
-    content: &str,
-) -> Option<(String, Vec<InferenceVisionFrame>)> {
+pub fn decode_vision_frame_message(content: &str) -> Option<(String, Vec<InferenceVisionFrame>)> {
     let raw = content.strip_prefix(VISION_FRAME_MESSAGE_PREFIX)?;
     let env: OwnedVisionFrameEnvelope = serde_json::from_str(raw).ok()?;
     if env.frames.is_empty() {

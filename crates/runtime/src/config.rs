@@ -1762,7 +1762,8 @@ impl PackConfig {
             return Err("pack.fetch-timeout-sec must be in [1, 3600]".into());
         }
         for (i, root) in self.trust_roots.iter().enumerate() {
-            let valid_composite_pk = root.len() == 3968 && root.bytes().all(|b| b.is_ascii_hexdigit());
+            let valid_composite_pk =
+                root.len() == 3968 && root.bytes().all(|b| b.is_ascii_hexdigit());
             let valid_sha256_fp = root
                 .strip_prefix("sha256:")
                 .is_some_and(|fp| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()));

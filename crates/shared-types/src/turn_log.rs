@@ -1010,11 +1010,14 @@ mod tests {
             result("c4", &obs(4)),
         ];
         let marks = annotate_transcript(&t);
-        assert!(matches!(&marks[1], L0Mark::Skeleton { view } if view.contains("Step 1") && view.contains("2 UI elements compacted")));
+        assert!(
+            matches!(&marks[1], L0Mark::Skeleton { view } if view.contains("Step 1") && view.contains("2 UI elements compacted"))
+        );
         assert!(matches!(&marks[3], L0Mark::Skeleton { view } if view.contains("Step 2")));
         assert_eq!(marks[5], L0Mark::Keep);
         assert_eq!(marks[7], L0Mark::Keep);
-        assert!(l0_content(&t[1], &marks[1]).starts_with("[collapsed] computer_use__observe → [Safari] Step 1"));
+        assert!(l0_content(&t[1], &marks[1])
+            .starts_with("[collapsed] computer_use__observe → [Safari] Step 1"));
         assert_eq!(l0_content(&t[7], &marks[7]), obs(4));
     }
 }

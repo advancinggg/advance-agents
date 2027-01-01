@@ -38,6 +38,10 @@ pub struct KeeperHandle {
 impl KeeperHandle {
     /// Disarm and terminate the keeper cleanly after the daemon itself has finished cleaning up the
     /// job's process tree.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        allow(unused_mut)
+    )]
     pub fn stop(mut self) {
         #[cfg(unix)]
         unsafe {

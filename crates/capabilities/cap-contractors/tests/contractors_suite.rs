@@ -5342,7 +5342,13 @@ for raw in sys.stdin:
         b"stale-host-security-plist",
     )
     .unwrap();
-    assert!(worker.manager.vendor_status("antigravity").unwrap().signed_in);
+    assert!(
+        worker
+            .manager
+            .vendor_status("antigravity")
+            .unwrap()
+            .signed_in
+    );
 
     let pending_legacy = worker
         .manager
@@ -5420,8 +5426,16 @@ async fn t26_sandbox_project_mirror_multi_round_iteration_parallel_merge_and_aut
         );
     };
     run_git(&["init", "--initial-branch=main"]);
-    fs::write(host_repo.join("index.html"), b"<html><body><h1>Home V1</h1></body></html>\n").unwrap();
-    fs::write(host_repo.join("README.md"), b"# My Website\nStable committed line.\n").unwrap();
+    fs::write(
+        host_repo.join("index.html"),
+        b"<html><body><h1>Home V1</h1></body></html>\n",
+    )
+    .unwrap();
+    fs::write(
+        host_repo.join("README.md"),
+        b"# My Website\nStable committed line.\n",
+    )
+    .unwrap();
     run_git(&["add", "index.html", "README.md"]);
     run_git(&["commit", "-m", "Initial main commit"]);
     run_git(&[
@@ -5434,7 +5448,10 @@ async fn t26_sandbox_project_mirror_multi_round_iteration_parallel_merge_and_aut
     let pre_commit_hook = host_repo.join(".git/hooks/pre-commit");
     fs::write(
         &pre_commit_hook,
-        format!("#!/bin/sh\necho HOOK_FIRED > '{}'\nexit 99\n", hook_canary.display()),
+        format!(
+            "#!/bin/sh\necho HOOK_FIRED > '{}'\nexit 99\n",
+            hook_canary.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -5607,7 +5624,11 @@ for raw in sys.stdin:
     // Round 2 via `queue_follow_up` on Task 1 -> MUST reuse `tasks/<task1_id>/workspace`!
     let r2_pending = h
         .manager
-        .queue_follow_up(&r1_pending.job_id, "agent-main", "ROUND_2: add pricing styles and update home")
+        .queue_follow_up(
+            &r1_pending.job_id,
+            "agent-main",
+            "ROUND_2: add pricing styles and update home",
+        )
         .unwrap();
     assert_eq!(r2_pending.project_id.as_deref(), Some("my-website"));
     assert_eq!(r2_pending.task_id.as_deref(), Some(task1_id.as_str()));
@@ -5626,7 +5647,11 @@ for raw in sys.stdin:
         Some("R2_OK:r1_preserved=True")
     );
     // Only the 3 changed/added files are staged (untouched `README.md` is NOT staged!).
-    let staged_names: Vec<&str> = r2_done.staged_files.iter().map(|f| f.name.as_str()).collect();
+    let staged_names: Vec<&str> = r2_done
+        .staged_files
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
     assert_eq!(
         staged_names,
         vec!["index.html", "src/pricing.css", "src/pricing.html"]
@@ -5684,7 +5709,10 @@ for raw in sys.stdin:
         .join(&task1_id);
     assert!(task1_dir.is_dir());
 
-    let m1 = h.manager.merge_project_task("my-website", &task1_id).unwrap();
+    let m1 = h
+        .manager
+        .merge_project_task("my-website", &task1_id)
+        .unwrap();
     assert!(m1.host_repo_updated);
     assert!(m1.task_workspace_cleaned);
     assert!(
@@ -5693,11 +5721,9 @@ for raw in sys.stdin:
     );
     assert!(host_repo.join("src/pricing.html").is_file());
     assert!(host_repo.join("src/pricing.css").is_file());
-    assert!(
-        fs::read_to_string(host_repo.join("index.html"))
-            .unwrap()
-            .contains("Home V2 + Pricing")
-    );
+    assert!(fs::read_to_string(host_repo.join("index.html"))
+        .unwrap()
+        .contains("Home V2 + Pricing"));
     assert!(
         !host_repo.join(".git/hooks/post-merge").exists(),
         "sandbox-planted .git/hooks/post-merge must NEVER transfer to host repo"
@@ -5716,7 +5742,11 @@ for raw in sys.stdin:
     );
     // Persisted diff remains readable even after `tasks/<task1_id>` was deleted!
     assert_eq!(
-        h.manager.get_job_diff(&r2_pending.job_id).unwrap().changed_files.len(),
+        h.manager
+            .get_job_diff(&r2_pending.job_id)
+            .unwrap()
+            .changed_files
+            .len(),
         3
     );
 
@@ -5725,16 +5755,16 @@ for raw in sys.stdin:
         .contractor_root
         .join("projects/my-website/tasks")
         .join(&task2_id);
-    let m2 = h.manager.merge_project_task("my-website", &task2_id).unwrap();
+    let m2 = h
+        .manager
+        .merge_project_task("my-website", &task2_id)
+        .unwrap();
     assert!(m2.host_repo_updated);
     assert!(m2.task_workspace_cleaned);
     assert!(!task2_dir.exists());
     assert!(host_repo.join("docs/changelog.md").is_file());
     assert!(host_repo.join("src/pricing.html").is_file());
-    assert_eq!(
-        m2.changed_files[0].kind,
-        ProjectFileChangeKind::Added
-    );
+    assert_eq!(m2.changed_files[0].kind, ProjectFileChangeKind::Added);
 
     // 5. Standalone sandbox-managed project via `contractors__projects` callable + `discard_project_task` cleanup!
     let family = ContractorsFamily::new(ContractorsCallableDeps {
@@ -5754,7 +5784,11 @@ for raw in sys.stdin:
         )
         .await
         .unwrap();
-    assert!(!create_out.is_error, "create project err: {}", create_out.content);
+    assert!(
+        !create_out.is_error,
+        "create project err: {}",
+        create_out.content
+    );
     let created_val: Value = serde_json::from_str(&create_out.content).unwrap();
     assert_eq!(created_val["project_id"], "sandbox-starter");
 
@@ -5784,12 +5818,11 @@ for raw in sys.stdin:
         .discard_project_task("sandbox-starter", &s_tid)
         .unwrap();
     assert!(disc.task_workspace_cleaned);
-    assert!(
-        !h.contractor_root
-            .join("projects/sandbox-starter/tasks")
-            .join(&s_tid)
-            .exists()
-    );
+    assert!(!h
+        .contractor_root
+        .join("projects/sandbox-starter/tasks")
+        .join(&s_tid)
+        .exists());
 }
 
 #[tokio::test]
@@ -5911,8 +5944,7 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
     fs::create_dir_all(&agy_conv_dir).unwrap();
     let agy_cid = "f0dfaf2a-ad31-4ab6-897f-74ec47770bd7";
     {
-        let conn =
-            rusqlite::Connection::open(agy_conv_dir.join(format!("{agy_cid}.db"))).unwrap();
+        let conn = rusqlite::Connection::open(agy_conv_dir.join(format!("{agy_cid}.db"))).unwrap();
         conn.execute_batch(
             "CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
              CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0);
@@ -5925,7 +5957,8 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
             rusqlite::params![agy_cid],
         )
         .unwrap();
-        conn.execute("INSERT INTO steps VALUES (0, 14)", []).unwrap();
+        conn.execute("INSERT INTO steps VALUES (0, 14)", [])
+            .unwrap();
         let eph_uri = format!("file://{}", agy_ws.to_string_lossy());
         let mut proto = Vec::new();
         proto.push((7u8 << 3) | 2);
@@ -5972,8 +6005,9 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
     assert!(seen_rpcs[0].contains("x-codeium-csrf-token: test-csrf-token-123"));
     assert!(seen_rpcs[1]
         .contains("/exa.language_server_pb.LanguageServerService/UpdateConversationAnnotations"));
-    assert!(seen_rpcs[2]
-        .contains("/exa.language_server_pb.LanguageServerService/JetboxWriteSummary"));
+    assert!(
+        seen_rpcs[2].contains("/exa.language_server_pb.LanguageServerService/JetboxWriteSummary")
+    );
     assert!(seen_rpcs[2].contains("\"projectId\":\"outside-of-project\""));
 
     // Verify exported `.db` has `source = 1` and protobuf `outside-of-project` (no `/jobs/` leak).
@@ -5989,7 +6023,10 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(src, 1, "CLI source=17 must normalize to GUI interactive source=1");
+        assert_eq!(
+            src, 1,
+            "CLI source=17 must normalize to GUI interactive source=1"
+        );
         let blob: Vec<u8> = conn
             .query_row(
                 "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
@@ -6035,7 +6072,8 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
             rusqlite::params![agy_proj_cid],
         )
         .unwrap();
-        conn.execute("INSERT INTO steps VALUES (0, 14)", []).unwrap();
+        conn.execute("INSERT INTO steps VALUES (0, 14)", [])
+            .unwrap();
     }
     export_post_exit_session_history_with_cwd(
         ContractorVendor::Antigravity,
@@ -6066,8 +6104,8 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
     // -------------------------------------------------------------------------
     let grok_ws = contractor_root.join("jobs/job_grok_pct/workspace");
     let grok_home = contractor_root.join("jobs/job_grok_pct/home");
-    let grok_pct_slug = format!("%2F{}", grok_ws.to_string_lossy().trim_start_matches('/'))
-        .replace('/', "%2F");
+    let grok_pct_slug =
+        format!("%2F{}", grok_ws.to_string_lossy().trim_start_matches('/')).replace('/', "%2F");
     let grok_sess_dir = grok_home.join(".grok/sessions").join(&grok_pct_slug);
     fs::create_dir_all(&grok_ws).unwrap();
     fs::create_dir_all(&grok_sess_dir).unwrap();
@@ -6226,7 +6264,12 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
     }
     .sanitize()
     .is_err());
-    for bad_key in ["sandbox_permissions", "mcp_servers", "auth_token", "api_key"] {
+    for bad_key in [
+        "sandbox_permissions",
+        "mcp_servers",
+        "auth_token",
+        "api_key",
+    ] {
         let mut extra = BTreeMap::new();
         extra.insert(bad_key.to_owned(), "evil".to_owned());
         assert!(
@@ -6258,7 +6301,9 @@ async fn t27_all_vendor_history_sync_live_hub_notify_and_unified_run_params() {
             extra_config: BTreeMap::new(),
         },
     );
-    assert!(claude_args.windows(2).any(|w| w == ["--model", "claude-opus-4-7"]));
+    assert!(claude_args
+        .windows(2)
+        .any(|w| w == ["--model", "claude-opus-4-7"]));
     assert!(claude_args.windows(2).any(|w| w == ["--effort", "xhigh"]));
     assert!(claude_args
         .windows(2)
@@ -6429,15 +6474,20 @@ for raw in sys.stdin:
             ..Default::default()
         })
         .unwrap();
-    fs::create_dir_all(vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity).join(".gemini"))
-        .unwrap();
+    fs::create_dir_all(
+        vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity).join(".gemini"),
+    )
+    .unwrap();
     fs::write(
-        vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity).join(".gemini/oauth_creds.json"),
+        vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Antigravity)
+            .join(".gemini/oauth_creds.json"),
         b"{}",
     )
     .unwrap();
-    fs::create_dir_all(vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Codex).join(".codex"))
-        .unwrap();
+    fs::create_dir_all(
+        vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Codex).join(".codex"),
+    )
+    .unwrap();
     fs::write(
         vendor_sign_in_dir(&h.contractor_root, ContractorVendor::Codex).join(".codex/auth.json"),
         b"{}",
@@ -6477,9 +6527,20 @@ for raw in sys.stdin:
         .wait_for_terminal(&p1.job_id, Duration::from_secs(15))
         .await
         .unwrap();
-    assert_eq!(d1.summary.state, ContractorJobState::Finished, "err={:?}", d1.summary.error);
-    assert_eq!(d1.summary.run_params.model.as_deref(), Some("gemini-4-neon"));
-    assert_eq!(d1.summary.run_params.reasoning_effort.as_deref(), Some("xhigh"));
+    assert_eq!(
+        d1.summary.state,
+        ContractorJobState::Finished,
+        "err={:?}",
+        d1.summary.error
+    );
+    assert_eq!(
+        d1.summary.run_params.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        d1.summary.run_params.reasoning_effort.as_deref(),
+        Some("xhigh")
+    );
     let ans1 = d1.final_answer_plain.as_deref().unwrap_or("");
     assert!(ans1.contains("\"model\": \"gemini-4-neon\""), "got: {ans1}");
     assert!(ans1.contains("\"thought_level\": \"xhigh\""), "got: {ans1}");
@@ -6523,7 +6584,12 @@ for raw in sys.stdin:
         .wait_for_terminal(&p2.job_id, Duration::from_secs(15))
         .await
         .unwrap();
-    assert_eq!(d2.summary.state, ContractorJobState::Finished, "err={:?}", d2.summary.error);
+    assert_eq!(
+        d2.summary.state,
+        ContractorJobState::Finished,
+        "err={:?}",
+        d2.summary.error
+    );
     let ans2: Value = serde_json::from_str(d2.final_answer_plain.as_deref().unwrap()).unwrap();
     assert_eq!(ans2["thread_model"], "gpt-5.4");
     assert_eq!(ans2["turn_model"], "gpt-5.4");

@@ -2932,8 +2932,12 @@ impl LlmGateway {
             let port = self.port_for(&resolved)?;
             let mut live_ctx = ctx.clone();
             live_ctx.params = params;
-            let inf_req =
-                to_inference_chat_req_with_images(&resolved, &live_ctx, &tool_images, live_deadline);
+            let inf_req = to_inference_chat_req_with_images(
+                &resolved,
+                &live_ctx,
+                &tool_images,
+                live_deadline,
+            );
             if resolved.backend_class.is_remote_egress() {
                 self.scan_remote_egress(&inf_req.messages)?;
             }
@@ -4903,10 +4907,12 @@ impl LlmGateway {
                     Err(err) => err,
                     Ok(_) => LlmError::ProviderError("stream unexpected status".into()),
                 };
-                return Err(
-                    plan_usage_status_error(resolved.uses_chatgpt_sign_in(), head.status, err)
-                        .into(),
-                );
+                return Err(plan_usage_status_error(
+                    resolved.uses_chatgpt_sign_in(),
+                    head.status,
+                    err,
+                )
+                .into());
             }
         }
 
@@ -6522,28 +6528,28 @@ fn to_inference_chat_req_with_images(
     let outgoing = crate::providers::outgoing_messages(resolved, &ctx.messages);
     let mut messages: Vec<InferenceMessage> = Vec::with_capacity(outgoing.len() + 1);
     let mut pending_vision: Vec<(&str, &ToolResultImage)> = Vec::new();
-    let flush_vision =
-        |dst: &mut Vec<InferenceMessage>, pending: &mut Vec<(&str, &ToolResultImage)>| {
-            if pending.is_empty() {
-                return;
-            }
-            let ids: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
-            let note = format!(
-                "[Live visual observation frame attached to tool result ({})]",
-                ids.join(", ")
-            );
-            let frames: Vec<InferenceVisionFrame> = pending
-                .drain(..)
-                .map(|(_, img)| InferenceVisionFrame {
-                    mime: img.mime.clone(),
-                    data_base64: img.data_base64.clone(),
-                })
-                .collect();
-            dst.push(InferenceMessage::text(
-                "user",
-                encode_vision_frame_message(&note, &frames),
-            ));
-        };
+    let flush_vision = |dst: &mut Vec<InferenceMessage>,
+                        pending: &mut Vec<(&str, &ToolResultImage)>| {
+        if pending.is_empty() {
+            return;
+        }
+        let ids: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
+        let note = format!(
+            "[Live visual observation frame attached to tool result ({})]",
+            ids.join(", ")
+        );
+        let frames: Vec<InferenceVisionFrame> = pending
+            .drain(..)
+            .map(|(_, img)| InferenceVisionFrame {
+                mime: img.mime.clone(),
+                data_base64: img.data_base64.clone(),
+            })
+            .collect();
+        dst.push(InferenceMessage::text(
+            "user",
+            encode_vision_frame_message(&note, &frames),
+        ));
+    };
 
     for m in outgoing.iter() {
         if m.role != ChatRole::Tool {

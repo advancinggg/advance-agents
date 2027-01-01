@@ -84,9 +84,8 @@ pub fn export_post_exit_session_history_with_cwd(
     let clean_hint = hint_session_id
         .map(str::trim)
         .filter(|s| is_safe_id_token(s));
-    let valid_preferred = preferred_host_cwd.filter(|p| {
-        is_real_dir(p) && verify_disjoint_from_along_homes(p, along_homes).is_ok()
-    });
+    let valid_preferred = preferred_host_cwd
+        .filter(|p| is_real_dir(p) && verify_disjoint_from_along_homes(p, along_homes).is_ok());
     let export_cwd = resolve_persistent_export_cwd(workspace, valid_preferred, along_homes);
 
     match vendor {
@@ -104,9 +103,14 @@ pub fn export_post_exit_session_history_with_cwd(
         ContractorVendor::Codex => {
             sync_codex_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
         }
-        ContractorVendor::Grok => {
-            sync_grok_history(job_home, workspace, &export_cwd, real_user_home, &title, clean_hint)
-        }
+        ContractorVendor::Grok => sync_grok_history(
+            job_home,
+            workspace,
+            &export_cwd,
+            real_user_home,
+            &title,
+            clean_hint,
+        ),
         ContractorVendor::Kimi => {
             sync_kimi_history(job_home, &export_cwd, real_user_home, &title, clean_hint)
         }
@@ -256,8 +260,7 @@ fn sync_antigravity_history(
 
     let matched_host_project = preferred_host_cwd.and_then(|host_cwd| {
         let host_uri = path_to_file_uri(host_cwd);
-        lookup_antigravity_project_id_for_uri(real_user_home, &host_uri)
-            .map(|pid| (pid, host_uri))
+        lookup_antigravity_project_id_for_uri(real_user_home, &host_uri).map(|pid| (pid, host_uri))
     });
     let resolved_project_id = matched_host_project
         .as_ref()
@@ -447,7 +450,10 @@ fn sync_antigravity_history(
     }))
 }
 
-fn lookup_antigravity_project_id_for_uri(real_user_home: &Path, target_uri: &str) -> Option<String> {
+fn lookup_antigravity_project_id_for_uri(
+    real_user_home: &Path,
+    target_uri: &str,
+) -> Option<String> {
     let sum_db = real_user_home.join(".gemini/antigravity/conversation_summaries.db");
     if !is_real_regular_file(&sum_db) {
         return None;
@@ -1940,10 +1946,9 @@ fn sync_grok_history(
                     let p_path = p_ent.path();
                     let Some(pname) = p_path.file_name().and_then(|n| n.to_str()) else {
                         continue;
-                };
+                    };
                     if pname.ends_with(".jsonl") && is_safe_dir_slug(pname) {
-                        if let Ok(bytes) = read_regular_nofollow_bounded(&p_path, 4 * 1024 * 1024)
-                        {
+                        if let Ok(bytes) = read_regular_nofollow_bounded(&p_path, 4 * 1024 * 1024) {
                             if validate_jsonl_bytes(&bytes).is_ok() {
                                 let _ = write_atomic_noclobber_0600(&dst_proj_dir, pname, &bytes)?;
                             }

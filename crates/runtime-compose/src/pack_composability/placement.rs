@@ -360,7 +360,11 @@ pub fn assemble_and_dispatch_unbound_entities<F>(
     mut send_to_mailbox: F,
 ) -> Result<PlacementDispatchReport, String>
 where
-    F: FnMut(&str /* mailbox_id */, &str /* idempotency_key */, &str /* prompt */) -> Result<String, String>,
+    F: FnMut(
+        &str, /* mailbox_id */
+        &str, /* idempotency_key */
+        &str, /* prompt */
+    ) -> Result<String, String>,
 {
     let mut report = PlacementDispatchReport::default();
     if candidates.is_empty() {
@@ -379,7 +383,9 @@ where
                 keys.push(alias.as_str());
             }
             let mut vals = yaml_extract_string_list(&note.frontmatter, &keys);
-            if let Some(seq) = yaml_map_get(&note.frontmatter, "items").and_then(serde_yml::Value::as_sequence) {
+            if let Some(seq) =
+                yaml_map_get(&note.frontmatter, "items").and_then(serde_yml::Value::as_sequence)
+            {
                 for item in seq {
                     if let Some(m) = item.as_mapping() {
                         vals.extend(yaml_extract_string_list(m, &keys));
@@ -397,7 +403,12 @@ where
     let mut pending: Vec<&UnboundVaultEntityCandidate> = Vec::new();
     for cand in candidates {
         if let Some(md_path) = bound_in_vault.get(&cand.canonical_key) {
-            let _ = ledger.mark_bound(&cand.canonical_key, &cand.source_pack, &cand.entity_kind, md_path);
+            let _ = ledger.mark_bound(
+                &cand.canonical_key,
+                &cand.source_pack,
+                &cand.entity_kind,
+                md_path,
+            );
             report.newly_bound_keys.push(cand.canonical_key.clone());
             continue;
         }
@@ -425,7 +436,10 @@ where
         for a in &c.alias_aspect_keys {
             aspect_key_set.insert(a.as_str());
         }
-        if !forbidden.iter().any(|f| f.eq_ignore_ascii_case(&c.source_pack)) {
+        if !forbidden
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&c.source_pack))
+        {
             forbidden.push(c.source_pack.clone());
         }
     }
@@ -441,7 +455,8 @@ where
     for (target_agent, group) in by_agent {
         let mailbox = resolve_territory_mailbox_id(home, &target_agent);
         let prompt = format_batched_placement_prompt(&target_agent, &group, &profile, &forbidden);
-        let batch_fingerprint = compute_batch_fingerprint(&target_agent, &group, cfg.force_redispatch);
+        let batch_fingerprint =
+            compute_batch_fingerprint(&target_agent, &group, cfg.force_redispatch);
         let idem_key = format!("vault-place-{batch_fingerprint}");
 
         match send_to_mailbox(&mailbox, &idem_key, &prompt) {
@@ -466,7 +481,9 @@ where
                 });
             }
             Err(err) => {
-                return Err(format!("failed to dispatch batched placement to `{mailbox}`: {err}"));
+                return Err(format!(
+                    "failed to dispatch batched placement to `{mailbox}`: {err}"
+                ));
             }
         }
     }
@@ -541,7 +558,8 @@ fn format_batched_placement_prompt(
 ) -> String {
     let mut entities_md = String::new();
     for (idx, c) in group.iter().enumerate() {
-        let fm_preview = serde_json::to_string(&c.suggested_frontmatter).unwrap_or_else(|_| "{}".into());
+        let fm_preview =
+            serde_json::to_string(&c.suggested_frontmatter).unwrap_or_else(|_| "{}".into());
         entities_md.push_str(&format!(
             "{}. **{}** (`{}` · pack `{}` · kind `{}`)\n   - Summary: {}\n   - Binding Frontmatter Key: `{}` -> `{}`\n   - Suggested Frontmatter Fields: `{}`\n",
             idx + 1,
@@ -870,7 +888,8 @@ fn collect_territory_configs(
         if cfg_path.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
                 let prefix = rel.to_string_lossy().replace('\\', "/");
-                let raw = read_capped_regular_utf8(&cfg_path, MAX_AGENT_CFG_BYTES).unwrap_or_default();
+                let raw =
+                    read_capped_regular_utf8(&cfg_path, MAX_AGENT_CFG_BYTES).unwrap_or_default();
                 let parsed: Option<serde_yml::Value> = serde_yml::from_str(&raw).ok();
                 let map = parsed.as_ref().and_then(serde_yml::Value::as_mapping);
                 let agent_id = map
@@ -882,7 +901,9 @@ fn collect_territory_configs(
                     .unwrap_or(&prefix)
                     .to_string();
                 let description = map
-                    .and_then(|m| yaml_map_str(m, "description").or_else(|| yaml_map_str(m, "role")))
+                    .and_then(|m| {
+                        yaml_map_str(m, "description").or_else(|| yaml_map_str(m, "role"))
+                    })
                     .map(str::to_string);
                 out.push(VaultTerritorySummary {
                     folder_prefix: prefix,
@@ -1061,12 +1082,9 @@ mod tests {
         assert!(sent_messages[0].2.contains("NEVER** write `title:`"));
 
         // Second sync MUST NOT re-send messages for already-dispatched entities!
-        let rep2 = assemble_and_dispatch_unbound_entities(
-            home,
-            &candidates,
-            &cfg,
-            |_m, _i, _p| panic!("must not re-dispatch already dispatched entities"),
-        )
+        let rep2 = assemble_and_dispatch_unbound_entities(home, &candidates, &cfg, |_m, _i, _p| {
+            panic!("must not re-dispatch already dispatched entities")
+        })
         .expect("dispatch 2");
         assert_eq!(rep2.dispatched_keys.len(), 0);
         assert_eq!(rep2.skipped_already_dispatched.len(), 2);

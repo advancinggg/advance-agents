@@ -189,31 +189,30 @@ impl OpenAiResponsesAdapter {
         let mut instructions: Vec<&str> = Vec::new();
         let mut input: Vec<Value> = Vec::new();
         let mut pending_vision: Vec<(&str, &ToolResultImage)> = Vec::new();
-        let flush_vision =
-            |dst: &mut Vec<Value>, pending: &mut Vec<(&str, &ToolResultImage)>| {
-                if pending.is_empty() {
-                    return;
-                }
-                let ids: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
-                let mut parts: Vec<Value> = Vec::with_capacity(pending.len() + 1);
+        let flush_vision = |dst: &mut Vec<Value>, pending: &mut Vec<(&str, &ToolResultImage)>| {
+            if pending.is_empty() {
+                return;
+            }
+            let ids: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
+            let mut parts: Vec<Value> = Vec::with_capacity(pending.len() + 1);
+            parts.push(json!({
+                "type": "input_text",
+                "text": format!(
+                    "[Live visual observation frame attached to tool result ({})]",
+                    ids.join(", ")
+                ),
+            }));
+            for (_, img) in pending.drain(..) {
                 parts.push(json!({
-                    "type": "input_text",
-                    "text": format!(
-                        "[Live visual observation frame attached to tool result ({})]",
-                        ids.join(", ")
-                    ),
+                    "type": "input_image",
+                    "image_url": format!("data:{};base64,{}", img.mime, img.data_base64),
                 }));
-                for (_, img) in pending.drain(..) {
-                    parts.push(json!({
-                        "type": "input_image",
-                        "image_url": format!("data:{};base64,{}", img.mime, img.data_base64),
-                    }));
-                }
-                dst.push(json!({
-                    "role": "user",
-                    "content": parts,
-                }));
-            };
+            }
+            dst.push(json!({
+                "role": "user",
+                "content": parts,
+            }));
+        };
         for m in messages {
             if m.role != ChatRole::Tool {
                 flush_vision(&mut input, &mut pending_vision);

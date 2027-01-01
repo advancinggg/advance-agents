@@ -163,10 +163,8 @@ impl PackMcpBridge {
                     }));
                 }
                 let host = endpoint_host(&endpoint_url).to_string();
-                let resolved_creds = rewrite_pack_byok_credentials(
-                    &manifest.credentials,
-                    &resolution.pack_name,
-                );
+                let resolved_creds =
+                    rewrite_pack_byok_credentials(&manifest.credentials, &resolution.pack_name);
                 McpTransportSpec::Http {
                     endpoint_url,
                     capability: HttpCapability {

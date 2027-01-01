@@ -2231,10 +2231,22 @@ async fn turn_fit_emits_numeric_telemetry_on_preflight_trim_and_overflow_refit()
 async fn tool_result_images_age_out_older_frames_compact_ephemeral_history_and_fallback_on_400() {
     let bus = Arc::new(MockEventBusEmit::default());
     let chain = Arc::new(MockHttpSecurityChain::default());
-    chain.push_response(COMPLETIONS, Ok(ok_tools("c1", "computer_use__observe", "{}")));
-    chain.push_response(COMPLETIONS, Ok(ok_tools("c2", "computer_use__click", "{\"id\":1}")));
-    chain.push_response(COMPLETIONS, Ok(ok_tools("c3", "computer_use__click", "{\"id\":2}")));
-    chain.push_response(COMPLETIONS, Ok(ok_tools("c4", "computer_use__sequence", "{\"steps\":[]}")));
+    chain.push_response(
+        COMPLETIONS,
+        Ok(ok_tools("c1", "computer_use__observe", "{}")),
+    );
+    chain.push_response(
+        COMPLETIONS,
+        Ok(ok_tools("c2", "computer_use__click", "{\"id\":1}")),
+    );
+    chain.push_response(
+        COMPLETIONS,
+        Ok(ok_tools("c3", "computer_use__click", "{\"id\":2}")),
+    );
+    chain.push_response(
+        COMPLETIONS,
+        Ok(ok_tools("c4", "computer_use__sequence", "{\"steps\":[]}")),
+    );
     // Simulate a text-only upstream rejecting image_url with HTTP 400 on the first attempt of hop 5,
     // followed by 200 OK when gateway retries without the image attachment.
     chain.push_response(
@@ -2315,7 +2327,8 @@ async fn tool_result_images_age_out_older_frames_compact_ephemeral_history_and_f
         .collect();
     assert_eq!(tool_contents.len(), 4);
     assert!(
-        tool_contents[0].starts_with("[collapsed] computer_use__observe → [Safari] Checkout Step 1"),
+        tool_contents[0]
+            .starts_with("[collapsed] computer_use__observe → [Safari] Checkout Step 1"),
         "oldest observation compacted: {}",
         tool_contents[0]
     );

@@ -101,7 +101,9 @@ impl UnifiedVaultSignalIndex {
 
     pub fn upsert_signal(&self, sig: &IndexedVaultSignal) -> Result<(), String> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction().map_err(|e| format!("begin signal tx: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin signal tx: {e}"))?;
         let uid = format!("{}:{}", sig.pack_name, sig.item_id);
         let now = Utc::now().to_rfc3339();
         let pub_at = sig
@@ -181,7 +183,9 @@ impl UnifiedVaultSignalIndex {
         signals: &[IndexedVaultSignal],
     ) -> Result<(), String> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction().map_err(|e| format!("begin snapshot tx: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin snapshot tx: {e}"))?;
         tx.execute(
             "DELETE FROM vault_signal_entities WHERE signal_uid IN (
                 SELECT signal_uid FROM vault_signals WHERE pack_name = ?1 AND item_id LIKE 'snapshot:%'
@@ -201,7 +205,8 @@ impl UnifiedVaultSignalIndex {
             params![pack_name],
         )
         .ok();
-        tx.commit().map_err(|e| format!("commit clear snapshot: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit clear snapshot: {e}"))?;
         for sig in signals {
             self.upsert_signal(sig)?;
         }

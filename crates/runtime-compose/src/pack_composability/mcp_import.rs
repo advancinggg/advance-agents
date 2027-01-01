@@ -126,10 +126,7 @@ pub fn stage_mcp_servers_json_as_packs(
             let mut sec_refs = BTreeMap::new();
             if let Some(env_obj) = spec_obj.get("env").and_then(Value::as_object) {
                 for (ek, _) in env_obj {
-                    if ek
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
+                    if ek.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                         let fk = ek.to_ascii_lowercase();
                         byok_fields.push((fk.clone(), format!("{raw_name} {ek}")));
                         sec_refs.insert(ek.clone(), format!("byok:{fk}"));
@@ -154,7 +151,9 @@ pub fn stage_mcp_servers_json_as_packs(
         };
 
         fs::write(
-            pack_dir.join("mcp-servers").join(format!("{pack_name}.yaml")),
+            pack_dir
+                .join("mcp-servers")
+                .join(format!("{pack_name}.yaml")),
             mcp_yaml,
         )
         .map_err(|e| e.to_string())?;
@@ -187,9 +186,7 @@ pub fn stage_mcp_servers_json_as_packs(
         }
 
         if let Some(ref host) = endpoint_host {
-            let rt_yaml = format!(
-                "egress:\n  allow_hosts:\n    - {host}\n"
-            );
+            let rt_yaml = format!("egress:\n  allow_hosts:\n    - {host}\n");
             fs::write(
                 pack_dir
                     .join("skills")

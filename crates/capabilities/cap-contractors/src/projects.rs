@@ -191,9 +191,9 @@ pub fn validate_branch_name(raw: &str) -> Result<String, String> {
         || s.contains("//")
         || s.contains("@{")
         || s.contains('\\')
-        || !s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.')
-        })
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
     {
         return Err(format!("invalid_branch_name: {raw:?}"));
     }
@@ -259,7 +259,11 @@ pub fn save_persisted_job_diff(
     fs::create_dir_all(&rec_dir).map_err(|e| e.to_string())?;
     set_mode_0700(&rec_dir);
     let dst = job_persisted_diff_path(contractor_root, &diff.job_id);
-    let tmp = rec_dir.join(format!(".{}.diff.tmp.{}", diff.job_id, Uuid::new_v4().simple()));
+    let tmp = rec_dir.join(format!(
+        ".{}.diff.tmp.{}",
+        diff.job_id,
+        Uuid::new_v4().simple()
+    ));
     let bytes = serde_json::to_vec(diff).map_err(|e| e.to_string())?;
     fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     set_mode_0600(&tmp);
@@ -422,7 +426,11 @@ fn verify_no_symlinks_recursive(dir: &Path, depth: usize) -> Result<(), String> 
     Ok(())
 }
 
-fn remove_escaping_symlinks_in_worktree(root: &Path, cur: &Path, depth: usize) -> Result<(), String> {
+fn remove_escaping_symlinks_in_worktree(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+) -> Result<(), String> {
     if depth > 32 {
         return Ok(());
     }
@@ -670,7 +678,9 @@ pub fn create_project_mirror(
                 .map(str::to_owned)
         })
         .or_else(|| req.id.as_deref().map(str::trim).map(str::to_owned))
-        .ok_or_else(|| "invalid_project_name: provide `name`, `id`, or `host_repo_path`".to_owned())?;
+        .ok_or_else(|| {
+            "invalid_project_name: provide `name`, `id`, or `host_repo_path`".to_owned()
+        })?;
     let clean_name = escape_untrusted_display_text(&derived_name);
 
     let project_id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -734,9 +744,12 @@ pub fn create_project_mirror(
                 host_repo.display()
             ));
         }
-        if let Err(e) =
-            scan_repo_tree_at_ref_for_secrets(contractor_root, host_repo, &branch_ref, leak_detector)
-        {
+        if let Err(e) = scan_repo_tree_at_ref_for_secrets(
+            contractor_root,
+            host_repo,
+            &branch_ref,
+            leak_detector,
+        ) {
             let _ = fs::remove_dir_all(&proj_dir);
             return Err(e);
         }
@@ -781,7 +794,12 @@ pub fn create_project_mirror(
         run_clean_git_ok(
             contractor_root,
             &proj_dir,
-            &["init", "--bare", &format!("--initial-branch={branch}"), &base_str],
+            &[
+                "init",
+                "--bare",
+                &format!("--initial-branch={branch}"),
+                &base_str,
+            ],
         )?;
         let seed_dir = proj_dir.join(".seed-init");
         fs::create_dir_all(&seed_dir).map_err(|e| e.to_string())?;
@@ -803,11 +821,7 @@ pub fn create_project_mirror(
             &["commit", "-m", "Initialize project"],
         )?;
         let push_spec = format!("HEAD:refs/heads/{branch}");
-        run_clean_git_ok(
-            contractor_root,
-            &seed_dir,
-            &["push", &base_str, &push_spec],
-        )?;
+        run_clean_git_ok(contractor_root, &seed_dir, &["push", &base_str, &push_spec])?;
         let _ = fs::remove_dir_all(&seed_dir);
         scrub_sandbox_git_dir(&base_git, true)?;
         let _ = run_clean_git(
@@ -844,12 +858,8 @@ pub fn sync_project_base_from_host(
     let Some(ref raw_host) = rec.host_repo_path else {
         return Ok(false);
     };
-    let canon_host = validate_approved_host_repo(
-        raw_host,
-        approved_input_roots,
-        along_homes,
-        real_user_home,
-    )?;
+    let canon_host =
+        validate_approved_host_repo(raw_host, approved_input_roots, along_homes, real_user_home)?;
     let base_git = project_base_git_dir(contractor_root, &rec.project_id);
     scrub_sandbox_git_dir(&base_git, true)?;
 
@@ -863,7 +873,12 @@ pub fn sync_project_base_from_host(
     })?;
 
     if old_oid.as_deref() != Some(host_oid.as_str()) {
-        scan_repo_tree_at_ref_for_secrets(contractor_root, &canon_host, &branch_ref, leak_detector)?;
+        scan_repo_tree_at_ref_for_secrets(
+            contractor_root,
+            &canon_host,
+            &branch_ref,
+            leak_detector,
+        )?;
         let host_str = canon_host.to_string_lossy().into_owned();
         let refspec = format!("+{branch_ref}:{branch_ref}");
         run_clean_git_ok(
@@ -885,10 +900,12 @@ pub fn ensure_task_workspace_ready(
     project: &StoredProjectRecord,
     task_id: &str,
 ) -> Result<(PathBuf, String), String> {
-    let task = project
-        .tasks
-        .get(task_id)
-        .ok_or_else(|| format!("task_not_found: task {task_id:?} not found in project {:?}", project.project_id))?;
+    let task = project.tasks.get(task_id).ok_or_else(|| {
+        format!(
+            "task_not_found: task {task_id:?} not found in project {:?}",
+            project.project_id
+        )
+    })?;
     if task.state != ContractorProjectTaskState::Active {
         return Err(format!(
             "task_not_active: task {task_id:?} is already {} and its sandbox workspace was cleaned up",
@@ -905,7 +922,9 @@ pub fn ensure_task_workspace_ready(
     if ws_dir.exists() {
         let meta = fs::symlink_metadata(&ws_dir).map_err(|e| e.to_string())?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err("task_workspace_symlink_refused: task workspace is not a regular directory".into());
+            return Err(
+                "task_workspace_symlink_refused: task workspace is not a regular directory".into(),
+            );
         }
         scrub_sandbox_git_dir(&ws_dir.join(".git"), false)?;
         fs::create_dir_all(ws_dir.join("outbox")).map_err(|e| e.to_string())?;
@@ -960,7 +979,15 @@ pub fn finalize_task_round_after_exit(
     run_clean_git_ok(
         contractor_root,
         &ws_dir,
-        &["add", "-A", "--", ".", ":!outbox", ":!.DS_Store", ":!**/.DS_Store"],
+        &[
+            "add",
+            "-A",
+            "--",
+            ".",
+            ":!outbox",
+            ":!.DS_Store",
+            ":!**/.DS_Store",
+        ],
     )?;
 
     let status_out = run_clean_git_ok(contractor_root, &ws_dir, &["status", "--porcelain"])?;
@@ -971,7 +998,8 @@ pub fn finalize_task_round_after_exit(
 
     let head_oid = git_rev_parse(contractor_root, &ws_dir, "HEAD")
         .unwrap_or_else(|| base_commit_oid.to_owned());
-    let changed_files = compute_changed_files(contractor_root, &ws_dir, base_commit_oid, &head_oid)?;
+    let changed_files =
+        compute_changed_files(contractor_root, &ws_dir, base_commit_oid, &head_oid)?;
     let (unified_diff, truncated) = compute_bounded_unified_diff(
         contractor_root,
         &ws_dir,
@@ -1119,11 +1147,12 @@ pub fn merge_task_to_main_and_cleanup(
     real_user_home: Option<&Path>,
     leak_detector: &dyn LeakDetector,
 ) -> Result<ProjectTaskMergeReceipt, String> {
-    let task_snapshot = project
-        .tasks
-        .get(task_id)
-        .cloned()
-        .ok_or_else(|| format!("task_not_found: task {task_id:?} not found in project {:?}", project.project_id))?;
+    let task_snapshot = project.tasks.get(task_id).cloned().ok_or_else(|| {
+        format!(
+            "task_not_found: task {task_id:?} not found in project {:?}",
+            project.project_id
+        )
+    })?;
     if task_snapshot.state != ContractorProjectTaskState::Active {
         return Err(format!(
             "task_not_active: task {task_id:?} is already {}",
@@ -1346,10 +1375,12 @@ pub fn discard_task_and_cleanup(
     project: &mut StoredProjectRecord,
     task_id: &str,
 ) -> Result<ProjectTaskDiscardReceipt, String> {
-    let task = project
-        .tasks
-        .get_mut(task_id)
-        .ok_or_else(|| format!("task_not_found: task {task_id:?} not found in project {:?}", project.project_id))?;
+    let task = project.tasks.get_mut(task_id).ok_or_else(|| {
+        format!(
+            "task_not_found: task {task_id:?} not found in project {:?}",
+            project.project_id
+        )
+    })?;
     if task.state == ContractorProjectTaskState::Merged {
         return Err(format!(
             "task_not_active: task {task_id:?} was already merged into main"

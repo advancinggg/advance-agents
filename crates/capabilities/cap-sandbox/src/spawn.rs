@@ -88,7 +88,7 @@ pub fn spawn_sandboxed(
     policy.check(SpawnSite::Contractor)?;
     #[cfg(target_os = "linux")]
     {
-        return linux::spawn_sandboxed_linux(
+        linux::spawn_sandboxed_linux(
             SpawnSite::Contractor,
             policy,
             profile,
@@ -99,11 +99,11 @@ pub fn spawn_sandboxed(
             stdin_mode,
             stdout_mode,
             stderr_mode,
-        );
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::spawn_sandboxed_windows(
+        windows::spawn_sandboxed_windows(
             SpawnSite::Contractor,
             policy,
             profile,
@@ -114,7 +114,7 @@ pub fn spawn_sandboxed(
             stdin_mode,
             stdout_mode,
             stderr_mode,
-        );
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -195,7 +195,7 @@ pub fn spawn_program_sandboxed(
     policy.check(SpawnSite::OsSandboxProgram)?;
     #[cfg(target_os = "linux")]
     {
-        return linux::spawn_sandboxed_linux(
+        linux::spawn_sandboxed_linux(
             SpawnSite::OsSandboxProgram,
             policy,
             profile,
@@ -206,11 +206,11 @@ pub fn spawn_program_sandboxed(
             stdin_mode,
             stdout_mode,
             stderr_mode,
-        );
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::spawn_sandboxed_windows(
+        windows::spawn_sandboxed_windows(
             SpawnSite::OsSandboxProgram,
             policy,
             profile,
@@ -221,7 +221,7 @@ pub fn spawn_program_sandboxed(
             stdin_mode,
             stdout_mode,
             stderr_mode,
-        );
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -532,16 +532,36 @@ mod linux {
                 sign_in_files,
                 ..
             } => {
-                validate_root_disjoint_from_homes(workspace, &profile.along_homes)?;
-                validate_root_disjoint_from_homes(job_home, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(
+                    "workspace",
+                    workspace,
+                    &profile.along_homes,
+                    None,
+                )?;
+                validate_root_disjoint_from_homes(
+                    "job_home",
+                    job_home,
+                    &profile.along_homes,
+                    None,
+                )?;
                 rw.push(workspace.clone());
                 rw.push(job_home.clone());
                 for r in read_only_roots {
-                    validate_root_disjoint_from_homes(r, &profile.along_homes)?;
+                    validate_root_disjoint_from_homes(
+                        "read_only_root",
+                        r,
+                        &profile.along_homes,
+                        None,
+                    )?;
                     ro.push(r.clone());
                 }
                 for sf in sign_in_files {
-                    validate_root_disjoint_from_homes(sf, &profile.along_homes)?;
+                    validate_root_disjoint_from_homes(
+                        "sign_in_file",
+                        sf,
+                        &profile.along_homes,
+                        None,
+                    )?;
                     ro.push(sf.clone());
                 }
             }
@@ -551,12 +571,27 @@ mod linux {
                 read_only_roots,
                 ..
             } => {
-                validate_root_disjoint_from_homes(sign_in_dir, &profile.along_homes)?;
-                validate_root_disjoint_from_homes(work_dir, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(
+                    "sign_in_dir",
+                    sign_in_dir,
+                    &profile.along_homes,
+                    None,
+                )?;
+                validate_root_disjoint_from_homes(
+                    "work_dir",
+                    work_dir,
+                    &profile.along_homes,
+                    None,
+                )?;
                 rw.push(sign_in_dir.clone());
                 rw.push(work_dir.clone());
                 for r in read_only_roots {
-                    validate_root_disjoint_from_homes(r, &profile.along_homes)?;
+                    validate_root_disjoint_from_homes(
+                        "read_only_root",
+                        r,
+                        &profile.along_homes,
+                        None,
+                    )?;
                     ro.push(r.clone());
                 }
             }
@@ -923,8 +958,18 @@ mod windows {
                 job_home,
                 ..
             } => {
-                validate_root_disjoint_from_homes(workspace, &profile.along_homes)?;
-                validate_root_disjoint_from_homes(job_home, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(
+                    "workspace",
+                    workspace,
+                    &profile.along_homes,
+                    None,
+                )?;
+                validate_root_disjoint_from_homes(
+                    "job_home",
+                    job_home,
+                    &profile.along_homes,
+                    None,
+                )?;
                 job_home.clone()
             }
             SandboxKind::VendorSignIn {
@@ -932,8 +977,18 @@ mod windows {
                 work_dir,
                 ..
             } => {
-                validate_root_disjoint_from_homes(sign_in_dir, &profile.along_homes)?;
-                validate_root_disjoint_from_homes(work_dir, &profile.along_homes)?;
+                validate_root_disjoint_from_homes(
+                    "sign_in_dir",
+                    sign_in_dir,
+                    &profile.along_homes,
+                    None,
+                )?;
+                validate_root_disjoint_from_homes(
+                    "work_dir",
+                    work_dir,
+                    &profile.along_homes,
+                    None,
+                )?;
                 sign_in_dir.clone()
             }
             SandboxKind::BrokerFileWorker { staging_dir, .. } => staging_dir.clone(),

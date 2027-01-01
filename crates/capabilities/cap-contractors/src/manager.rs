@@ -61,14 +61,13 @@ use crate::projects::{
 };
 use crate::proxy::{collect_local_interface_ips, normalize_host, start_forward_proxy, ProxyPolicy};
 use crate::recipes::{
-    build_contractor_env, build_job_args_with_params, builtin_recipes,
-    check_vendor_sign_in_status, clear_vendor_sign_in, collect_binary_path_dirs,
-    collect_binary_read_roots_with_extras, configure_vendor_credential_key,
-    discover_user_toolchain_bin_dirs, prepare_job_home_and_symlinks, recipe_install_command,
-    recipe_status_note, resolve_recipe_binary,
-    start_sandboxed_vendor_sign_in_with_mark_and_region, unlock_isolated_keychain,
-    vendor_available_regions, vendor_parameter_catalog, verify_antigravity_cli_version,
-    ZCODE_BRIEF_FILENAME,
+    build_contractor_env, build_job_args_with_params, builtin_recipes, check_vendor_sign_in_status,
+    clear_vendor_sign_in, collect_binary_path_dirs, collect_binary_read_roots_with_extras,
+    configure_vendor_credential_key, discover_user_toolchain_bin_dirs,
+    prepare_job_home_and_symlinks, recipe_install_command, recipe_status_note,
+    resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark_and_region,
+    unlock_isolated_keychain, vendor_available_regions, vendor_parameter_catalog,
+    verify_antigravity_cli_version, ZCODE_BRIEF_FILENAME,
 };
 use crate::usage::{
     compose_vendor_usage, fetch_live_vendor_usage_blocking, sanitize_vendor_plan_override,
@@ -207,7 +206,10 @@ pub trait RemoteContractorDispatcher: Send + Sync + 'static {
         target_device_id: &str,
     ) -> Result<Vec<ContractorProjectView>, String> {
         let _ = target_device_id;
-        Err("remote_projects_unsupported: mesh dispatcher does not implement remote projects".into())
+        Err(
+            "remote_projects_unsupported: mesh dispatcher does not implement remote projects"
+                .into(),
+        )
     }
 
     /// Create a persistent project on `target_device_id` (`CONTRACT-258`).
@@ -217,7 +219,10 @@ pub trait RemoteContractorDispatcher: Send + Sync + 'static {
         req: ContractorProjectCreateRequest,
     ) -> Result<ContractorProjectView, String> {
         let _ = (target_device_id, req);
-        Err("remote_projects_unsupported: mesh dispatcher does not implement remote projects".into())
+        Err(
+            "remote_projects_unsupported: mesh dispatcher does not implement remote projects"
+                .into(),
+        )
     }
 
     /// Fetch cumulative Git diff for a remote project-backed job on `target_device_id`.
@@ -227,7 +232,10 @@ pub trait RemoteContractorDispatcher: Send + Sync + 'static {
         job_id: &str,
     ) -> Result<ContractorJobDiffView, String> {
         let _ = (target_device_id, job_id);
-        Err("remote_projects_unsupported: mesh dispatcher does not implement remote job diff".into())
+        Err(
+            "remote_projects_unsupported: mesh dispatcher does not implement remote job diff"
+                .into(),
+        )
     }
 }
 
@@ -887,9 +895,7 @@ impl ContractorsManager {
             &*self.cfg.leak_detector,
         )?;
         let view = build_project_view(&guard.settings.contractor_root, &record);
-        guard
-            .projects
-            .insert(record.project_id.clone(), record);
+        guard.projects.insert(record.project_id.clone(), record);
         save_stored_projects(&guard.settings.contractor_root, &guard.projects)?;
         drop(guard);
         self.notify.notify_waiters();
@@ -1976,7 +1982,9 @@ impl ContractorsManager {
                         } else {
                             format!("available projects: {}", known.join(", "))
                         };
-                        return Err(format!("project_not_found: project {pid:?} not found ({hint})"));
+                        return Err(format!(
+                            "project_not_found: project {pid:?} not found ({hint})"
+                        ));
                     }
                     let proj = guard.projects.get_mut(&pid).expect("checked above");
                     if let Some(tid) = explicit_tid {
@@ -2008,14 +2016,15 @@ impl ContractorsManager {
                         )?;
                         let base_git = project_base_git_dir(&root, &pid);
                         let branch_ref = format!("refs/heads/{}", proj.default_branch);
-                        let base_oid = build_project_view(&root, proj)
-                            .base_head_oid
-                            .ok_or_else(|| {
-                                format!(
+                        let base_oid =
+                            build_project_view(&root, proj)
+                                .base_head_oid
+                                .ok_or_else(|| {
+                                    format!(
                                     "project_branch_missing: could not resolve {branch_ref} in {}",
                                     base_git.display()
                                 )
-                            })?;
+                                })?;
                         let tid = format!("task_{}", &Uuid::new_v4().simple().to_string()[..12]);
                         let title: String = display_brief
                             .lines()
@@ -2193,8 +2202,15 @@ impl ContractorsManager {
         }
 
         let clean_override = override_params.sanitize()?;
-        let (recipe_id, network_mode, allowed_hosts, target_device, project_id, task_id, prior_params) =
-        {
+        let (
+            recipe_id,
+            network_mode,
+            allowed_hosts,
+            target_device,
+            project_id,
+            task_id,
+            prior_params,
+        ) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let prior = guard
                 .jobs
@@ -2944,10 +2960,9 @@ impl ContractorsManager {
                 let pid = validate_project_id(raw_pid)?;
                 let root = guard.settings.contractor_root.clone();
                 let approved_inputs = guard.settings.approved_input_roots.clone();
-                let proj = guard
-                    .projects
-                    .get_mut(&pid)
-                    .ok_or_else(|| format!("project_not_found: project {pid:?} not found on worker"))?;
+                let proj = guard.projects.get_mut(&pid).ok_or_else(|| {
+                    format!("project_not_found: project {pid:?} not found on worker")
+                })?;
                 let requested_tid = match req
                     .task_id
                     .as_deref()
@@ -3477,7 +3492,13 @@ impl ContractorsManager {
         // flush & checkpoint SQLite session history cleanly before any SIGKILL fallback.
         let _ = kill_marked_tree(&mark, Duration::from_millis(650));
 
-        let (contractor_root, sync_history_enabled, recipe_vendor, project_base_opt, preferred_host_cwd) = {
+        let (
+            contractor_root,
+            sync_history_enabled,
+            recipe_vendor,
+            project_base_opt,
+            preferred_host_cwd,
+        ) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let vendor = find_recipe(&guard.settings, &entry.view.recipe_id)
                 .map(|r| r.vendor)

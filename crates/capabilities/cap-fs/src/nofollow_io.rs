@@ -422,7 +422,7 @@ pub fn list_dir_nofollow(
         };
         let mtime = if st.mtime() >= 0 {
             let secs = st.mtime() as u64;
-            let nanos = (st.st_mtime_nsec.max(0) as u32).min(999_999_999);
+            let nanos = i128::from(st.st_mtime_nsec).clamp(0, 999_999_999) as u32;
             UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
         } else {
             None

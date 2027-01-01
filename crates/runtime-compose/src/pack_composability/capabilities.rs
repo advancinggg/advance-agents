@@ -100,7 +100,8 @@ fn global_store() -> &'static RwLock<CapabilityStore> {
 }
 
 fn home_registries() -> &'static RwLock<HashMap<PathBuf, Arc<RwLock<CapabilityStore>>>> {
-    static HOMES: OnceLock<RwLock<HashMap<PathBuf, Arc<RwLock<CapabilityStore>>>>> = OnceLock::new();
+    static HOMES: OnceLock<RwLock<HashMap<PathBuf, Arc<RwLock<CapabilityStore>>>>> =
+        OnceLock::new();
     HOMES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -110,26 +111,34 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 
 /// Register a process-wide async capability provider shared across all Homes in this process.
 pub fn register_global_capability_provider(provider: Arc<dyn PackCapabilityProvider>) {
-    let mut guard = global_store().write().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = global_store()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     guard
         .async_providers
         .retain(|p| p.provider_id() != provider.provider_id());
     guard.async_providers.push(provider);
-    guard
-        .async_providers
-        .sort_by(|a, b| b.priority().cmp(&a.priority()).then_with(|| a.provider_id().cmp(b.provider_id())));
+    guard.async_providers.sort_by(|a, b| {
+        b.priority()
+            .cmp(&a.priority())
+            .then_with(|| a.provider_id().cmp(b.provider_id()))
+    });
 }
 
 /// Register a process-wide synchronous capability provider shared across all Homes in this process.
 pub fn register_global_sync_capability_provider(provider: Arc<dyn SyncPackCapabilityProvider>) {
-    let mut guard = global_store().write().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = global_store()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     guard
         .sync_providers
         .retain(|p| p.provider_id() != provider.provider_id());
     guard.sync_providers.push(provider);
-    guard
-        .sync_providers
-        .sort_by(|a, b| b.priority().cmp(&a.priority()).then_with(|| a.provider_id().cmp(b.provider_id())));
+    guard.sync_providers.sort_by(|a, b| {
+        b.priority()
+            .cmp(&a.priority())
+            .then_with(|| a.provider_id().cmp(b.provider_id()))
+    });
 }
 
 /// Home-scoped capability handle exposed via [`crate::api::ComposeCx::pack_capabilities`].
@@ -143,13 +152,17 @@ pub struct HomeCapabilityRegistry {
 pub fn pack_capabilities_for_home(home: &Path) -> HomeCapabilityRegistry {
     let key = canonical_or_owned(home);
     let local = {
-        let guard = home_registries().read().unwrap_or_else(PoisonError::into_inner);
+        let guard = home_registries()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         guard.get(&key).cloned()
     };
     let local = match local {
         Some(existing) => existing,
         None => {
-            let mut w = home_registries().write().unwrap_or_else(PoisonError::into_inner);
+            let mut w = home_registries()
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             Arc::clone(
                 w.entry(key.clone())
                     .or_insert_with(|| Arc::new(RwLock::new(CapabilityStore::default()))),
@@ -170,9 +183,11 @@ impl HomeCapabilityRegistry {
             .async_providers
             .retain(|p| p.provider_id() != provider.provider_id());
         guard.async_providers.push(provider);
-        guard
-            .async_providers
-            .sort_by(|a, b| b.priority().cmp(&a.priority()).then_with(|| a.provider_id().cmp(b.provider_id())));
+        guard.async_providers.sort_by(|a, b| {
+            b.priority()
+                .cmp(&a.priority())
+                .then_with(|| a.provider_id().cmp(b.provider_id()))
+        });
     }
 
     pub fn register_sync_provider(&self, provider: Arc<dyn SyncPackCapabilityProvider>) {
@@ -181,9 +196,11 @@ impl HomeCapabilityRegistry {
             .sync_providers
             .retain(|p| p.provider_id() != provider.provider_id());
         guard.sync_providers.push(provider);
-        guard
-            .sync_providers
-            .sort_by(|a, b| b.priority().cmp(&a.priority()).then_with(|| a.provider_id().cmp(b.provider_id())));
+        guard.sync_providers.sort_by(|a, b| {
+            b.priority()
+                .cmp(&a.priority())
+                .then_with(|| a.provider_id().cmp(b.provider_id()))
+        });
     }
 
     /// Query matching async providers in descending `priority` order and return the first `Some`
@@ -231,7 +248,9 @@ impl HomeCapabilityRegistry {
             }
         }
         {
-            let gg = global_store().read().unwrap_or_else(PoisonError::into_inner);
+            let gg = global_store()
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             for p in &gg.async_providers {
                 if p.capability_id() == capability_id
                     && !exclude_packs.iter().any(|ex| ex == p.source_pack())
@@ -266,7 +285,9 @@ impl HomeCapabilityRegistry {
             }
         }
         {
-            let gg = global_store().read().unwrap_or_else(PoisonError::into_inner);
+            let gg = global_store()
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             for p in &gg.sync_providers {
                 if p.capability_id() == capability_id
                     && !exclude_packs.iter().any(|ex| ex == p.source_pack())

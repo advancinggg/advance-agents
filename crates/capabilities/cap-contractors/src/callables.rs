@@ -345,7 +345,9 @@ async fn handle_projects(
                 manager.list_projects_on_device(device.as_deref())
             })
             .await
-            .map_err(|e| CallableError::Internal(format!("contractors.projects task failed: {e}")))?;
+            .map_err(|e| {
+                CallableError::Internal(format!("contractors.projects task failed: {e}"))
+            })?;
             match res {
                 Ok((remote_target, projects)) => {
                     // Strip raw `host_repo_path` from model-facing output so filesystem privacy holds.
@@ -411,7 +413,9 @@ async fn handle_projects(
                 manager.create_project_on_device(device.as_deref(), req)
             })
             .await
-            .map_err(|e| CallableError::Internal(format!("contractors.projects task failed: {e}")))?;
+            .map_err(|e| {
+                CallableError::Internal(format!("contractors.projects task failed: {e}"))
+            })?;
             match res {
                 Ok((remote_target, p)) => Ok(CallableOutcome {
                     call_id,
@@ -650,9 +654,7 @@ fn parse_run_params_from_callable_args(
             })?;
             for (k, v) in obj {
                 let sv = v.as_str().ok_or_else(|| {
-                    CallableError::InvalidArguments(format!(
-                        "`extra_config.{k}` must be a string"
-                    ))
+                    CallableError::InvalidArguments(format!("`extra_config.{k}` must be a string"))
                 })?;
                 extra_config.insert(k.clone(), sv.to_owned());
             }
@@ -686,13 +688,14 @@ async fn handle_follow_up(
         .min(120);
     let run_params = parse_run_params_from_callable_args(args)?;
 
-    let pending = match deps
-        .manager
-        .queue_follow_up_with_params(job_id, &ctx.agent_id, message, run_params)
-    {
-        Ok(p) => p,
-        Err(err) => return map_manager_err_to_outcome(call_id, "follow_up", err),
-    };
+    let pending =
+        match deps
+            .manager
+            .queue_follow_up_with_params(job_id, &ctx.agent_id, message, run_params)
+        {
+            Ok(p) => p,
+            Err(err) => return map_manager_err_to_outcome(call_id, "follow_up", err),
+        };
 
     if wait_secs > 0 {
         if let Some(detail) = deps
