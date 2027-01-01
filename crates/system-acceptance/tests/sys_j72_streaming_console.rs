@@ -286,11 +286,17 @@ async fn t119_live_and_sys_ac_306() {
         let mut concat = first;
         let mut saw_terminal = false;
         while let Some(p) = read_delta_wire_page(&mut ws, Duration::from_secs(5)).await {
+            assert!(!p.absent, "live stream page must not go absent mid-drain");
             for d in &p.deltas {
                 concat.push_str(&d.text);
             }
             if p.terminal.is_some() {
                 saw_terminal = true;
+            }
+            // Per MODULE-009 §2.3, the HTTP SSE reader can settle `Terminal(completed)`
+            // before the WASM guest's next `poll-stream` drains buffered chunks into
+            // post-terminal `Delta` frames. Keep draining until both arrive.
+            if saw_terminal && concat.len() >= CLEAN.len() {
                 break;
             }
         }
@@ -486,22 +492,38 @@ async fn sys_ac_307b_fifth_subscriber_is_429() {
         }
         gate.release(n_events);
         for (i, ws) in socks.iter_mut().enumerate() {
-            let page = read_delta_wire_page(ws, Duration::from_secs(5))
-                .await
-                .unwrap_or_else(|| panic!("incumbent {i} must stay live after 429"));
-            assert!(
-                !page.absent && !page.deltas.is_empty(),
-                "incumbent {i} must keep receiving content after 429, got {page:?}"
-            );
-            let later: String = page.deltas.iter().map(|d| d.text.as_str()).collect();
+            // Per MODULE-009 §2.3, releasing all remaining SSE frames + `[DONE]` together
+            // lets the HTTP reader publish `Terminal(completed)` before the WASM guest's
+            // `poll-stream` drains the remaining buffered text into post-terminal `Delta`
+            // frames — yielding a legitimate terminal-only wire page (`deltas: []`) ahead
+            // of the post-terminal delta page(s). Drain until the full script arrives.
+            let mut later = String::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while first_pages[i].len() + later.len() < CLEAN.len() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "incumbent {i} timed out waiting for post-429 continuation (got {later:?})"
+                );
+                let page = read_delta_wire_page(ws, remaining)
+                    .await
+                    .unwrap_or_else(|| panic!("incumbent {i} must stay live after 429"));
+                assert!(
+                    !page.absent,
+                    "incumbent {i} must not go absent after 429, got {page:?}"
+                );
+                for d in &page.deltas {
+                    later.push_str(&d.text);
+                }
+            }
             assert!(
                 !later.is_empty() && !later.starts_with(&first_pages[i]),
                 "incumbent {i} post-429 page must be new script bytes, got {later:?}"
             );
             let acc = format!("{}{}", first_pages[i], later);
-            assert!(
-                acc.len() > first_pages[i].len() && (CLEAN.starts_with(&acc) || acc == CLEAN),
-                "incumbent {i} pages must be a continuation of the script, got {acc:?}"
+            assert_eq!(
+                acc, CLEAN,
+                "incumbent {i} pages must be a continuation completing the script, got {acc:?}"
             );
         }
         drop(socks);
