@@ -815,8 +815,8 @@ mod tests {
         let bus = Arc::new(RecBus::default());
         let egress = HttpEgress::new(Arc::new(OkChain)).with_event_bus(bus.clone());
         let target = OutboundTarget::ChatReply {
-            conversation_id: "98765".into(),
-            reply_address: vec![("chat_id".into(), "98765".into())],
+            conversation_id: "tg-conv-redacted-sentinel-98765".into(),
+            reply_address: vec![("chat_id".into(), "tg-conv-redacted-sentinel-98765".into())],
         };
         egress
             .send("agent-a", &tg_sub(), target, b"hello reply")
@@ -835,9 +835,13 @@ mod tests {
         // No detector here → `scanned == data`, so it equals the guest data length
         // (b"hello reply" == 11) — NOT the rendered Telegram JSON wire body.
         assert_eq!(p["body_bytes"].as_u64(), Some("hello reply".len() as u64));
-        // Redaction: no conversation_id / reply token / body in the payload.
+        // Redaction: no conversation_id / reply token / body in the payload. Use a non-hex
+        // sentinel so random UUIDs and nanosecond RFC3339 timestamps cannot collide.
         let dump = serde_json::to_string(&*events).unwrap();
-        assert!(!dump.contains("98765"), "conversation id leaked: {dump}");
+        assert!(
+            !dump.contains("tg-conv-redacted-sentinel-98765"),
+            "conversation id leaked: {dump}"
+        );
         assert!(!dump.contains("hello reply"), "body leaked: {dump}");
         assert!(p.get("target").is_none() && p.get("conversation_id").is_none());
     }

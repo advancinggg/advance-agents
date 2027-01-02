@@ -175,22 +175,45 @@ jobs:
         run: cargo test -p advance-reply-tracker --features test-helpers --locked
 
   # ---------------------------------------------------------------------------
-  # Operator file core on macOS (OSS-7). APFS on the runner disk is the gate.
-  # HFS+ / exFAT / FAT32 images are attached with hdiutil and recorded only.
+  # Consolidated macOS / iOS gate — runs on a single hosted `macos-15` runner so
+  # the workflow only enters GitHub's arm64 macOS runner queue ONCE (avoiding
+  # 15-minute hosted runner acquisition drops across chained macos-15 jobs) and
+  # reuses one toolchain + shared host build cache across:
+  #   1. Operator file core on macOS (OSS-7): APFS gate + HFS+/exFAT/FAT32 record-only.
+  #   2. iOS bridge build — MODULE-001-T113 (8), ADR 2026-10-03 D3 (CONTRACT-210 C ABI
+  #      for aarch64-apple-ios with Wasmtime Pulley).
+  #   3. MODULE-001-T113 (2) Pulley turn on an iOS simulator (ADR 2026-10-03 D3,
+  #      informational / step-level `continue-on-error: true` so it never blocks a merge).
   # ---------------------------------------------------------------------------
-  operator-fs-macos:
-    name: operator-fs (macos-15 APFS gate)
+  macos-ios-gates:
+    name: macos-15 (operator-fs · ios-bridge · ios-sim)
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      # A deployment floor that current Xcode releases accept (the job prints the SDK and the
+      # artefact's minos). Raise it here if a runner's Xcode rejects it.
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: false
+      - name: Add iOS device and simulator targets to the pinned toolchain
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          # Xcode 16.4 nm cannot read Rust 1.91 (LLVM 21) objects. llvm-nm can.
+          rustup component add llvm-tools-preview
+      - name: Xcode and the iPhoneOS SDK in use
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
       - uses: Swatinem/rust-cache@v2
         with:
-          key: operator-fs-macos
+          key: macos-15-operator-fs-ios
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: APFS operator suite (gate)
         run: |
           set -euo pipefail
@@ -224,50 +247,6 @@ jobs:
           diskutil info "$work/exfat" | tee "$work/exfat.info" || true
           diskutil info "$work/fat32" | tee "$work/fat32.info" || true
           cargo test -p cap-fs --test operator_paths --test operator_symlinks --locked -- --test-threads=1
-
-  # ---------------------------------------------------------------------------
-  # iOS bridge build — MODULE-001-T113 (8), ADR 2026-10-03 D3.
-  # Builds the CONTRACT-210 bridge (rlib + cdylib + staticlib, so the iOS link step runs)
-  # for aarch64-apple-ios. The bridge depends on advance-runtime-compose, so this
-  # cross-compiles the whole composition graph and its C code: ring (C + pregenerated
-  # aarch64 asm), libsqlite3-sys (bundled SQLite), sqlite-vec, libgit2-sys (vendored
-  # libgit2; links iconv, Security, CoreFoundation), libz-sys (links the SDK's libz) and
-  # wasmtime's helpers.c. The cc crate finds the iPhoneOS SDK through xcrun; no cmake,
-  # bindgen or OpenSSL is involved. The `pulley` wasmtime feature is what lets the
-  # embedded profile run guests on iOS: Pulley bytecode, no executable memory.
-  # ---------------------------------------------------------------------------
-  ios-bridge:
-    name: bridge (aarch64-apple-ios)
-    # Serialize macos-15 arm64 jobs (`operator-fs-macos` finishes in ~2.5 min) so two
-    # simultaneous arm64 runner requests do not hit GitHub's 15-minute hosted queue timeout.
-    needs: operator-fs-macos
-    runs-on: macos-15
-    timeout-minutes: 90
-    env:
-      # A deployment floor that current Xcode releases accept (the job prints the SDK and the
-      # artefact's minos). Raise it here if a runner's Xcode rejects it.
-      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache: false
-      - name: Add the iOS device target to the pinned toolchain
-        run: |
-          rustup target add aarch64-apple-ios
-          # Xcode 16.4 nm cannot read Rust 1.91 (LLVM 21) objects. llvm-nm can.
-          rustup component add llvm-tools-preview
-      - name: Xcode and the iPhoneOS SDK in use
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos --show-sdk-version
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-apple-ios
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo build -p advance-embedded-runtime-bridge --target aarch64-apple-ios --locked
         run: |
           set -euo pipefail
@@ -308,32 +287,9 @@ jobs:
           cargo build -p advance-embedded-runtime-bridge --target aarch64-apple-ios --locked --release
           ls -l target/aarch64-apple-ios/release/libadvance_embedded_runtime_bridge.a \
                 target/aarch64-apple-ios/release/libadvance_embedded_runtime_bridge.dylib
-
-  # ---------------------------------------------------------------------------
-  # The MODULE-001-T113 (2) Pulley turn on an iOS simulator (ADR 2026-10-03 D3 "may also
-  # run the Pulley turn on the iOS simulator"). Informational: never blocks a merge.
-  # ---------------------------------------------------------------------------
-  ios-sim-pulley-turn:
-    name: Pulley turn on the iOS simulator (informational)
-    if: github.event_name != 'pull_request'
-    needs: ios-bridge
-    runs-on: macos-15
-    timeout-minutes: 90
-    continue-on-error: true
-    env:
-      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache: false
-      - run: rustup target add aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-apple-ios-sim
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the T113 (2) test binary for the simulator
+      - name: Build and run the MODULE-001-T113 (2) Pulley turn on the iOS simulator (informational)
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
         run: |
           set -euo pipefail
           SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
@@ -343,10 +299,6 @@ jobs:
           bin="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "module_001_ac32_t113_2_pulley_turn" and .executable != null) | .executable' build.jsonl | tail -n1)" \
             || { echo "could not read the test executable from build.jsonl"; exit 1; }
           { [ -n "$bin" ] && [ -x "$bin" ]; } || { echo "no executable test binary: '$bin'"; exit 1; }
-          echo "T113_BIN=$bin" >> "$GITHUB_ENV"
-      - name: Boot an iPhone simulator and run the turn inside it
-        run: |
-          set -euo pipefail
           pair="$(xcrun simctl list runtimes --json | jq -r '
             ([.runtimes[] | select(.platform == "iOS" and .isAvailable and ([.supportedDeviceTypes[]? | select(.productFamily == "iPhone")] | length > 0))] | last) as $rt
             | if $rt == null then empty else
@@ -358,9 +310,13 @@ jobs:
           [ -n "$runtime" ] || { echo "no available iOS simulator runtime"; exit 1; }
           [ -n "$devtype" ] || { echo "no compatible iPhone device type for $runtime"; exit 1; }
           udid="$(xcrun simctl create t113-pulley "$devtype" "$runtime")" || { echo "simctl create failed"; exit 1; }
+          cleanup_sim() {
+            xcrun simctl delete "$udid" >/dev/null 2>&1 || true
+          }
+          trap cleanup_sim EXIT
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
-          SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl spawn "$udid" "$T113_BIN" \
+          SIMCTL_CHILD_RUST_BACKTRACE=1 xcrun simctl spawn "$udid" "$bin" \
             --exact module_001_ac32_t113_2_embedded_pulley_turn_no_exec_memory_no_child \
             --nocapture --test-threads 1
 

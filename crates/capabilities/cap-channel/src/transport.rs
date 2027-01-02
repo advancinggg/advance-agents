@@ -305,9 +305,9 @@ mod tests {
         let sup = TransportSupervisor::new(mgr.clone()).with_event_bus(bus.clone(), "agent-owner");
         let verifier = Arc::new(StubVerifier {
             outcome: Ok(InboundOutcome {
-                sender_id: "111".into(),
-                conversation_id: "222".into(),
-                reply_address: vec![("chat_id".into(), "222".into())],
+                sender_id: "tg-sender-redacted-sentinel-111".into(),
+                conversation_id: "tg-conv-redacted-sentinel-222".into(),
+                reply_address: vec![("chat_id".into(), "tg-conv-redacted-sentinel-222".into())],
                 ack: None,
                 extra: vec![],
                 timestamp: Some(1700000000),
@@ -330,9 +330,13 @@ mod tests {
         assert_eq!(p["adapter"], "telegram");
         assert_eq!(p["body_bytes"], body.len());
         assert!(p["sub_id"].as_str().is_some());
-        // Redaction: no raw body / conversation_id in the payload.
+        // Redaction: no raw body / conversation_id in the payload. Use a non-hex sentinel so
+        // random UUID fields (`id`, `sub_id`) and nanosecond RFC3339 timestamps cannot collide.
         let dump = serde_json::to_string(&*events).unwrap();
-        assert!(!dump.contains("222"), "conversation id leaked: {dump}");
+        assert!(
+            !dump.contains("tg-conv-redacted-sentinel-222"),
+            "conversation id leaked: {dump}"
+        );
         assert!(!dump.contains("update_id"), "raw body leaked: {dump}");
     }
 
