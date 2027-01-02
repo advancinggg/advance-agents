@@ -155,12 +155,16 @@ impl HostFnInventoryReader for CatalogHostFnInventory {
     fn list_host_fns(&self, agent_id: &str) -> Vec<HostFnEntry> {
         let live_caps;
         let caps_ref: &[String] = match &self.lookup {
-            Some((lookup, fallback_id)) => {
-                let bare = agent_id.rsplit(':').next().unwrap_or(agent_id);
-                let target = if bare.is_empty() {
-                    fallback_id.as_str()
+            Some((lookup, bound_agent_id)) => {
+                // `bound_agent_id` is the assembler's authoritative bare `cap_agent_id`
+                // (UUID / "root"), whereas `agent_id` from `ContextAssemblerImpl` may be
+                // the colon-prefixed handle (`agent:<handle>`). Prefer `bound_agent_id`
+                // when non-empty so handle-keyed Child/Sub queries never miss UUID-keyed
+                // tree lookups and accidentally inherit Root's fallback capability set.
+                let target = if !bound_agent_id.is_empty() {
+                    bound_agent_id.as_str()
                 } else {
-                    bare
+                    agent_id.rsplit(':').next().unwrap_or(agent_id)
                 };
                 live_caps = lookup.capabilities(target);
                 &live_caps

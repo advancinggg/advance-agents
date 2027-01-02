@@ -4702,7 +4702,10 @@ mod tests {
 
         let servers = plane(ws.path()).scan().into_servers(Some(&secrets));
         assert!(servers.warnings.is_empty(), "{:?}", servers.warnings);
-        let entry = servers.config.get("notion").expect("notion server configured");
+        let entry = servers
+            .config
+            .get("notion")
+            .expect("notion server configured");
         match &entry.transport {
             McpTransportSpec::Http { capability, .. } => {
                 assert_eq!(capability.credentials.len(), 1);

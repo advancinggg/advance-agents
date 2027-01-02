@@ -553,6 +553,118 @@ impl AgentWorkspaceLookup for TreeWorkspaceLookup {
 // `RuntimeBehaviorDispatcher` (`Target::Behavior`: `Main` vs `IsolatedSubTurn`)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Production context-assembly dependencies late-bound onto [`RuntimeBehaviorDispatcher`]
+/// so `BehaviorSessionMode::IsolatedSubTurn` receives the owning Agent's full 4-tier
+/// static/semi-static/recall context (`AGENTS.md`, `# Runtime Architecture`,
+/// `# Security Model`, `# Runtime State` with `active_grants` & timezone,
+/// `# Available Children`, `# User Preferences`, `# Knowledge Map`, `# Available Skills`,
+/// scoped `# Available Tools` excluding `execution__*`, `# Available Delegates`,
+/// `# Recalled Context`, prompt-cache breakpoints, and Tier 3 `# Current Time`)
+/// while strictly omitting main-conversation task/turn history (`tasks_root: None`)
+/// and leaving the main conversation's `ContextSnapshotStore` untouched (`report_sink: None`).
+pub struct IsolatedContextDeps {
+    pub event_bus: Arc<dyn advance_shared_types::traits::EventBusEmit>,
+    pub agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
+    pub decomposition: Option<Arc<cap_lifecycle::DefaultDecompositionStore>>,
+    pub memory_store: Option<Arc<cap_memory::MemoryStore>>,
+    pub home_memory_root: Option<PathBuf>,
+    pub pack_runtime: Option<Arc<crate::pack_runtime::PackRuntime>>,
+    pub tool_registry: Option<Arc<dyn ToolRegistry>>,
+    pub web_grant: Option<Arc<dyn advance_shared_types::traits::GrantCheck>>,
+    pub mcp: Option<Arc<crate::mcp_wiring::McpRuntime>>,
+    /// `Weak` to break `CallableRegistry -> ExecutionCallableDeps -> ExecutionReconciler ->
+    /// RuntimeBehaviorDispatcher -> IsolatedContextDeps -> CallableRegistry` reference cycle.
+    pub callable_registry: std::sync::Weak<dyn CallableRegistry>,
+    pub grant_store: Arc<GrantStore>,
+    pub repetition_guard: Option<Arc<advance_run_manager::RepetitionGuard>>,
+    pub runtime_version: String,
+    pub llm_provider: Option<String>,
+    pub assembler_model: String,
+    pub context_loading: advance_runtime::config::ContextLoadingConfig,
+    pub run_budget: advance_runtime::config::RunBudgetConfig,
+    pub secret_dependencies: HashMap<String, Vec<String>>,
+    pub home_root: PathBuf,
+    shared_memory_index:
+        std::sync::OnceLock<Option<Arc<dyn cap_memory::SqliteIndex + Send + Sync>>>,
+}
+
+impl IsolatedContextDeps {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        event_bus: Arc<dyn advance_shared_types::traits::EventBusEmit>,
+        agent_tree: Option<Arc<dyn AgentTreeSnapshot>>,
+        decomposition: Option<Arc<cap_lifecycle::DefaultDecompositionStore>>,
+        memory_store: Option<Arc<cap_memory::MemoryStore>>,
+        home_memory_root: Option<PathBuf>,
+        pack_runtime: Option<Arc<crate::pack_runtime::PackRuntime>>,
+        tool_registry: Option<Arc<dyn ToolRegistry>>,
+        web_grant: Option<Arc<dyn advance_shared_types::traits::GrantCheck>>,
+        mcp: Option<Arc<crate::mcp_wiring::McpRuntime>>,
+        callable_registry: std::sync::Weak<dyn CallableRegistry>,
+        grant_store: Arc<GrantStore>,
+        repetition_guard: Option<Arc<advance_run_manager::RepetitionGuard>>,
+        runtime_version: String,
+        llm_provider: Option<String>,
+        assembler_model: String,
+        context_loading: advance_runtime::config::ContextLoadingConfig,
+        run_budget: advance_runtime::config::RunBudgetConfig,
+        secret_dependencies: HashMap<String, Vec<String>>,
+        home_root: PathBuf,
+    ) -> Self {
+        Self {
+            event_bus,
+            agent_tree,
+            decomposition,
+            memory_store,
+            home_memory_root,
+            pack_runtime,
+            tool_registry,
+            web_grant,
+            mcp,
+            callable_registry,
+            grant_store,
+            repetition_guard,
+            runtime_version,
+            llm_provider,
+            assembler_model,
+            context_loading,
+            run_budget,
+            secret_dependencies,
+            home_root,
+            shared_memory_index: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn memory_index(
+        &self,
+        agent_memory_root: Option<&Path>,
+    ) -> Option<Arc<dyn cap_memory::SqliteIndex + Send + Sync>> {
+        self.shared_memory_index
+            .get_or_init(|| {
+                let root = self.home_memory_root.as_deref().or(agent_memory_root);
+                crate::child_context::open_shared_memory_index(
+                    root,
+                    &crate::compose_log::LogHandle::null(),
+                )
+            })
+            .clone()
+    }
+}
+
+fn wrap_execution_trigger_payload(trigger_kind: &str, payload: &Value) -> String {
+    use advance_shared_types::security_validator::{PromptInjectionHelpers, TrustLevel};
+    let raw = match payload {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let source = format!("execution:trigger:{trigger_kind}");
+    cap_http::DefaultPromptInjectionHelpers::default().wrap_with_boundary(
+        &raw,
+        &source,
+        TrustLevel::Untrusted,
+    )
+}
+
 pub struct RuntimeBehaviorDispatcher {
     workspaces: Arc<TreeWorkspaceLookup>,
     root_mailbox_id: String,
@@ -560,6 +672,7 @@ pub struct RuntimeBehaviorDispatcher {
     execution_ingress: Option<Arc<ExecutionTurnIngress>>,
     llm_gateway: RwLock<Option<std::sync::Weak<LlmGateway>>>,
     callable_dispatcher: RwLock<Option<std::sync::Weak<CallableDispatcher>>>,
+    context_deps: RwLock<Option<Arc<IsolatedContextDeps>>>,
 }
 
 impl RuntimeBehaviorDispatcher {
@@ -576,6 +689,7 @@ impl RuntimeBehaviorDispatcher {
             execution_ingress,
             llm_gateway: RwLock::new(None),
             callable_dispatcher: RwLock::new(None),
+            context_deps: RwLock::new(None),
         }
     }
 
@@ -590,6 +704,10 @@ impl RuntimeBehaviorDispatcher {
             .callable_dispatcher
             .write()
             .unwrap_or_else(|e| e.into_inner()) = dispatcher.as_ref().map(Arc::downgrade);
+    }
+
+    pub fn bind_context(&self, deps: Arc<IsolatedContextDeps>) {
+        *self.context_deps.write().unwrap_or_else(|e| e.into_inner()) = Some(deps);
     }
 
     fn mailbox_target_for(&self, owner_agent_id: &str) -> String {
@@ -609,8 +727,312 @@ impl RuntimeBehaviorDispatcher {
         let p = agent_workspace.join(".agent/AGENTS.md");
         let bytes = crate::wiring::read_regular_capped_bytes(&p, 32 * 1024)?;
         let text = String::from_utf8(bytes).ok()?;
-        let trimmed = text.trim();
+        let cleaned: String = text
+            .chars()
+            .filter(|c| {
+                !matches!(
+                    *c,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{FEFF}'
+                )
+            })
+            .collect();
+        let trimmed = cleaned.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn fallback_isolated_messages(agent_ws: &Path, user_text: String) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
+        if let Some(agents_md) = Self::read_agents_md_bounded(agent_ws) {
+            messages.push(ChatMessage::new(ChatRole::System, agents_md));
+        }
+        messages.push(ChatMessage::new(ChatRole::User, user_text));
+        messages
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn assemble_isolated_messages(
+        &self,
+        deps: &IsolatedContextDeps,
+        gateway: &Arc<LlmGateway>,
+        dispatcher: Option<&Arc<CallableDispatcher>>,
+        spec: &ExecutionSpec,
+        fire_ctx: &ExecutionFireContext,
+        owner_uuid: &str,
+        agent_ws: &Path,
+        allowed_caps: Option<&[String]>,
+        user_text: &str,
+    ) -> Vec<ChatMessage> {
+        use advance_context_engine::{HostFnEntry, HostFnInventoryReader};
+        use advance_shared_types::context::AssemblyContext;
+        use advance_shared_types::traits::{CallableInventoryReader, ToolsGrantReader};
+
+        let agent_yaml = crate::agent_config::read_agent_yaml(agent_ws);
+        let mut base_caps = match dispatcher {
+            Some(disp) => disp.caps_lookup().capabilities(owner_uuid),
+            None => {
+                let mut caps: Vec<String> =
+                    crate::agent_config::active_capabilities(agent_yaml.as_deref())
+                        .into_iter()
+                        .map(|r| r.capability.as_str().to_string())
+                        .collect();
+                for l3 in crate::agent_config::active_layer3_capabilities(agent_yaml.as_deref()) {
+                    if !caps.contains(&l3) {
+                        caps.push(l3);
+                    }
+                }
+                caps
+            }
+        };
+        if !base_caps.iter().any(|c| c == "llm") {
+            base_caps.push("llm".to_string());
+        }
+        let effective_caps: Vec<String> = match allowed_caps {
+            Some(subset) => base_caps
+                .into_iter()
+                .filter(|c| c == "llm" || subset.iter().any(|s| s == c))
+                .collect(),
+            None => base_caps,
+        };
+        let has_cap = |name: &str| effective_caps.iter().any(|c| c == name);
+
+        let mailbox_id = self.mailbox_target_for(owner_uuid);
+        let query_aliases = vec![owner_uuid.to_string(), mailbox_id.clone()];
+        let agent_tree: Arc<dyn AgentTreeSnapshot> = match deps.agent_tree.clone() {
+            Some(t) => t,
+            None => Arc::new(crate::context_wiring::EmptyAgentTree),
+        };
+        let decomposition: Arc<dyn advance_context_engine::DecompositionReader> =
+            match deps.decomposition.clone() {
+                Some(store) => Arc::new(crate::context_wiring::CapDecompositionReader::new(
+                    store,
+                    query_aliases.clone(),
+                )),
+                None => Arc::new(crate::context_wiring::EmptyDecomposition),
+            };
+
+        let wasm_entries = match (deps.tool_registry.as_ref(), has_cap("tools")) {
+            (Some(reg), true) => {
+                let listed = cap_tools::ToolRegistry::list(reg.as_ref()).await;
+                let tools_reader =
+                    cap_grant::ToolsGrantReaderImpl::new(Arc::clone(&deps.grant_store));
+                let allow = tools_reader.tool_allowlist(owner_uuid);
+                let web_gate = has_cap("web")
+                    .then_some(deps.web_grant.as_deref())
+                    .flatten();
+                cap_tools::web::project_callable_tool_entries(
+                    listed,
+                    allow.as_deref(),
+                    web_gate,
+                    owner_uuid,
+                )
+            }
+            _ => Vec::new(),
+        };
+        let callable_inventory: Arc<dyn CallableInventoryReader> =
+            match (deps.mcp.clone(), has_cap("mcp")) {
+                (Some(mcp), true) => Arc::new(crate::mcp_wiring::LiveCallableInventory::for_agent(
+                    wasm_entries,
+                    mcp,
+                    owner_uuid,
+                    &query_aliases,
+                )),
+                _ if !wasm_entries.is_empty() => {
+                    Arc::new(cap_tools::CallableInventory::new(wasm_entries, vec![]))
+                }
+                _ => Arc::new(crate::context_wiring::EmptyCallableInventory),
+            };
+
+        let host_fn_entries: Vec<HostFnEntry> = match deps.callable_registry.upgrade() {
+            Some(reg) => reg
+                .list_for_capabilities(&effective_caps)
+                .into_iter()
+                .filter(|s| !s.name.starts_with("execution__"))
+                .map(|s| HostFnEntry {
+                    name: s.name,
+                    description: s.description,
+                    params_schema: s.parameters,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let host_fn_inventory: Arc<dyn HostFnInventoryReader> = Arc::new(
+            crate::context_wiring::FixedHostFnInventory::new(host_fn_entries),
+        );
+
+        let memory = has_cap("memory")
+            .then(|| deps.memory_store.clone())
+            .flatten();
+        let identity_root = agent_ws.join(".agent");
+        let memory_root = memory
+            .is_some()
+            .then(|| agent_ws.join(".agent").join("memory"));
+        let skills_root = has_cap("skills").then(|| agent_ws.join(".agent"));
+        let sqlite_index = memory
+            .as_ref()
+            .and_then(|_| deps.memory_index(memory_root.as_deref()));
+        let embedding =
+            crate::context_wiring::AgentEmbedding::over_gateway(gateway.clone(), owner_uuid);
+
+        let live_grants: crate::context_wiring::LiveGrantsSource = {
+            let store = Arc::clone(&deps.grant_store);
+            let ws = agent_ws.to_path_buf();
+            Arc::new(move |id: &str| {
+                crate::context_wiring::format_active_grants(&store, id, Some(ws.as_path()))
+            })
+        };
+        let home_tz_source = Arc::new(crate::timezone::HomeTimezoneResolver::new(Some(
+            deps.home_root.clone(),
+        )))
+        .into_source();
+        let live_timezone: crate::context_wiring::LiveTimezoneSource = {
+            let home_tz = Arc::clone(&home_tz_source);
+            Arc::new(move || Some(home_tz().name().to_string()))
+        };
+        let turn_time: Arc<dyn advance_context_engine::TurnTimeContextReader> = Arc::new(
+            crate::timezone::ProductionTurnTimeReader::new(home_tz_source, None),
+        );
+
+        let runtime_info = advance_context_engine::RuntimeInfoView {
+            runtime_version: deps.runtime_version.clone(),
+            agent_kind: agent_tree.agent_kind(owner_uuid).map(|k| {
+                match k {
+                    advance_shared_types::agent_tree::AgentKind::Root => "root",
+                    advance_shared_types::agent_tree::AgentKind::Child => "child",
+                    advance_shared_types::agent_tree::AgentKind::Sub => "sub",
+                }
+                .to_string()
+            }),
+            parent_agent: agent_tree.parent_of(owner_uuid),
+            workspace: Some(".".to_string()),
+            capabilities: effective_caps.clone(),
+            mode: Some("isolated-sub-turn".to_string()),
+            llm_provider: deps.llm_provider.clone(),
+            llm_model: (!deps.assembler_model.is_empty()).then(|| deps.assembler_model.clone()),
+            memory_enabled: memory.is_some(),
+            skills_enabled: skills_root.is_some(),
+            embedding_enabled: (embedding.live_model)().is_some(),
+            mcp_enabled: has_cap("mcp") && deps.mcp.is_some(),
+            capability_preset: crate::agent_config::yaml_capability_preset(agent_yaml.as_deref()),
+            active_grants: live_grants(owner_uuid),
+            execution_mode: Some("isolated-sub-turn".to_string()),
+            auto_safety_limits: crate::context_wiring::format_run_safety_limits(&deps.run_budget),
+            message_targets: Vec::new(),
+            timezone: Some(
+                crate::timezone::resolve_home_timezone(Some(deps.home_root.as_path()))
+                    .name()
+                    .to_string(),
+            ),
+            secret_placeholders: deps
+                .secret_dependencies
+                .get(owner_uuid)
+                .cloned()
+                .unwrap_or_default(),
+            contractors_status: has_cap("contractors")
+                .then(|| dispatcher.and_then(|d| d.contractors_status_for(owner_uuid)))
+                .flatten(),
+        };
+
+        let assembler = crate::context_wiring::build_context_assembler_for_agent_production(
+            crate::context_wiring::ProductionAssemblerParts {
+                event_bus: deps.event_bus.clone(),
+                callable_inventory,
+                host_fn_inventory,
+                agent_tree,
+                memory,
+                write_agent_id: owner_uuid,
+                query_aliases: &query_aliases,
+                memory_root: memory_root.as_deref(),
+                // Strictly None: isolated sub-turns never load main-conversation turn/task logs.
+                tasks_root: None,
+                workspace_root: Some(agent_ws),
+                skills_agent_root: skills_root.as_deref(),
+                decomposition,
+                pack_skills: deps
+                    .pack_runtime
+                    .clone()
+                    .filter(|_| has_cap("tools") && deps.tool_registry.is_some())
+                    .map(|runtime| {
+                        Arc::new(crate::context_wiring::PackSkillSummaryReader::new(runtime))
+                            as Arc<dyn advance_context_engine::ports::SkillSummaryReader>
+                    }),
+                identity_agent_root: Some(&identity_root),
+                embedding: Some(embedding),
+                sqlite_index,
+                runtime_info: Some(runtime_info),
+                // Strictly None: never overwrite the owning Agent's main-conversation
+                // Client API context inspector snapshot.
+                report_sink: None,
+                light_llm: None,
+                native_tools: Some(Arc::new(crate::context_wiring::GatewayNativeTools::new(
+                    gateway.clone(),
+                ))),
+                chat_model: Some(crate::context_wiring::gateway_chat_model_source(
+                    gateway.clone(),
+                    owner_uuid,
+                )),
+                context_loading: Some(deps.context_loading.clone()),
+                live_capabilities: None,
+                contractors_status: None,
+                live_timezone: Some(live_timezone),
+                live_grants: Some(live_grants),
+                turn_time: Some(turn_time),
+            },
+        );
+
+        let iso_task_id = Some(format!("auto:exec:{}", spec.id.as_str()));
+        let trigger_msg = Message {
+            id: format!("exec_iso_{}", Uuid::new_v4().simple()),
+            kind: MessageKind::Auto,
+            from: format!("auto:execution:{}", spec.id.as_str()),
+            to: mailbox_id.clone(),
+            payload: user_text.as_bytes().to_vec(),
+            context: Some(MessageContext {
+                task_id: iso_task_id.clone(),
+                run_id: None,
+                execution_id: Some(spec.id.as_str().to_owned()),
+                trace_id: Some(fire_ctx.trigger_chain_id.clone()),
+                in_reply_to: None,
+                correlation_id: None,
+            }),
+            timestamp: SystemTime::now(),
+            origin: None,
+        };
+        let ctx = AssemblyContext {
+            agent_id: mailbox_id.clone(),
+            task_id: iso_task_id.clone(),
+            message: trigger_msg,
+            prompt: user_text.to_owned(),
+            model: deps.assembler_model.clone(),
+            turn_buffer: Vec::new(),
+            prior_state: advance_shared_types::agent_tree::AgentState {
+                agent_id: mailbox_id,
+                status: AgentStatus::Active,
+                current_task_id: iso_task_id,
+                current_run_id: None,
+                iteration: 0,
+                turn_counter: 0,
+                last_handle_message_at: None,
+            },
+        };
+        match assembler.assemble(ctx).await {
+            Ok(assembled) if !assembled.messages.is_empty() => assembled
+                .messages
+                .into_iter()
+                .map(|m| {
+                    let role = match m.role.as_str() {
+                        "user" => ChatRole::User,
+                        "assistant" => ChatRole::Assistant,
+                        "tool" => ChatRole::Tool,
+                        _ => ChatRole::System,
+                    };
+                    ChatMessage::new(role, m.content)
+                })
+                .collect(),
+            _ => Self::fallback_isolated_messages(agent_ws, user_text.to_owned()),
+        }
     }
 }
 
@@ -637,13 +1059,17 @@ impl BehaviorExecutionDispatcher for RuntimeBehaviorDispatcher {
                         prompt
                     )
                 } else {
+                    let wrapped_payload = wrap_execution_trigger_payload(
+                        &fire_ctx.trigger_kind,
+                        &fire_ctx.trigger_payload,
+                    );
                     format!(
                         "[Execution `{}` triggered by `{}` (slot `{}`)]\n{}\n\nTrigger Payload:\n{}",
                         spec.id.as_str(),
                         fire_ctx.trigger_kind,
                         fire_ctx.slot_key,
                         prompt,
-                        fire_ctx.trigger_payload
+                        wrapped_payload
                     )
                 };
                 let msg = Message {
@@ -712,19 +1138,17 @@ impl BehaviorExecutionDispatcher for RuntimeBehaviorDispatcher {
                         ))
                     })?;
 
-                let mut messages = Vec::new();
-                if let Some(agents_md) = Self::read_agents_md_bounded(&agent_ws) {
-                    messages.push(ChatMessage::new(ChatRole::System, agents_md));
+                let context_deps = self
+                    .context_deps
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(guard) = context_deps
+                    .as_ref()
+                    .and_then(|d| d.repetition_guard.as_ref())
+                {
+                    guard.reset_output_streak(&owner_uuid);
                 }
-                let user_text = if fire_ctx.trigger_payload.is_null() {
-                    prompt.to_owned()
-                } else {
-                    format!(
-                        "{prompt}\n\n[Trigger `{}` payload]:\n{}",
-                        fire_ctx.trigger_kind, fire_ctx.trigger_payload
-                    )
-                };
-                messages.push(ChatMessage::new(ChatRole::User, user_text));
 
                 let allowed_caps: Option<Vec<String>> =
                     (!spec.capabilities.is_empty()).then(|| {
@@ -733,6 +1157,38 @@ impl BehaviorExecutionDispatcher for RuntimeBehaviorDispatcher {
                             .map(|c| c.id.as_str().to_owned())
                             .collect()
                     });
+
+                let user_text = if fire_ctx.trigger_payload.is_null() {
+                    prompt.to_owned()
+                } else {
+                    let wrapped_payload = wrap_execution_trigger_payload(
+                        &fire_ctx.trigger_kind,
+                        &fire_ctx.trigger_payload,
+                    );
+                    format!(
+                        "{prompt}\n\n[Trigger `{}` payload]:\n{wrapped_payload}",
+                        fire_ctx.trigger_kind
+                    )
+                };
+
+                let mut messages = match context_deps.as_ref() {
+                    Some(deps) => {
+                        self.assemble_isolated_messages(
+                            deps,
+                            &gateway,
+                            dispatcher.as_ref(),
+                            spec,
+                            fire_ctx,
+                            &owner_uuid,
+                            &agent_ws,
+                            allowed_caps.as_deref(),
+                            &user_text,
+                        )
+                        .await
+                    }
+                    None => Self::fallback_isolated_messages(&agent_ws, user_text),
+                };
+
                 let tools: Option<Vec<ToolDefinition>> = dispatcher.as_ref().and_then(|disp| {
                     let projected = match allowed_caps.as_deref() {
                         Some(caps) => disp.project_for_capability_subset(&owner_uuid, caps),

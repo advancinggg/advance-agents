@@ -1074,6 +1074,118 @@ fn live_message_targets(tree: &dyn AgentTreeSnapshot, agent_id: &str) -> Vec<Str
 pub type LiveCapabilitiesSource = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 pub type LiveContractorsStatusSource = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type LiveTimezoneSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type LiveGrantsSource = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+/// Project an agent's currently active, non-expired grants from [`cap_grant::GrantStore`]
+/// into deterministic, cache-stable summary tokens for Tier 1b `# Runtime State`
+/// (`- active grants: ...`).
+///
+/// - Queries both `agent_id` and its `agent:`-stripped bare form (de-duped by `GrantId`),
+///   matching `cap-grant`'s colon/bare reader bridge.
+/// - Omits grants whose `status != Active` or whose `expires_at <= now`.
+/// - Relativizes any `workspace_root` host-path prefix (raw or canonicalized) to `.` so
+///   host filesystem paths never leak into the prompt, and redacts any credential-like
+///   parameter value (`[REDACTED]`) before formatting.
+/// - Uses `;` between `key=value` pairs and `+` between CSV items so individual entries
+///   never collide with `# Runtime State`'s `, ` list separator.
+pub fn format_active_grants(
+    store: &cap_grant::GrantStore,
+    agent_id: &str,
+    workspace_root: Option<&Path>,
+) -> Vec<String> {
+    use advance_shared_types::security_validator::{LeakDetector, ScanContext, ScanResult};
+
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let mut grants = store.list_by_grantee(agent_id);
+    if let Some(bare) = agent_id.strip_prefix("agent:") {
+        if bare != agent_id {
+            for g in store.list_by_grantee(bare) {
+                if !grants.iter().any(|h| h.id == g.id) {
+                    grants.push(g);
+                }
+            }
+        }
+    }
+
+    let mut host_prefixes: Vec<String> = Vec::new();
+    if let Some(root) = workspace_root {
+        let raw = root.display().to_string();
+        let raw_trimmed = raw.trim_end_matches('/').to_string();
+        if !raw_trimmed.is_empty() {
+            host_prefixes.push(raw_trimmed);
+        }
+        if let Ok(canon) = root.canonicalize() {
+            let canon_str = canon.display().to_string();
+            let canon_trimmed = canon_str.trim_end_matches('/').to_string();
+            if !canon_trimmed.is_empty() && !host_prefixes.contains(&canon_trimmed) {
+                host_prefixes.push(canon_trimmed);
+            }
+        }
+        // Longest prefix first so canonical/nested prefixes replace cleanly.
+        host_prefixes.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    }
+
+    let mut detector: Option<cap_http::DefaultLeakDetector> = None;
+    let mut out: Vec<String> = Vec::new();
+    for g in grants {
+        if g.status != cap_grant::GrantStatus::Active || g.expires_at.is_some_and(|exp| exp <= now)
+        {
+            continue;
+        }
+        if g.params.is_empty() {
+            out.push(g.capability);
+            continue;
+        }
+        let det = detector.get_or_insert_with(cap_http::DefaultLeakDetector::new);
+        let mut kvs: Vec<(String, String)> = g
+            .params
+            .iter()
+            .map(|p| {
+                let key_lower = p.key.to_ascii_lowercase();
+                let is_secret_key = key_lower == "api_key"
+                    || key_lower.contains("secret")
+                    || key_lower.contains("token")
+                    || key_lower.contains("password");
+                let val_trimmed = p.value.trim_start();
+                let is_secret_prefix =
+                    val_trimmed.starts_with("Bearer ") || val_trimmed.starts_with("sk-");
+                let is_sensitive = is_secret_key
+                    || is_secret_prefix
+                    || matches!(
+                        det.scan(&p.value, ScanContext::LogOutput),
+                        ScanResult::Blocked { .. } | ScanResult::Redacted { .. }
+                    );
+                let val = if is_sensitive {
+                    "[REDACTED]".to_string()
+                } else {
+                    let mut v = p.value.clone();
+                    for prefix in &host_prefixes {
+                        if v.contains(prefix.as_str()) {
+                            v = v.replace(prefix.as_str(), ".");
+                        }
+                    }
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("+")
+                };
+                (p.key.clone(), val)
+            })
+            .collect();
+        kvs.sort();
+        kvs.dedup();
+        let formatted_params = kvs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        out.push(format!("{}({formatted_params})", g.capability));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
 
 struct DynamicRuntimeInfo {
     view: RuntimeInfoView,
@@ -1083,6 +1195,7 @@ struct DynamicRuntimeInfo {
     live_capabilities: Option<LiveCapabilitiesSource>,
     contractors_status: Option<LiveContractorsStatusSource>,
     live_timezone: Option<LiveTimezoneSource>,
+    live_grants: Option<LiveGrantsSource>,
 }
 
 #[async_trait]
@@ -1103,6 +1216,9 @@ impl RuntimeInfoReader for DynamicRuntimeInfo {
                     view.capabilities.push(cap);
                 }
             }
+        }
+        if let Some(grants_source) = &self.live_grants {
+            view.active_grants = grants_source(&self.write_agent_id);
         }
         if let Some(cs_source) = &self.contractors_status {
             view.contractors_status = cs_source(&self.write_agent_id);
@@ -3513,6 +3629,7 @@ pub fn build_context_assembler_for_agent_with_pack_skills(
         live_capabilities: None,
         contractors_status: None,
         live_timezone: None,
+        live_grants: None,
         turn_time: None,
     })
 }
@@ -3582,6 +3699,9 @@ pub struct ProductionAssemblerParts<'a> {
     /// Optional per-turn Home Vault primary timezone refresh (`<home>/.advance/timezone.json`
     /// hot-reload without restarting the daemon).
     pub live_timezone: Option<LiveTimezoneSource>,
+    /// Optional per-turn active grants refresh from `cap_grant::GrantStore` for Tier 1b
+    /// `# Runtime State` (`- active grants: ...`).
+    pub live_grants: Option<LiveGrantsSource>,
     /// Optional per-turn Tier 3 `# Current Time` reader (active device vs Home Vault timezone).
     pub turn_time: Option<Arc<dyn advance_context_engine::TurnTimeContextReader>>,
 }
@@ -3617,6 +3737,7 @@ pub fn build_context_assembler_for_agent_production(
         live_capabilities,
         contractors_status,
         live_timezone,
+        live_grants,
         turn_time,
     } = parts;
     let tree_for_info = Arc::clone(&agent_tree);
@@ -3811,6 +3932,7 @@ pub fn build_context_assembler_for_agent_production(
             live_capabilities,
             contractors_status,
             live_timezone,
+            live_grants,
         })),
         None => assembler,
     };

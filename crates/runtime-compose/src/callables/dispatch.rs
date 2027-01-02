@@ -67,9 +67,22 @@ impl TreeCapsLookup {
 impl AgentCapsLookup for TreeCapsLookup {
     fn capabilities(&self, agent_id: &str) -> Vec<String> {
         if let Some(tree) = &self.tree {
-            let caps = tree.capabilities(agent_id);
+            let bare = agent_id.strip_prefix("agent:").unwrap_or(agent_id);
+            let caps = tree.capabilities(bare);
             if !caps.is_empty() {
                 return caps
+                    .into_iter()
+                    .map(|c| c.id.as_str().to_string())
+                    .collect();
+            }
+            let snap = tree.snapshot();
+            if let Some(node) = snap
+                .nodes
+                .into_iter()
+                .find(|n| n.id.0 == bare || tree.handle_of(&n.id.0).as_deref() == Some(bare))
+            {
+                return node
+                    .capabilities
                     .into_iter()
                     .map(|c| c.id.as_str().to_string())
                     .collect();

@@ -43,7 +43,7 @@ use super::byok::{
     load_installed_byok_manifest, load_pack_oauth_meta_internal, notify_byok_changed_internal,
     pack_direct_secret_exists, pack_profile_secret_exists, resolve_oauth_refresh_target_pack,
     resolve_pack_profile_secret, resolve_pack_secret, store_pack_oauth_tokens_internal,
-     store_single_byok_field_internal, PackByokManifest, DEFAULT_BYOK_PROFILE_ID,
+    store_single_byok_field_internal, PackByokManifest, DEFAULT_BYOK_PROFILE_ID,
 };
 use super::egress::is_globally_routable_ip;
 
@@ -210,7 +210,9 @@ fn slot_refresh_mutex(
         profile_id,
         field_key
     );
-    let mut guard = refresh_locks().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = refresh_locks()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     Arc::clone(
         guard
             .entry(key)
@@ -385,7 +387,12 @@ async fn validate_oauth_http_url(
         return Err("OAuth URL has no host".into());
     };
     let origin = match parsed.port() {
-        Some(port) => format!("{}://{}:{}", parsed.scheme(), host.to_ascii_lowercase(), port),
+        Some(port) => format!(
+            "{}://{}:{}",
+            parsed.scheme(),
+            host.to_ascii_lowercase(),
+            port
+        ),
         None => format!("{}://{}", parsed.scheme(), host.to_ascii_lowercase()),
     };
     let op_map = load_operator_endpoint_map(home, pack_name);
@@ -476,7 +483,8 @@ fn resolve_configured_oauth_client_credentials(
     let resolve_field = |fkey: &str| -> Option<String> {
         if let Some(gid) = group_id {
             if profile_id != DEFAULT_BYOK_PROFILE_ID {
-                if let Some(sec) = resolve_pack_profile_secret(home, pack_name, gid, profile_id, fkey)
+                if let Some(sec) =
+                    resolve_pack_profile_secret(home, pack_name, gid, profile_id, fkey)
                 {
                     let v = sec.expose_secret().trim().to_string();
                     if !v.is_empty() {
@@ -566,13 +574,22 @@ pub fn project_oauth_spec_view(
             || resolve_pack_secret(home, pack_name, &spec.access_token_field).is_some()
     };
 
-    let target_pack =
-        resolve_oauth_refresh_target_pack(home, pack_name, group_id, profile_id, &spec.access_token_field)
-            .unwrap_or_else(|| pack_name.to_string());
+    let target_pack = resolve_oauth_refresh_target_pack(
+        home,
+        pack_name,
+        group_id,
+        profile_id,
+        &spec.access_token_field,
+    )
+    .unwrap_or_else(|| pack_name.to_string());
     let meta = load_pack_oauth_meta_internal(
         home,
         &target_pack,
-        if target_pack == pack_name { group_id } else { None },
+        if target_pack == pack_name {
+            group_id
+        } else {
+            None
+        },
         if target_pack == pack_name {
             profile_id
         } else {
@@ -685,7 +702,9 @@ async fn discover_mcp_oauth_endpoints(
     // Step 1: RFC 9728 Protected Resource Metadata discovery.
     let mut prm_candidates = Vec::new();
     if !res_path.is_empty() {
-        prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource{res_path}"));
+        prm_candidates.push(format!(
+            "{origin}/.well-known/oauth-protected-resource{res_path}"
+        ));
     }
     prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
 
@@ -693,7 +712,10 @@ async fn discover_mcp_oauth_endpoints(
     let mut discovered_scopes: Vec<String> = Vec::new();
 
     for candidate in prm_candidates {
-        if validate_oauth_http_url(home, pack_name, &candidate).await.is_err() {
+        if validate_oauth_http_url(home, pack_name, &candidate)
+            .await
+            .is_err()
+        {
             continue;
         }
         let Ok(resp) = client
@@ -755,11 +777,16 @@ async fn discover_mcp_oauth_endpoints(
             "{as_origin}{as_path}/.well-known/openid-configuration"
         ));
     }
-    asm_candidates.push(format!("{as_origin}/.well-known/oauth-authorization-server"));
+    asm_candidates.push(format!(
+        "{as_origin}/.well-known/oauth-authorization-server"
+    ));
     asm_candidates.push(format!("{as_origin}/.well-known/openid-configuration"));
 
     for candidate in asm_candidates {
-        if validate_oauth_http_url(home, pack_name, &candidate).await.is_err() {
+        if validate_oauth_http_url(home, pack_name, &candidate)
+            .await
+            .is_err()
+        {
             continue;
         }
         let Ok(resp) = client
@@ -815,9 +842,7 @@ async fn discover_mcp_oauth_endpoints(
                 .filter_map(Value::as_str)
                 .any(|m| m.eq_ignore_ascii_case("S256"));
             if !methods.is_empty() && !supports_s256 {
-                return Err(
-                    "authorization server does not support OAuth 2.1 PKCE S256".to_string(),
-                );
+                return Err("authorization server does not support OAuth 2.1 PKCE S256".to_string());
             }
         }
 
@@ -1125,18 +1150,18 @@ async fn run_oauth_flow_worker(
         (
             TcpListener,
             reqwest::Client,
-            String, // session_id
-            String, // redirect_uri
-            String, // authorize_url
-            String, // token_endpoint
-            String, // client_id
-            Option<String>, // client_secret
+            String,            // session_id
+            String,            // redirect_uri
+            String,            // authorize_url
+            String,            // token_endpoint
+            String,            // client_id
+            Option<String>,    // client_secret
             Zeroizing<String>, // code_verifier
-            String, // expected_state
-            Vec<String>, // effective_scopes
-            Option<String>, // resource_indicator
-            Option<String>, // userinfo_url
-            bool, // requires_system_browser
+            String,            // expected_state
+            Vec<String>,       // effective_scopes
+            Option<String>,    // resource_indicator
+            Option<String>,    // userinfo_url
+            bool,              // requires_system_browser
         ),
         ClientError,
     > = async {
@@ -1308,8 +1333,7 @@ async fn run_oauth_flow_worker(
         }
 
         let authorize_url_str = auth_url.to_string();
-        let requires_sys_browser =
-            infer_requires_system_browser(&spec, Some(&authorize_url_str));
+        let requires_sys_browser = infer_requires_system_browser(&spec, Some(&authorize_url_str));
 
         Ok((
             listener,
@@ -1396,13 +1420,16 @@ async fn run_oauth_flow_worker(
     loop {
         let accepted = tokio::time::timeout_at(deadline, listener.accept()).await;
         let Ok(Ok((mut stream, _peer))) = accepted else {
-            mark_session_failed(&session_id, OAuthFlowStatus::Expired, "OAuth sign-in timed out");
+            mark_session_failed(
+                &session_id,
+                OAuthFlowStatus::Expired,
+                "OAuth sign-in timed out",
+            );
             return;
         };
 
         let mut buf = vec![0u8; 16 * 1024];
-        let Ok(Ok(n)) =
-            tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
         else {
             continue;
         };
@@ -1563,8 +1590,7 @@ async fn run_oauth_flow_worker(
                     account_label: account_label.clone(),
                 };
 
-                let effective_profile_label =
-                    profile_label.or_else(|| account_label.clone());
+                let effective_profile_label = profile_label.or_else(|| account_label.clone());
 
                 match store_pack_oauth_tokens_internal(
                     &home,
@@ -1588,13 +1614,9 @@ async fn run_oauth_flow_worker(
                                 html_escape(&spec.provider_label)
                             ),
                         };
-                        let _ = write_html_response(
-                            &mut stream,
-                            200,
-                            "Connected to Along",
-                            &subtitle,
-                        )
-                        .await;
+                        let _ =
+                            write_html_response(&mut stream, 200, "Connected to Along", &subtitle)
+                                .await;
                         mark_session_authorized(&session_id, account_label);
                         notify_byok_changed_internal(&home);
                     }
@@ -1774,7 +1796,10 @@ fn parse_exchanged_tokens_doc(doc: &Value) -> Result<ExchangedTokens, String> {
     let inline_account_label = doc
         .get("workspace_name")
         .and_then(Value::as_str)
-        .or_else(|| doc.pointer("/owner/user/person/email").and_then(Value::as_str))
+        .or_else(|| {
+            doc.pointer("/owner/user/person/email")
+                .and_then(Value::as_str)
+        })
         .or_else(|| doc.pointer("/owner/user/name").and_then(Value::as_str))
         .or_else(|| doc.pointer("/team/name").and_then(Value::as_str))
         .or_else(|| doc.get("email").and_then(Value::as_str))
@@ -1813,7 +1838,13 @@ async fn fetch_oauth_userinfo_label(
         return None;
     }
     let doc: Value = resp.json().await.ok()?;
-    for pointer in ["/email", "/login", "/name", "/preferred_username", "/user/email"] {
+    for pointer in [
+        "/email",
+        "/login",
+        "/name",
+        "/preferred_username",
+        "/user/email",
+    ] {
         if let Some(s) = doc
             .pointer(pointer)
             .and_then(Value::as_str)
@@ -1872,7 +1903,11 @@ async fn write_html_response(
     } else {
         ""
     };
-    let accent = if status_code == 200 { "#16a34a" } else { "#d97706" };
+    let accent = if status_code == 200 {
+        "#16a34a"
+    } else {
+        "#d97706"
+    };
     let body = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title>\
          <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;\
@@ -2044,9 +2079,8 @@ pub async fn ensure_fresh_pack_secret_async(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_BYOK_PROFILE_ID);
 
-    let target_pack =
-        resolve_oauth_refresh_target_pack(home, pack_name, group_opt, pid, field_key)
-            .unwrap_or_else(|| pack_name.to_string());
+    let target_pack = resolve_oauth_refresh_target_pack(home, pack_name, group_opt, pid, field_key)
+        .unwrap_or_else(|| pack_name.to_string());
     let target_gid = if target_pack == pack_name {
         group_opt
     } else {
@@ -2258,7 +2292,6 @@ pub async fn refresh_expiring_oauth_tokens_for_home(home: &Path) -> usize {
     refreshed_count
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2348,7 +2381,10 @@ mod tests {
                                 form.get("client_id").map(String::as_str),
                                 Some("dcr-along-client-001")
                             );
-                            assert_eq!(form.get("code").map(String::as_str), Some("test-auth-code"));
+                            assert_eq!(
+                                form.get("code").map(String::as_str),
+                                Some("test-auth-code")
+                            );
                             let verifier = form.get("code_verifier").expect("PKCE code_verifier");
                             let expected_challenge =
                                 URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -2402,7 +2438,10 @@ mod tests {
                     if auth == "Bearer oauth-access-v2-rotated" {
                         (StatusCode::OK, Json(json!({ "ok": true, "token_gen": 2 })))
                     } else {
-                        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "token_expired" })))
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "token_expired" })),
+                        )
                     }
                 }),
             )
@@ -2438,8 +2477,11 @@ mod tests {
             Zeroizing::new([9u8; 32]),
             Arc::new(InMemorySecretStorage::new()),
         ));
-        let ext_secrets =
-            ExtensionSecrets::new("test-microkernel", Arc::downgrade(&store), Revocation::new());
+        let ext_secrets = ExtensionSecrets::new(
+            "test-microkernel",
+            Arc::downgrade(&store),
+            Revocation::new(),
+        );
         bind_home_secrets(home, Some(ext_secrets));
 
         let pack_dest = home.join(".advance/packs/notion@0.2.0");
@@ -2479,12 +2521,16 @@ fields:
             .expect("start_pack_oauth_flow");
         assert_eq!(dcr_calls.load(Ordering::SeqCst), 1);
         let session_id = started["session_id"].as_str().unwrap().to_string();
-        let authorize_url = reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
+        let authorize_url =
+            reqwest::Url::parse(started["authorize_url"].as_str().unwrap()).unwrap();
         let qp: HashMap<String, String> = authorize_url
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
-        assert_eq!(qp.get("code_challenge_method").map(String::as_str), Some("S256"));
+        assert_eq!(
+            qp.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
         let challenge = qp.get("code_challenge").unwrap().clone();
         let state = qp.get("state").unwrap().clone();
         let redirect_uri = qp.get("redirect_uri").unwrap().clone();
@@ -2565,6 +2611,9 @@ fields:
         let after_disconnect =
             disconnect_pack_oauth(home, "notion", &pack_dest, &json!({})).expect("disconnect");
         assert_eq!(after_disconnect["configured"].as_bool(), Some(false));
-        assert_eq!(after_disconnect["oauth2"]["connected"].as_bool(), Some(false));
+        assert_eq!(
+            after_disconnect["oauth2"]["connected"].as_bool(),
+            Some(false)
+        );
     }
 }

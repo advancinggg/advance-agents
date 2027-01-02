@@ -345,6 +345,8 @@ pub(crate) async fn compose_graph(
             callable_dispatcher: wiring_handles.callable_dispatcher.clone(),
             grant_check: wiring_handles.cap_grant.grant_check.clone()
                 as Arc<dyn advance_shared_types::traits::GrantCheck>,
+            grant_store: Some(wiring_handles.cap_grant.store.clone()),
+            repetition_guard: wiring_handles.repetition_guard.clone(),
             breaker: host.circuit_breaker_bus(),
             turn_cost: wiring_handles
                 .progress_lifecycle
@@ -435,6 +437,7 @@ pub(crate) async fn compose_graph(
             turn_control: Some(wiring_handles.turn_control.clone()),
             grant_check: Some(wiring_handles.cap_grant.grant_check.clone()
                 as Arc<dyn advance_shared_types::traits::GrantCheck>),
+            grant_store: Some(wiring_handles.cap_grant.store.clone()),
             turn_cost: wiring_handles
                 .progress_lifecycle
                 .as_ref()
@@ -1299,6 +1302,13 @@ async fn try_spawn_agent_loop(
                 context_cap_names.push(l3);
             }
         }
+        let live_grants = extras.grant_store.as_ref().map(|store| {
+            let store = Arc::clone(store);
+            let ws = workspace.to_path_buf();
+            Arc::new(move |id: &str| {
+                crate::context_wiring::format_active_grants(&store, id, Some(ws.as_path()))
+            }) as crate::context_wiring::LiveGrantsSource
+        });
         let runtime_info = advance_context_engine::RuntimeInfoView {
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
             agent_kind: agent_tree.agent_kind(&cap_agent_id).map(|k| {
@@ -1332,7 +1342,10 @@ async fn try_spawn_agent_loop(
             embedding_enabled: (embedding.live_model)().is_some(),
             mcp_enabled: mcp.is_some(),
             capability_preset: crate::agent_config::yaml_capability_preset(agent_yaml.as_deref()),
-            active_grants: Vec::new(),
+            active_grants: live_grants
+                .as_ref()
+                .map(|f| f(&cap_agent_id))
+                .unwrap_or_default(),
             execution_mode: Some("normal".to_string()),
             auto_safety_limits: crate::context_wiring::format_run_safety_limits(
                 &host.config().run_budget,
@@ -1443,6 +1456,7 @@ async fn try_spawn_agent_loop(
                 live_capabilities,
                 contractors_status,
                 live_timezone: Some(live_timezone),
+                live_grants,
                 turn_time: Some(turn_time),
             },
         );
@@ -1458,12 +1472,13 @@ async fn try_spawn_agent_loop(
         // passed to `build_context_assembler_for_agent_with_skills` below).
         if let Some(guard) = &repetition_guard {
             guard.set_context_assembler(inner.clone());
+            guard.register_agent_assembler(&cap_agent_id, &inner);
+            guard.register_agent_assembler(&msg_agent_id, &inner);
         }
-        let publishing: Arc<dyn ContextAssembler> = Arc::new(PublishingContextAssembler::new(
-            inner,
-            gateway,
-            cap_agent_id.clone(),
-        ));
+        let publishing: Arc<dyn ContextAssembler> = Arc::new(
+            PublishingContextAssembler::new(inner, gateway, cap_agent_id.clone())
+                .with_repetition_guard(repetition_guard.clone()),
+        );
         #[cfg(feature = "test-support")]
         let publishing = gated(publishing, &extras);
         driver = driver.with_context_assembler(publishing);
@@ -1624,6 +1639,8 @@ pub(crate) struct LoopSpawnExtras {
     pub turn_control: Option<Arc<advance_scheduler::TurnControlRegistry>>,
     /// L1 grant checker for direct-JSON `Environment::Native` turns (`CONTRACT-261`).
     pub grant_check: Option<Arc<dyn advance_shared_types::traits::GrantCheck>>,
+    /// Live `cap-grant` store for per-turn `# Runtime State` (`- active grants: ...`).
+    pub grant_store: Option<Arc<cap_grant::GrantStore>>,
     /// C216 turn cost attribution read port for `Environment::Native` turns.
     pub turn_cost:
         Option<Arc<dyn advance_shared_types::turn_attribution::TurnCostAttributionReadPort>>,
@@ -1839,6 +1856,8 @@ pub async fn spawn_test_agent_loop(
             callable_dispatcher: handles.callable_dispatcher.clone(),
             grant_check: handles.cap_grant.grant_check.clone()
                 as Arc<dyn advance_shared_types::traits::GrantCheck>,
+            grant_store: Some(handles.cap_grant.store.clone()),
+            repetition_guard: handles.repetition_guard.clone(),
             breaker: host.circuit_breaker_bus(),
             turn_cost: handles
                 .progress_lifecycle
@@ -1894,6 +1913,7 @@ pub async fn spawn_test_agent_loop(
             l6: handles.l6.clone(),
             grant_check: Some(handles.cap_grant.grant_check.clone()
                 as Arc<dyn advance_shared_types::traits::GrantCheck>),
+            grant_store: Some(handles.cap_grant.store.clone()),
             turn_cost: handles
                 .progress_lifecycle
                 .as_ref()

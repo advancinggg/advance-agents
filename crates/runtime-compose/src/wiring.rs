@@ -3360,6 +3360,21 @@ pub(crate) async fn wire_capabilities_inner(
         secret_store: extension_secret_store.as_ref().map(Arc::downgrade),
         leak_detector: Arc::clone(&public_leak_detector),
     });
+    // Shared process-global `RepetitionGuard` across `LlmGateway` (`record_output`),
+    // `CallableDispatcher` (`record_tool_call` on all Layer-3 / native / MCP / WASM
+    // callables even when `tools` capability is absent), and `cap-tools` (`tool-invoke`).
+    // Each Root and Child/Sub `ContextAssemblerImpl` registers its own `WarningQueue`
+    // into this guard via `register_agent_assembler`.
+    let repetition_guard_handle: Option<Arc<RepetitionGuard>> = (declares_llm || declares_tools)
+        .then(|| {
+            Arc::new(
+                run_manager
+                    .build_repetition_guard_from_config(&RepetitionGuardConfig::default())
+                    .with_prompt_injection_helpers(Arc::new(
+                        DefaultPromptInjectionHelpers::default(),
+                    )),
+            )
+        });
     if declares_llm {
         // CONTRACT-244 D2(b): extension inference contributions — before the VLM
         // extractor (it shares the catalog) and the gateway (claimed ports go in
@@ -3566,6 +3581,10 @@ pub(crate) async fn wire_capabilities_inner(
         // witness in `crates/cli/tests/s4_live_streaming_composition.rs` (via the
         // public `build_llm_gateway` shim) covers THIS code — deleting the install
         // inside it fails that test, and deleting this call fails to compile.
+        let gateway_rep_guard: Arc<dyn RepetitionGuardCheck> = repetition_guard_handle
+            .as_ref()
+            .map(|g| Arc::clone(g) as Arc<dyn RepetitionGuardCheck>)
+            .unwrap_or_else(|| Arc::new(NotWiredRepetitionGuard));
         let gateway = build_llm_gateway_with(
             builder.config_watcher(),
             chain,
@@ -3576,8 +3595,7 @@ pub(crate) async fn wire_capabilities_inner(
             // the run_id-gated preflight actually enforces (MODULE-009-AC-19).
             Arc::new(run_manager.budget()),
             event_bus_dyn.clone(),
-            // Repetition guard stays NotWired (multi-step agentic run deferred).
-            Arc::new(NotWiredRepetitionGuard),
+            gateway_rep_guard,
             root_uid.clone(),
             // Tee T2 (step 2 of 2): announcer records Begin keys; inner hub is
             // the ClientApi slot (typed LlmDeltaHub, not the wrapper).
@@ -3671,12 +3689,16 @@ pub(crate) async fn wire_capabilities_inner(
                     ),
                     None => caps_lookup,
                 };
+            let dispatcher_rep_guard: Arc<dyn RepetitionGuardCheck> = repetition_guard_handle
+                .as_ref()
+                .map(|g| Arc::clone(g) as Arc<dyn RepetitionGuardCheck>)
+                .unwrap_or_else(|| Arc::new(NotWiredRepetitionGuard));
             let dispatcher = Arc::new(crate::callables::CallableDispatcher::new(
                 builder.callable_registry(),
                 caps_lookup,
                 cap_grant.grant_check.clone(),
                 builder.circuit_breaker_bus(),
-                Arc::new(NotWiredRepetitionGuard),
+                dispatcher_rep_guard,
                 event_bus_dyn.clone(),
             ));
             if let Some(live) = live_contractors.as_ref() {
@@ -3779,7 +3801,6 @@ pub(crate) async fn wire_capabilities_inner(
     // Wave-12 (SYS-AC-122): exposed so the composition root can LATE-BIND the
     // per-agent `ContextAssembler` into the guard (the Tier-3 inject sink). `None`
     // when the agent declares no `tools` cap (nothing to late-bind).
-    let mut repetition_guard_handle: Option<Arc<RepetitionGuard>> = None;
     let mut tool_registry_handle: Option<Arc<dyn ToolRegistry>> = None;
     let mut lazy_tools_concrete: Option<Arc<LazyToolRegistry>> = None;
     let mut web_grant_handle: Option<Arc<dyn GrantCheck>> = None;
@@ -3928,10 +3949,10 @@ pub(crate) async fn wire_capabilities_inner(
         // Arc is registered into cap-tools (unsizing-coerced to
         // `Arc<dyn RepetitionGuardCheck>`) AND retained in `WiringHandles`. The
         // `ContextAssembler` stays unset (no inject) until that late-bind.
-        let guard: Arc<RepetitionGuard> = Arc::new(
-            run_manager
-                .build_repetition_guard_from_config(&RepetitionGuardConfig::default())
-                .with_prompt_injection_helpers(Arc::new(DefaultPromptInjectionHelpers::default())),
+        let guard: Arc<RepetitionGuard> = Arc::clone(
+            repetition_guard_handle
+                .as_ref()
+                .expect("declares_tools builds shared repetition_guard_handle"),
         );
         tool_registry_handle = Some(Arc::clone(&tools));
         if declares_web {
@@ -3956,7 +3977,6 @@ pub(crate) async fn wire_capabilities_inner(
                 guard.clone(),
             );
         }
-        repetition_guard_handle = Some(guard);
         if let Some(disp) = callable_dispatcher.as_ref() {
             if let Some(reg) = tool_registry_handle.as_ref() {
                 disp.bind_wasm(Arc::clone(reg));
@@ -4207,6 +4227,33 @@ pub(crate) async fn wire_capabilities_inner(
             .map(|activation| activation.execution_ingress.clone()),
     ));
     behavior_dispatcher.bind_llm(llm_gateway.clone(), callable_dispatcher.clone());
+    {
+        let (iso_assembler_model, iso_llm_provider) =
+            crate::child_context::resolve_assembler_model(&host.config().llm_providers);
+        behavior_dispatcher.bind_context(Arc::new(
+            crate::program_executor::IsolatedContextDeps::new(
+                event_bus_dyn.clone(),
+                agent_tree_snapshot.clone(),
+                decomposition_store.clone(),
+                memory_store.clone(),
+                memory_root.clone(),
+                Some(pack_runtime.clone()),
+                tool_registry_handle.clone(),
+                web_grant_handle.clone(),
+                mcp_runtime.clone(),
+                Arc::downgrade(&host.callable_registry()),
+                Arc::clone(&cap_grant.store),
+                repetition_guard_handle.clone(),
+                env!("CARGO_PKG_VERSION").to_string(),
+                iso_llm_provider,
+                iso_assembler_model,
+                host.config().context_loading.clone(),
+                host.config().run_budget.clone(),
+                host.config().secrets.dependencies.clone(),
+                workspace.to_path_buf(),
+            ),
+        ));
+    }
     let exec_secret_policy = build_secrets_dependency_policy(&host.config().secrets);
     let program_executor = Arc::new(crate::program_executor::ProgramExecutor::new(
         workspace.to_path_buf(),
@@ -4942,8 +4989,9 @@ impl HttpExecutor for NotWiredHttpExecutor {
 // wired with the real `RunManager::budget()` (see step 5f), so the fail-closed
 // budget stub is dead. The repetition guard stays NotWired (multi-step deferred).
 
-/// No-op `RepetitionGuardCheck`: passes everything. Unreachable on the BS-1 WIT
-/// path; present only as a construction arg for the gateway.
+/// No-op `RepetitionGuardCheck`: passes everything. Retained as a fallback
+/// construction arg for test shims when no live `RepetitionGuard` is built.
+#[allow(dead_code)]
 struct NotWiredRepetitionGuard;
 
 impl RepetitionGuardCheck for NotWiredRepetitionGuard {

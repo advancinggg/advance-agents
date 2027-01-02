@@ -1604,7 +1604,9 @@ impl LlmGateway {
                 .saturating_add(clamped_out);
             commit_cost += cost;
             let observe_once = |tee: &mut crate::stream::GenerateTee| -> Result<(), DispatchError> {
-                if resp.text.chars().all(|c| c.is_whitespace()) {
+                if ctx.caller == Caller::HostForAgent
+                    || resp.text.chars().all(|c| c.is_whitespace())
+                {
                     return Ok(());
                 }
                 let h = compute_output_hash(&resp.text);
@@ -3029,6 +3031,7 @@ impl LlmGateway {
         let settlement_owner = settlement.clone();
         let detector_owner = detector;
         let repetition_owner = self.repetition_guard.clone();
+        let record_repetition = ctx.caller != Caller::HostForAgent;
         let agent_owner = agent_id.clone();
         let model_owner = resolved.model.clone();
         let schema_owner = ctx.output_schema.clone();
@@ -3670,8 +3673,8 @@ impl LlmGateway {
 
             if failed.is_none() {
                 // Repetition (Δ6): record_output ONCE on the guest-visible text via
-                // the shared helper; whitespace-only skips (buffered parity).
-                if !visible_text.trim().is_empty() {
+                // the shared helper; whitespace-only and HostForAgent internal calls skip.
+                if record_repetition && !visible_text.trim().is_empty() {
                     let h = compute_output_hash(&visible_text);
                     if matches!(
                         repetition_owner.record_output(&agent_owner, h),
@@ -5439,8 +5442,9 @@ impl LlmGateway {
             // skipping is conservative; M008 never sees a hash it would have
             // hashed differently.
             let is_empty_normalized = outcome.text.chars().all(|c| c.is_whitespace());
-            if is_empty_normalized {
-                // Skip record_output; treat as implicit Pass on Slice D semantics.
+            if ctx.caller == Caller::HostForAgent || is_empty_normalized {
+                // Skip record_output for whitespace-only outputs and internal HostForAgent
+                // calls (task-routing classifiers, memory extractors, L6 synthesizers).
                 if let Some(msg) = exhausted_err {
                     if let Some(rid) = &ctx.run_id {
                         self.run_budget
@@ -6364,7 +6368,7 @@ impl LlmGateway {
         }
 
         let is_empty_normalized = outcome.text.chars().all(|c| c.is_whitespace());
-        if !is_empty_normalized {
+        if ctx.caller != Caller::HostForAgent && !is_empty_normalized {
             let output_hash = compute_output_hash(&outcome.text);
             match self
                 .repetition_guard
@@ -8827,6 +8831,43 @@ mod tests {
             0,
             "record_output must NOT be called for whitespace-only outputs"
         );
+    }
+
+    // T13i: internal HostForAgent calls (task-routing classifiers, memory extractors,
+    // L6 synthesizers) must NOT record into RepetitionGuard, whereas guest/host calls
+    // DO record into RepetitionGuard.
+    #[tokio::test]
+    async fn t13i_host_for_agent_skips_record_output_while_guest_records() {
+        let rep = Arc::new(MockRepetitionGuard::new(RepGuardPolicy::TerminateOnce(
+            "should-fire-only-on-guest".into(),
+        )));
+        let (gateway, chain, _bus, _budget) = d_harness(Arc::clone(&rep));
+        gateway.note_chat_served(Caller::AgentGuest, "test-agent", "openai");
+
+        // 1. HostForAgent call succeeds and records 0 outputs into RepetitionGuard.
+        chain.push_response(
+            "/v1/chat/completions",
+            Ok(ok_chat_response("follow-up", 4, 2)),
+        );
+        let internal_res = gateway
+            .chat_for_agent(
+                "test-agent",
+                vec![user_msg("classify")],
+                ChatParams::default(),
+            )
+            .await
+            .expect("HostForAgent internal call must not trip RepetitionGuard");
+        assert_eq!(internal_res.text, "follow-up");
+        assert_eq!(rep.record_output_call_count(), 0);
+
+        // 2. Normal chat call hits RepetitionGuard (consumes TerminateOnce).
+        chain.push_response("/v1/chat/completions", Ok(ok_chat_response("answer", 4, 2)));
+        let err = gateway
+            .chat(vec![user_msg("hi")], ChatParams::default())
+            .await
+            .expect_err("non-HostForAgent call must consult RepetitionGuard");
+        assert!(matches!(err, LlmError::RepetitionTerminated(_)));
+        assert_eq!(rep.record_output_call_count(), 1);
     }
 
     // T13h (adversarial-R2 C1): schema-retry inner-loop token accumulation

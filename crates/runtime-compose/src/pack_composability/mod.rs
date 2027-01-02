@@ -37,11 +37,6 @@ pub use byok::{
     PackByokField, PackByokGroup, PackByokManifest, PackByokPreflightSpec, PackTrustPolicy,
     QuotaQueryMode, StoredByokProfileMeta, DEFAULT_BYOK_PROFILE_ID,
 };
-pub use oauth::{
-    disconnect_pack_oauth, ensure_fresh_pack_secret_async, get_pack_oauth_session_status,
-    project_oauth_spec_view, refresh_expiring_oauth_tokens_for_home, start_pack_oauth_flow,
-    OAuthFlowStatus, PackByokOAuthMode, PackByokOAuthSpec, StoredOAuthTokenMeta,
-};
 pub use capabilities::{
     pack_capabilities_for_home, CapabilityQuery, CapabilityResponse, HomeCapabilityRegistry,
     PackCapabilityProvider, SyncPackCapabilityProvider,
@@ -50,6 +45,11 @@ pub use egress::{
     execute_blind_signed_http, is_globally_routable_ip, BlindHttpRequest, BlindHttpResponse,
 };
 pub use mcp_import::{stage_mcp_servers_json_as_packs, GeneratedMcpPack};
+pub use oauth::{
+    disconnect_pack_oauth, ensure_fresh_pack_secret_async, get_pack_oauth_session_status,
+    project_oauth_spec_view, refresh_expiring_oauth_tokens_for_home, start_pack_oauth_flow,
+    OAuthFlowStatus, PackByokOAuthMode, PackByokOAuthSpec, StoredOAuthTokenMeta,
+};
 pub use pack_db::PackSandboxDb;
 pub use placement::{
     assemble_and_dispatch_unbound_entities, build_vault_directory_profile,

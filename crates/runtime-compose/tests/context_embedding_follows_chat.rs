@@ -276,6 +276,7 @@ impl Rig {
             live_capabilities: None,
             contractors_status: None,
             live_timezone: None,
+            live_grants: None,
             turn_time: None,
         })
     }

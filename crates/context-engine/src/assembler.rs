@@ -1668,8 +1668,12 @@ impl ContextAssembler for ContextAssemblerImpl {
             timestamp: DateTime::<Utc>::from(std::time::SystemTime::now()),
             agent_id: ctx.agent_id.clone(),
             task_id: task_id.clone(),
-            run_id: None,
-            execution_id: None,
+            run_id: ctx.message.context.as_ref().and_then(|c| c.run_id.clone()),
+            execution_id: ctx
+                .message
+                .context
+                .as_ref()
+                .and_then(|c| c.execution_id.clone()),
             // Stage-F obs SLICE 1: thread the handle-message chain. trace_id reads
             // the chain trace minted at run_turn_once (fallback fresh-v4 when the
             // message carries no context); span_id is the deterministic chain-ROOT

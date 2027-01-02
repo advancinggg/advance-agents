@@ -1318,6 +1318,7 @@ pub struct PublishingContextAssembler {
     gateway: Arc<LlmGateway>,
     /// Bare cap id (= `WasmMessageHandler.agent_id` = `ComponentCtx.agent_id`).
     agent_id: String,
+    repetition_guard: Option<Arc<advance_run_manager::RepetitionGuard>>,
 }
 
 impl PublishingContextAssembler {
@@ -1330,13 +1331,27 @@ impl PublishingContextAssembler {
             inner,
             gateway,
             agent_id,
+            repetition_guard: None,
         }
+    }
+
+    pub fn with_repetition_guard(
+        mut self,
+        repetition_guard: Option<Arc<advance_run_manager::RepetitionGuard>>,
+    ) -> Self {
+        self.repetition_guard = repetition_guard;
+        self
     }
 }
 
 #[async_trait]
 impl ContextAssembler for PublishingContextAssembler {
     async fn assemble(&self, ctx: AssemblyContext) -> Result<AssemblyResult, AssemblyError> {
+        if ctx.message.kind == advance_shared_types::mailbox::MessageKind::User {
+            if let Some(guard) = &self.repetition_guard {
+                guard.reset_output_streak(&self.agent_id);
+            }
+        }
         let result = self.inner.assemble(ctx).await?;
         // Overwrite each turn (per-turn freshness). Cheap Arc<[..]> from the Vec. The task
         // the assembly settled goes with it: the turn's model calls are that task's.

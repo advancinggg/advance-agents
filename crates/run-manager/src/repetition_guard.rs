@@ -67,6 +67,12 @@ pub struct RepetitionGuard {
     /// (`set_context_assembler`). `RepetitionGuard` is never `Clone`d (always
     /// `Arc::new`), so `OnceLock`-not-`Clone` is safe.
     context_assembler: OnceLock<AssemblerSink>,
+    /// Multi-agent AC-10 / MODULE-010 AC-20 per-agent `ContextAssembler` registry
+    /// (`agent_id` / `agent:<handle>` -> `Weak<dyn ContextAssembler>`). Checked
+    /// before falling back to `context_assembler` so a Child or Sub agent's
+    /// repetition warning routes to that Child/Sub's own `WarningQueue` rather
+    /// than being orphaned in Root's queue.
+    agent_assemblers: RwLock<HashMap<String, Weak<dyn ContextAssembler>>>,
     prompt_injection_helpers: Option<Arc<dyn PromptInjectionHelpers>>,
     event_bus: Option<Arc<dyn EventBusEmit>>,
     run_resolver: Option<Arc<dyn AgentRunResolver>>,
@@ -130,6 +136,7 @@ impl RepetitionGuard {
             action,
             per_agent: RwLock::new(HashMap::new()),
             context_assembler: OnceLock::new(),
+            agent_assemblers: RwLock::new(HashMap::new()),
             prompt_injection_helpers: None,
             event_bus: None,
             run_resolver: None,
@@ -169,6 +176,78 @@ impl RepetitionGuard {
         self.context_assembler
             .set(AssemblerSink::Bound(Arc::downgrade(&ca)))
             .is_ok()
+    }
+
+    /// Multi-agent AC-10 / MODULE-010 AC-20 late-bind: register a per-agent
+    /// `ContextAssembler` (Root, Child, or Sub) under `agent_id` (bare cap id
+    /// and/or colon mailbox key) without keeping it alive (`Weak`).
+    ///
+    /// Expired `Weak` entries from terminated children are pruned opportunistically.
+    pub fn register_agent_assembler(&self, agent_id: &str, ca: &Arc<dyn ContextAssembler>) {
+        if agent_id.is_empty() {
+            return;
+        }
+        let mut map = self
+            .agent_assemblers
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(agent_id) && map.len() >= 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if !map.contains_key(agent_id) && map.len() >= MAX_AGENTS_PER_GUARD {
+            return;
+        }
+        map.insert(agent_id.to_string(), Arc::downgrade(ca));
+    }
+
+    fn resolve_assembler(&self, agent_id: &str) -> Option<Arc<dyn ContextAssembler>> {
+        {
+            let map = self
+                .agent_assemblers
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ca) = map.get(agent_id).and_then(Weak::upgrade) {
+                return Some(ca);
+            }
+            if let Some(bare) = agent_id.strip_prefix("agent:") {
+                if let Some(ca) = map.get(bare).and_then(Weak::upgrade) {
+                    return Some(ca);
+                }
+            }
+        }
+        self.context_assembler.get().and_then(AssemblerSink::get)
+    }
+
+    fn has_repeated_tool_call(&self, calls: &VecDeque<ToolCallSignature>) -> bool {
+        calls.iter().enumerate().any(|(idx, sig)| {
+            calls.iter().skip(idx).filter(|c| *c == sig).count() >= self.repeat_threshold
+        })
+    }
+
+    /// Reset the consecutive output-hash streak for `agent_id` at the start of a
+    /// new external user turn (`MessageKind::User`) or fresh isolated execution
+    /// (`BehaviorSessionMode::IsolatedSubTurn`), so legitimate short replies
+    /// (e.g. `"OK"` / `"Noted."`) across separate user turns or daily cron runs
+    /// do not accumulate into a false-positive `RepetitionTerminated`, while
+    /// preserving `tool_calls` history and multi-round / autonomous-loop output
+    /// repetition detection.
+    pub fn reset_output_streak(&self, agent_id: &str) {
+        let mut map = self.per_agent.write().unwrap_or_else(|e| e.into_inner());
+        let mut clear_one = |id: &str| {
+            if let Some(w) = map.get_mut(id) {
+                w.outputs.clear();
+                if !self.has_repeated_tool_call(&w.tool_calls) {
+                    w.warned = false;
+                    w.last_emit_action = None;
+                }
+            }
+        };
+        clear_one(agent_id);
+        if let Some(bare) = agent_id.strip_prefix("agent:") {
+            if bare != agent_id {
+                clear_one(bare);
+            }
+        }
     }
 
     /// Slice B builder — wires the `PromptInjectionHelpers` sanitization
@@ -237,7 +316,7 @@ impl RepetitionGuard {
                     // re-entrancy deadlock if a misbehaving ContextAssembler
                     // impl re-enters the guard.
                     match (
-                        self.context_assembler.get().and_then(AssemblerSink::get),
+                        self.resolve_assembler(agent_id),
                         self.prompt_injection_helpers.as_ref(),
                     ) {
                         (Some(ca), Some(pih)) => {

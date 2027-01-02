@@ -451,3 +451,136 @@ async fn t_wave12_unbound_assembler_warns_without_inject() {
     assert_eq!(pi.flag_count(), 0, "no inject prep without an assembler");
     assert_eq!(pi.wrap_count(), 0);
 }
+
+/// Multi-agent MODULE-010 AC-20 — `register_agent_assembler` routes repetition
+/// warnings to each agent's own `ContextAssembler` (`WarningQueue`) rather than
+/// funneling Child/Sub warnings into Root's `OnceLock` fallback, and does not
+/// keep terminated Child assemblers alive.
+#[tokio::test]
+async fn t_multi_agent_register_assembler_routes_root_and_child_independently_and_drops_weak() {
+    let root_ca = MockContextAssembler::new_arc();
+    let child_ca = MockContextAssembler::new_arc();
+    let pi = MockPromptInjectionHelpers::new_arc();
+    let guard = RepetitionGuard::new(10, 3, RepetitionAction::WarnThenTerminate)
+        .with_prompt_injection_helpers(Arc::clone(&pi) as Arc<dyn PromptInjectionHelpers>);
+
+    assert!(guard.set_context_assembler(Arc::clone(&root_ca) as Arc<dyn ContextAssembler>));
+    let root_dyn: Arc<dyn ContextAssembler> = Arc::clone(&root_ca) as Arc<dyn ContextAssembler>;
+    guard.register_agent_assembler("root", &root_dyn);
+    guard.register_agent_assembler("agent:root", &root_dyn);
+
+    let child_dyn: Arc<dyn ContextAssembler> = Arc::clone(&child_ca) as Arc<dyn ContextAssembler>;
+    guard.register_agent_assembler("child-uuid-1", &child_dyn);
+    guard.register_agent_assembler("agent:reviewer", &child_dyn);
+    drop(root_dyn);
+    drop(child_dyn);
+
+    // 1. Child repeats identical tool call 3× under bare cap id → routed ONLY to child_ca.
+    let child_sig = ToolCallSignature {
+        tool_id: "fs__list".into(),
+        method: "invoke".into(),
+        params_hash: 0x1111_2222_3333_4444,
+    };
+    let _ = guard.record_tool_call("child-uuid-1", child_sig.clone());
+    let _ = guard.record_tool_call("child-uuid-1", child_sig.clone());
+    let d_child = guard.record_tool_call("child-uuid-1", child_sig);
+    assert!(matches!(d_child, RepetitionDecision::Warn(_)));
+    assert_eq!(child_ca.call_count(), 1, "child warning delivered to child");
+    assert_eq!(
+        root_ca.call_count(),
+        0,
+        "root must NOT receive child warning"
+    );
+    assert_eq!(child_ca.last().unwrap().0, "child-uuid-1");
+
+    // 2. Root repeats identical output 3× → routed ONLY to root_ca.
+    let h = output_hash(0x55);
+    let _ = guard.record_output("root", h.clone());
+    let _ = guard.record_output("root", h.clone());
+    let d_root = guard.record_output("root", h);
+    assert!(matches!(d_root, RepetitionDecision::Warn(_)));
+    assert_eq!(root_ca.call_count(), 1, "root warning delivered to root");
+    assert_eq!(child_ca.call_count(), 1, "child unaffected by root warning");
+
+    // 3. Dropping child_ca releases the Weak reference cleanly.
+    let child_weak = Arc::downgrade(&child_ca);
+    drop(child_ca);
+    assert!(
+        child_weak.upgrade().is_none(),
+        "RepetitionGuard must not keep terminated child assemblers alive"
+    );
+}
+
+/// Turn-boundary output-streak reset: separate `MessageKind::User` turns that
+/// each receive a concise identical reply (e.g. `"OK"`) do not accumulate into
+/// a false-positive `RepetitionTerminated`, while multi-round output loops
+/// within a turn still Warn -> Terminate and cross-turn `tool_calls` windows
+/// remain intact.
+#[tokio::test]
+async fn t_reset_output_streak_clears_separate_user_turns_while_preserving_tool_window() {
+    let ca = MockContextAssembler::new_arc();
+    let pi = MockPromptInjectionHelpers::new_arc();
+    let guard = RepetitionGuard::new(10, 3, RepetitionAction::WarnThenTerminate)
+        .with_context_assembler(Arc::clone(&ca) as Arc<dyn ContextAssembler>)
+        .with_prompt_injection_helpers(Arc::clone(&pi) as Arc<dyn PromptInjectionHelpers>);
+
+    let h = output_hash(0x99);
+    // 6 separate user turns, each resetting output streak at turn start: all Pass.
+    for turn in 0..6 {
+        guard.reset_output_streak("root");
+        let d = guard.record_output("root", h.clone());
+        assert_eq!(
+            d,
+            RepetitionDecision::Pass,
+            "separate user turn {turn} must not false-positive"
+        );
+    }
+    assert_eq!(ca.call_count(), 0);
+
+    // Within ONE multi-round turn (no reset between rounds): 3rd -> Warn, 4th -> Terminate.
+    guard.reset_output_streak("root");
+    assert_eq!(
+        guard.record_output("root", h.clone()),
+        RepetitionDecision::Pass
+    );
+    assert_eq!(
+        guard.record_output("root", h.clone()),
+        RepetitionDecision::Pass
+    );
+    assert!(matches!(
+        guard.record_output("root", h.clone()),
+        RepetitionDecision::Warn(_)
+    ));
+    assert!(matches!(
+        guard.record_output("root", h),
+        RepetitionDecision::Terminate(_)
+    ));
+
+    // Tool-call window persists across user-turn output resets (SYS-AC-122 invariant).
+    let sig = ToolCallSignature {
+        tool_id: "fs__read".into(),
+        method: "invoke".into(),
+        params_hash: 0xABCD_EF01,
+    };
+    guard.reset_output_streak("agent-tool");
+    assert_eq!(
+        guard.record_tool_call("agent-tool", sig.clone()),
+        RepetitionDecision::Pass
+    );
+    guard.reset_output_streak("agent-tool");
+    assert_eq!(
+        guard.record_tool_call("agent-tool", sig.clone()),
+        RepetitionDecision::Pass
+    );
+    guard.reset_output_streak("agent-tool");
+    assert!(matches!(
+        guard.record_tool_call("agent-tool", sig.clone()),
+        RepetitionDecision::Warn(_)
+    ));
+    // Even after a new user turn begins, the 4th identical tool call still Terminates.
+    guard.reset_output_streak("agent-tool");
+    assert!(matches!(
+        guard.record_tool_call("agent-tool", sig),
+        RepetitionDecision::Terminate(_)
+    ));
+}

@@ -589,7 +589,10 @@ pub(crate) fn store_single_byok_field_internal(
     value: &str,
 ) -> Result<(), ClientError> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SECRET_VALUE_BYTES || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SECRET_VALUE_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
         return Err(ClientError::new(
             ClientErrorCode::InvalidRequest,
             "invalid OAuth client credential value",
@@ -2075,8 +2078,7 @@ pub fn clear_pack_credentials(
             }
             let slot = profile_secret_slot_for(&secrets, pack_name, gid, pid, &field.key)?;
             let _ = secrets.remove(&slot);
-            if let Ok(mslot) =
-                oauth_meta_slot_for(&secrets, pack_name, Some(gid), pid, &field.key)
+            if let Ok(mslot) = oauth_meta_slot_for(&secrets, pack_name, Some(gid), pid, &field.key)
             {
                 let _ = secrets.remove(&mslot);
             }

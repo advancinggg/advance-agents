@@ -59,6 +59,8 @@ pub struct ChildContextDeps {
     pub callable_registry: Arc<dyn CallableRegistry>,
     pub callable_dispatcher: Option<Arc<crate::callables::CallableDispatcher>>,
     pub grant_check: Arc<dyn GrantCheck>,
+    pub grant_store: Option<Arc<cap_grant::GrantStore>>,
+    pub repetition_guard: Option<Arc<advance_run_manager::RepetitionGuard>>,
     pub breaker: Arc<dyn CircuitBreakerBus>,
     pub turn_cost: Option<Arc<dyn TurnCostAttributionReadPort>>,
     pub assembler_model: String,
@@ -170,10 +172,27 @@ pub fn attach_child_context(
     // resolved per call — not the root's posture at daemon start.
     let embedding = AgentEmbedding::over_gateway(deps.gateway.clone(), cap_agent_id);
 
+    let live_grants = deps.grant_store.as_ref().map(|store| {
+        let store = Arc::clone(store);
+        let ws = workspace.to_path_buf();
+        Arc::new(move |id: &str| {
+            crate::context_wiring::format_active_grants(&store, id, Some(ws.as_path()))
+        }) as crate::context_wiring::LiveGrantsSource
+    });
     let child_yaml = crate::agent_config::read_agent_yaml(workspace);
     let runtime_info = advance_context_engine::RuntimeInfoView {
         runtime_version: deps.runtime_version.clone(),
-        agent_kind: Some("child".to_string()),
+        agent_kind: agent_tree
+            .agent_kind(cap_agent_id)
+            .map(|k| {
+                match k {
+                    advance_shared_types::agent_tree::AgentKind::Root => "root",
+                    advance_shared_types::agent_tree::AgentKind::Child => "child",
+                    advance_shared_types::agent_tree::AgentKind::Sub => "sub",
+                }
+                .to_string()
+            })
+            .or_else(|| Some("child".to_string())),
         parent_agent: agent_tree.parent_of(cap_agent_id),
         // The root the fs tools resolve paths against, shown as `.`: they take paths
         // relative to it and refuse absolute ones, so the prompt shows no host path.
@@ -188,7 +207,10 @@ pub fn attach_child_context(
         embedding_enabled: (embedding.live_model)().is_some(),
         mcp_enabled: has_cap(declared_caps, "mcp"),
         capability_preset: crate::agent_config::yaml_capability_preset(child_yaml.as_deref()),
-        active_grants: Vec::new(),
+        active_grants: live_grants
+            .as_ref()
+            .map(|f| f(cap_agent_id))
+            .unwrap_or_default(),
         execution_mode: Some("normal".to_string()),
         auto_safety_limits: crate::context_wiring::format_run_safety_limits(&deps.run_budget),
         message_targets: Vec::new(),
@@ -282,18 +304,22 @@ pub fn attach_child_context(
             live_capabilities,
             contractors_status,
             live_timezone: Some(live_timezone),
+            live_grants,
             turn_time: Some(turn_time),
         },
     );
 
+    if let Some(guard) = &deps.repetition_guard {
+        guard.register_agent_assembler(cap_agent_id, &inner);
+        guard.register_agent_assembler(msg_agent_id, &inner);
+    }
     if !deps.assembler_model.is_empty() {
         driver = driver.with_model(deps.assembler_model.clone());
     }
-    let publishing: Arc<dyn ContextAssembler> = Arc::new(PublishingContextAssembler::new(
-        inner,
-        deps.gateway.clone(),
-        cap_agent_id.to_string(),
-    ));
+    let publishing: Arc<dyn ContextAssembler> = Arc::new(
+        PublishingContextAssembler::new(inner, deps.gateway.clone(), cap_agent_id.to_string())
+            .with_repetition_guard(deps.repetition_guard.clone()),
+    );
     driver.with_context_assembler(publishing)
 }
 
