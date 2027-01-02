@@ -488,6 +488,7 @@ pub async fn execute_blind_signed_http(
         .collect();
 
     let acct_pid = req.account_profile_id.as_deref();
+    let mut bearer_refresh_slot: Option<(Option<String>, String)> = None;
 
     if let Some(prof_name) = req.egress_profile.as_deref().filter(|s| !s.is_empty()) {
         let profile = egress
@@ -508,6 +509,18 @@ pub async fn execute_blind_signed_http(
                 query_params,
                 ..
             } => {
+                if ephemeral_secrets.is_none() {
+                    let _ = super::oauth::ensure_fresh_pack_secret_async(
+                        home,
+                        pack_name,
+                        group.as_deref(),
+                        acct_pid,
+                        secret_field,
+                        false,
+                    )
+                    .await;
+                    bearer_refresh_slot = Some((group.clone(), secret_field.clone()));
+                }
                 let get_sec = |fk: &str| {
                     resolve_secret_field(
                         home,
@@ -916,18 +929,53 @@ pub async fn execute_blind_signed_http(
 
     let method = reqwest::Method::from_bytes(method_upper.as_bytes())
         .map_err(|_| format!("invalid HTTP method: {method_upper}"))?;
-    let mut builder = client.request(method, final_url.as_str());
+    let mut builder = client.request(method.clone(), final_url.as_str());
     for (hk, hv) in &final_headers {
         builder = builder.header(hk.as_str(), hv.as_str());
     }
     if !req.body.is_empty() {
-        builder = builder.body(req.body);
+        builder = builder.body(req.body.clone());
     }
 
-    let resp = builder
+    let mut resp = builder
         .send()
         .await
         .map_err(|_| format!("HTTP request to `{}` failed", url_parts.host))?;
+
+    // Automatic single-shot OAuth 2.1 `refresh_token` renewal on upstream `HTTP 401`.
+    if resp.status().as_u16() == 401 {
+        if let Some((ref rgid, ref rfield)) = bearer_refresh_slot {
+            let prev_auth = final_headers
+                .get("Authorization")
+                .map(|z| z.as_str().to_string());
+            if let Some(refreshed_sec) = super::oauth::ensure_fresh_pack_secret_async(
+                home,
+                pack_name,
+                rgid.as_deref(),
+                acct_pid,
+                rfield,
+                true,
+            )
+            .await
+            {
+                let next_auth = format!("Bearer {}", refreshed_sec.expose_secret().trim());
+                if prev_auth.as_deref() != Some(next_auth.as_str()) {
+                    final_headers.insert("Authorization".into(), Zeroizing::new(next_auth));
+                    let mut retry_builder = client.request(method, final_url.as_str());
+                    for (hk, hv) in &final_headers {
+                        retry_builder = retry_builder.header(hk.as_str(), hv.as_str());
+                    }
+                    if !req.body.is_empty() {
+                        retry_builder = retry_builder.body(req.body);
+                    }
+                    if let Ok(retried) = retry_builder.send().await {
+                        resp = retried;
+                    }
+                }
+            }
+        }
+    }
+
     let status = resp.status().as_u16();
     let mut resp_headers = BTreeMap::new();
     for (hn, hv) in resp.headers() {

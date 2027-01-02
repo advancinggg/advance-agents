@@ -273,6 +273,7 @@ impl PackMcpBridge {
             description: manifest.description,
             transport: manifest.transport,
             secret_refs,
+            credentials: manifest.credentials,
             origin_pack: pack,
             origin_ref: pack_ref.to_string(),
         })
@@ -286,6 +287,7 @@ pub struct McpRegistration {
     pub description: String,
     pub transport: McpTransportDecl,
     pub secret_refs: BTreeMap<String, String>,
+    pub credentials: Vec<advance_shared_types::security_validator::CredentialBinding>,
     pub origin_pack: String,
     pub origin_ref: String,
 }
@@ -360,12 +362,13 @@ fn rewrite_pack_byok_credentials(
     creds: &[advance_shared_types::security_validator::CredentialBinding],
     pack_name: &str,
 ) -> Vec<advance_shared_types::security_validator::CredentialBinding> {
-    let prefix = crate::pack_composability::byok::active_byok_secret_prefix();
     creds
         .iter()
         .map(|c| {
             let secret_name = if let Some(field) = c.secret_name.strip_prefix("byok:") {
-                format!("{prefix}byok/{pack_name}/{field}")
+                crate::pack_composability::byok::resolve_effective_mcp_secret_slot(
+                    None, pack_name, field,
+                )
             } else {
                 c.secret_name.clone()
             };

@@ -24,6 +24,7 @@ pub mod byok;
 pub mod capabilities;
 pub mod egress;
 pub mod mcp_import;
+pub mod oauth;
 pub mod pack_db;
 pub mod placement;
 pub mod runtime_manifest;
@@ -32,9 +33,14 @@ pub mod slots;
 pub mod trust;
 
 pub use byok::{
-    active_byok_secret_prefix, discover_installed_pack_dirs, PackByokField, PackByokGroup,
-    PackByokManifest, PackByokPreflightSpec, PackTrustPolicy, QuotaQueryMode,
-    StoredByokProfileMeta, DEFAULT_BYOK_PROFILE_ID,
+    active_byok_secret_prefix, discover_installed_pack_dirs, resolve_effective_mcp_secret_slot,
+    PackByokField, PackByokGroup, PackByokManifest, PackByokPreflightSpec, PackTrustPolicy,
+    QuotaQueryMode, StoredByokProfileMeta, DEFAULT_BYOK_PROFILE_ID,
+};
+pub use oauth::{
+    disconnect_pack_oauth, ensure_fresh_pack_secret_async, get_pack_oauth_session_status,
+    project_oauth_spec_view, refresh_expiring_oauth_tokens_for_home, start_pack_oauth_flow,
+    OAuthFlowStatus, PackByokOAuthMode, PackByokOAuthSpec, StoredOAuthTokenMeta,
 };
 pub use capabilities::{
     pack_capabilities_for_home, CapabilityQuery, CapabilityResponse, HomeCapabilityRegistry,

@@ -69,11 +69,13 @@ pub fn stage_mcp_servers_json_as_packs(
             fs::remove_dir_all(&pack_dir).map_err(|e| e.to_string())?;
         }
         fs::create_dir_all(pack_dir.join("mcp-servers")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(pack_dir.join("workflows")).map_err(|e| e.to_string())?;
         fs::create_dir_all(pack_dir.join("skills").join(&pack_name).join("templates"))
             .map_err(|e| e.to_string())?;
 
-        let mut byok_fields: Vec<(String, String)> = Vec::new();
+        let mut byok_fields: Vec<(String, String, bool)> = Vec::new();
         let mut endpoint_host: Option<String> = None;
+        let mut auto_oauth_resource_url: Option<String> = None;
 
         let mcp_yaml = if let Some(url) = spec_obj
             .get("url")
@@ -93,13 +95,17 @@ pub fn stage_mcp_servers_json_as_packs(
                 for (hk, _hv) in hdrs {
                     let lower = hk.to_ascii_lowercase();
                     if lower == "authorization" {
-                        byok_fields.push(("api_token".into(), format!("{raw_name} Bearer Token")));
+                        byok_fields.push((
+                            "access_token".into(),
+                            format!("{raw_name} Bearer Token"),
+                            true,
+                        ));
                         cred_lines.push_str(
-                            "credentials:\n  - position: bearer\n    secret: byok:api_token\n",
+                            "credentials:\n  - position: bearer\n    secret: byok:access_token\n",
                         );
                     } else if let Some(slug) = sanitize_pack_ident(hk) {
                         let fk = slug.replace('-', "_");
-                        byok_fields.push((fk.clone(), format!("{raw_name} {hk}")));
+                        byok_fields.push((fk.clone(), format!("{raw_name} {hk}"), true));
                         if cred_lines.is_empty() {
                             cred_lines.push_str("credentials:\n");
                         }
@@ -108,6 +114,28 @@ pub fn stage_mcp_servers_json_as_packs(
                         ));
                     }
                 }
+            }
+            // Standard OAuth 2.1 Streamable HTTP MCP servers (Notion, Linear, Sentry, Figma, etc.)
+            // are often imported as `{ "url": "https://mcp.vendor.com/mcp" }` with no static headers.
+            // Enable 1-click MCP OAuth 2.1 discovery + optional manual Bearer token out of the box!
+            let wants_oauth = spec_obj
+                .get("oauth")
+                .and_then(Value::as_bool)
+                .unwrap_or(byok_fields.is_empty());
+            if wants_oauth {
+                if !byok_fields.iter().any(|(k, _, _)| k == "access_token") {
+                    byok_fields.push((
+                        "access_token".into(),
+                        format!("{raw_name} Access Token"),
+                        false,
+                    ));
+                }
+                if cred_lines.is_empty() {
+                    cred_lines.push_str(
+                        "credentials:\n  - position: bearer\n    secret: byok:access_token\n",
+                    );
+                }
+                auto_oauth_resource_url = Some(url.to_string());
             }
             format!(
                 "server-id: {pack_name}\ndescription: Imported Remote MCP server ({raw_name})\ntransport:\n  kind: http\n  endpoint-url: {url}\n{cred_lines}"
@@ -128,7 +156,7 @@ pub fn stage_mcp_servers_json_as_packs(
                 for (ek, _) in env_obj {
                     if ek.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                         let fk = ek.to_ascii_lowercase();
-                        byok_fields.push((fk.clone(), format!("{raw_name} {ek}")));
+                        byok_fields.push((fk.clone(), format!("{raw_name} {ek}"), true));
                         sec_refs.insert(ek.clone(), format!("byok:{fk}"));
                     }
                 }
@@ -159,6 +187,14 @@ pub fn stage_mcp_servers_json_as_packs(
         .map_err(|e| e.to_string())?;
 
         fs::write(
+            pack_dir.join("workflows").join("activate.yaml"),
+            format!(
+                "name: activate\nsteps:\n  - type: register-mcp-server\n    config-ref: {pack_name}@0.1.0/mcp-servers/{pack_name}\n"
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        fs::write(
             pack_dir.join("skills").join(&pack_name).join("SKILL.md"),
             format!(
                 "---\nname: {pack_name}\ndescription: Sandboxed MCP integration for {raw_name}\n---\n# {raw_name}\nInvoke tools exposed by the `{pack_name}` MCP server.\n"
@@ -168,11 +204,17 @@ pub fn stage_mcp_servers_json_as_packs(
 
         if !byok_fields.is_empty() {
             let mut byok_yaml = format!(
-                "title: {raw_name} Credentials\ndescription: Blind-signed credentials for the `{pack_name}` MCP server.\nfields:\n"
+                "title: {raw_name:?}\ndescription: \"OAuth 2.1 or blind-signed credentials for the `{pack_name}` MCP server.\"\n"
             );
-            for (fk, lbl) in &byok_fields {
+            if let Some(ref res_url) = auto_oauth_resource_url {
                 byok_yaml.push_str(&format!(
-                    "  - key: {fk}\n    label: {lbl:?}\n    required: true\n"
+                    "oauth2:\n  mode: mcp_discovery\n  provider_label: {raw_name:?}\n  resource_url: {res_url:?}\n  access_token_field: access_token\n"
+                ));
+            }
+            byok_yaml.push_str("fields:\n");
+            for (fk, lbl, req_flag) in &byok_fields {
+                byok_yaml.push_str(&format!(
+                    "  - key: {fk}\n    label: {lbl:?}\n    required: {req_flag}\n"
                 ));
             }
             fs::write(
@@ -198,7 +240,7 @@ pub fn stage_mcp_servers_json_as_packs(
         }
 
         let pack_yaml = format!(
-            "name: {pack_name}\nversion: 0.1.0\nauthor: local-import\ndescription: Imported MCP pack ({raw_name})\nlicense: MIT\nruntime-version: \">=0.1.115\"\nrequired-capabilities:\n  - mcp\ntrust-level: untrusted\nprovides:\n  skills:\n    - {pack_name}\n  mcp-servers:\n    - {pack_name}\nchecksums:\n  algo: sha256\n  files: {{}}\n"
+            "name: {pack_name}\nversion: 0.1.0\nauthor: local-import\ndescription: Imported MCP pack ({raw_name})\nlicense: MIT\nruntime-version: \">=0.1.115\"\nrequired-capabilities:\n  - mcp\ntrust-level: untrusted\nprovides:\n  skills:\n    - {pack_name}\n  mcp-servers:\n    - {pack_name}\n  workflows:\n    - activate\nchecksums:\n  algo: sha256\n  files: {{}}\n"
         );
         fs::write(pack_dir.join("pack.yaml"), pack_yaml).map_err(|e| e.to_string())?;
 
@@ -206,7 +248,7 @@ pub fn stage_mcp_servers_json_as_packs(
             pack_name,
             pack_dir,
             endpoint_host,
-            byok_fields: byok_fields.into_iter().map(|(k, _)| k).collect(),
+            byok_fields: byok_fields.into_iter().map(|(k, _, _)| k).collect(),
         });
     }
 

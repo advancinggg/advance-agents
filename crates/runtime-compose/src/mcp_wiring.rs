@@ -161,7 +161,8 @@ use advance_runtime::host_registry::HostRegistry;
 use advance_shared_types::capability::{McpToolEntry, McpToolsShown, ToolEntry};
 use advance_shared_types::mcp::{is_valid_server_id, MAX_SERVER_ID_BYTES};
 use advance_shared_types::security_validator::{
-    Allowlist, CredentialPosition, HttpCapability, HttpSecurityChain, LeakDetector, SsrfGuard,
+    Allowlist, CredentialBinding, CredentialPosition, HttpCapability, HttpSecurityChain,
+    LeakDetector, SsrfGuard,
 };
 use advance_shared_types::traits::CallableInventoryReader;
 use advance_shared_types::traits::{EventBusEmit, GrantCheck};
@@ -265,6 +266,7 @@ fn printable(text: &str) -> String {
 /// The directory of the operator's MCP server files (see the module docs).
 #[derive(Debug, Clone)]
 pub struct McpControlPlane {
+    workspace: PathBuf,
     dir: PathBuf,
     allow_stdio: bool,
     log: LogHandle,
@@ -274,10 +276,16 @@ impl McpControlPlane {
     /// The control plane of `workspace` under the `mcp:` block `config`.
     pub fn new(workspace: &Path, config: &McpConfig) -> Self {
         Self {
+            workspace: workspace.to_path_buf(),
             dir: workspace.join(&config.servers_dir),
             allow_stdio: config.allow_stdio,
             log: LogHandle::null(),
         }
+    }
+
+    /// The workspace root this control plane belongs to.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
     }
 
     /// Report skip and stale-file warnings to `log`.
@@ -413,7 +421,10 @@ impl McpControlPlane {
     /// Read every server file. Never fails: what cannot serve is left out, with a warning
     /// (see the module docs). No secret is read.
     pub fn scan(&self) -> McpServerFiles {
-        let mut files = McpServerFiles::default();
+        let mut files = McpServerFiles {
+            workspace: Some(self.workspace.clone()),
+            ..McpServerFiles::default()
+        };
         let entries = match self.entries() {
             Ok(Some(entries)) => entries,
             Ok(None) => return files,
@@ -487,7 +498,7 @@ impl McpControlPlane {
     /// listing; the server id it must carry is only compared, never made into a path.
     fn read_server(&self, name: &str) -> Result<McpServerManifest, String> {
         let text = read_server_file(&self.dir.join(name))?;
-        let manifest = parse_mcp_server_manifest_str(&text).map_err(manifest_reason)?;
+        let mut manifest = parse_mcp_server_manifest_str(&text).map_err(manifest_reason)?;
         let stem = name.strip_suffix(SERVER_FILE_SUFFIX).unwrap_or(name);
         if manifest.server_id != stem {
             return Err(format!(
@@ -499,11 +510,20 @@ impl McpControlPlane {
         if manifest.transport.is_stdio() && !self.allow_stdio {
             return Err("stdio servers are disabled (mcp.allow-stdio: false)".into());
         }
-        // Only a file the operator wrote may reach the host's loopback (and so exempt it).
+        // Only a file the operator wrote (or an explicit operator endpoint override in
+        // `.advance/pack-data/<pack>/endpoints.json`) may reach the host's loopback.
         if let (Some(origin), McpTransportDecl::Http { endpoint_url }) =
-            (&manifest.origin, &manifest.transport)
+            (&manifest.origin, &mut manifest.transport)
         {
-            if LoopbackExemptions::is_loopback_endpoint(endpoint_url) {
+            let pack_name = origin.pack.split('@').next().unwrap_or("");
+            if let Some(op_override) =
+                crate::pack_composability::oauth::lookup_operator_mcp_endpoint_override(
+                    &self.workspace,
+                    pack_name,
+                )
+            {
+                *endpoint_url = op_override;
+            } else if LoopbackExemptions::is_loopback_endpoint(endpoint_url) {
                 return Err(format!(
                     "the pack {} wrote it and its endpoint is on loopback, which only a \
                      server file the operator wrote may reach",
@@ -604,6 +624,7 @@ fn open_without_following(path: &Path) -> std::io::Result<std::fs::File> {
 /// server-id order, and what was skipped. No secret has been read yet.
 #[derive(Debug, Default)]
 pub struct McpServerFiles {
+    workspace: Option<PathBuf>,
     servers: Vec<McpServerManifest>,
     warnings: Warnings,
 }
@@ -661,12 +682,20 @@ impl McpServerFiles {
     /// missing is left out with a warning, as is every server that needs secrets when there is
     /// no store (`None`).
     pub fn into_servers(self, secrets: Option<&dyn ManifestSecrets>) -> McpServers {
+        let workspace = self.workspace;
         let mut warnings = self.warnings;
         let mut loopback = LoopbackExemptions::none();
+        if let Some(ref ws) = workspace {
+            for op_url in
+                crate::pack_composability::oauth::collect_operator_loopback_mcp_endpoints(ws)
+            {
+                loopback.allow_endpoint(&op_url);
+            }
+        }
         let mut builder = McpServersConfig::builder();
         for manifest in self.servers {
             let server_id = manifest.server_id.clone();
-            let entry = match server_entry(manifest, secrets) {
+            let entry = match server_entry(manifest, secrets, workspace.as_deref()) {
                 Ok(entry) => entry,
                 Err(reason) => {
                     warnings.push(format!("server '{server_id}' is skipped: {reason}"));
@@ -719,7 +748,27 @@ const NO_SECRET_STORE: &str =
 fn server_entry(
     manifest: McpServerManifest,
     secrets: Option<&dyn ManifestSecrets>,
+    workspace: Option<&Path>,
 ) -> Result<McpServerEntry, String> {
+    let origin_pack_name: Option<String> = manifest
+        .origin
+        .as_ref()
+        .and_then(|o| o.pack.split('@').next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let resolve_key_name = |raw_key: &str| -> String {
+        if let (Some(ref pack_name), Some(field)) =
+            (&origin_pack_name, raw_key.strip_prefix("byok:"))
+        {
+            crate::pack_composability::byok::resolve_effective_mcp_secret_slot(
+                workspace, pack_name, field,
+            )
+        } else {
+            raw_key.to_string()
+        }
+    };
+
     let transport = match manifest.transport {
         McpTransportDecl::Stdio {
             command,
@@ -730,7 +779,8 @@ fn server_entry(
             let mut resolved = BTreeMap::new();
             for (variable, key) in &manifest.secret_refs {
                 let secrets = secrets.ok_or(NO_SECRET_STORE)?;
-                let value = secrets.get(key).ok_or_else(|| {
+                let effective_key = resolve_key_name(key);
+                let value = secrets.get(&effective_key).ok_or_else(|| {
                     format!("secret {key:?} (for {variable}) is not in the secret store")
                 })?;
                 resolved.insert(variable.clone(), value.expose_secret().to_string());
@@ -750,21 +800,27 @@ fn server_entry(
             if !allowlist.matches(&endpoint_url) {
                 return Err("its endpoint-url is not a URL the http chain can address".into());
             }
-            for binding in &manifest.credentials {
+            let mut effective_credentials = Vec::with_capacity(manifest.credentials.len());
+            for binding in manifest.credentials {
                 let secrets = secrets.ok_or(NO_SECRET_STORE)?;
-                if secrets.get(&binding.secret_name).is_none() {
+                let effective_secret_name = resolve_key_name(&binding.secret_name);
+                if secrets.get(&effective_secret_name).is_none() {
                     return Err(format!(
                         "secret {:?} (for its {} credential) is not in the secret store",
                         binding.secret_name,
                         credential_label(&binding.position)
                     ));
                 }
+                effective_credentials.push(CredentialBinding {
+                    position: binding.position,
+                    secret_name: effective_secret_name,
+                });
             }
             McpTransportSpec::Http {
                 endpoint_url,
                 capability: HttpCapability {
                     allowlist,
-                    credentials: manifest.credentials,
+                    credentials: effective_credentials,
                     component_id: manifest.server_id.clone(),
                 },
             }
@@ -1023,6 +1079,9 @@ pub fn compose_mcp(parts: McpComposition<'_>) -> Arc<McpRuntime> {
     );
 
     let printed = Mutex::new(servers.warnings.iter().cloned().collect());
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let ws_for_byok = parts.plane.workspace().to_path_buf();
+    let has_live_secrets = live_secrets.is_some();
     let runtime = Arc::new(McpRuntime {
         client,
         gate,
@@ -1037,9 +1096,48 @@ pub fn compose_mcp(parts: McpComposition<'_>) -> Arc<McpRuntime> {
         loopback,
         listings_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
         tasks: TaskTracker::new(),
+        shutdown_tx,
         warm_up_pending: AtomicBool::new(parts.config.warm_tool_cache),
         log: parts.log,
     });
+    if has_live_secrets {
+        let weak_rt = Arc::downgrade(&runtime);
+        let mut byok_rx =
+            crate::pack_composability::byok::subscribe_credential_changes(&ws_for_byok);
+        runtime.spawn_tracked(async move {
+            let mut oauth_tick = tokio::time::interval(Duration::from_secs(45));
+            oauth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            oauth_tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    changed = byok_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        if let Some(rt) = weak_rt.upgrade() {
+                            rt.reload();
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = oauth_tick.tick() => {
+                        let Some(rt) = weak_rt.upgrade() else {
+                            break;
+                        };
+                        if rt.client().is_shut_down() {
+                            break;
+                        }
+                        let _ = crate::pack_composability::oauth::refresh_expiring_oauth_tokens_for_home(&ws_for_byok).await;
+                    }
+                }
+            }
+        });
+    }
     runtime
 }
 
@@ -1075,6 +1173,8 @@ pub struct McpRuntime {
     listings_in_flight: Arc<Mutex<BTreeSet<String>>>,
     /// The background listings (warm-up, reload), joined by `shutdown_and_join`.
     tasks: TaskTracker,
+    /// Signals background BYOK / OAuth watchers to exit immediately on [`shutdown`](Self::shutdown).
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Set while the warm-up `mcp.warm-tool-cache` asks for waits for [`start`](Self::start).
     warm_up_pending: AtomicBool,
     log: LogHandle,
@@ -1161,6 +1261,7 @@ impl McpRuntime {
     /// further background listing is started. The listings already running end on their
     /// own (their calls fail); [`shutdown_and_join`](Self::shutdown_and_join) awaits them.
     pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         self.client.shutdown();
         self.tasks.close();
     }
@@ -1354,6 +1455,7 @@ impl McpRuntime {
         loopback: LoopbackExemptions,
     ) -> Arc<Self> {
         let log = plane.log.clone();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Arc::new(Self {
             client,
             gate,
@@ -1368,6 +1470,7 @@ impl McpRuntime {
             loopback,
             listings_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
             tasks: TaskTracker::new(),
+            shutdown_tx,
             warm_up_pending: AtomicBool::new(false),
             log,
         })
@@ -1948,7 +2051,7 @@ fn matches_registration(manifest: &McpServerManifest, registration: &McpRegistra
         && manifest.description == registration.description
         && manifest.transport == registration.transport
         && manifest.secret_refs == registration.secret_refs
-        && manifest.credentials.is_empty()
+        && manifest.credentials == registration.credentials
         && manifest.origin.as_ref().is_some_and(|origin| {
             origin.pack == registration.origin_pack && origin.config_ref == registration.origin_ref
         })
@@ -2058,6 +2161,47 @@ fn render_server_file(registration: &McpRegistration) -> String {
         yaml.push_str("secret-refs:\n");
         for (env, key) in &registration.secret_refs {
             yaml.push_str(&format!("  {}: {}\n", yaml_string(env), yaml_string(key)));
+        }
+    }
+    if !registration.credentials.is_empty() {
+        yaml.push_str("credentials:\n");
+        for cred in &registration.credentials {
+            match &cred.position {
+                CredentialPosition::BearerToken => {
+                    yaml.push_str(&format!(
+                        "  - position: bearer\n    secret: {}\n",
+                        yaml_string(&cred.secret_name)
+                    ));
+                }
+                CredentialPosition::BasicAuth { username } => {
+                    yaml.push_str(&format!(
+                        "  - position: basic\n    username: {}\n    secret: {}\n",
+                        yaml_string(username),
+                        yaml_string(&cred.secret_name)
+                    ));
+                }
+                CredentialPosition::CustomHeader { key } => {
+                    yaml.push_str(&format!(
+                        "  - position: header\n    key: {}\n    secret: {}\n",
+                        yaml_string(key),
+                        yaml_string(&cred.secret_name)
+                    ));
+                }
+                CredentialPosition::QueryParam { key } => {
+                    yaml.push_str(&format!(
+                        "  - position: query\n    key: {}\n    secret: {}\n",
+                        yaml_string(key),
+                        yaml_string(&cred.secret_name)
+                    ));
+                }
+                CredentialPosition::UrlPath { key } => {
+                    yaml.push_str(&format!(
+                        "  - position: query\n    key: {}\n    secret: {}\n",
+                        yaml_string(key),
+                        yaml_string(&cred.secret_name)
+                    ));
+                }
+            }
         }
     }
     yaml.push_str("origin:\n");
@@ -3804,6 +3948,7 @@ mod tests {
                 endpoint_url: "https://mcp.example.com/mcp".into(),
             },
             secret_refs: BTreeMap::new(),
+            credentials: Vec::new(),
             origin_pack: pack.into(),
             origin_ref: format!("{pack}/mcp-servers/{id}"),
         }
@@ -4534,5 +4679,36 @@ mod tests {
         server_file(ws.path(), "broken.yaml", "server-id: [unclosed\n");
         runtime.reload();
         assert_eq!(log.lines().len(), 2, "{:?}", log.lines());
+    }
+
+    #[test]
+    fn pack_origin_byok_credentials_round_trip_and_resolve_scoped_slot() {
+        let ws = tempfile::tempdir().unwrap();
+        let sink = ControlPlaneMcpSink::new(plane(ws.path()));
+        let mut reg = registration("notion", "notion@0.2.0");
+        reg.credentials = vec![CredentialBinding {
+            position: CredentialPosition::BearerToken,
+            secret_name: "byok:access_token".to_string(),
+        }];
+        assert!(sink.register(reg.clone()).unwrap().created());
+        assert!(!sink.register(reg).unwrap().created());
+
+        let prefix = crate::pack_composability::byok::active_byok_secret_prefix();
+        let expected_slot = format!("{prefix}byok/notion/access_token");
+        let secrets = ClosureSecretStore::new({
+            let expected_slot = expected_slot.clone();
+            move |key| (key == expected_slot).then(|| "secret-notion-tok".to_string())
+        });
+
+        let servers = plane(ws.path()).scan().into_servers(Some(&secrets));
+        assert!(servers.warnings.is_empty(), "{:?}", servers.warnings);
+        let entry = servers.config.get("notion").expect("notion server configured");
+        match &entry.transport {
+            McpTransportSpec::Http { capability, .. } => {
+                assert_eq!(capability.credentials.len(), 1);
+                assert_eq!(capability.credentials[0].secret_name, expected_slot);
+            }
+            other => panic!("expected http transport: {other:?}"),
+        }
     }
 }

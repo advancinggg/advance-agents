@@ -123,6 +123,8 @@ pub struct PackByokGroup {
     pub repeatable: bool,
     #[serde(default)]
     pub instance_label: Option<String>,
+    #[serde(default)]
+    pub oauth2: Option<super::oauth::PackByokOAuthSpec>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -135,6 +137,8 @@ pub struct PackByokManifest {
     pub docs_url: Option<String>,
     #[serde(default)]
     pub require_any_group: bool,
+    #[serde(default)]
+    pub oauth2: Option<super::oauth::PackByokOAuthSpec>,
     #[serde(default)]
     pub groups: Vec<PackByokGroup>,
     pub fields: Vec<PackByokField>,
@@ -510,6 +514,190 @@ fn notify_changed(home: &Path) {
     }
 }
 
+pub(crate) fn notify_byok_changed_internal(home: &Path) {
+    notify_changed(home);
+}
+
+fn oauth_meta_slot_for(
+    secrets: &ExtensionSecrets,
+    pack_name: &str,
+    group_id: Option<&str>,
+    profile_id: &str,
+    field_key: &str,
+) -> Result<String, ClientError> {
+    if !is_safe_segment(pack_name) || !is_safe_segment(field_key) {
+        return Err(ClientError::new(
+            ClientErrorCode::InvalidRequest,
+            "invalid pack or OAuth field key",
+        ));
+    }
+    if let Some(gid) = group_id {
+        if profile_id != DEFAULT_BYOK_PROFILE_ID {
+            if !is_safe_segment(gid) || !is_valid_profile_id(profile_id) {
+                return Err(ClientError::new(
+                    ClientErrorCode::InvalidRequest,
+                    "invalid OAuth group or profile_id",
+                ));
+            }
+            return Ok(format!(
+                "{}byok/{pack_name}/profiles/{gid}/{profile_id}/__oauth_state_v1__{field_key}",
+                secrets.prefix()
+            ));
+        }
+    }
+    Ok(format!(
+        "{}byok/{pack_name}/__oauth_state_v1__{field_key}",
+        secrets.prefix()
+    ))
+}
+
+pub(crate) fn load_pack_oauth_meta_internal(
+    home: &Path,
+    pack_name: &str,
+    group_id: Option<&str>,
+    profile_id: &str,
+    field_key: &str,
+) -> Option<super::oauth::StoredOAuthTokenMeta> {
+    let secrets = home_secrets(home)?;
+    let slot = oauth_meta_slot_for(&secrets, pack_name, group_id, profile_id, field_key).ok()?;
+    let raw = secrets.resolve(&slot).ok()?;
+    serde_json::from_str::<super::oauth::StoredOAuthTokenMeta>(raw.expose_secret()).ok()
+}
+
+pub(crate) fn clear_pack_oauth_meta_internal(
+    home: &Path,
+    pack_name: &str,
+    group_id: Option<&str>,
+    profile_id: &str,
+    field_key: &str,
+) {
+    let Some(secrets) = home_secrets(home) else {
+        return;
+    };
+    if let Ok(slot) = oauth_meta_slot_for(&secrets, pack_name, group_id, profile_id, field_key) {
+        let _ = secrets.remove(&slot);
+    }
+}
+
+pub(crate) fn store_single_byok_field_internal(
+    home: &Path,
+    pack_name: &str,
+    group_id: Option<&str>,
+    profile_id: &str,
+    profile_label: Option<&str>,
+    field_key: &str,
+    value: &str,
+) -> Result<(), ClientError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SECRET_VALUE_BYTES || trimmed.chars().any(char::is_control) {
+        return Err(ClientError::new(
+            ClientErrorCode::InvalidRequest,
+            "invalid OAuth client credential value",
+        ));
+    }
+    let secrets = home_secrets(home).ok_or_else(|| {
+        ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "secret store unavailable on this runtime",
+        )
+    })?;
+    let slot = match group_id {
+        Some(gid) if profile_id != DEFAULT_BYOK_PROFILE_ID => {
+            profile_secret_slot_for(&secrets, pack_name, gid, profile_id, field_key)?
+        }
+        _ => secret_slot_for(&secrets, pack_name, field_key)?,
+    };
+    secrets.store(&slot, trimmed).map_err(|_| {
+        ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "failed to persist OAuth client credential into workspace secret store",
+        )
+    })?;
+    if let Some(gid) = group_id {
+        if profile_id != DEFAULT_BYOK_PROFILE_ID || profile_label.is_some() {
+            let mut idx = load_profiles_index_with(&secrets, pack_name);
+            if let Some(existing) = idx
+                .iter_mut()
+                .find(|e| e.group_id == gid && e.profile_id == profile_id)
+            {
+                if let Some(lbl) = profile_label {
+                    existing.label = lbl.to_string();
+                    save_profiles_index(&secrets, pack_name, &idx)?;
+                }
+            } else {
+                idx.push(StoredByokProfileMeta {
+                    group_id: gid.to_string(),
+                    profile_id: profile_id.to_string(),
+                    label: profile_label.unwrap_or(profile_id).to_string(),
+                });
+                save_profiles_index(&secrets, pack_name, &idx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_pack_oauth_tokens_internal(
+    home: &Path,
+    pack_name: &str,
+    group_id: Option<&str>,
+    profile_id: &str,
+    profile_label: Option<&str>,
+    field_key: &str,
+    access_token: &str,
+    meta: &super::oauth::StoredOAuthTokenMeta,
+) -> Result<(), ClientError> {
+    store_single_byok_field_internal(
+        home,
+        pack_name,
+        group_id,
+        profile_id,
+        profile_label,
+        field_key,
+        access_token,
+    )?;
+    let secrets = home_secrets(home).ok_or_else(|| {
+        ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "secret store unavailable on this runtime",
+        )
+    })?;
+    let meta_slot = oauth_meta_slot_for(&secrets, pack_name, group_id, profile_id, field_key)?;
+    let meta_json = serde_json::to_string(meta).map_err(|_| {
+        ClientError::new(
+            ClientErrorCode::InvalidState,
+            "failed to serialize OAuth metadata",
+        )
+    })?;
+    secrets.store(&meta_slot, &meta_json).map_err(|_| {
+        ClientError::new(
+            ClientErrorCode::ModuleUnavailable,
+            "failed to persist OAuth metadata into workspace secret store",
+        )
+    })?;
+    Ok(())
+}
+
+pub(crate) fn resolve_oauth_refresh_target_pack(
+    home: &Path,
+    pack_name: &str,
+    group_id: Option<&str>,
+    profile_id: &str,
+    field_key: &str,
+) -> Option<String> {
+    if let Some(gid) = group_id {
+        if profile_id != DEFAULT_BYOK_PROFILE_ID {
+            return pack_profile_secret_exists(home, pack_name, gid, profile_id, field_key)
+                .then(|| pack_name.to_string());
+        }
+    }
+    if pack_direct_secret_exists(home, pack_name, field_key) {
+        return Some(pack_name.to_string());
+    }
+    resolve_shared_secret_source_pack(home, pack_name, field_key)
+}
+
 // ── Declarative `SharedProviderKeyring` Discovery & Trust Verification ───────────────────────
 
 fn read_capped_regular_utf8(path: &Path, max_bytes: u64) -> Option<String> {
@@ -799,6 +987,86 @@ pub fn pack_secret_exists(home: &Path, pack_name: &str, field_key: &str) -> bool
     resolve_shared_secret_source_pack(home, pack_name, field_key).is_some()
 }
 
+/// Resolve the underlying `SecretStore` slot name (`ext/<prefix>/byok/<pack>/<field>`) that an
+/// MCP server of `pack_name` referencing `byok:<field_key>` should bind to, automatically falling
+/// back to an authorized `shared_provider` donor pack's slot when `pack_name` inherits credentials
+/// within the same verified publisher trust domain or explicit operator grant.
+pub fn resolve_effective_mcp_secret_slot(
+    home: Option<&Path>,
+    pack_name: &str,
+    field_key: &str,
+) -> String {
+    let fallback_prefix = active_byok_secret_prefix();
+    let Some(ws) = home else {
+        return format!("{fallback_prefix}byok/{pack_name}/{field_key}");
+    };
+    let Some(secrets) = home_secrets(ws) else {
+        return format!("{fallback_prefix}byok/{pack_name}/{field_key}");
+    };
+    if let Ok(local_slot) = secret_slot_for(&secrets, pack_name, field_key) {
+        if secrets.exists(&local_slot).unwrap_or(false) {
+            return local_slot;
+        }
+    }
+    let installed_dirs = discover_installed_pack_dirs(ws);
+    if let Some(sp) = lookup_field_shared_provider(ws, pack_name, field_key, None, &installed_dirs)
+    {
+        let policy = current_trust_policy();
+        let grants = load_explicit_shared_grants(ws);
+        let req_dir = installed_dirs.get(pack_name).map(PathBuf::as_path);
+        for (donor_pack, donor_dir) in &installed_dirs {
+            if donor_pack == pack_name {
+                continue;
+            }
+            if !can_packs_share_provider(
+                ws,
+                policy.as_ref(),
+                &grants,
+                pack_name,
+                req_dir,
+                donor_pack,
+                Some(donor_dir.as_path()),
+                &sp,
+            ) {
+                continue;
+            }
+            let Some(donor_manifest) = load_installed_byok_manifest(donor_dir) else {
+                continue;
+            };
+            for dfield in donor_manifest
+                .fields
+                .iter()
+                .filter(|f| f.shared_provider.as_deref() == Some(sp.as_str()))
+            {
+                if let Ok(slot) = secret_slot_for(&secrets, donor_pack, &dfield.key) {
+                    if secrets.exists(&slot).unwrap_or(false) {
+                        return slot;
+                    }
+                }
+                if let Some(ref gid) = dfield.group {
+                    for meta in load_profiles_index_with(&secrets, donor_pack)
+                        .into_iter()
+                        .filter(|e| &e.group_id == gid && e.profile_id != DEFAULT_BYOK_PROFILE_ID)
+                    {
+                        if let Ok(pslot) = profile_secret_slot_for(
+                            &secrets,
+                            donor_pack,
+                            gid,
+                            &meta.profile_id,
+                            &dfield.key,
+                        ) {
+                            if secrets.exists(&pslot).unwrap_or(false) {
+                                return pslot;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    format!("{}byok/{pack_name}/{field_key}", secrets.prefix())
+}
+
 /// Resolve a stored BYOK secret for a specific `(group_id, profile_id)` (`v1.2`).
 pub fn resolve_pack_profile_secret(
     home: &Path,
@@ -997,6 +1265,18 @@ pub fn parse_and_validate_byok_yaml(raw: &str) -> Option<PackByokManifest> {
         }
         if !seen_keys.insert(field.key.clone()) {
             return None;
+        }
+    }
+    if let Some(ref top_oauth) = manifest.oauth2 {
+        if !super::oauth::validate_oauth_spec(top_oauth, &seen_keys) {
+            return None;
+        }
+    }
+    for g in &manifest.groups {
+        if let Some(ref group_oauth) = g.oauth2 {
+            if !super::oauth::validate_oauth_spec(group_oauth, &seen_keys) {
+                return None;
+            }
         }
     }
     Some(manifest)
@@ -1213,6 +1493,18 @@ fn project_byok_manifest_with_mode(
         if let Some(durl) = &g.docs_url {
             g_obj.insert("docs_url".into(), Value::String(durl.clone()));
         }
+        if let Some(ref goauth) = g.oauth2 {
+            g_obj.insert(
+                "oauth2".into(),
+                super::oauth::project_oauth_spec_view(
+                    home,
+                    pack_name,
+                    goauth,
+                    Some(&g.id),
+                    DEFAULT_BYOK_PROFILE_ID,
+                ),
+            );
+        }
         groups_json.push(Value::Object(g_obj));
     }
 
@@ -1255,6 +1547,36 @@ fn project_byok_manifest_with_mode(
     }
     if let Some(docs_url) = &manifest.docs_url {
         out.insert("docs_url".into(), Value::String(docs_url.clone()));
+    }
+    if let Some(ref top_oauth) = manifest.oauth2 {
+        let fg = manifest
+            .fields
+            .iter()
+            .find(|f| f.key == top_oauth.access_token_field)
+            .and_then(|f| f.group.as_deref());
+        out.insert(
+            "oauth2".into(),
+            super::oauth::project_oauth_spec_view(
+                home,
+                pack_name,
+                top_oauth,
+                fg,
+                DEFAULT_BYOK_PROFILE_ID,
+            ),
+        );
+    } else if let Some(grp) = manifest.groups.iter().find(|g| g.oauth2.is_some()) {
+        if let Some(ref goauth) = grp.oauth2 {
+            out.insert(
+                "oauth2".into(),
+                super::oauth::project_oauth_spec_view(
+                    home,
+                    pack_name,
+                    goauth,
+                    Some(&grp.id),
+                    DEFAULT_BYOK_PROFILE_ID,
+                ),
+            );
+        }
     }
     if !groups_json.is_empty() {
         out.insert("groups".into(), Value::Array(groups_json));
@@ -1627,6 +1949,12 @@ pub fn set_pack_credentials(
                     "failed to persist credential into workspace secret store",
                 )
             })?;
+            // Manual overwrite of an OAuth token field clears stale refresh metadata.
+            if let Ok(mslot) =
+                oauth_meta_slot_for(&secrets, pack_name, Some(target_gid), target_pid, k)
+            {
+                let _ = secrets.remove(&mslot);
+            }
         }
         if let Some(existing_entry) = profiles_index
             .iter_mut()
@@ -1660,6 +1988,11 @@ pub fn set_pack_credentials(
                     "failed to persist credential into workspace secret store",
                 )
             })?;
+            if let Ok(mslot) =
+                oauth_meta_slot_for(&secrets, pack_name, None, DEFAULT_BYOK_PROFILE_ID, k)
+            {
+                let _ = secrets.remove(&mslot);
+            }
         }
     }
 
@@ -1742,6 +2075,11 @@ pub fn clear_pack_credentials(
             }
             let slot = profile_secret_slot_for(&secrets, pack_name, gid, pid, &field.key)?;
             let _ = secrets.remove(&slot);
+            if let Ok(mslot) =
+                oauth_meta_slot_for(&secrets, pack_name, Some(gid), pid, &field.key)
+            {
+                let _ = secrets.remove(&mslot);
+            }
         }
         if target_keys.is_none() {
             let before = profiles_index.len();
@@ -1763,11 +2101,29 @@ pub fn clear_pack_credentials(
             }
             let default_slot = secret_slot_for(&secrets, pack_name, &field.key)?;
             let _ = secrets.remove(&default_slot);
+            if let Ok(mslot) = oauth_meta_slot_for(
+                &secrets,
+                pack_name,
+                Some(gid),
+                DEFAULT_BYOK_PROFILE_ID,
+                &field.key,
+            ) {
+                let _ = secrets.remove(&mslot);
+            }
             for entry in profiles_index.iter().filter(|e| e.group_id == gid) {
                 if let Ok(pslot) =
                     profile_secret_slot_for(&secrets, pack_name, gid, &entry.profile_id, &field.key)
                 {
                     let _ = secrets.remove(&pslot);
+                }
+                if let Ok(mslot) = oauth_meta_slot_for(
+                    &secrets,
+                    pack_name,
+                    Some(gid),
+                    &entry.profile_id,
+                    &field.key,
+                ) {
+                    let _ = secrets.remove(&mslot);
                 }
             }
         }
@@ -1787,6 +2143,15 @@ pub fn clear_pack_credentials(
             }
             let slot = secret_slot_for(&secrets, pack_name, &field.key)?;
             let _ = secrets.remove(&slot);
+            if let Ok(mslot) = oauth_meta_slot_for(
+                &secrets,
+                pack_name,
+                field.group.as_deref(),
+                DEFAULT_BYOK_PROFILE_ID,
+                &field.key,
+            ) {
+                let _ = secrets.remove(&mslot);
+            }
             if let Some(ref gid) = field.group {
                 for entry in profiles_index.iter().filter(|e| &e.group_id == gid) {
                     if let Ok(pslot) = profile_secret_slot_for(
@@ -1797,6 +2162,15 @@ pub fn clear_pack_credentials(
                         &field.key,
                     ) {
                         let _ = secrets.remove(&pslot);
+                    }
+                    if let Ok(mslot) = oauth_meta_slot_for(
+                        &secrets,
+                        pack_name,
+                        Some(gid),
+                        &entry.profile_id,
+                        &field.key,
+                    ) {
+                        let _ = secrets.remove(&mslot);
                     }
                 }
             }
