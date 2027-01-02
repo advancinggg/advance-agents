@@ -6599,3 +6599,451 @@ for raw in sys.stdin:
     assert_eq!(ans2["turn_summary"], "concise");
     assert_eq!(ans2["thread_personality"], "pragmatic");
 }
+
+#[tokio::test]
+async fn t28_live_sandboxed_capability_probe_per_model_matrix_and_scheme_a_clamping() {
+    use cap_contractors::{
+        probe_live_vendor_parameter_catalog_blocking, vendor_parameter_catalog_for_recipe,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let fake_home = base.join("user-home");
+    fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    fs::create_dir_all(fake_home.join(".kimi-code")).unwrap();
+
+    // 1. Codex `.codex/models_cache.json` preserves exact per-model `supported_reasoning_levels`
+    //    and `service_tiers` (no fake `flex`, no `persistent` on models capped at `max`)!
+    fs::write(
+        fake_home.join(".codex/models_cache.json"),
+        serde_json::to_vec(&json!({
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "is_default": true,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"}, {"effort": "medium"}, {"effort": "high"},
+                        {"effort": "xhigh"}, {"effort": "max"}, {"effort": "ultra"}, {"effort": "persistent"}
+                    ],
+                    "service_tiers": [{"id": "priority", "name": "Fast"}]
+                },
+                {
+                    "slug": "gpt-5.6-luna",
+                    "display_name": "GPT-5.6-Luna",
+                    "visibility": "list",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"}, {"effort": "medium"}, {"effort": "high"},
+                        {"effort": "xhigh"}, {"effort": "max"}
+                    ],
+                    "service_tiers": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let codex_cat = vendor_parameter_catalog(
+        ContractorVendor::Codex,
+        ChannelKind::CodexAppServer,
+        None,
+        Some(&fake_home),
+    );
+    assert!(codex_cat.live_probed);
+    assert_eq!(codex_cat.default_model_id.as_deref(), Some("gpt-6.3-astra"));
+    let astra = codex_cat.find_model("gpt-6.3-astra").unwrap();
+    assert!(astra.reasoning_efforts.contains(&"persistent".to_owned()));
+    assert_eq!(astra.speed_modes, vec!["standard", "fast"]);
+    let luna = codex_cat.find_model("gpt-5.6-luna").unwrap();
+    assert!(!luna.reasoning_efforts.contains(&"persistent".to_owned()));
+    assert!(!luna.reasoning_efforts.contains(&"ultra".to_owned()));
+    assert!(
+        luna.speed_modes.is_empty(),
+        "Luna without service_tiers must hide Speed"
+    );
+
+    // 2. Kimi `.kimi-code/config.toml` per-model `support_efforts` discovery!
+    fs::write(
+        fake_home.join(".kimi-code/config.toml"),
+        r#"
+default_model = "kimi-code/k3"
+
+[models."kimi-code/k3"]
+name = "Kimi K3"
+support_efforts = ["low", "high", "max"]
+default_effort = "high"
+
+[models."kimi-code/k2-turbo"]
+name = "Kimi K2 Turbo"
+"#,
+    )
+    .unwrap();
+    let kimi_cat = vendor_parameter_catalog(
+        ContractorVendor::Kimi,
+        ChannelKind::AcpStdio,
+        None,
+        Some(&fake_home),
+    );
+    assert!(kimi_cat.live_probed);
+    assert_eq!(
+        kimi_cat
+            .find_model("kimi-code/k3")
+            .unwrap()
+            .reasoning_efforts,
+        vec!["low", "high", "max"]
+    );
+    assert!(kimi_cat
+        .find_model("kimi-code/k2-turbo")
+        .unwrap()
+        .reasoning_efforts
+        .is_empty());
+
+    // 3. Antigravity, Claude, Grok, DeepSeek, MiniMax, Qwen, ZCode per-model truth & Scheme A clamping:
+    let agy_cat = vendor_parameter_catalog(
+        ContractorVendor::Antigravity,
+        ChannelKind::AcpStdio,
+        None,
+        None,
+    );
+    assert!(
+        agy_cat.speed_modes.is_empty(),
+        "Antigravity has no speed mode"
+    );
+    let neon = agy_cat.find_model("gemini-4-neon").unwrap();
+    assert_eq!(
+        neon.reasoning_efforts,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+    let carbon = agy_cat.find_model("gemini-4-carbon").unwrap();
+    assert_eq!(carbon.reasoning_efforts, vec!["low", "medium", "high"]);
+    let orch = agy_cat.find_model("gemini-pro-orchestrator-neon").unwrap();
+    assert!(orch.reasoning_efforts.is_empty());
+
+    // Clamping `gemini-4-carbon` + `xhigh` + `fast` -> `high` and drops `fast`!
+    let clamped_carbon = agy_cat.clamp_params(&ContractorRunParams {
+        model: Some("gemini-4-carbon".into()),
+        reasoning_effort: Some("xhigh".into()),
+        speed_mode: Some("fast".into()),
+        execution_mode: Some("plan".into()),
+        ..Default::default()
+    });
+    assert_eq!(clamped_carbon.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(clamped_carbon.speed_mode, None);
+    assert_eq!(clamped_carbon.execution_mode.as_deref(), Some("plan"));
+
+    // Clamping `Orchestrator` drops `reasoning_effort` completely!
+    let clamped_orch = agy_cat.clamp_params(&ContractorRunParams {
+        model: Some("gemini-pro-orchestrator".into()),
+        reasoning_effort: Some("high".into()),
+        ..Default::default()
+    });
+    assert_eq!(clamped_orch.reasoning_effort, None);
+
+    // Scheme A: unknown custom model ID drops model-bound `reasoning_effort` and `speed_mode`,
+    // keeping only vendor-universal `model` & `execution_mode`!
+    let clamped_custom = agy_cat.clamp_params(&ContractorRunParams {
+        model: Some("gemini-5-experimental-preview".into()),
+        reasoning_effort: Some("xhigh".into()),
+        speed_mode: Some("fast".into()),
+        execution_mode: Some("auto".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        clamped_custom.model.as_deref(),
+        Some("gemini-5-experimental-preview")
+    );
+    assert_eq!(clamped_custom.reasoning_effort, None);
+    assert_eq!(clamped_custom.speed_mode, None);
+    assert_eq!(clamped_custom.execution_mode.as_deref(), Some("auto"));
+
+    // Verify Claude Sonnet/Haiku CLI flag clamping + Qwen `--model` + ZCode `--effort` & `--mode`!
+    let claude_recipe = cap_contractors::builtin_recipes()
+        .into_iter()
+        .find(|r| r.vendor == ContractorVendor::Claude)
+        .unwrap();
+    let sonnet_args = build_job_args_with_params(
+        &claude_recipe,
+        &ContractorRunParams {
+            model: Some("claude-sonnet-4-6".into()),
+            reasoning_effort: Some("max".into()),
+            speed_mode: Some("fast".into()),
+            execution_mode: Some("plan".into()),
+            ..Default::default()
+        },
+    );
+    assert!(sonnet_args.windows(2).any(|w| w == ["--effort", "high"]));
+    assert!(sonnet_args
+        .windows(2)
+        .any(|w| w == ["--permission-mode", "plan"]));
+    assert!(
+        !sonnet_args.iter().any(|a| a.contains("fastMode")),
+        "Sonnet must never emit fastMode"
+    );
+    let haiku_args = build_job_args_with_params(
+        &claude_recipe,
+        &ContractorRunParams {
+            model: Some("claude-haiku-4-5".into()),
+            reasoning_effort: Some("high".into()),
+            speed_mode: Some("fast".into()),
+            ..Default::default()
+        },
+    );
+    assert!(!haiku_args.iter().any(|a| a == "--effort"));
+    assert!(!haiku_args.iter().any(|a| a.contains("fastMode")));
+
+    let qwen_recipe = cap_contractors::builtin_recipes()
+        .into_iter()
+        .find(|r| r.vendor == ContractorVendor::Qwen)
+        .unwrap();
+    let qwen_args = build_job_args_with_params(
+        &qwen_recipe,
+        &ContractorRunParams {
+            model: Some("qwen3-max".into()),
+            ..Default::default()
+        },
+    );
+    assert!(qwen_args.windows(2).any(|w| w == ["--model", "qwen3-max"]));
+
+    let zcode_recipe = cap_contractors::builtin_recipes()
+        .into_iter()
+        .find(|r| r.vendor == ContractorVendor::Zcode)
+        .unwrap();
+    let zcode_args = build_job_args_with_params(
+        &zcode_recipe,
+        &ContractorRunParams {
+            model: Some("glm-5".into()),
+            reasoning_effort: Some("max".into()),
+            execution_mode: Some("plan".into()),
+            ..Default::default()
+        },
+    );
+    assert!(zcode_args.windows(2).any(|w| w == ["--model", "glm-5"]));
+    assert!(zcode_args.windows(2).any(|w| w == ["--effort", "max"]));
+    assert!(zcode_args.windows(2).any(|w| w == ["--mode", "plan"]));
+
+    // 4. Live sandboxed ACP capability probe (`probe_live_vendor_parameter_catalog_blocking`)
+    //    AND dynamic post-model-switch `configOptions` clamping inside `drive_acp`!
+    let h = TestHarness::build(false, None);
+    let dyn_acp_bin = write_executable_python(
+        &h.toolchain_dir,
+        "fake-agy-dynamic-caps",
+        r#"import json, sys
+
+cur_model = "gemini-4-neon"
+cur_thought = "high"
+cur_mode = "default"
+applied_trace = []
+
+def make_opts(m):
+    opts = [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": m,
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                {"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+                {"value": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)"},
+            ],
+        }
+    ]
+    if m == "gemini-4-neon":
+        opts.append({
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}],
+        })
+    elif m == "gemini-4-carbon":
+        opts.append({
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+        })
+    # Note: gemini-pro-orchestrator intentionally has NO thought_level option!
+    opts.append({
+        "id": "mode",
+        "category": "mode",
+        "currentValue": cur_mode,
+        "options": [{"value": "default"}, {"value": "auto"}, {"value": "plan"}],
+    })
+    return opts
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        res = {
+            "sessionId": "sess-dyn-1",
+            "configOptions": make_opts(cur_model),
+            "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "auto"}, {"id": "plan"}]},
+        }
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        applied_trace.append(f"{cid}={val}")
+        if cid == "model":
+            cur_model = val
+        elif cid == "thought_level":
+            # Reject invalid thought_level for carbon or orchestrator to prove caller clamped properly!
+            valid = [o["value"] for c in make_opts(cur_model) if c["id"] == "thought_level" for o in c["options"]]
+            if val not in valid:
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unsupported thought_level"}}) + "\n")
+                sys.stdout.flush()
+                continue
+            cur_thought = val
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": make_opts(cur_model)}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_mode":
+        cur_mode = params.get("modeId")
+        applied_trace.append(f"mode={cur_mode}")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        out = json.dumps({"model": cur_model, "trace": applied_trace})
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-dyn-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": out}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+    );
+
+    let dyn_recipe = ContractorRecipe {
+        id: "dyn-acp-probe".into(),
+        display_name: "Dynamic ACP Probe".into(),
+        vendor: ContractorVendor::CustomAcp,
+        channel: ChannelKind::AcpStdio,
+        binary_candidates: vec![dyn_acp_bin.to_string_lossy().into_owned()],
+        job_args: vec![],
+        sign_in_args: vec![],
+        sign_in_files: vec![],
+        sign_in_hosts: vec![],
+        allowed_hosts: vec![],
+        default_network: ContractorNetworkMode::Pinned,
+        uses_isolated_keychain: false,
+        acp_auth_method: None,
+    };
+    h.manager
+        .register_custom_recipe(dyn_recipe.clone())
+        .unwrap();
+
+    let probed = probe_live_vendor_parameter_catalog_blocking(
+        ProcessPolicy::Allow,
+        &h.contractor_root,
+        std::slice::from_ref(&h.vault_home),
+        None,
+        &dyn_recipe,
+        std::slice::from_ref(&h.toolchain_dir),
+    )
+    .expect("expected live sandboxed ACP probe catalog");
+    assert!(probed.live_probed);
+    assert_eq!(probed.default_model_id.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(probed.execution_modes, vec!["default", "auto", "plan"]);
+    assert_eq!(
+        probed
+            .find_model("gemini-4-neon")
+            .unwrap()
+            .reasoning_efforts,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(
+        probed
+            .find_model("gemini-4-carbon")
+            .unwrap()
+            .reasoning_efforts,
+        vec!["low", "medium", "high"]
+    );
+    assert!(probed
+        .find_model("gemini-pro-orchestrator")
+        .unwrap()
+        .reasoning_efforts
+        .is_empty());
+
+    // Cached probe is immediately returned by `vendor_parameter_catalog_for_recipe`!
+    let cached_cat = vendor_parameter_catalog_for_recipe(
+        ContractorVendor::CustomAcp,
+        ChannelKind::AcpStdio,
+        Some("dyn-acp-probe"),
+        Some(&dyn_acp_bin),
+        Some(&h.contractor_root),
+        None,
+    );
+    assert!(cached_cat.live_probed);
+    assert_eq!(cached_cat.models.len(), 3);
+
+    // Run a job with `gemini-4-carbon` + `xhigh` -> `drive_acp` dynamically reads Carbon's
+    // post-switch `configOptions` and clamps `xhigh -> high`!
+    let p_carbon = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "dyn-acp-probe".into(),
+            brief: "Run Carbon".into(),
+            run_params: ContractorRunParams {
+                model: Some("gemini-4-carbon".into()),
+                reasoning_effort: Some("xhigh".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&p_carbon.approval_id, true, &p_carbon.brief_sha256)
+        .unwrap();
+    let d_carbon = h
+        .manager
+        .wait_for_terminal(&p_carbon.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(d_carbon.summary.state, ContractorJobState::Finished);
+    let trace_carbon: Value =
+        serde_json::from_str(d_carbon.final_answer_plain.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        trace_carbon["trace"],
+        json!(["model=gemini-4-carbon", "thought_level=high"])
+    );
+
+    // Run a job with `gemini-pro-orchestrator` + `high` -> `drive_acp` sees Orchestrator exposes
+    // NO `thought_level` in post-switch `configOptions` and never sends `thought_level`!
+    let p_orch = h
+        .manager
+        .queue_commission(CommissionRequest {
+            commissioning_agent: "agent-main".into(),
+            recipe_id: "dyn-acp-probe".into(),
+            brief: "Run Orchestrator".into(),
+            run_params: ContractorRunParams {
+                model: Some("gemini-pro-orchestrator".into()),
+                reasoning_effort: Some("high".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    h.manager
+        .decide_approval(&p_orch.approval_id, true, &p_orch.brief_sha256)
+        .unwrap();
+    let d_orch = h
+        .manager
+        .wait_for_terminal(&p_orch.job_id, Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert_eq!(d_orch.summary.state, ContractorJobState::Finished);
+    let trace_orch: Value =
+        serde_json::from_str(d_orch.final_answer_plain.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        trace_orch["trace"],
+        json!(["model=gemini-pro-orchestrator"])
+    );
+}

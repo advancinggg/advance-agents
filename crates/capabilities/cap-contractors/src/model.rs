@@ -214,20 +214,43 @@ pub struct VendorSignInOptions {
     pub api_key: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractorModelOption {
     pub id: String,
     pub label: String,
+    /// Verified reasoning-effort levels supported by this specific model (empty when the model
+    /// does not accept a reasoning-effort parameter, e.g. Antigravity `Orchestrator` or DeepSeek).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    /// Default reasoning effort used by this model when none is explicitly requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    /// Verified speed / service-tier modes supported by this specific model (e.g. `["standard", "fast"]`).
+    /// Empty when the model has no configurable speed tier.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed_modes: Vec<String>,
+    /// Optional per-model execution modes when different from vendor-wide `execution_modes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_modes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VendorParameterCatalogView {
     #[serde(default)]
     pub models: Vec<ContractorModelOption>,
+    /// Active default model ID reported by the harness (used to scope capabilities when
+    /// `model` is left at `"Vendor default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_id: Option<String>,
+    /// Vendor-universal reasoning efforts (non-empty only when every model — including arbitrary
+    /// custom model IDs — accepts them; otherwise per-model `ContractorModelOption::reasoning_efforts`
+    /// is authoritative under Scheme A).
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    /// Vendor-universal speed modes (empty unless every model on this vendor supports them).
     #[serde(default)]
     pub speed_modes: Vec<String>,
+    /// Vendor-wide execution / permission modes (e.g. `["default", "accept-edits", "auto", "plan"]`).
     #[serde(default)]
     pub execution_modes: Vec<String>,
     #[serde(default)]
@@ -238,6 +261,154 @@ pub struct VendorParameterCatalogView {
     pub supports_max_budget_usd: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_config_keys: Vec<String>,
+    /// True when this catalog was populated from a live sandboxed protocol/cache probe of the
+    /// installed vendor binary.
+    #[serde(default)]
+    pub live_probed: bool,
+}
+
+fn effort_rank(eff: &str) -> Option<u8> {
+    match eff.trim().to_ascii_lowercase().as_str() {
+        "low" | "minimal" => Some(1),
+        "medium" | "standard" | "normal" => Some(2),
+        "high" => Some(3),
+        "xhigh" | "extra-high" | "extra_high" => Some(4),
+        "max" => Some(5),
+        "ultra" => Some(6),
+        "persistent" => Some(7),
+        _ => None,
+    }
+}
+
+/// Clamp a requested reasoning-effort token to `allowed` choices for the selected model.
+/// Returns `None` when `allowed` is empty (model has no reasoning-effort knob).
+pub fn clamp_reasoning_effort_to_allowed(requested: &str, allowed: &[String]) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    let req_trim = requested.trim();
+    if let Some(exact) = allowed.iter().find(|a| a.eq_ignore_ascii_case(req_trim)) {
+        return Some(exact.clone());
+    }
+    if let Some(req_rank) = effort_rank(req_trim) {
+        let mut best_le: Option<(u8, &String)> = None;
+        let mut lowest: Option<(u8, &String)> = None;
+        for cand in allowed {
+            if let Some(r) = effort_rank(cand) {
+                if r <= req_rank && best_le.as_ref().is_none_or(|(br, _)| r > *br) {
+                    best_le = Some((r, cand));
+                }
+                if lowest.as_ref().is_none_or(|(lr, _)| r < *lr) {
+                    lowest = Some((r, cand));
+                }
+            }
+        }
+        if let Some((_, chosen)) = best_le.or(lowest) {
+            return Some(chosen.clone());
+        }
+    }
+    None
+}
+
+impl VendorParameterCatalogView {
+    pub fn find_model(&self, model_id_or_label: &str) -> Option<&ContractorModelOption> {
+        let needle = model_id_or_label.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(needle) || m.label.eq_ignore_ascii_case(needle))
+    }
+
+    pub fn default_model(&self) -> Option<&ContractorModelOption> {
+        if let Some(ref def_id) = self.default_model_id {
+            if let Some(hit) = self.find_model(def_id) {
+                return Some(hit);
+            }
+        }
+        self.models.first()
+    }
+
+    /// Filter and clamp `params` strictly to options genuinely supported by this vendor and the
+    /// selected model (**Scheme A — zero unconfigurable / fake parameters**).
+    pub fn clamp_params(&self, params: &ContractorRunParams) -> ContractorRunParams {
+        let mut out = params.clone();
+
+        let matched_model: Option<&ContractorModelOption> = match out.model.as_deref() {
+            Some(req_m) => self.find_model(req_m),
+            None => self.default_model(),
+        };
+        let is_unknown_custom_model =
+            out.model.is_some() && matched_model.is_none() && !self.models.is_empty();
+
+        // 1. Reasoning effort
+        if let Some(ref eff) = out.reasoning_effort.clone() {
+            if is_unknown_custom_model {
+                // Scheme A: unknown custom model ID drops model-dependent effort unless vendor-universal.
+                out.reasoning_effort =
+                    clamp_reasoning_effort_to_allowed(eff, &self.reasoning_efforts);
+            } else if let Some(m_opt) = matched_model {
+                out.reasoning_effort =
+                    clamp_reasoning_effort_to_allowed(eff, &m_opt.reasoning_efforts);
+            } else {
+                out.reasoning_effort =
+                    clamp_reasoning_effort_to_allowed(eff, &self.reasoning_efforts);
+            }
+        }
+
+        // 2. Speed mode
+        if let Some(ref spd) = out.speed_mode.clone() {
+            let allowed_speeds: &[String] = if is_unknown_custom_model {
+                &self.speed_modes
+            } else if let Some(m_opt) = matched_model {
+                &m_opt.speed_modes
+            } else {
+                &self.speed_modes
+            };
+            let supported = allowed_speeds
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(spd) && !s.eq_ignore_ascii_case("standard"));
+            if !supported {
+                out.speed_mode = None;
+            }
+        }
+
+        // 3. Execution mode
+        if let Some(ref mode) = out.execution_mode.clone() {
+            let allowed_modes: &[String] = matched_model
+                .filter(|m| !m.execution_modes.is_empty())
+                .map(|m| m.execution_modes.as_slice())
+                .unwrap_or(self.execution_modes.as_slice());
+            if let Some(exact) = allowed_modes.iter().find(|m| m.eq_ignore_ascii_case(mode)) {
+                out.execution_mode = Some(exact.clone());
+            } else {
+                out.execution_mode = None;
+            }
+        }
+
+        // 4. Vendor-level execution guardrails & extra_config keys
+        if !self.supports_fallback_model {
+            out.fallback_model = None;
+        }
+        if !self.supports_max_turns {
+            out.max_turns = None;
+        }
+        if !self.supports_max_budget_usd {
+            out.max_budget_usd = None;
+        }
+        if self.extra_config_keys.is_empty() {
+            out.extra_config.clear();
+        } else {
+            out.extra_config.retain(|k, _| {
+                self.extra_config_keys
+                    .iter()
+                    .any(|ak| ak.eq_ignore_ascii_case(k))
+            });
+        }
+
+        out
+    }
 }
 
 /// Unified model, reasoning intensity, speed/tier, and turn-budget parameters across all

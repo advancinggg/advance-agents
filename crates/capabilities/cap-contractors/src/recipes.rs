@@ -14,6 +14,7 @@ use cap_sandbox::{
     generate_profile, kill_marked_tree, spawn_sandboxed, validate_root_disjoint_from_homes,
     GeneratedProfile, SandboxKind, SandboxMark, StdioMode,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::model::{
@@ -29,6 +30,7 @@ pub const ALONG_REGION_MARKER: &str = ".along-region";
 pub const ALONG_API_KEY_REL_PATH: &str = ".along-api-key.json";
 pub const ZCODE_SECRET_REL_PATH: &str = ".zcode/.credential_secret";
 pub const ZCODE_BRIEF_FILENAME: &str = ".along-task-brief.md";
+pub const PROBED_CAPABILITIES_FILENAME: &str = "probed_capabilities.json";
 
 const COMMON_DEV_HOSTS: &[&str] = &[
     "github.com",
@@ -590,184 +592,1183 @@ pub fn recipe_install_command(vendor: ContractorVendor) -> Option<&'static str> 
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ProbedCapabilitiesCacheFile {
+    binary_path: String,
+    binary_mtime_secs: u64,
+    binary_size: u64,
+    probed_at_ms: u64,
+    catalog: VendorParameterCatalogView,
+}
+
+fn binary_fingerprint(binary: &Path) -> Option<(String, u64, u64)> {
+    let meta = fs::metadata(binary).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((binary.to_string_lossy().into_owned(), mtime, meta.len()))
+}
+
+fn probed_capabilities_cache_path(
+    contractor_root: &Path,
+    vendor: ContractorVendor,
+    recipe_id: Option<&str>,
+) -> PathBuf {
+    let dir = vendor_sign_in_dir(contractor_root, vendor);
+    let custom_suffix = recipe_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(vendor.as_str()))
+        .map(|id| {
+            id.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        });
+    match custom_suffix {
+        Some(sfx) => dir.join(format!("probed_capabilities_{sfx}.json")),
+        None => dir.join(PROBED_CAPABILITIES_FILENAME),
+    }
+}
+
+pub fn has_fresh_probed_capabilities_cache(
+    contractor_root: &Path,
+    recipe: &ContractorRecipe,
+    binary: &Path,
+) -> bool {
+    read_probed_vendor_capabilities(
+        contractor_root,
+        recipe.vendor,
+        Some(recipe.id.as_str()),
+        Some(binary),
+    )
+    .is_some()
+}
+
+fn read_probed_vendor_capabilities(
+    contractor_root: &Path,
+    vendor: ContractorVendor,
+    recipe_id: Option<&str>,
+    resolved_binary: Option<&Path>,
+) -> Option<VendorParameterCatalogView> {
+    let cache_path = probed_capabilities_cache_path(contractor_root, vendor, recipe_id);
+    let meta = fs::symlink_metadata(&cache_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&cache_path).ok()?;
+    let cached: ProbedCapabilitiesCacheFile = serde_json::from_slice(&bytes).ok()?;
+    if let Some(bin) = resolved_binary {
+        let (b_path, b_mtime, b_size) = binary_fingerprint(bin)?;
+        if cached.binary_path != b_path
+            || cached.binary_mtime_secs != b_mtime
+            || cached.binary_size != b_size
+        {
+            return None;
+        }
+    }
+    let mut cat = cached.catalog;
+    cat.live_probed = true;
+    Some(cat)
+}
+
+fn write_probed_vendor_capabilities(
+    contractor_root: &Path,
+    vendor: ContractorVendor,
+    recipe_id: Option<&str>,
+    binary: &Path,
+    mut catalog: VendorParameterCatalogView,
+) -> Result<(), String> {
+    let (binary_path, binary_mtime_secs, binary_size) =
+        binary_fingerprint(binary).ok_or_else(|| "binary_metadata_unavailable".to_owned())?;
+    catalog.live_probed = true;
+    let payload = ProbedCapabilitiesCacheFile {
+        binary_path,
+        binary_mtime_secs,
+        binary_size,
+        probed_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        catalog,
+    };
+    let dir = vendor_sign_in_dir(contractor_root, vendor);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dst = probed_capabilities_cache_path(contractor_root, vendor, recipe_id);
+    if let Ok(m) = fs::symlink_metadata(&dst) {
+        if m.file_type().is_symlink() {
+            return Err("refusing symlink probed_capabilities.json".into());
+        }
+    }
+    let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+    let json_bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(&json_bytes).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, &json_bytes).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+/// Live sandboxed protocol capability probe (`SandboxKind::VendorSignIn` via `cap_sandbox::spawn_sandboxed`).
+///
+/// Discovers the exact models, per-model reasoning/thinking levels, speed tiers, and execution modes
+/// advertised by the installed binary (`ACP session/new` + per-model `session/set_config_option` for
+/// ACP harnesses, or `model/list` for `codex app-server`) without issuing any LLM prompt, and caches
+/// the result keyed by the binary's `(path, mtime, size)` fingerprint.
+pub fn probe_live_vendor_parameter_catalog_blocking(
+    policy: ProcessPolicy,
+    contractor_root: &Path,
+    along_homes: &[PathBuf],
+    real_user_home: Option<&Path>,
+    recipe: &ContractorRecipe,
+    extra_toolchain_roots: &[PathBuf],
+) -> Option<VendorParameterCatalogView> {
+    if !matches!(
+        recipe.channel,
+        ChannelKind::AcpStdio | ChannelKind::CodexAppServer
+    ) {
+        return None;
+    }
+    let binary = resolve_recipe_binary(recipe, real_user_home, extra_toolchain_roots)?;
+    if has_fresh_probed_capabilities_cache(contractor_root, recipe, &binary) {
+        return read_probed_vendor_capabilities(
+            contractor_root,
+            recipe.vendor,
+            Some(recipe.id.as_str()),
+            Some(&binary),
+        );
+    }
+
+    let sign_in_dir = vendor_sign_in_dir(contractor_root, recipe.vendor);
+    let work_dir = contractor_root
+        .join("sign-in-work")
+        .join(format!("{}-cap-probe", recipe.vendor.as_str()));
+    let _ = fs::create_dir_all(sign_in_dir.join("tmp"));
+    let _ = fs::create_dir_all(&work_dir);
+
+    let mut ro_roots = extra_toolchain_roots.to_vec();
+    for br in collect_binary_read_roots_with_extras(
+        &binary,
+        along_homes,
+        real_user_home,
+        extra_toolchain_roots,
+    ) {
+        if !ro_roots.contains(&br) {
+            ro_roots.push(br);
+        }
+    }
+
+    let mark = SandboxMark::new_random();
+    let profile = generate_profile(
+        &SandboxKind::VendorSignIn {
+            sign_in_dir: sign_in_dir.clone(),
+            work_dir: work_dir.clone(),
+            read_only_roots: ro_roots,
+            callback_port: None,
+            proxy_port: None,
+            isolated_keychain: recipe.uses_isolated_keychain,
+        },
+        along_homes,
+        mark.clone(),
+    )
+    .ok()?;
+
+    let mut env_map = build_contractor_env(recipe, &sign_in_dir, extra_toolchain_roots, None);
+    {
+        let mut prepend: Vec<String> =
+            collect_binary_path_dirs(&binary, real_user_home, extra_toolchain_roots)
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+        if !prepend.is_empty() {
+            if let Some(existing_path) = env_map.get("PATH").cloned() {
+                prepend.push(existing_path);
+                env_map.insert("PATH".into(), prepend.join(":"));
+            }
+        }
+    }
+
+    if recipe.uses_isolated_keychain {
+        unlock_isolated_keychain(policy, &profile, &sign_in_dir, &env_map, &work_dir);
+    }
+
+    let mut child = spawn_sandboxed(
+        policy,
+        &profile,
+        &binary,
+        &recipe.job_args,
+        &env_map,
+        &work_dir,
+        StdioMode::Piped,
+        StdioMode::Piped,
+        StdioMode::Null,
+    )
+    .ok()?;
+
+    let probe_res = (|| -> Option<VendorParameterCatalogView> {
+        let mut child_stdin = child.pipes.stdin.take()?;
+        let child_stdout = child.pipes.stdout.take()?;
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(child_stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim().to_owned();
+                line.clear();
+                if !trimmed.is_empty() && tx.send(trimmed).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let send_rpc = |stdin: &mut std::fs::File, val: &Value| -> Option<()> {
+            let mut bytes = serde_json::to_vec(val).ok()?;
+            bytes.push(b'\n');
+            stdin.write_all(&bytes).ok()?;
+            stdin.flush().ok()
+        };
+        let recv_id = |target_id: i64, stdin: &mut std::fs::File| -> Option<Value> {
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let raw = rx.recv_timeout(rem.min(Duration::from_millis(1500))).ok()?;
+                let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+                    if let Some(req_id) = msg.get("id") {
+                        let _ = send_rpc(
+                            stdin,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "outcome": { "outcome": "selected", "optionId": "allow" } }
+                            }),
+                        );
+                    }
+                    continue;
+                }
+                if msg.get("id") == Some(&json!(target_id)) {
+                    return Some(msg);
+                }
+            }
+            None
+        };
+
+        match recipe.channel {
+            ChannelKind::AcpStdio => {
+                send_rpc(
+                    &mut child_stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": 1,
+                            "clientCapabilities": {
+                                "fs": { "readTextFile": false, "writeTextFile": false },
+                                "terminal": false
+                            },
+                            "clientInfo": { "name": "along-contractors-probe", "version": "0.1.0" }
+                        }
+                    }),
+                )?;
+                let init_resp = recv_id(1, &mut child_stdin)?;
+                if init_resp.get("error").is_some() {
+                    return None;
+                }
+                send_rpc(
+                    &mut child_stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "session/new",
+                        "params": {
+                            "cwd": work_dir.to_string_lossy(),
+                            "mcpServers": []
+                        }
+                    }),
+                )?;
+                let snew_resp = recv_id(2, &mut child_stdin)?;
+                if snew_resp.get("error").is_some() {
+                    return None;
+                }
+                let snew_res = snew_resp.get("result")?;
+                parse_probed_acp_catalog(snew_res, &mut child_stdin, &send_rpc, &recv_id)
+            }
+            ChannelKind::CodexAppServer => {
+                send_rpc(
+                    &mut child_stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": { "clientInfo": { "name": "along-contractors-probe", "version": "0.1.0" } }
+                    }),
+                )?;
+                let init_resp = recv_id(1, &mut child_stdin)?;
+                if init_resp.get("error").is_some() {
+                    return None;
+                }
+                send_rpc(
+                    &mut child_stdin,
+                    &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                )?;
+                send_rpc(
+                    &mut child_stdin,
+                    &json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {} }),
+                )?;
+                let list_resp = recv_id(2, &mut child_stdin)?;
+                let data = list_resp.pointer("/result/data")?.as_array()?;
+                parse_codex_model_list_rpc_catalog(data)
+            }
+            _ => None,
+        }
+    })();
+
+    let _ = kill_marked_tree(&mark, Duration::from_millis(60));
+    let _ = child.wait_blocking();
+
+    if let Some(ref cat) = probe_res {
+        let _ = write_probed_vendor_capabilities(
+            contractor_root,
+            recipe.vendor,
+            Some(recipe.id.as_str()),
+            &binary,
+            cat.clone(),
+        );
+    }
+    probe_res
+}
+
+fn extract_acp_opt_choices(
+    config_opts: &[Value],
+    keys: &[&str],
+) -> Option<(String, Option<String>, Vec<(String, String)>)> {
+    for opt in config_opts {
+        let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+        let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+        if !id.is_empty()
+            && keys
+                .iter()
+                .any(|k| id.eq_ignore_ascii_case(k) || cat.eq_ignore_ascii_case(k))
+        {
+            let cur = opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut choices = Vec::new();
+            if let Some(arr) = opt.get("options").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(val) = item
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    {
+                        let label = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(val);
+                        choices.push((val.to_owned(), label.to_owned()));
+                    }
+                }
+            }
+            return Some((id.to_owned(), cur, choices));
+        }
+    }
+    None
+}
+
+fn extract_per_model_caps_from_acp_opts(
+    opts: &[Value],
+) -> (Vec<String>, Option<String>, Vec<String>, Vec<String>) {
+    let (efforts, def_eff) = match extract_acp_opt_choices(
+        opts,
+        &[
+            "thought_level",
+            "reasoning_effort",
+            "effort",
+            "thinking_level",
+            "thinking",
+        ],
+    ) {
+        Some((_, cur, choices)) => (
+            choices
+                .into_iter()
+                .map(|(v, _)| v.to_ascii_lowercase())
+                .collect(),
+            cur.map(|c| c.to_ascii_lowercase()),
+        ),
+        None => (Vec::new(), None),
+    };
+
+    let speeds = match extract_acp_opt_choices(
+        opts,
+        &[
+            "speed",
+            "speed_mode",
+            "service_tier",
+            "tier",
+            "fast_mode",
+            "fast",
+        ],
+    ) {
+        Some((_, _, choices)) => {
+            let vals: Vec<String> = choices
+                .into_iter()
+                .map(|(v, _)| v.to_ascii_lowercase())
+                .collect();
+            if vals.iter().any(|v| v != "standard") {
+                vals
+            } else {
+                Vec::new()
+            }
+        }
+        None => Vec::new(),
+    };
+
+    let modes = match extract_acp_opt_choices(opts, &["mode"]) {
+        Some((_, _, choices)) => choices.into_iter().map(|(v, _)| v).collect(),
+        None => Vec::new(),
+    };
+
+    (efforts, def_eff, speeds, modes)
+}
+
+fn parse_probed_acp_catalog<FSend, FRecv>(
+    snew_res: &Value,
+    stdin: &mut std::fs::File,
+    send_rpc: &FSend,
+    recv_id: &FRecv,
+) -> Option<VendorParameterCatalogView>
+where
+    FSend: Fn(&mut std::fs::File, &Value) -> Option<()>,
+    FRecv: Fn(i64, &mut std::fs::File) -> Option<Value>,
+{
+    let session_id = snew_res
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let config_opts = snew_res
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut vendor_modes: Vec<String> = snew_res
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    m.get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if vendor_modes.is_empty() {
+        if let Some((_, _, mode_choices)) = extract_acp_opt_choices(&config_opts, &["mode"]) {
+            vendor_modes = mode_choices.into_iter().map(|(v, _)| v).collect();
+        }
+    }
+
+    let mut models: Vec<ContractorModelOption> = Vec::new();
+    let mut default_model_id: Option<String> = None;
+
+    if let Some((model_cfg_id, cur_model, model_choices)) =
+        extract_acp_opt_choices(&config_opts, &["model"])
+    {
+        default_model_id = cur_model;
+        let mut rpc_id: i64 = 10;
+        for (m_val, m_label) in model_choices.into_iter().take(16) {
+            let mut active_opts = config_opts.clone();
+            if send_rpc(
+                stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": model_cfg_id,
+                        "value": m_val
+                    }
+                }),
+            )
+            .is_some()
+            {
+                if let Some(resp) = recv_id(rpc_id, stdin) {
+                    if let Some(updated) = resp
+                        .pointer("/result/configOptions")
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                    {
+                        active_opts = updated.clone();
+                    }
+                }
+            }
+            rpc_id += 1;
+            let (efforts, def_eff, speeds, m_modes) =
+                extract_per_model_caps_from_acp_opts(&active_opts);
+            let per_model_modes = if m_modes == vendor_modes {
+                Vec::new()
+            } else {
+                m_modes
+            };
+            models.push(ContractorModelOption {
+                id: m_val,
+                label: m_label,
+                reasoning_efforts: efforts,
+                default_reasoning_effort: def_eff,
+                speed_modes: speeds,
+                execution_modes: per_model_modes,
+            });
+        }
+    } else if let Some(avail_arr) = snew_res
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+    {
+        default_model_id = snew_res
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let (efforts, def_eff, speeds, _) = extract_per_model_caps_from_acp_opts(&config_opts);
+        for item in avail_arr.iter().take(24) {
+            let Some(mid) = item
+                .get("modelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            else {
+                continue;
+            };
+            let mname = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(mid);
+            models.push(ContractorModelOption {
+                id: mid.to_owned(),
+                label: mname.to_owned(),
+                reasoning_efforts: efforts.clone(),
+                default_reasoning_effort: def_eff.clone(),
+                speed_modes: speeds.clone(),
+                execution_modes: Vec::new(),
+            });
+        }
+    }
+
+    if models.is_empty() && vendor_modes.is_empty() && config_opts.is_empty() {
+        return None;
+    }
+
+    Some(VendorParameterCatalogView {
+        models,
+        default_model_id,
+        reasoning_efforts: Vec::new(),
+        speed_modes: Vec::new(),
+        execution_modes: vendor_modes,
+        supports_fallback_model: false,
+        supports_max_turns: false,
+        supports_max_budget_usd: false,
+        extra_config_keys: Vec::new(),
+        live_probed: true,
+    })
+}
+
+fn parse_codex_service_tier_speeds(item: &Value) -> Vec<String> {
+    let mut has_fast = false;
+    let mut has_flex = false;
+    for key in ["service_tiers", "serviceTiers"] {
+        if let Some(arr) = item.get(key).and_then(Value::as_array) {
+            for entry in arr {
+                let tid = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry.as_str())
+                    .unwrap_or("");
+                if tid.eq_ignore_ascii_case("priority") || tid.eq_ignore_ascii_case("fast") {
+                    has_fast = true;
+                } else if tid.eq_ignore_ascii_case("flex") {
+                    has_flex = true;
+                }
+            }
+        }
+    }
+    for key in ["additional_speed_tiers", "additionalSpeedTiers"] {
+        if let Some(arr) = item.get(key).and_then(Value::as_array) {
+            for entry in arr {
+                let tid = entry.as_str().unwrap_or("");
+                if tid.eq_ignore_ascii_case("fast") || tid.eq_ignore_ascii_case("priority") {
+                    has_fast = true;
+                } else if tid.eq_ignore_ascii_case("flex") {
+                    has_flex = true;
+                }
+            }
+        }
+    }
+    if !has_fast && !has_flex {
+        return Vec::new();
+    }
+    let mut out = vec!["standard".to_owned()];
+    if has_fast {
+        out.push("fast".to_owned());
+    }
+    if has_flex {
+        out.push("flex".to_owned());
+    }
+    out
+}
+
+fn parse_codex_model_list_rpc_catalog(data: &[Value]) -> Option<VendorParameterCatalogView> {
+    let mut models = Vec::new();
+    let mut default_model_id = None;
+    let mut any_personality = false;
+
+    for item in data.iter().take(24) {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        else {
+            continue;
+        };
+        let label = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        if item.get("isDefault").and_then(Value::as_bool) == Some(true)
+            && default_model_id.is_none()
+        {
+            default_model_id = Some(id.to_owned());
+        }
+        if item.get("supportsPersonality").and_then(Value::as_bool) == Some(true) {
+            any_personality = true;
+        }
+        let efforts: Vec<String> = item
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        e.get("reasoningEffort")
+                            .or_else(|| e.get("effort"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let def_eff = item
+            .get("defaultReasoningEffort")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let speeds = parse_codex_service_tier_speeds(item);
+
+        if !models
+            .iter()
+            .any(|m: &ContractorModelOption| m.id.eq_ignore_ascii_case(id))
+        {
+            models.push(ContractorModelOption {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                reasoning_efforts: efforts,
+                default_reasoning_effort: def_eff,
+                speed_modes: speeds,
+                execution_modes: Vec::new(),
+            });
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let mut extra_keys = vec!["summary".to_owned()];
+    if any_personality {
+        extra_keys.insert(0, "personality".to_owned());
+    }
+    Some(VendorParameterCatalogView {
+        models,
+        default_model_id,
+        reasoning_efforts: Vec::new(),
+        speed_modes: Vec::new(),
+        execution_modes: Vec::new(),
+        supports_fallback_model: false,
+        supports_max_turns: false,
+        supports_max_budget_usd: false,
+        extra_config_keys: extra_keys,
+        live_probed: true,
+    })
+}
+
 /// Curated + locally discovered model, reasoning-effort, speed-mode, and execution-mode catalog
-/// for a contractor recipe. Custom free-text model IDs are always permitted in addition to presets.
+/// for a contractor recipe. Every exposed option is backed either by a live protocol/config probe
+/// or by verified binary capabilities — never generic unconfigurable switches.
 pub fn vendor_parameter_catalog(
     vendor: ContractorVendor,
     channel: ChannelKind,
     contractor_root: Option<&Path>,
     real_user_home: Option<&Path>,
 ) -> VendorParameterCatalogView {
-    let opt = |id: &str, label: &str| ContractorModelOption {
-        id: id.to_owned(),
-        label: label.to_owned(),
-    };
+    vendor_parameter_catalog_for_recipe(
+        vendor,
+        channel,
+        None,
+        None,
+        contractor_root,
+        real_user_home,
+    )
+}
+
+pub fn vendor_parameter_catalog_for_recipe(
+    vendor: ContractorVendor,
+    channel: ChannelKind,
+    recipe_id: Option<&str>,
+    resolved_binary: Option<&Path>,
+    contractor_root: Option<&Path>,
+    real_user_home: Option<&Path>,
+) -> VendorParameterCatalogView {
+    // 1. Live sandboxed protocol probe cache (`probed_capabilities.json`), invalidated automatically
+    //    whenever the resolved binary's `(path, mtime, size)` changes.
+    if let Some(root) = contractor_root {
+        if let Some(mut probed) =
+            read_probed_vendor_capabilities(root, vendor, recipe_id, resolved_binary)
+        {
+            // For Codex, prefer `.codex/models_cache.json` when it lists richer multi-model entries
+            // than an unauthenticated `model/list` single-model fallback.
+            if vendor == ContractorVendor::Codex {
+                let (cached_models, cached_def) =
+                    read_cached_codex_models(contractor_root, real_user_home);
+                if cached_models.len() > probed.models.len() {
+                    probed.models = cached_models;
+                    if probed.default_model_id.is_none() {
+                        probed.default_model_id = cached_def;
+                    }
+                }
+            }
+            if !probed.models.is_empty() || vendor == ContractorVendor::CustomAcp {
+                return probed;
+            }
+        }
+    }
+
     let strs = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() };
+    let mopt = |id: &str,
+                label: &str,
+                efforts: &[&str],
+                def_eff: Option<&str>,
+                speeds: &[&str]|
+     -> ContractorModelOption {
+        ContractorModelOption {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            reasoning_efforts: strs(efforts),
+            default_reasoning_effort: def_eff.map(str::to_owned),
+            speed_modes: strs(speeds),
+            execution_modes: Vec::new(),
+        }
+    };
 
     match vendor {
+        // Verified live against `agy acp` (`1.6.1`):
+        // - Neon / Helium / Hydrogen: `thought_level` = `low, medium, high, xhigh` (default `high`)
+        // - Carbon: `thought_level` = `low, medium, high` (default `high`, NO `xhigh`)
+        // - Claude Opus 5.5 / Sonnet 5.5: `thought_level` = `low, medium, high` (default `medium`, NO `xhigh`)
+        // - Orchestrator (Neon / Carbon): NO `thought_level` option at all
+        // - NO `speed` option on `agy acp`
         ContractorVendor::Antigravity => VendorParameterCatalogView {
             models: vec![
-                opt("gemini-4-neon", "Gemini Neon"),
-                opt("gemini-4-carbon", "Gemini Carbon"),
-                opt("gemini-helium", "Gemini Helium"),
-                opt("gemini-4-hydrogen", "Gemini Hydrogen"),
-                opt("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-                opt("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-                opt("claude-opus-5-5", "Claude Opus 5.5"),
-                opt("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                mopt(
+                    "gemini-4-neon",
+                    "Gemini Neon",
+                    &["low", "medium", "high", "xhigh"],
+                    Some("high"),
+                    &[],
+                ),
+                mopt(
+                    "gemini-4-carbon",
+                    "Gemini Carbon",
+                    &["low", "medium", "high"],
+                    Some("high"),
+                    &[],
+                ),
+                mopt(
+                    "gemini-helium",
+                    "Gemini Helium",
+                    &["low", "medium", "high", "xhigh"],
+                    Some("high"),
+                    &[],
+                ),
+                mopt(
+                    "gemini-4-hydrogen",
+                    "Gemini Hydrogen",
+                    &["low", "medium", "high", "xhigh"],
+                    Some("high"),
+                    &[],
+                ),
+                mopt(
+                    "gemini-pro-orchestrator-neon",
+                    "Orchestrator (Neon)",
+                    &[],
+                    None,
+                    &[],
+                ),
+                mopt(
+                    "gemini-pro-orchestrator",
+                    "Orchestrator (Carbon)",
+                    &[],
+                    None,
+                    &[],
+                ),
+                mopt(
+                    "claude-opus-5-5",
+                    "Claude Opus 5.5",
+                    &["low", "medium", "high"],
+                    Some("medium"),
+                    &[],
+                ),
+                mopt(
+                    "claude-sonnet-5-5",
+                    "Claude Sonnet 5.5",
+                    &["low", "medium", "high"],
+                    Some("medium"),
+                    &[],
+                ),
             ],
-            reasoning_efforts: strs(&["low", "medium", "high", "xhigh"]),
-            speed_modes: strs(&["standard", "fast"]),
+            default_model_id: Some("gemini-4-neon".into()),
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
             execution_modes: strs(&["default", "accept-edits", "auto", "plan"]),
             supports_fallback_model: false,
             supports_max_turns: false,
             supports_max_budget_usd: false,
             extra_config_keys: Vec::new(),
+            live_probed: false,
         },
         ContractorVendor::Codex => {
-            let mut models = read_cached_codex_models(contractor_root, real_user_home);
+            let (mut models, mut default_model_id) =
+                read_cached_codex_models(contractor_root, real_user_home);
+            let from_cache = !models.is_empty();
             if models.is_empty() {
+                default_model_id = Some("gpt-6.3-astra".into());
                 models = vec![
-                    opt("gpt-6.3-astra", "GPT-6.3-Astra"),
-                    opt("gpt-6.2-astra", "GPT-6.2-Astra"),
-                    opt("gpt-6.2-sol", "GPT-6.2-Sol"),
-                    opt("gpt-6.1-terra", "GPT-6.1 Terra"),
-                    opt("gpt-6.1-sol", "GPT-6.1-Sol"),
-                    opt("gpt-5.4", "GPT-5.4"),
-                    opt("o3", "o3"),
+                    mopt(
+                        "gpt-6.3-astra",
+                        "GPT-6.3-Astra",
+                        &[
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                            "ultra",
+                            "persistent",
+                        ],
+                        Some("medium"),
+                        &["standard", "fast"],
+                    ),
+                    mopt(
+                        "gpt-6.2-astra",
+                        "GPT-6.2-Astra",
+                        &["low", "medium", "high", "xhigh", "max", "ultra"],
+                        Some("low"),
+                        &["standard", "fast"],
+                    ),
+                    mopt(
+                        "gpt-6.2-sol",
+                        "GPT-6.2-Sol",
+                        &["low", "medium", "high", "xhigh", "max", "ultra"],
+                        Some("low"),
+                        &["standard", "fast"],
+                    ),
+                    mopt(
+                        "gpt-6.1-terra",
+                        "GPT-6.1 Terra",
+                        &["low", "medium", "high", "xhigh", "max", "ultra"],
+                        Some("low"),
+                        &["standard", "fast"],
+                    ),
+                    mopt(
+                        "gpt-6.1-sol",
+                        "GPT-6.1-Sol",
+                        &["low", "medium", "high", "xhigh", "max", "ultra"],
+                        Some("low"),
+                        &["standard", "fast"],
+                    ),
+                    mopt(
+                        "gpt-5.6-luna",
+                        "GPT-5.6-Luna",
+                        &["low", "medium", "high", "xhigh", "max"],
+                        Some("medium"),
+                        &["standard", "fast"],
+                    ),
                 ];
             }
             VendorParameterCatalogView {
                 models,
-                reasoning_efforts: strs(&[
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max",
-                    "ultra",
-                    "persistent",
-                ]),
-                speed_modes: strs(&["standard", "fast", "flex"]),
+                default_model_id,
+                reasoning_efforts: Vec::new(),
+                speed_modes: Vec::new(),
                 execution_modes: Vec::new(),
                 supports_fallback_model: false,
                 supports_max_turns: false,
                 supports_max_budget_usd: false,
                 extra_config_keys: strs(&["personality", "summary"]),
+                live_probed: from_cache,
             }
         }
+        // Verified against `claude` CLI (`2.1.x`):
+        // - Opus (`opus` / `4-7` / `4-6`): `--effort` `low..max` + `fastMode` (`["standard", "fast"]`)
+        // - Sonnet (`sonnet` / `4-6`): `--effort` `low..high`, NO `fastMode`
+        // - Haiku (`haiku` / `4-5`): NO `--effort` tiers, NO `fastMode`
+        // - Vendor-wide: `--permission-mode` (`auto`, `accept-edits`, `plan`), `--fallback-model`,
+        //   `--max-turns`, `--max-budget-usd`
         ContractorVendor::Claude => VendorParameterCatalogView {
             models: vec![
-                opt("opus", "Claude Opus (Latest)"),
-                opt("sonnet", "Claude Sonnet (Latest)"),
-                opt("haiku", "Claude Haiku (Latest)"),
-                opt("claude-opus-4-6", "Claude Opus 4.6"),
-                opt("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+                mopt(
+                    "opus",
+                    "Claude Opus (Latest)",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    Some("high"),
+                    &["standard", "fast"],
+                ),
+                mopt(
+                    "sonnet",
+                    "Claude Sonnet (Latest)",
+                    &["low", "medium", "high"],
+                    Some("medium"),
+                    &[],
+                ),
+                mopt("haiku", "Claude Haiku (Latest)", &[], None, &[]),
+                mopt(
+                    "claude-opus-4-7",
+                    "Claude Opus 4.7",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    Some("high"),
+                    &["standard", "fast"],
+                ),
+                mopt(
+                    "claude-opus-4-6",
+                    "Claude Opus 4.6",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    Some("high"),
+                    &["standard", "fast"],
+                ),
+                mopt(
+                    "claude-sonnet-4-6",
+                    "Claude Sonnet 4.6",
+                    &["low", "medium", "high"],
+                    Some("medium"),
+                    &[],
+                ),
+                mopt("claude-haiku-4-5", "Claude Haiku 4.5", &[], None, &[]),
             ],
-            reasoning_efforts: strs(&["low", "medium", "high", "xhigh", "max"]),
-            speed_modes: strs(&["standard", "fast"]),
-            execution_modes: Vec::new(),
+            default_model_id: Some("sonnet".into()),
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
+            execution_modes: strs(&["auto", "accept-edits", "plan"]),
             supports_fallback_model: true,
             supports_max_turns: true,
             supports_max_budget_usd: true,
             extra_config_keys: Vec::new(),
+            live_probed: false,
         },
+        // Verified against `grok models` & `grok agent --help`:
+        // - Only `-m <MODEL>` and `--reasoning-effort <low|medium|high>` on reasoning models
+        // - NO `speed` option, NO ACP `availableModes`
         ContractorVendor::Grok => VendorParameterCatalogView {
             models: vec![
-                opt("grok-4.6", "Grok 4.6"),
-                opt("grok-4.5", "Grok 4.5"),
-                opt("grok-code-fast-1", "Grok Code Fast"),
+                mopt(
+                    "grok-4.6",
+                    "Grok 4.6",
+                    &["low", "medium", "high"],
+                    Some("high"),
+                    &[],
+                ),
+                mopt(
+                    "grok-4.5",
+                    "Grok 4.5",
+                    &["low", "medium", "high"],
+                    Some("high"),
+                    &[],
+                ),
             ],
-            reasoning_efforts: strs(&["low", "medium", "high", "xhigh"]),
-            speed_modes: strs(&["standard", "fast"]),
-            execution_modes: strs(&["default", "auto", "plan"]),
-            supports_fallback_model: false,
-            supports_max_turns: false,
-            supports_max_budget_usd: false,
-            extra_config_keys: Vec::new(),
-        },
-        ContractorVendor::Kimi => VendorParameterCatalogView {
-            models: vec![
-                opt("kimi-k2.5", "Kimi K2.5"),
-                opt("kimi-k2-thinking", "Kimi K2 Thinking"),
-                opt("kimi-k2-turbo-preview", "Kimi K2 Turbo"),
-            ],
-            reasoning_efforts: strs(&["low", "medium", "high"]),
-            speed_modes: strs(&["standard", "fast"]),
-            execution_modes: strs(&["default", "auto", "plan"]),
-            supports_fallback_model: false,
-            supports_max_turns: false,
-            supports_max_budget_usd: false,
-            extra_config_keys: Vec::new(),
-        },
-        ContractorVendor::Minimax => VendorParameterCatalogView {
-            models: vec![
-                opt("MiniMax-M2.5", "MiniMax M2.5"),
-                opt("MiniMax-M2.5-highspeed", "MiniMax M2.5 Highspeed"),
-                opt("MiniMax-M2.1", "MiniMax M2.1"),
-            ],
-            reasoning_efforts: strs(&["low", "medium", "high"]),
-            speed_modes: strs(&["standard", "fast"]),
-            execution_modes: strs(&["default", "auto", "plan"]),
-            supports_fallback_model: false,
-            supports_max_turns: false,
-            supports_max_budget_usd: false,
-            extra_config_keys: Vec::new(),
-        },
-        ContractorVendor::Deepseek => VendorParameterCatalogView {
-            models: vec![
-                opt("deepseek-reasoner", "DeepSeek Reasoner"),
-                opt("deepseek-chat", "DeepSeek Chat"),
-            ],
-            reasoning_efforts: strs(&["low", "medium", "high"]),
-            speed_modes: strs(&["standard", "fast"]),
-            execution_modes: strs(&["default", "auto", "plan"]),
-            supports_fallback_model: false,
-            supports_max_turns: false,
-            supports_max_budget_usd: false,
-            extra_config_keys: Vec::new(),
-        },
-        ContractorVendor::Qwen => VendorParameterCatalogView {
-            models: vec![
-                opt("qwen3-coder-plus", "Qwen3 Coder Plus"),
-                opt("qwen3-max", "Qwen3 Max"),
-                opt("qwen3-coder-flash", "Qwen3 Coder Flash"),
-            ],
-            reasoning_efforts: strs(&["low", "medium", "high"]),
-            speed_modes: strs(&["standard", "fast"]),
-            execution_modes: strs(&["default", "auto", "plan"]),
-            supports_fallback_model: false,
-            supports_max_turns: false,
-            supports_max_budget_usd: false,
-            extra_config_keys: Vec::new(),
-        },
-        ContractorVendor::Zcode => VendorParameterCatalogView {
-            models: vec![
-                opt("glm-5", "GLM-5"),
-                opt("glm-5-plus", "GLM-5 Plus"),
-                opt("glm-4.7-flash", "GLM-4.7 Flash"),
-            ],
-            reasoning_efforts: strs(&["low", "medium", "high"]),
-            speed_modes: strs(&["standard", "fast"]),
+            default_model_id: Some("grok-4.6".into()),
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
             execution_modes: Vec::new(),
             supports_fallback_model: false,
-            supports_max_turns: true,
+            supports_max_turns: false,
             supports_max_budget_usd: false,
             extra_config_keys: Vec::new(),
+            live_probed: false,
         },
+        // Kimi Code (`kimi acp`): parses `.kimi-code/config.toml` `[models."..."]` `support_efforts`
+        // when present; otherwise exposes only verified model selection until `kimi acp` is probed.
+        ContractorVendor::Kimi => {
+            let (cfg_models, cfg_default) =
+                read_cached_kimi_config_models(contractor_root, real_user_home);
+            let from_cfg = !cfg_models.is_empty();
+            let models = if from_cfg {
+                cfg_models
+            } else {
+                vec![
+                    mopt("kimi-k2.5", "Kimi K2.5", &[], None, &[]),
+                    mopt("kimi-k2-thinking", "Kimi K2 Thinking", &[], None, &[]),
+                    mopt("kimi-k2-turbo-preview", "Kimi K2 Turbo", &[], None, &[]),
+                ]
+            };
+            VendorParameterCatalogView {
+                models,
+                default_model_id: cfg_default,
+                reasoning_efforts: Vec::new(),
+                speed_modes: Vec::new(),
+                execution_modes: Vec::new(),
+                supports_fallback_model: false,
+                supports_max_turns: false,
+                supports_max_budget_usd: false,
+                extra_config_keys: Vec::new(),
+                live_probed: from_cfg,
+            }
+        }
+        // MiniMax Code (`mcode acp`): highspeed is a separate model ID (`MiniMax-M2.5-highspeed`),
+        // not a speed toggle; additional options appear dynamically once `mcode acp` is probed.
+        ContractorVendor::Minimax => VendorParameterCatalogView {
+            models: vec![
+                mopt("MiniMax-M2.5", "MiniMax M2.5", &[], None, &[]),
+                mopt(
+                    "MiniMax-M2.5-highspeed",
+                    "MiniMax M2.5 Highspeed",
+                    &[],
+                    None,
+                    &[],
+                ),
+                mopt("MiniMax-M2.1", "MiniMax M2.1", &[], None, &[]),
+            ],
+            default_model_id: Some("MiniMax-M2.5".into()),
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
+            execution_modes: Vec::new(),
+            supports_fallback_model: false,
+            supports_max_turns: false,
+            supports_max_budget_usd: false,
+            extra_config_keys: Vec::new(),
+            live_probed: false,
+        },
+        // DeepSeek (`dsh --profile acp`): reasoning vs chat is selected via `deepseek-reasoner`
+        // vs `deepseek-chat`; no separate effort or speed toggle exists.
+        ContractorVendor::Deepseek => VendorParameterCatalogView {
+            models: vec![
+                mopt("deepseek-reasoner", "DeepSeek Reasoner", &[], None, &[]),
+                mopt("deepseek-chat", "DeepSeek Chat", &[], None, &[]),
+            ],
+            default_model_id: Some("deepseek-reasoner".into()),
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
+            execution_modes: Vec::new(),
+            supports_fallback_model: false,
+            supports_max_turns: false,
+            supports_max_budget_usd: false,
+            extra_config_keys: Vec::new(),
+            live_probed: false,
+        },
+        // Qwen Code (`qwen --acp --yolo --model <id>`): CLI `--model` selection; no speed or effort flags.
+        ContractorVendor::Qwen => VendorParameterCatalogView {
+            models: vec![
+                mopt("qwen3-coder-plus", "Qwen3 Coder Plus", &[], None, &[]),
+                mopt("qwen3-max", "Qwen3 Max", &[], None, &[]),
+                mopt("qwen3-coder-flash", "Qwen3 Coder Flash", &[], None, &[]),
+            ],
+            default_model_id: Some("qwen3-coder-plus".into()),
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
+            execution_modes: Vec::new(),
+            supports_fallback_model: false,
+            supports_max_turns: false,
+            supports_max_budget_usd: false,
+            extra_config_keys: Vec::new(),
+            live_probed: false,
+        },
+        // GLM ZCode (`zcode -p ... --model <id> --effort <low|high|max> --mode <yolo|plan>`):
+        ContractorVendor::Zcode => VendorParameterCatalogView {
+            models: vec![
+                mopt("glm-5", "GLM-5", &["low", "high", "max"], Some("high"), &[]),
+                mopt(
+                    "glm-5-plus",
+                    "GLM-5 Plus",
+                    &["low", "high", "max"],
+                    Some("high"),
+                    &[],
+                ),
+                mopt("glm-4.7-flash", "GLM-4.7 Flash", &[], None, &[]),
+            ],
+            default_model_id: Some("glm-5".into()),
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
+            execution_modes: strs(&["yolo", "plan"]),
+            supports_fallback_model: false,
+            supports_max_turns: false,
+            supports_max_budget_usd: false,
+            extra_config_keys: Vec::new(),
+            live_probed: false,
+        },
+        // Unprobed custom recipe: Scheme A exposes no speculative effort/speed switches until
+        // `probe_live_vendor_parameter_catalog_blocking` discovers real ACP `configOptions`.
         ContractorVendor::CustomAcp => VendorParameterCatalogView {
             models: Vec::new(),
-            reasoning_efforts: strs(&["low", "medium", "high", "xhigh"]),
-            speed_modes: strs(&["standard", "fast"]),
-            execution_modes: if channel == ChannelKind::AcpStdio {
-                strs(&["default", "auto", "plan"])
-            } else {
-                Vec::new()
-            },
+            default_model_id: None,
+            reasoning_efforts: Vec::new(),
+            speed_modes: Vec::new(),
+            execution_modes: Vec::new(),
             supports_fallback_model: false,
             supports_max_turns: channel == ChannelKind::HeadlessOneShot,
             supports_max_budget_usd: false,
             extra_config_keys: Vec::new(),
+            live_probed: false,
         },
     }
 }
@@ -775,7 +1776,7 @@ pub fn vendor_parameter_catalog(
 fn read_cached_codex_models(
     contractor_root: Option<&Path>,
     real_user_home: Option<&Path>,
-) -> Vec<ContractorModelOption> {
+) -> (Vec<ContractorModelOption>, Option<String>) {
     let mut candidates = Vec::new();
     if let Some(root) = contractor_root {
         candidates.push(
@@ -806,6 +1807,7 @@ fn read_cached_codex_models(
             continue;
         };
         let mut out = Vec::new();
+        let mut default_id = None;
         for item in arr.iter().take(24) {
             let Some(slug) = item
                 .get("slug")
@@ -820,15 +1822,49 @@ fn read_cached_codex_models(
                 .get("visibility")
                 .and_then(Value::as_str)
                 .unwrap_or("list");
-            if vis == "hidden" {
+            if vis == "hidden" || item.get("hidden").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             let display = item
                 .get("display_name")
+                .or_else(|| item.get("displayName"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(slug);
+            let efforts: Vec<String> = item
+                .get("supported_reasoning_levels")
+                .or_else(|| item.get("supportedReasoningEfforts"))
+                .and_then(Value::as_array)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|lvl| {
+                            lvl.get("effort")
+                                .or_else(|| lvl.get("reasoningEffort"))
+                                .and_then(Value::as_str)
+                                .or_else(|| lvl.as_str())
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let def_eff = item
+                .get("default_reasoning_level")
+                .or_else(|| item.get("defaultReasoningEffort"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let speeds = parse_codex_service_tier_speeds(item);
+
+            if item.get("is_default").and_then(Value::as_bool) == Some(true)
+                || item.get("isDefault").and_then(Value::as_bool) == Some(true)
+            {
+                if default_id.is_none() {
+                    default_id = Some(slug.to_owned());
+                }
+            }
             if !out
                 .iter()
                 .any(|m: &ContractorModelOption| m.id.eq_ignore_ascii_case(slug))
@@ -836,18 +1872,132 @@ fn read_cached_codex_models(
                 out.push(ContractorModelOption {
                     id: slug.to_owned(),
                     label: display.to_owned(),
+                    reasoning_efforts: efforts,
+                    default_reasoning_effort: def_eff,
+                    speed_modes: speeds,
+                    execution_modes: Vec::new(),
                 });
             }
         }
         if !out.is_empty() {
-            return out;
+            if default_id.is_none() {
+                default_id = out.first().map(|m| m.id.clone());
+            }
+            return (out, default_id);
         }
     }
-    Vec::new()
+    (Vec::new(), None)
+}
+
+fn parse_toml_string_array(line: &str) -> Vec<String> {
+    let Some((_, rhs)) = line.split_once('=') else {
+        return Vec::new();
+    };
+    let trimmed = rhs.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.split(']').next()) else {
+        return Vec::new();
+    };
+    inner
+        .split(',')
+        .filter_map(|part| {
+            let s = part.trim().trim_matches('"').trim_matches('\'').trim();
+            (!s.is_empty() && !s.starts_with('-')).then(|| s.to_owned())
+        })
+        .collect()
+}
+
+fn parse_toml_quoted_scalar(line: &str) -> Option<String> {
+    let (_, rhs) = line.split_once('=')?;
+    let t = rhs.split('#').next()?.trim();
+    let unq = t.trim_matches('"').trim_matches('\'').trim();
+    (!unq.is_empty() && !unq.starts_with('-')).then(|| unq.to_owned())
+}
+
+fn read_cached_kimi_config_models(
+    contractor_root: Option<&Path>,
+    real_user_home: Option<&Path>,
+) -> (Vec<ContractorModelOption>, Option<String>) {
+    let mut candidates = Vec::new();
+    if let Some(root) = contractor_root {
+        let dir = vendor_sign_in_dir(root, ContractorVendor::Kimi);
+        candidates.push(dir.join(".kimi-code/config.toml"));
+        candidates.push(dir.join(".kimi/config.toml"));
+    }
+    if let Some(uh) = real_user_home {
+        candidates.push(uh.join(".kimi-code/config.toml"));
+        candidates.push(uh.join(".kimi/config.toml"));
+    }
+    for path in candidates {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut default_model: Option<String> = None;
+        let mut models: Vec<ContractorModelOption> = Vec::new();
+        let mut current: Option<ContractorModelOption> = None;
+
+        for raw_line in raw.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                if let Some(prev) = current.take() {
+                    if !models.iter().any(|m| m.id == prev.id) {
+                        models.push(prev);
+                    }
+                }
+                let inner = &line[1..line.len() - 1].trim();
+                if let Some(rest) = inner.strip_prefix("models.") {
+                    let mid = rest.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !mid.is_empty() && !mid.starts_with('-') {
+                        current = Some(ContractorModelOption {
+                            id: mid.to_owned(),
+                            label: mid.to_owned(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                continue;
+            }
+            if let Some(ref mut cur) = current {
+                if line.starts_with("support_efforts") {
+                    cur.reasoning_efforts = parse_toml_string_array(line)
+                        .into_iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                } else if line.starts_with("default_effort") {
+                    cur.default_reasoning_effort =
+                        parse_toml_quoted_scalar(line).map(|s| s.to_ascii_lowercase());
+                } else if line.starts_with("display_name") || line.starts_with("name") {
+                    if let Some(lbl) = parse_toml_quoted_scalar(line) {
+                        cur.label = lbl;
+                    }
+                }
+            } else if line.starts_with("default_model") && default_model.is_none() {
+                default_model = parse_toml_quoted_scalar(line);
+            }
+        }
+        if let Some(prev) = current.take() {
+            if !models.iter().any(|m| m.id == prev.id) {
+                models.push(prev);
+            }
+        }
+        if !models.is_empty() {
+            return (models, default_model);
+        }
+    }
+    (Vec::new(), None)
 }
 
 /// Construct the sandboxed process argv for `recipe`, augmenting fixed `recipe.job_args` with
-/// validated CLI-level model, reasoning effort, speed, and budget flags where supported.
+/// validated CLI-level model, reasoning effort, speed, execution mode, and budget flags strictly
+/// where the target CLI and selected model genuinely support them.
 pub fn build_job_args_with_params(
     recipe: &ContractorRecipe,
     params: &ContractorRunParams,
@@ -858,18 +2008,69 @@ pub fn build_job_args_with_params(
     let mut args = recipe.job_args.clone();
     match (recipe.vendor, recipe.channel) {
         (ContractorVendor::Claude, ChannelKind::ClaudeStreamJson) => {
+            let model_lower = params
+                .model
+                .as_deref()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_opus = model_lower == "opus" || model_lower.contains("opus");
+            let is_sonnet =
+                model_lower.is_empty() || model_lower == "sonnet" || model_lower.contains("sonnet");
+            let is_haiku = model_lower == "haiku" || model_lower.contains("haiku");
+
             if let Some(ref m) = params.model {
                 args.push("--model".into());
                 args.push(m.clone());
             }
             if let Some(ref eff) = params.reasoning_effort {
-                let mapped = match eff.as_str() {
+                let norm = match eff.as_str() {
                     "ultra" | "persistent" => "max",
                     "none" => "low",
                     other => other,
                 };
-                args.push("--effort".into());
-                args.push(mapped.to_owned());
+                let effective_eff: Option<String> = if is_opus {
+                    crate::model::clamp_reasoning_effort_to_allowed(
+                        norm,
+                        &[
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                            "xhigh".into(),
+                            "max".into(),
+                        ],
+                    )
+                } else if is_sonnet {
+                    crate::model::clamp_reasoning_effort_to_allowed(
+                        norm,
+                        &["low".into(), "medium".into(), "high".into()],
+                    )
+                } else if is_haiku {
+                    None
+                } else {
+                    // Scheme A: unknown custom model ID on Claude omits model-bound `--effort`.
+                    None
+                };
+                if let Some(clamped) = effective_eff {
+                    args.push("--effort".into());
+                    args.push(clamped);
+                }
+            }
+            if let Some(ref mode) = params.execution_mode {
+                let mapped_perm = match mode.to_ascii_lowercase().as_str() {
+                    "plan" => Some("plan"),
+                    "accept-edits" | "acceptedits" => Some("acceptEdits"),
+                    _ => None,
+                };
+                if let Some(perm_val) = mapped_perm {
+                    if let Some(pm_idx) = args.iter().position(|a| a == "--permission-mode") {
+                        if pm_idx + 1 < args.len() {
+                            args[pm_idx + 1] = perm_val.to_owned();
+                        }
+                    } else {
+                        args.push("--permission-mode".into());
+                        args.push(perm_val.to_owned());
+                    }
+                }
             }
             if let Some(ref fb) = params.fallback_model {
                 args.push("--fallback-model".into());
@@ -883,14 +2084,15 @@ pub fn build_job_args_with_params(
                 args.push("--max-budget-usd".into());
                 args.push(format!("{usd:.2}"));
             }
-            if params.speed_mode.as_deref() == Some("fast") {
+            // `fastMode` in Claude Code is supported only on Opus models.
+            if is_opus && params.speed_mode.as_deref() == Some("fast") {
                 args.push("--settings".into());
                 args.push("{\"fastMode\":true}".into());
             }
         }
         (ContractorVendor::Grok, ChannelKind::AcpStdio) => {
             // `grok agent [OPTIONS] stdio` accepts `-m <MODEL>` and `--reasoning-effort <EFFORT>`
-            // immediately after `agent` (and before `stdio`), in addition to ACP `session/set_model`.
+            // immediately after `agent` (and before `stdio`).
             if let Some(agent_idx) = args.iter().position(|a| a == "agent") {
                 let mut insert_at = agent_idx + 1;
                 if let Some(ref m) = params.model {
@@ -899,9 +2101,21 @@ pub fn build_job_args_with_params(
                     insert_at += 2;
                 }
                 if let Some(ref eff) = params.reasoning_effort {
-                    args.insert(insert_at, "--reasoning-effort".into());
-                    args.insert(insert_at + 1, eff.clone());
+                    if let Some(clamped) = crate::model::clamp_reasoning_effort_to_allowed(
+                        eff,
+                        &["low".into(), "medium".into(), "high".into()],
+                    ) {
+                        args.insert(insert_at, "--reasoning-effort".into());
+                        args.insert(insert_at + 1, clamped);
+                    }
                 }
+            }
+        }
+        (ContractorVendor::Qwen, ChannelKind::AcpStdio) => {
+            // Qwen Code (`qwen --acp --yolo`) applies `--model <id>` via CLI startup flag.
+            if let Some(ref m) = params.model {
+                args.push("--model".into());
+                args.push(m.clone());
             }
         }
         (ContractorVendor::Codex, ChannelKind::CodexAppServer) => {
@@ -914,6 +2128,39 @@ pub fn build_job_args_with_params(
             } else if params.speed_mode.as_deref() == Some("flex") {
                 args.push("-c".into());
                 args.push("service_tier=\"flex\"".into());
+            }
+        }
+        (ContractorVendor::Zcode, ChannelKind::HeadlessOneShot) => {
+            let model_lower = params
+                .model
+                .as_deref()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let supports_zcode_effort = model_lower.is_empty()
+                || model_lower == "glm-5"
+                || model_lower == "glm-5-plus"
+                || (model_lower.contains("glm-5") && !model_lower.contains("flash"));
+            if let Some(ref m) = params.model {
+                args.push("--model".into());
+                args.push(m.clone());
+            }
+            if supports_zcode_effort {
+                if let Some(ref eff) = params.reasoning_effort {
+                    if let Some(clamped) = crate::model::clamp_reasoning_effort_to_allowed(
+                        eff,
+                        &["low".into(), "high".into(), "max".into()],
+                    ) {
+                        args.push("--effort".into());
+                        args.push(clamped);
+                    }
+                }
+            }
+            if let Some(ref mode) = params.execution_mode {
+                let m = mode.to_ascii_lowercase();
+                if matches!(m.as_str(), "yolo" | "plan") {
+                    args.push("--mode".into());
+                    args.push(m);
+                }
             }
         }
         (_, ChannelKind::HeadlessOneShot) => {

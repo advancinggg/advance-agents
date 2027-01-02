@@ -39,8 +39,8 @@ use crate::intake::{
 };
 use crate::model::{
     escape_untrusted_display_text, ApprovalDecisionView, ApprovalKind, CasInputEntry,
-    CasManifestCheckView, ContractorInputMode, ContractorJobDetail, ContractorJobDiffView,
-    ContractorJobState, ContractorJobSummary, ContractorNetworkMode,
+    CasManifestCheckView, ChannelKind, ContractorInputMode, ContractorJobDetail,
+    ContractorJobDiffView, ContractorJobState, ContractorJobSummary, ContractorNetworkMode,
     ContractorProjectCreateRequest, ContractorProjectTaskState, ContractorProjectView,
     ContractorRecipe, ContractorRecipeView, ContractorRunParams, ContractorSettings,
     ContractorSettingsPatch, ContractorSettingsView, ContractorUsageView, ContractorVendor,
@@ -64,9 +64,10 @@ use crate::recipes::{
     build_contractor_env, build_job_args_with_params, builtin_recipes, check_vendor_sign_in_status,
     clear_vendor_sign_in, collect_binary_path_dirs, collect_binary_read_roots_with_extras,
     configure_vendor_credential_key, discover_user_toolchain_bin_dirs,
-    prepare_job_home_and_symlinks, recipe_install_command, recipe_status_note,
+    has_fresh_probed_capabilities_cache, prepare_job_home_and_symlinks,
+    probe_live_vendor_parameter_catalog_blocking, recipe_install_command, recipe_status_note,
     resolve_recipe_binary, start_sandboxed_vendor_sign_in_with_mark_and_region,
-    unlock_isolated_keychain, vendor_available_regions, vendor_parameter_catalog,
+    unlock_isolated_keychain, vendor_available_regions, vendor_parameter_catalog_for_recipe,
     verify_antigravity_cli_version, ZCODE_BRIEF_FILENAME,
 };
 use crate::usage::{
@@ -273,6 +274,8 @@ struct ManagerState {
     active_install_pids: BTreeMap<ContractorVendor, i32>,
     /// Deterministic test-only installer script overrides (never set in production).
     test_install_scripts: BTreeMap<ContractorVendor, String>,
+    /// Recipe IDs currently running a background live protocol capability probe.
+    probing_capabilities: BTreeSet<String>,
 }
 
 pub struct ContractorsManager {
@@ -323,6 +326,7 @@ impl ContractorsManager {
                 install_states: BTreeMap::new(),
                 active_install_pids: BTreeMap::new(),
                 test_install_scripts: BTreeMap::new(),
+                probing_capabilities: BTreeSet::new(),
             }),
             notify: Notify::new(),
             rt_handle: tokio::runtime::Handle::try_current().ok(),
@@ -555,7 +559,29 @@ impl ContractorsManager {
                 if clean.is_empty() {
                     next.vendor_defaults.remove(&norm_key);
                 } else {
-                    next.vendor_defaults.insert(norm_key, clean);
+                    let clamped = if let Ok(r) = find_recipe_by_id_or_vendor(&next, &norm_key) {
+                        let resolved_bin = resolve_recipe_binary(
+                            &r,
+                            self.cfg.real_user_home.as_deref(),
+                            &next.approved_toolchain_roots,
+                        );
+                        let cat = vendor_parameter_catalog_for_recipe(
+                            r.vendor,
+                            r.channel,
+                            Some(r.id.as_str()),
+                            resolved_bin.as_deref(),
+                            Some(&next.contractor_root),
+                            self.cfg.real_user_home.as_deref(),
+                        );
+                        cat.clamp_params(&clean)
+                    } else {
+                        clean
+                    };
+                    if clamped.is_empty() {
+                        next.vendor_defaults.remove(&norm_key);
+                    } else {
+                        next.vendor_defaults.insert(norm_key, clamped);
+                    }
                 }
             }
         }
@@ -582,21 +608,24 @@ impl ContractorsManager {
         save_settings(&guard.settings.contractor_root, &guard.settings)
     }
 
-    pub fn list_recipes(&self) -> Vec<ContractorRecipeView> {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let today = today_utc_key();
-        let all = combined_recipes(&guard.settings);
-        all.into_iter()
-            .map(|r| {
+    pub fn list_recipes(self: &Arc<Self>) -> Vec<ContractorRecipeView> {
+        let mut to_probe: Vec<(ContractorRecipe, PathBuf, Vec<PathBuf>)> = Vec::new();
+        let views = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let today = today_utc_key();
+            let all = combined_recipes(&guard.settings);
+            let root_clone = guard.settings.contractor_root.clone();
+            let toolchains_clone = guard.settings.approved_toolchain_roots.clone();
+            let mut built = Vec::with_capacity(all.len());
+            for r in all {
                 let resolved_path = resolve_recipe_binary(
                     &r,
                     self.cfg.real_user_home.as_deref(),
-                    &guard.settings.approved_toolchain_roots,
+                    &toolchains_clone,
                 );
                 let status_note = recipe_status_note(&r, resolved_path.as_deref());
                 let install_command = recipe_install_command(r.vendor).map(str::to_owned);
-                let resolved = resolved_path.map(|p| p.to_string_lossy().into_owned());
-                let status = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
+                let status = check_vendor_sign_in_status(&root_clone, &r);
                 let jobs_today = guard
                     .daily_counts
                     .get(&(today.clone(), r.vendor))
@@ -610,7 +639,7 @@ impl ContractorsManager {
                     .or_else(|| guard.settings.vendor_plans.get(vendor_key));
                 let cached_live = guard.usage_cache.get(vendor_key);
                 let usage = compose_vendor_usage(
-                    &guard.settings.contractor_root,
+                    &root_clone,
                     &r,
                     status.signed_in,
                     cached_live,
@@ -618,10 +647,12 @@ impl ContractorsManager {
                 );
                 let available_regions = vendor_available_regions(r.vendor);
                 let active_region = status.active_region.clone();
-                let parameter_catalog = vendor_parameter_catalog(
+                let parameter_catalog = vendor_parameter_catalog_for_recipe(
                     r.vendor,
                     r.channel,
-                    Some(&guard.settings.contractor_root),
+                    Some(r.id.as_str()),
+                    resolved_path.as_deref(),
+                    Some(&root_clone),
                     self.cfg.real_user_home.as_deref(),
                 );
                 let default_params = guard
@@ -629,9 +660,26 @@ impl ContractorsManager {
                     .vendor_defaults
                     .get(&r.id)
                     .or_else(|| guard.settings.vendor_defaults.get(vendor_key))
-                    .cloned()
+                    .map(|p| parameter_catalog.clamp_params(p))
                     .filter(|p| !p.is_empty());
-                ContractorRecipeView {
+
+                if status.signed_in
+                    && matches!(
+                        r.channel,
+                        ChannelKind::AcpStdio | ChannelKind::CodexAppServer
+                    )
+                    && resolved_path
+                        .as_deref()
+                        .is_some_and(|b| !has_fresh_probed_capabilities_cache(&root_clone, &r, b))
+                    && !guard.probing_capabilities.contains(&r.id)
+                    && self.rt_handle.is_some()
+                {
+                    guard.probing_capabilities.insert(r.id.clone());
+                    to_probe.push((r.clone(), root_clone.clone(), toolchains_clone.clone()));
+                }
+
+                let resolved = resolved_path.map(|p| p.to_string_lossy().into_owned());
+                built.push(ContractorRecipeView {
                     id: r.id,
                     display_name: r.display_name,
                     vendor: r.vendor,
@@ -650,9 +698,36 @@ impl ContractorsManager {
                     active_region,
                     parameter_catalog,
                     default_params,
-                }
-            })
-            .collect()
+                });
+            }
+            built
+        };
+
+        if let Some(ref handle) = self.rt_handle {
+            for (recipe_for_probe, root_for_probe, toolchains_for_probe) in to_probe {
+                let mgr_weak = Arc::downgrade(self);
+                let policy = self.cfg.process_policy;
+                let along_homes = self.cfg.along_homes.clone();
+                let real_home = self.cfg.real_user_home.clone();
+                let recipe_id = recipe_for_probe.id.clone();
+                handle.spawn_blocking(move || {
+                    let _ = probe_live_vendor_parameter_catalog_blocking(
+                        policy,
+                        &root_for_probe,
+                        &along_homes,
+                        real_home.as_deref(),
+                        &recipe_for_probe,
+                        &toolchains_for_probe,
+                    );
+                    if let Some(mgr) = mgr_weak.upgrade() {
+                        let mut g = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.probing_capabilities.remove(&recipe_id);
+                    }
+                });
+            }
+        }
+
+        views
     }
 
     /// Enumerate all available contractor execution nodes (local Primary/Host + paired non-mobile
@@ -1256,7 +1331,7 @@ impl ContractorsManager {
         &self,
         vendor_or_recipe: &str,
     ) -> Result<VendorSignInStatusView, String> {
-        let (recipe, root, toolchains, skip_live) = {
+        let (recipe, root, toolchains, signed_in, skip_live_usage, needs_cap_probe) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let r = find_recipe_by_id_or_vendor(&guard.settings, vendor_or_recipe)?;
             let st = check_vendor_sign_in_status(&guard.settings.contractor_root, &r);
@@ -1275,15 +1350,30 @@ impl ContractorsManager {
                     }
                 })
                 .is_some();
+            let resolved_bin = resolve_recipe_binary(
+                &r,
+                self.cfg.real_user_home.as_deref(),
+                &guard.settings.approved_toolchain_roots,
+            );
+            let needs_probe = st.signed_in
+                && matches!(
+                    r.channel,
+                    ChannelKind::AcpStdio | ChannelKind::CodexAppServer
+                )
+                && resolved_bin.as_deref().is_some_and(|b| {
+                    !has_fresh_probed_capabilities_cache(&guard.settings.contractor_root, &r, b)
+                });
             (
                 r,
                 guard.settings.contractor_root.clone(),
                 guard.settings.approved_toolchain_roots.clone(),
+                st.signed_in,
                 !st.signed_in || recently_fetched,
+                needs_probe,
             )
         };
 
-        if skip_live {
+        if !signed_in || (skip_live_usage && !needs_cap_probe) {
             return self.vendor_status(vendor_or_recipe);
         }
 
@@ -1293,14 +1383,28 @@ impl ContractorsManager {
         let recipe_for_probe = recipe.clone();
         let root_for_probe = root.clone();
         let live_opt = tokio::task::spawn_blocking(move || {
-            fetch_live_vendor_usage_blocking(
-                policy,
-                &root_for_probe,
-                &along_homes,
-                real_home.as_deref(),
-                &recipe_for_probe,
-                &toolchains,
-            )
+            if needs_cap_probe {
+                let _ = probe_live_vendor_parameter_catalog_blocking(
+                    policy,
+                    &root_for_probe,
+                    &along_homes,
+                    real_home.as_deref(),
+                    &recipe_for_probe,
+                    &toolchains,
+                );
+            }
+            if skip_live_usage {
+                None
+            } else {
+                fetch_live_vendor_usage_blocking(
+                    policy,
+                    &root_for_probe,
+                    &along_homes,
+                    real_home.as_deref(),
+                    &recipe_for_probe,
+                    &toolchains,
+                )
+            }
         })
         .await
         .ok()

@@ -410,7 +410,7 @@ async fn send_acp_best_effort_rpc<F>(
     method: &str,
     params: Value,
     on_event: &mut F,
-) -> Result<bool, String>
+) -> Result<Option<Value>, String>
 where
     F: FnMut(&str, String),
 {
@@ -437,7 +437,10 @@ where
             continue;
         }
         if msg.get("id") == Some(&json!(rpc_id)) {
-            return Ok(msg.get("error").is_none());
+            if msg.get("error").is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(msg.get("result").cloned().unwrap_or(Value::Null)));
         }
     }
 }
@@ -493,7 +496,7 @@ where
     if run_params.is_empty() {
         return Ok(());
     }
-    let config_opts = session_new_result
+    let mut config_opts = session_new_result
         .get("configOptions")
         .and_then(Value::as_array)
         .cloned()
@@ -515,40 +518,20 @@ where
     let mut applied_notes: Vec<String> = Vec::new();
 
     // 1. Model selection (`configOptions[model]` and/or `session/set_model`).
+    //    Prefer `configOptions[model]` first when the requested ID matches one of its options,
+    //    so the ACP server returns the model-specific updated `configOptions` (e.g. `agy acp`
+    //    narrows `thought_level` for `gemini-4-carbon` and removes `thought_level` on `Orchestrator`).
     if let Some(ref req_model) = run_params.model {
         let mut model_applied = false;
-        // Check if requested model is an exact combined `availableModels` ID/name (e.g. `gemini-4-neon-xhigh` or `Gemini Neon (XHigh)`).
-        let exact_avail = avail_models
-            .iter()
-            .find(|(id, name)| {
-                id.eq_ignore_ascii_case(req_model) || name.eq_ignore_ascii_case(req_model)
-            })
-            .map(|(id, _)| id.clone());
-
-        if let Some(ref combined_id) = exact_avail {
-            let id = *next_rpc_id;
-            *next_rpc_id += 1;
-            if send_acp_best_effort_rpc(
-                stdin,
-                reader,
-                id,
-                "session/set_model",
-                json!({ "sessionId": session_id, "modelId": combined_id }),
-                on_event,
-            )
-            .await?
-            {
-                model_applied = true;
-                applied_notes.push(format!("model={combined_id}"));
-            }
-        }
-
-        if !model_applied {
-            if let Some((cfg_id, choices)) = match_acp_config_option(&config_opts, &["model"]) {
+        if let Some((cfg_id, choices)) = match_acp_config_option(&config_opts, &["model"]) {
+            let matches_cfg_choice = choices.iter().any(|(v, n)| {
+                v.eq_ignore_ascii_case(req_model) || n.eq_ignore_ascii_case(req_model)
+            });
+            if matches_cfg_choice || avail_models.is_empty() {
                 let val = resolve_choice_value(req_model, &choices);
                 let id = *next_rpc_id;
                 *next_rpc_id += 1;
-                if send_acp_best_effort_rpc(
+                if let Some(res) = send_acp_best_effort_rpc(
                     stdin,
                     reader,
                     id,
@@ -558,6 +541,13 @@ where
                 )
                 .await?
                 {
+                    if let Some(updated_opts) = res
+                        .get("configOptions")
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                    {
+                        config_opts = updated_opts.clone();
+                    }
                     model_applied = true;
                     applied_notes.push(format!("model={val}"));
                 }
@@ -565,25 +555,44 @@ where
         }
 
         if !model_applied {
-            let resolved = resolve_choice_value(req_model, &avail_models);
+            // Check if requested model is an exact combined `availableModels` ID/name (e.g. `gemini-4-neon-xhigh`).
+            let exact_avail = avail_models
+                .iter()
+                .find(|(id, name)| {
+                    id.eq_ignore_ascii_case(req_model) || name.eq_ignore_ascii_case(req_model)
+                })
+                .map(|(id, _)| id.clone());
+
+            let target_model_id =
+                exact_avail.unwrap_or_else(|| resolve_choice_value(req_model, &avail_models));
             let id = *next_rpc_id;
             *next_rpc_id += 1;
-            if send_acp_best_effort_rpc(
+            if let Some(res) = send_acp_best_effort_rpc(
                 stdin,
                 reader,
                 id,
                 "session/set_model",
-                json!({ "sessionId": session_id, "modelId": resolved }),
+                json!({ "sessionId": session_id, "modelId": target_model_id }),
                 on_event,
             )
             .await?
             {
-                applied_notes.push(format!("model={resolved}"));
+                if let Some(updated_opts) = res
+                    .get("configOptions")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                {
+                    config_opts = updated_opts.clone();
+                }
+                applied_notes.push(format!("model={target_model_id}"));
             }
         }
     }
 
     // 2. Reasoning / Thinking effort (`thought_level`, `reasoning_effort`, `effort`, `thinking`).
+    //    Evaluated strictly against the post-model-switch `config_opts` so unsupported levels
+    //    (e.g. `xhigh` on `gemini-4-carbon`, or any `thought_level` on `Orchestrator`) are
+    //    safely clamped or omitted instead of sent blindly.
     if let Some(ref effort) = run_params.reasoning_effort {
         let mut effort_applied = false;
         if let Some((cfg_id, choices)) = match_acp_config_option(
@@ -596,32 +605,46 @@ where
                 "thinking",
             ],
         ) {
-            let mapped = if effort == "max"
-                && !choices.iter().any(|(v, _)| v.eq_ignore_ascii_case("max"))
-                && choices.iter().any(|(v, _)| v.eq_ignore_ascii_case("xhigh"))
-            {
-                "xhigh".to_owned()
+            let allowed_vals: Vec<String> = choices.iter().map(|(v, _)| v.clone()).collect();
+            let chosen_opt = if allowed_vals.is_empty() {
+                Some(effort.clone())
             } else {
-                resolve_choice_value(effort, &choices)
+                crate::model::clamp_reasoning_effort_to_allowed(effort, &allowed_vals).or_else(
+                    || {
+                        choices
+                            .iter()
+                            .find(|(_, name)| name.eq_ignore_ascii_case(effort))
+                            .map(|(v, _)| v.clone())
+                    },
+                )
             };
-            let id = *next_rpc_id;
-            *next_rpc_id += 1;
-            if send_acp_best_effort_rpc(
-                stdin,
-                reader,
-                id,
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": cfg_id, "value": mapped }),
-                on_event,
-            )
-            .await?
-            {
-                effort_applied = true;
-                applied_notes.push(format!("effort={mapped}"));
+            if let Some(mapped) = chosen_opt {
+                let id = *next_rpc_id;
+                *next_rpc_id += 1;
+                if let Some(res) = send_acp_best_effort_rpc(
+                    stdin,
+                    reader,
+                    id,
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": cfg_id, "value": mapped }),
+                    on_event,
+                )
+                .await?
+                {
+                    if let Some(updated_opts) = res
+                        .get("configOptions")
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                    {
+                        config_opts = updated_opts.clone();
+                    }
+                    effort_applied = true;
+                    applied_notes.push(format!("effort={mapped}"));
+                }
             }
         }
         // Fallback when an ACP server encodes effort as `-<effort>` suffix on `availableModels` without `configOptions`:
-        if !effort_applied {
+        if !effort_applied && config_opts.is_empty() {
             if let Some(ref base_m) = run_params.model {
                 let candidate = format!("{}-{effort}", base_m.trim());
                 if avail_models
@@ -639,6 +662,7 @@ where
                         on_event,
                     )
                     .await?
+                    .is_some()
                     {
                         applied_notes.push(format!("model+effort={candidate}"));
                     }
@@ -647,7 +671,8 @@ where
         }
     }
 
-    // 3. Speed / Service tier (`speed`, `service_tier`, `tier`, `fast_mode`).
+    // 3. Speed / Service tier (`speed`, `service_tier`, `tier`, `fast_mode`) — only sent when
+    //    the active model's `configOptions` genuinely advertises a matching option & value.
     if let Some(ref speed) = run_params.speed_mode {
         if let Some((cfg_id, choices)) = match_acp_config_option(
             &config_opts,
@@ -660,75 +685,121 @@ where
                 "fast",
             ],
         ) {
-            let val = resolve_choice_value(speed, &choices);
-            let id = *next_rpc_id;
-            *next_rpc_id += 1;
-            if send_acp_best_effort_rpc(
-                stdin,
-                reader,
-                id,
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
-                on_event,
-            )
-            .await?
-            {
-                applied_notes.push(format!("speed={val}"));
+            let valid_val = if choices.is_empty() {
+                Some(speed.clone())
+            } else {
+                choices
+                    .iter()
+                    .find(|(v, n)| v.eq_ignore_ascii_case(speed) || n.eq_ignore_ascii_case(speed))
+                    .map(|(v, _)| v.clone())
+            };
+            if let Some(val) = valid_val {
+                let id = *next_rpc_id;
+                *next_rpc_id += 1;
+                if send_acp_best_effort_rpc(
+                    stdin,
+                    reader,
+                    id,
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
+                    on_event,
+                )
+                .await?
+                .is_some()
+                {
+                    applied_notes.push(format!("speed={val}"));
+                }
             }
         }
     }
 
     // 4. Execution / Planning mode (`session/set_mode` or `configOptions[mode]`).
     if let Some(ref mode) = run_params.execution_mode {
-        let id = *next_rpc_id;
-        *next_rpc_id += 1;
-        let mut mode_ok = send_acp_best_effort_rpc(
-            stdin,
-            reader,
-            id,
-            "session/set_mode",
-            json!({ "sessionId": session_id, "modeId": mode }),
-            on_event,
-        )
-        .await?;
-        if !mode_ok {
-            if let Some((cfg_id, choices)) = match_acp_config_option(&config_opts, &["mode"]) {
-                let val = resolve_choice_value(mode, &choices);
-                let id2 = *next_rpc_id;
-                *next_rpc_id += 1;
-                mode_ok = send_acp_best_effort_rpc(
-                    stdin,
-                    reader,
-                    id2,
-                    "session/set_config_option",
-                    json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
-                    on_event,
-                )
-                .await?;
+        let avail_modes: Vec<String> = session_new_result
+            .pointer("/modes/availableModes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cfg_mode = match_acp_config_option(&config_opts, &["mode"]);
+        let mode_supported = if !avail_modes.is_empty() {
+            avail_modes.iter().any(|m| m.eq_ignore_ascii_case(mode))
+        } else if let Some((_, ref choices)) = cfg_mode {
+            choices.is_empty()
+                || choices
+                    .iter()
+                    .any(|(v, n)| v.eq_ignore_ascii_case(mode) || n.eq_ignore_ascii_case(mode))
+        } else {
+            // Only send `session/set_mode` blindly when server omitted both `modes` and `configOptions`.
+            config_opts.is_empty()
+        };
+
+        if mode_supported {
+            let id = *next_rpc_id;
+            *next_rpc_id += 1;
+            let mut mode_ok = send_acp_best_effort_rpc(
+                stdin,
+                reader,
+                id,
+                "session/set_mode",
+                json!({ "sessionId": session_id, "modeId": mode }),
+                on_event,
+            )
+            .await?
+            .is_some();
+            if !mode_ok {
+                if let Some((cfg_id, choices)) = cfg_mode {
+                    let val = resolve_choice_value(mode, &choices);
+                    let id2 = *next_rpc_id;
+                    *next_rpc_id += 1;
+                    mode_ok = send_acp_best_effort_rpc(
+                        stdin,
+                        reader,
+                        id2,
+                        "session/set_config_option",
+                        json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
+                        on_event,
+                    )
+                    .await?
+                    .is_some();
+                }
             }
-        }
-        if mode_ok {
-            applied_notes.push(format!("mode={mode}"));
+            if mode_ok {
+                applied_notes.push(format!("mode={mode}"));
+            }
         }
     }
 
     // 5. Extra safe config options matching advertised ACP `configOptions`.
     for (k, v) in &run_params.extra_config {
         if let Some((cfg_id, choices)) = match_acp_config_option(&config_opts, &[k.as_str()]) {
-            let val = resolve_choice_value(v, &choices);
-            let id = *next_rpc_id;
-            *next_rpc_id += 1;
-            if send_acp_best_effort_rpc(
-                stdin,
-                reader,
-                id,
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
-                on_event,
-            )
-            .await?
-            {
-                applied_notes.push(format!("{cfg_id}={val}"));
+            let valid_val = if choices.is_empty() {
+                Some(v.clone())
+            } else {
+                choices
+                    .iter()
+                    .find(|(cv, cn)| cv.eq_ignore_ascii_case(v) || cn.eq_ignore_ascii_case(v))
+                    .map(|(cv, _)| cv.clone())
+            };
+            if let Some(val) = valid_val {
+                let id = *next_rpc_id;
+                *next_rpc_id += 1;
+                if send_acp_best_effort_rpc(
+                    stdin,
+                    reader,
+                    id,
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": cfg_id, "value": val }),
+                    on_event,
+                )
+                .await?
+                .is_some()
+                {
+                    applied_notes.push(format!("{cfg_id}={val}"));
+                }
             }
         }
     }
